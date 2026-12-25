@@ -191,7 +191,11 @@ struct LocalFilesView: View {
         // never revealed in CI runs #28/#29/#33 and is fragile
         // on device. A plain long-press gesture coexists with
         // swipeActions.
-        .onLongPressGesture(minimumDuration: 0.6) {
+        // maximumDistance 5 (not the default 10): horizontal
+        // movement must fail the long-press quickly so the
+        // List swipe-to-delete pan wins the gesture.
+        .onLongPressGesture(minimumDuration: 0.6,
+                            maximumDistance: 5) {
             guard !selecting else { return }
             PBHaptics.tap()
             suppressTapUntil = Date().addingTimeInterval(1)

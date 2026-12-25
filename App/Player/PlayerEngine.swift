@@ -528,6 +528,11 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     /// resets crop/aspect when the vout is created, so 填充裁剪/
     /// 拉伸 silently did nothing on device (v1.8.7 report).
     private var aspect: PlayerAspect = .fit
+    /// Last aspect/size actually pushed into libVLC, so repeat
+    /// calls (load, .playing, every layout) are no-ops instead
+    /// of re-setting crop/aspect on a live vout each time.
+    private var appliedAspect: PlayerAspect?
+    private var appliedSize: CGSize = .zero
 
     override init() {
         super.init()
@@ -535,8 +540,14 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         player.drawable = videoView
         player.delegate = self
         videoView.onLayout = { [weak self] in
-            guard let self, self.player.isPlaying else { return }
-            self.applyAspect()
+            // Defer out of layoutSubviews: pushing crop/aspect
+            // into libVLC synchronously during layout can resize
+            // the drawable mid-layout (CI run #38: app died right
+            // after switching to the VLC kernel).
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.player.isPlaying else { return }
+                self.applyAspect()
+            }
         }
     }
 
@@ -564,6 +575,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         }
         media.addOptions(options)
         player.media = media
+        appliedAspect = nil
         player.play()
         applyAspect()
     }
@@ -573,7 +585,14 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         case .error:
             errorText = "VLC 内核播放失败（文件损坏或网络中断）"
         case .playing:
-            applyAspect()
+            // Vout now exists and libVLC has reset crop/aspect
+            // for it; force one re-apply, on the main queue
+            // (delegate thread is not guaranteed).
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.appliedAspect = nil
+                self.applyAspect()
+            }
             if pendingStart > 0, duration > 0 {
                 seek(to: pendingStart)
                 pendingStart = 0
@@ -595,12 +614,27 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     }
 
     private func applyAspect() {
+        // Nothing to configure before media is set (setAspect
+        // runs in activate() before load()); the stored aspect
+        // is applied in load() and again on .playing.
+        guard player.media != nil else { return }
         // View bounds (orientation-correct), not screen bounds:
         // in landscape UIScreen.main.bounds still reported the
         // portrait size on the user's iOS, so crop/stretch used
         // a transposed ratio and looked unchanged.
         let size = videoView.bounds.size.width > 0
             ? videoView.bounds.size : UIScreen.main.bounds.size
+        if appliedAspect == aspect && appliedSize == size { return }
+        // .fit is libVLC's default: only push the clear calls
+        // when a fill/stretch ratio was applied before, not on
+        // every load/layout of a plain fit playback.
+        if aspect == .fit && appliedAspect == nil {
+            appliedAspect = .fit
+            appliedSize = size
+            return
+        }
+        appliedAspect = aspect
+        appliedSize = size
         let w = max(UInt32(size.width.rounded()), 1)
         let h = max(UInt32(size.height.rounded()), 1)
         player.scaleFactor = 0

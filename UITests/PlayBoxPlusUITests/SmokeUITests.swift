@@ -81,6 +81,33 @@ final class SmokeUITests: XCTestCase {
         }
     }
 
+    /// Reveal a List row that may be offscreen in either
+    /// direction. SwiftUI List does not create offscreen rows,
+    /// so waitForExistence before scrolling never succeeds for
+    /// a row below (or already scrolled past above) the fold
+    /// (CI run #38: theme rows and the network-mode segment in
+    /// 我的 both timed out this way). Swipe blindly, checking
+    /// after each swipe, first toward the expected side.
+    @discardableResult
+    private func reveal(_ app: XCUIApplication,
+                        _ element: XCUIElement,
+                        preferDown: Bool = false) -> Bool {
+        if element.exists && element.isHittable { return true }
+        let first: () -> Void = preferDown
+            ? { app.swipeDown() } : { app.swipeUp() }
+        let second: () -> Void = preferDown
+            ? { app.swipeUp() } : { app.swipeDown() }
+        for _ in 0..<8 {
+            first()
+            if element.exists && element.isHittable { return true }
+        }
+        for _ in 0..<8 {
+            second()
+            if element.exists && element.isHittable { return true }
+        }
+        return element.exists && element.isHittable
+    }
+
     /// Sidebar rows carry section-<id> identifiers; label-only
     /// lookup is unreliable on iPad (CI run #20: sidebar hidden in
     /// portrait, and the detail navigation title shares the label,
@@ -563,15 +590,19 @@ final class SmokeUITests: XCTestCase {
         // even re-tapping the stored mode (CI run #33: Picker
         // onChange never fired when VPN 兼容 was already the
         // stored mode). Locate by identifier, not label.
+        // The segment sits above me-reannounce, so it has been
+        // scrolled past and its row may not exist until we
+        // scroll back up (CI run #38).
         let vpnSegment = element(app, "me-network-on")
-        XCTAssertTrue(vpnSegment.waitForExistence(timeout: 5),
+        XCTAssertTrue(reveal(app, vpnSegment, preferDown: true),
                       "network mode VPN segment should exist")
-        scrollUntilHittable(app, vpnSegment)
         vpnSegment.tap()
         XCTAssertTrue(toast(app, containing: "网络模式", timeout: 12),
                       "network mode picker should toast")
         let autoSegment = element(app, "me-network-auto")
-        if autoSegment.exists { autoSegment.tap() }
+        if reveal(app, autoSegment, preferDown: true) {
+            autoSegment.tap()
+        }
         screenshot(app, "13-settings-feedback")
     }
 
@@ -785,8 +816,10 @@ final class SmokeUITests: XCTestCase {
             format: "identifier == 'local-swipe-delete' "
                 + "OR label == '删除'")).firstMatch
         // Slow simulators drop fast flicks and short drags;
-        // alternate swipeLeft with a long slow drag, up to
-        // three attempts, before asserting.
+        // alternate swipeLeft with a long drag, up to three
+        // attempts, before asserting. The drag must be fast:
+        // a slow press-drag trips the row's 0.6s long-press
+        // menu instead of the List swipe pan (CI run #38).
         var revealed = false
         for attempt in 0..<3 where !revealed {
             if attempt % 2 == 0 {
@@ -796,10 +829,10 @@ final class SmokeUITests: XCTestCase {
                     withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
                 let swipeEnd = rowA.coordinate(
                     withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
-                swipeStart.press(forDuration: 0.2,
+                swipeStart.press(forDuration: 0.05,
                                  thenDragTo: swipeEnd,
-                                 withVelocity: .slow,
-                                 thenHoldForDuration: 1)
+                                 withVelocity: .fast,
+                                 thenHoldForDuration: 0.5)
             }
             revealed = swipeDelete.waitForExistence(timeout: 4)
         }
@@ -854,17 +887,18 @@ final class SmokeUITests: XCTestCase {
             ("theme-system", "跟随系统", "30-theme-system"),
             ("theme-glass", "清透玻璃", "31-theme-glass"),
         ] {
+            // Theme section is below the fold and List does not
+            // create offscreen rows: scroll to it instead of
+            // waiting for it to exist (CI run #38).
             let row = element(app, identifier)
-            XCTAssertTrue(row.waitForExistence(timeout: 10),
+            XCTAssertTrue(reveal(app, row),
                           "\(label) theme row should exist")
-            scrollUntilHittable(app, row)
-            XCTAssertTrue(row.isHittable,
-                          "\(label) theme row tappable")
             row.tap()
-            // Shell rebuilds on switch; re-find the row and
-            // assert the selected trait landed on it.
+            // Shell rebuilds on switch and the list scrolls
+            // back to the top; reveal the row again and assert
+            // the selected trait landed on it.
             let selected = element(app, identifier)
-            XCTAssertTrue(selected.waitForExistence(timeout: 10),
+            XCTAssertTrue(reveal(app, selected),
                           "\(label) row should survive theme rebuild")
             XCTAssertTrue(selected.isSelected,
                           "\(label) should be the selected theme")

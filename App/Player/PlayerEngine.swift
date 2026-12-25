@@ -426,13 +426,13 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         }
     }
     func selectAudioTrack(_ id: Int) {
-        player.selectTrackAtIndex(id, type: .audio)
+        player.selectTrack(at: id, type: .audio)
     }
     func selectSubtitleTrack(_ id: Int) {
         if id < 0 {
             player.deselectAllTextTracks()
         } else {
-            player.selectTrackAtIndex(id, type: .text)
+            player.selectTrack(at: id, type: .text)
         }
     }
     func teardown() {

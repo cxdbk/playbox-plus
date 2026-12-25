@@ -508,7 +508,9 @@ private struct GestureLayer: UIViewRepresentable {
                 || recognizer.state == .cancelled
             if abs(translation.x) > 24 || abs(translation.y) > 24
                 || ended {
-                parent.onDrag(translation, panStartX, ended)
+                parent.onDrag(
+                    CGSize(width: translation.x, height: translation.y),
+                    panStartX, ended)
             }
         }
     }

@@ -53,9 +53,24 @@ enum PlayerAspect: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .fit: return "适应"
-        case .fill: return "填充"
+        case .fill: return "填充裁剪"
         case .stretch: return "拉伸"
         }
+    }
+    var next: PlayerAspect {
+        switch self {
+        case .fit: return .fill
+        case .fill: return .stretch
+        case .stretch: return .fit
+        }
+    }
+    private static let key = "playbox.playerAspect"
+    static var stored: PlayerAspect {
+        get {
+            UserDefaults.standard.string(forKey: key)
+                .flatMap(PlayerAspect.init(rawValue:)) ?? .fit
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
     }
 }
 
@@ -70,6 +85,7 @@ protocol PlayerBackend: AnyObject {
     var duration: Double { get }
     var isPlaying: Bool { get }
     var isBuffering: Bool { get }
+    var bufferedFraction: Double { get }
     var errorText: String? { get }
     func load(url: URL, headers: [String: String], startAt: Double)
     func play()
@@ -95,7 +111,8 @@ final class PlayerController: ObservableObject {
     @Published private(set) var duration: Double = 0
     @Published private(set) var errorText: String?
     @Published var rate: Float = 1
-    @Published var aspect: PlayerAspect = .fit
+    @Published private(set) var bufferedFraction: Double = 0
+    @Published var aspect: PlayerAspect = PlayerAspect.stored
 
     private(set) var backend: PlayerBackend?
     private var url: URL?
@@ -167,6 +184,7 @@ final class PlayerController: ObservableObject {
         duration = backend.duration
         isPlaying = backend.isPlaying
         isBuffering = backend.isBuffering
+        bufferedFraction = backend.bufferedFraction
         if duration > 0 || currentTime > 0 || isPlaying {
             sawFirstFrame = true
         }
@@ -234,6 +252,7 @@ final class PlayerController: ObservableObject {
 
     func setAspect(_ newAspect: PlayerAspect) {
         aspect = newAspect
+        PlayerAspect.stored = newAspect
         backend?.setAspect(newAspect)
     }
 
@@ -272,6 +291,13 @@ final class AVBackend: NSObject, PlayerBackend {
     var isPlaying: Bool { player?.timeControlStatus == .playing }
     var isBuffering: Bool {
         player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+    }
+    var bufferedFraction: Double {
+        guard duration > 0,
+              let range = item?.loadedTimeRanges.first?.timeRangeValue
+        else { return 0 }
+        let end = range.start.seconds + range.duration.seconds
+        return min(max(end / duration, 0), 1)
     }
 
     func load(url: URL, headers: [String: String], startAt: Double) {
@@ -393,6 +419,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     var isBuffering: Bool {
         player.state == .opening || player.state == .nothingSpecial
     }
+    var bufferedFraction: Double { 0 }
 
     func load(url: URL, headers: [String: String], startAt: Double) {
         pendingStart = startAt

@@ -114,6 +114,9 @@ final class MPVBackend: PlayerBackend {
     var isBuffering: Bool {
         getFlag("paused-for-cache") || (loaded && duration == 0)
     }
+    var bufferedFraction: Double {
+        min(max(getDouble("cache-buffering-state") / 100, 0), 1)
+    }
 
     func play() { setFlag("pause", false) }
     func pause() { setFlag("pause", true) }

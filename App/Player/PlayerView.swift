@@ -1,11 +1,28 @@
+import AVFoundation
 import MediaPlayer
 import SwiftUI
 import UIKit
 
-/// Full-screen player (v1.4): system / VLC / mpv kernels behind one
-/// control surface. Gestures: tap toggles controls, double-tap sides
-/// seek ±10s, vertical drag left = brightness / right = volume,
-/// horizontal drag = scrub with preview.
+/// Full-screen player (v1.6 UI redo): system / VLC / mpv kernels
+/// behind one glass control surface, modelled on Infuse /
+/// nPlayer / Bilibili. Top bar: back + title + kernel + more.
+/// Bottom bar: play, times, custom progress (buffered + scrub
+/// thumb), rate, aspect cycle, fullscreen toggle.
+/// Gestures: tap toggles controls, double-tap sides seek ±10s
+/// (centre = play/pause) with ripple HUD, left-half vertical
+/// drag = brightness, right-half = volume (side indicator +
+/// percent), horizontal drag = scrub with preview.
+///
+/// v1.6 gesture fixes (user device report: brightness/volume
+/// drags "not implemented"): the old code (1) set volume through
+/// a throwaway MPVolumeView that was never in the view
+/// hierarchy, so the slider changed nothing; (2) applied the
+/// pan's *cumulative* translation scaled by 0.02 on every event,
+/// so brightness crawled; (3) the controls overlay was a
+/// full-screen VStack that swallowed touches. Now drags are
+/// anchored to the value at drag start, volume goes through an
+/// embedded MPVolumeView, and the bars only cover their own
+/// strips so the middle of the screen always receives gestures.
 struct PlayerView: View {
     let url: URL
     var headers: [String: String] = [:]
@@ -17,14 +34,17 @@ struct PlayerView: View {
     @State private var locked = false
     @State private var scrubPreview: Double?
     @State private var hudText: String?
+    @State private var levelHUD: LevelHUD?
+    @State private var seekFlash: SeekFlash?
+    @State private var isLandscape = false
     @State private var screenshot: UIImage?
     @State private var showShare = false
+    @State private var dragAnchor: DragAnchor?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
 
-    /// iPad (regular width): roomier control bar, larger type.
     private var isRegular: Bool { sizeClass == .regular }
-    private var barPadding: CGFloat { isRegular ? 32 : 18 }
+    private var barPadding: CGFloat { isRegular ? 32 : 16 }
 
     private var displayTitle: String {
         title.isEmpty ? url.lastPathComponent : title
@@ -38,38 +58,45 @@ struct PlayerView: View {
                     .ignoresSafeArea()
             }
             gestureLayer
+            // Embedded (invisible) volume view: the system-volume
+            // slider only works while in the hierarchy.
+            VolumeSliderHost()
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+                .allowsHitTesting(false)
             if controller.isBuffering, controller.errorText == nil {
                 ProgressView()
                     .tint(.white)
                     .scaleEffect(1.4)
+            }
+            if let seekFlash {
+                seekRipple(seekFlash)
             }
             if let preview = scrubPreview {
                 hud("\(timeText(preview)) / \(timeText(controller.duration))")
             } else if let hudText {
                 hud(hudText)
             }
+            if let levelHUD {
+                levelIndicator(levelHUD)
+            }
             if let error = controller.errorText {
                 errorOverlay(error)
-            } else if controlsVisible {
-                controlsOverlay
+            } else if controlsVisible, !locked {
+                topBar
+                bottomBar
             }
             if locked {
                 VStack {
                     Spacer()
-                    Button {
+                    glassButton(systemImage: "lock.fill", size: 52) {
                         locked = false
                         controlsVisible = true
                         flashHUD("已解锁")
-                    } label: {
-                        Image(systemName: "lock.fill")
-                            .font(.title2)
-                            .padding(14)
-                            .background(.black.opacity(0.45), in: Circle())
-                            .foregroundStyle(.white)
                     }
-                    .padding(.bottom, 28)
                     .accessibilityLabel("解锁")
                     .accessibilityIdentifier("player-unlock")
+                    .padding(.bottom, 28)
                 }
             }
         }
@@ -77,7 +104,11 @@ struct PlayerView: View {
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(!controlsVisible)
         .onAppear {
-            if !isRegular { requestOrientation(.landscape) }
+            isLandscape = UIDevice.current.orientation.isLandscape
+            if !isRegular {
+                requestOrientation(.landscape)
+                isLandscape = true
+            }
             controller.start(url: url, headers: headers,
                              title: displayTitle,
                              preference: preference)
@@ -96,21 +127,20 @@ struct PlayerView: View {
     }
 
     /// Hardware-keyboard shortcuts (iPad): space play/pause,
-    /// ←/→ seek ±10s, ↑/↓ volume, F toggle controls, Esc exit.
-    /// Hidden buttons carry the shortcuts; they never render.
+    /// ←/→ seek ±10s, ↑/↓ volume, F fullscreen, Esc exit.
     private var keyboardShortcuts: some View {
         Group {
             Button("") { if !locked { togglePlayWithHUD() } }
                 .keyboardShortcut(.space, modifiers: [])
-            Button("") { if !locked { controller.seek(by: -10); flashHUD("-10 秒") } }
+            Button("") { if !locked { seekFlashHUD(by: -10) } }
                 .keyboardShortcut(.leftArrow, modifiers: [])
-            Button("") { if !locked { controller.seek(by: 10); flashHUD("+10 秒") } }
+            Button("") { if !locked { seekFlashHUD(by: 10) } }
                 .keyboardShortcut(.rightArrow, modifiers: [])
-            Button("") { adjustVolume(by: 0.05); flashHUD("音量 +") }
+            Button("") { adjustVolume(by: 0.05) }
                 .keyboardShortcut(.upArrow, modifiers: [])
-            Button("") { adjustVolume(by: -0.05); flashHUD("音量 -") }
+            Button("") { adjustVolume(by: -0.05) }
                 .keyboardShortcut(.downArrow, modifiers: [])
-            Button("") { controlsVisible.toggle() }
+            Button("") { toggleFullscreen() }
                 .keyboardShortcut("f", modifiers: [])
             Button("") { dismiss() }
                 .keyboardShortcut(.escape, modifiers: [])
@@ -126,18 +156,18 @@ struct PlayerView: View {
         GestureLayer(
             onSingleTap: {
                 guard !locked else { return }
-                controlsVisible.toggle()
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    controlsVisible.toggle()
+                }
                 if controlsVisible { scheduleHideControls() }
             },
             onDoubleTap: { x in
                 guard !locked else { return }
                 let width = UIScreen.main.bounds.width
                 if x < width / 3 {
-                    controller.seek(by: -10)
-                    flashHUD("-10 秒")
+                    seekFlashHUD(by: -10)
                 } else if x > width * 2 / 3 {
-                    controller.seek(by: 10)
-                    flashHUD("+10 秒")
+                    seekFlashHUD(by: 10)
                 } else {
                     togglePlayWithHUD()
                 }
@@ -149,120 +179,260 @@ struct PlayerView: View {
                         controller.seek(to: preview)
                     }
                     scrubPreview = nil
-                    hudText = nil
+                    dragAnchor = nil
+                    // Keep the level HUD briefly after release so
+                    // the final percent is readable (and testable).
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.9) {
+                        if dragAnchor == nil {
+                            withAnimation(.easeOut(duration: 0.25)) {
+                                levelHUD = nil
+                            }
+                        }
+                    }
                 } else {
                     handleDrag(translation: translation, startX: startX)
                 }
             })
     }
 
+    /// Drags anchor to the value captured when the drag's mode
+    /// locked, so the level tracks the finger 1:1 instead of
+    /// accumulating per-event deltas.
     private func handleDrag(translation: CGSize, startX: CGFloat) {
         let dx = translation.width
         let dy = translation.height
-        if abs(dx) > abs(dy) * 1.4, controller.duration > 0 {
-            // Horizontal: scrub, 1 screen width ≈ 120 seconds.
+        if dragAnchor == nil {
+            guard max(abs(dx), abs(dy)) > 18 else { return }
+            let mode: DragAnchor.Mode =
+                abs(dx) > abs(dy) * 1.3 && controller.duration > 0
+                ? .scrub
+                : (startX < UIScreen.main.bounds.width / 2
+                   ? .brightness : .volume)
+            dragAnchor = DragAnchor(
+                mode: mode,
+                startBrightness: UIScreen.main.brightness,
+                startVolume: AVAudioSession.sharedInstance().outputVolume,
+                startTime: controller.currentTime)
+        }
+        guard let anchor = dragAnchor else { return }
+        let height = max(UIScreen.main.bounds.height, 1)
+        switch anchor.mode {
+        case .scrub:
             let width = max(UIScreen.main.bounds.width, 1)
             let delta = Double(dx / width) * 120
-            scrubPreview = min(max(controller.currentTime + delta, 0),
+            scrubPreview = min(max(anchor.startTime + delta, 0),
                                controller.duration)
-        } else if abs(dy) > 24 {
-            let height = max(UIScreen.main.bounds.height, 1)
-            let fraction = -dy / height
-            if startX < UIScreen.main.bounds.width / 2 {
-                let level = min(max(
-                    UIScreen.main.brightness + fraction * 0.02, 0), 1)
-                UIScreen.main.brightness = level
-                hudText = "亮度 \(Int(level * 100))%"
-            } else {
-                adjustVolume(by: Float(fraction * 0.02))
-                hudText = "音量"
-            }
+        case .brightness:
+            // Full-height swipe ≈ full brightness range.
+            let level = min(max(
+                anchor.startBrightness - dy / height, 0.01), 1)
+            UIScreen.main.brightness = level
+            levelHUD = LevelHUD(kind: .brightness, value: level)
+        case .volume:
+            let level = min(max(
+                anchor.startVolume - Float(dy / height), 0), 1)
+            setSystemVolume(level)
+            levelHUD = LevelHUD(kind: .volume, value: CGFloat(level))
         }
     }
 
     private func adjustVolume(by delta: Float) {
-        let volumeView = MPVolumeView()
-        if let slider = volumeView.subviews.compactMap(
-            { $0 as? UISlider }).first {
-            slider.value = min(max(slider.value + delta, 0), 1)
+        let level = min(max(
+            AVAudioSession.sharedInstance().outputVolume + delta, 0), 1)
+        setSystemVolume(level)
+        levelHUD = LevelHUD(kind: .volume, value: CGFloat(level))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            if levelHUD?.kind == .volume {
+                withAnimation { levelHUD = nil }
+            }
         }
     }
 
-    // MARK: Overlays
+    private func setSystemVolume(_ level: Float) {
+        VolumeSliderHost.setVolume(level)
+    }
 
-    private var controlsOverlay: some View {
-        VStack {
-            HStack(spacing: 14) {
-                Button { dismiss() } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.headline)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+    private func seekFlashHUD(by delta: Double) {
+        controller.seek(by: delta)
+        seekFlash = SeekFlash(forward: delta > 0)
+        flashHUD(delta > 0 ? "+10 秒" : "-10 秒")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            withAnimation(.easeOut(duration: 0.2)) { seekFlash = nil }
+        }
+    }
+
+    // MARK: Bars
+
+    private var topBar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                glassButton(systemImage: "chevron.left", size: 40) {
+                    dismiss()
                 }
                 .accessibilityLabel("返回")
                 .accessibilityIdentifier("player-back")
                 Text(displayTitle)
                     .font(isRegular ? .title3.bold() : .headline)
+                    .foregroundStyle(.white)
                     .lineLimit(1)
-                Spacer()
+                    .truncationMode(.tail)
+                    .shadow(color: .black.opacity(0.5), radius: 4, y: 1)
+                Spacer(minLength: 8)
                 kernelMenu
                 moreMenu
             }
-            .foregroundStyle(.white)
             .padding(.horizontal, barPadding)
-            .padding(.top, isRegular ? 18 : 10)
+            .padding(.top, isRegular ? 16 : 8)
+            .padding(.bottom, 14)
             .pbContentWidth(PBLayout.playerBar)
-
+            .background(
+                LinearGradient(
+                    colors: [.black.opacity(0.65), .clear],
+                    startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea(edges: .top))
             Spacer()
+        }
+        .transition(.opacity)
+    }
 
-            VStack(spacing: 8) {
-                HStack(spacing: 10) {
-                    Text(timeText(scrubPreview ?? controller.currentTime))
-                        .font(.caption.monospacedDigit())
-                    Slider(
-                        value: Binding(
-                            get: {
-                                scrubPreview ?? controller.currentTime
-                            },
-                            set: { scrubPreview = $0 }),
-                        in: 0...max(controller.duration, 1),
-                        onEditingChanged: { editing in
-                            if editing { PBHaptics.tap() }
-                            if !editing, let preview = scrubPreview {
-                                controller.seek(to: preview)
-                                scrubPreview = nil
-                            }
-                        })
-                    .tint(PBTheme.accent)
-                    Text(timeText(controller.duration))
-                        .font(.caption.monospacedDigit())
-                }
-                HStack(spacing: 26) {
-                    Color.clear.frame(width: 48, height: 1)
-                    Spacer()
+    private var bottomBar: some View {
+        VStack(spacing: 0) {
+            Spacer()
+            VStack(spacing: 10) {
+                progressBar
+                HStack(spacing: isRegular ? 22 : 14) {
                     Button { togglePlayWithHUD() } label: {
                         Image(systemName: controller.isPlaying
                               ? "pause.fill" : "play.fill")
-                            .font(.system(size: isRegular ? 46 : 34))
-                            .frame(width: 64, height: 56)
+                            .font(.system(size: isRegular ? 30 : 24,
+                                          weight: .semibold))
+                            .frame(width: 44, height: 40)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel(controller.isPlaying ? "暂停" : "播放")
+                    .accessibilityLabel(controller.isPlaying
+                                        ? "暂停" : "播放")
                     .accessibilityIdentifier("player-play-pause")
-                    Spacer()
+                    Text("\(timeText(scrubPreview ?? controller.currentTime)) / \(timeText(controller.duration))")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.92))
+                    Spacer(minLength: 4)
                     rateMenu
-                        .frame(width: 48, alignment: .trailing)
+                    aspectButton
+                    fullscreenButton
                 }
                 .foregroundStyle(.white)
             }
             .padding(.horizontal, barPadding)
-            .padding(.bottom, isRegular ? 24 : 14)
+            .padding(.top, 18)
+            .padding(.bottom, isRegular ? 22 : 12)
             .pbContentWidth(PBLayout.playerBar)
             .background(
-                LinearGradient(colors: [.clear, .black.opacity(0.65)],
-                               startPoint: .top, endPoint: .bottom)
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.7)],
+                    startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea(edges: .bottom))
         }
+        .transition(.opacity)
+    }
+
+    /// Custom progress: buffered track under played track, thumb
+    /// grows while scrubbing. Drag anywhere on the bar.
+    private var progressBar: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let duration = max(controller.duration, 0.001)
+            let played = min(max(
+                (scrubPreview ?? controller.currentTime) / duration,
+                0), 1)
+            let scrubbing = scrubPreview != nil
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(.white.opacity(0.28))
+                    .frame(height: scrubbing ? 6 : 4)
+                Capsule()
+                    .fill(.white.opacity(0.45))
+                    .frame(width: width * controller.bufferedFraction,
+                           height: scrubbing ? 6 : 4)
+                Capsule()
+                    .fill(PBTheme.accent)
+                    .frame(width: width * played,
+                           height: scrubbing ? 6 : 4)
+                Circle()
+                    .fill(.white)
+                    .frame(width: scrubbing ? 18 : 13,
+                           height: scrubbing ? 18 : 13)
+                    .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
+                    .offset(x: width * played
+                            - (scrubbing ? 9 : 6.5))
+            }
+            .frame(height: 24)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let fraction = min(max(
+                            value.location.x / width, 0), 1)
+                        if scrubPreview == nil { PBHaptics.tap() }
+                        scrubPreview = fraction * controller.duration
+                    }
+                    .onEnded { _ in
+                        if let preview = scrubPreview {
+                            controller.seek(to: preview)
+                        }
+                        scrubPreview = nil
+                    })
+        }
+        .frame(height: 24)
+        .accessibilityIdentifier("player-progress")
+    }
+
+    private var aspectButton: some View {
+        Button {
+            let next = controller.aspect.next
+            controller.setAspect(next)
+            PBHaptics.tap()
+            flashHUD("画面比例：\(next.label)")
+            scheduleHideControls()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "aspectratio")
+                    .font(.system(size: 15, weight: .semibold))
+                Text(controller.aspect.label)
+                    .font(.caption.bold())
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.18)))
+            .contentShape(Capsule())
+        }
+        .accessibilityLabel("画面比例 \(controller.aspect.label)")
+        .accessibilityIdentifier("player-aspect")
+    }
+
+    private var fullscreenButton: some View {
+        Button { toggleFullscreen() } label: {
+            Image(systemName: isLandscape
+                  ? "arrow.down.right.and.arrow.up.left"
+                  : "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 17, weight: .semibold))
+                .frame(width: 44, height: 40)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.18)))
+                .contentShape(Circle())
+        }
+        .accessibilityLabel(isLandscape ? "退出全屏" : "全屏")
+        .accessibilityIdentifier("player-fullscreen")
+    }
+
+    private func toggleFullscreen() {
+        PBHaptics.tap()
+        isLandscape.toggle()
+        requestOrientation(isLandscape ? .landscape : .portrait)
+        flashHUD(isLandscape ? "全屏" : "退出全屏")
+        controlsVisible = true
+        scheduleHideControls()
     }
 
     private var kernelMenu: some View {
@@ -283,9 +453,11 @@ struct PlayerView: View {
         } label: {
             Text("内核 \(controller.kernel.label)")
                 .font(.caption.bold())
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.white.opacity(0.18), in: Capsule())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 11)
+                .frame(height: 36)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.18)))
         }
         .accessibilityIdentifier("player-kernel-menu")
     }
@@ -305,16 +477,18 @@ struct PlayerView: View {
             }
         } label: {
             Text("\(controller.rate, specifier: "%g")x")
-                .font(.subheadline.bold())
+                .font(.subheadline.bold().monospacedDigit())
                 .frame(width: 48, height: 36)
-                .contentShape(Rectangle())
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.18)))
+                .contentShape(Capsule())
         }
         .accessibilityLabel("倍速")
         .accessibilityIdentifier("player-rate-menu")
     }
 
-    /// Secondary controls (screenshot / PiP / aspect / tracks / lock)
-    /// folded into one menu so the top bar stays back+title+kernel.
+    /// Secondary controls (screenshot / PiP / tracks / lock)
+    /// folded into one menu; aspect moved to the bottom bar.
     private var moreMenu: some View {
         Menu {
             Button { takeScreenshot() } label: {
@@ -326,20 +500,6 @@ struct PlayerView: View {
                     Label("画中画", systemImage: "pip.enter")
                 }
                 .accessibilityIdentifier("player-pip")
-            }
-            Menu {
-                ForEach(PlayerAspect.allCases) { aspect in
-                    Button {
-                        controller.setAspect(aspect)
-                        flashHUD("画面比例：\(aspect.label)")
-                    } label: {
-                        Label(aspect.label,
-                              systemImage: controller.aspect == aspect
-                              ? "checkmark" : "circle")
-                    }
-                }
-            } label: {
-                Label("画面比例", systemImage: "aspectratio")
             }
             Menu {
                 trackMenuContent
@@ -355,10 +515,13 @@ struct PlayerView: View {
             }
             .accessibilityIdentifier("player-lock")
         } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(.headline)
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.18)))
+                .contentShape(Circle())
         }
         .accessibilityLabel("更多")
         .accessibilityIdentifier("player-more-menu")
@@ -399,6 +562,81 @@ struct PlayerView: View {
         }
     }
 
+    // MARK: HUDs & overlays
+
+    private func glassButton(systemImage: String, size: CGFloat,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.18)))
+                .contentShape(Circle())
+        }
+    }
+
+    private func seekRipple(_ flash: SeekFlash) -> some View {
+        HStack {
+            if flash.forward { Spacer() }
+            Image(systemName: flash.forward
+                  ? "goforward.10" : "gobackward.10")
+                .font(.system(size: 54, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(22)
+                .background(.black.opacity(0.35), in: Circle())
+                .padding(.horizontal, 48)
+            if !flash.forward { Spacer() }
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
+    }
+
+    /// Side vertical indicator for brightness (left) / volume
+    /// (right) with icon and percent.
+    private func levelIndicator(_ hud: LevelHUD) -> some View {
+        HStack {
+            if hud.kind == .volume { Spacer() }
+            VStack(spacing: 8) {
+                Image(systemName: hud.kind == .brightness
+                      ? "sun.max.fill"
+                      : (hud.value <= 0.01
+                         ? "speaker.slash.fill" : "speaker.wave.2.fill"))
+                    .font(.system(size: 17, weight: .semibold))
+                ZStack(alignment: .bottom) {
+                    Capsule()
+                        .fill(.white.opacity(0.25))
+                        .frame(width: 6, height: 130)
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: 6,
+                               height: 130 * min(max(hud.value, 0), 1))
+                }
+                Text("\(Int(hud.value * 100))%")
+                    .font(.caption.bold().monospacedDigit())
+            }
+            .foregroundStyle(.white)
+            .padding(.vertical, 14)
+            .padding(.horizontal, 12)
+            .background(.ultraThinMaterial,
+                        in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16)
+                .stroke(.white.opacity(0.15)))
+            .padding(.horizontal, 26)
+            if hud.kind == .brightness { Spacer() }
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(hud.kind == .brightness
+                            ? "亮度 \(Int(hud.value * 100))%"
+                            : "音量 \(Int(hud.value * 100))%")
+        .accessibilityIdentifier(hud.kind == .brightness
+                                 ? "player-brightness-hud"
+                                 : "player-volume-hud")
+        .transition(.opacity)
+    }
+
     private func errorOverlay(_ error: String) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -430,8 +668,10 @@ struct PlayerView: View {
             }
         }
         .padding(24)
-        .background(.black.opacity(0.6),
-                    in: RoundedRectangle(cornerRadius: 16))
+        .background(.ultraThinMaterial,
+                    in: RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20)
+            .stroke(.white.opacity(0.15)))
         .padding(.horizontal, 32)
     }
 
@@ -441,8 +681,11 @@ struct PlayerView: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(.black.opacity(0.55),
-                        in: RoundedRectangle(cornerRadius: 10))
+            .background(.ultraThinMaterial,
+                        in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .stroke(.white.opacity(0.15)))
+            .allowsHitTesting(false)
     }
 
     // MARK: Actions
@@ -456,13 +699,15 @@ struct PlayerView: View {
 
     private func scheduleHideControls() {
         // Simulator self-test (--uitest-player): keep controls up
-        // so the kernel menu assertion is deterministic instead
-        // of racing the 4s auto-hide (CI run #18 failure).
+        // so assertions are deterministic instead of racing the
+        // 4s auto-hide (CI run #18 failure).
         guard !ProcessInfo.processInfo.arguments
             .contains("--uitest-player") else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
             if controller.isPlaying, !locked {
-                controlsVisible = false
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    controlsVisible = false
+                }
             }
         }
     }
@@ -478,7 +723,6 @@ struct PlayerView: View {
             view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
         }
         screenshot = image
-        // Keep a copy in Documents/Screenshots as well as sharing.
         if let data = image.pngData(),
            let docs = FileManager.default.urls(
                for: .documentDirectory, in: .userDomainMask).first {
@@ -530,6 +774,56 @@ struct PlayerView: View {
     }
 }
 
+private struct DragAnchor {
+    enum Mode { case scrub, brightness, volume }
+    var mode: Mode
+    var startBrightness: CGFloat
+    var startVolume: Float
+    var startTime: Double
+}
+
+private struct LevelHUD: Equatable {
+    enum Kind { case brightness, volume }
+    var kind: Kind
+    var value: CGFloat
+}
+
+private struct SeekFlash: Equatable {
+    var forward: Bool
+}
+
+/// Hosts the MPVolumeView in the hierarchy (invisible) so its
+/// slider actually drives the system volume, and suppresses the
+/// system volume HUD while present.
+private struct VolumeSliderHost: UIViewRepresentable {
+    private static weak var slider: UISlider?
+
+    static func setVolume(_ level: Float) {
+        guard let slider else { return }
+        slider.value = level
+        slider.sendActions(for: .valueChanged)
+    }
+
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: CGRect(x: 0, y: 0,
+                                              width: 1, height: 1))
+        view.showsRouteButton = false
+        view.isUserInteractionEnabled = false
+        if let slider = view.subviews.compactMap(
+            { $0 as? UISlider }).first {
+            Self.slider = slider
+        }
+        return view
+    }
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {
+        if Self.slider == nil,
+           let slider = uiView.subviews.compactMap(
+            { $0 as? UISlider }).first {
+            Self.slider = slider
+        }
+    }
+}
+
 private struct BackendView: UIViewRepresentable {
     let backend: PlayerBackend
     func makeUIView(context: Context) -> UIView {
@@ -538,11 +832,8 @@ private struct BackendView: UIViewRepresentable {
         embed(backend.view, in: container)
         return container
     }
-    /// v1.5.2 freeze fix: updateUIView used to be empty, so after
-    /// a kernel switch / auto-fallback the screen kept showing
-    /// the torn-down backend's view (black, frozen) while the new
-    /// kernel played invisibly. Swap the embedded view whenever
-    /// the backend instance changes.
+    /// v1.5.2 freeze fix: swap the embedded view whenever the
+    /// backend instance changes (kernel switch / fallback).
     func updateUIView(_ uiView: UIView, context: Context) {
         guard uiView.subviews.first !== backend.view else { return }
         uiView.subviews.forEach { $0.removeFromSuperview() }
@@ -573,7 +864,6 @@ private struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(
         _ vc: UIActivityViewController, context: Context) {}
 }
-
 
 /// UIKit gesture recognizers (single tap waits for double tap to
 /// fail; pan for scrub/brightness/volume). Avoids iOS 17-only
@@ -627,7 +917,8 @@ private struct GestureLayer: UIViewRepresentable {
             let translation = recognizer.translation(in: view)
             let ended = recognizer.state == .ended
                 || recognizer.state == .cancelled
-            if abs(translation.x) > 24 || abs(translation.y) > 24
+                || recognizer.state == .failed
+            if abs(translation.x) > 12 || abs(translation.y) > 12
                 || ended {
                 parent.onDrag(
                     CGSize(width: translation.x, height: translation.y),

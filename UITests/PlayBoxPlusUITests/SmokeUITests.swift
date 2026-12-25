@@ -179,6 +179,62 @@ final class SmokeUITests: XCTestCase {
                         .waitForExistence(timeout: 5),
                       "unlock should restore controls")
         screenshot(app, "08-player-feedback")
+
+        // v1.6 player UI: fullscreen + aspect buttons visible,
+        // brightness/volume side drags show percent HUDs.
+        screenshot(app, "16-player-ui")
+        let fullscreen = element(app, "player-fullscreen")
+        XCTAssertTrue(fullscreen.waitForExistence(timeout: 5),
+                      "fullscreen button should exist")
+        fullscreen.tap()
+        XCTAssertTrue(
+            labelExists(app, containing: "全屏", timeout: 3),
+            "fullscreen tap should flash HUD")
+        fullscreen.tap() // back to previous orientation
+
+        let aspect = element(app, "player-aspect")
+        XCTAssertTrue(aspect.waitForExistence(timeout: 5),
+                      "aspect button should exist")
+        aspect.tap()
+        XCTAssertTrue(
+            labelExists(app, containing: "画面比例", timeout: 3),
+            "aspect tap should flash mode HUD")
+        screenshot(app, "17-player-aspect")
+
+        // Left-half vertical drag = brightness HUD.
+        let leftStart = app.coordinate(
+            withNormalizedOffset: CGVector(dx: 0.22, dy: 0.68))
+        let leftEnd = app.coordinate(
+            withNormalizedOffset: CGVector(dx: 0.22, dy: 0.38))
+        leftStart.press(forDuration: 0.05, thenDragTo: leftEnd)
+        // HUD fades on drag end; accept either the HUD element or
+        // its percent label having appeared during the drag via a
+        // second slower drag held at the end point.
+        let brightnessHUD = element(app, "player-brightness-hud")
+        if !brightnessHUD.exists {
+            leftStart.press(forDuration: 0.05, thenDragTo: leftEnd,
+                            withVelocity: .slow,
+                            thenHoldForDuration: 0.6)
+        }
+        XCTAssertTrue(
+            brightnessHUD.waitForExistence(timeout: 3)
+                || labelExists(app, containing: "亮度", timeout: 2),
+            "left drag should show brightness HUD")
+        screenshot(app, "18-player-gesture-hud")
+
+        // Right-half vertical drag = volume HUD.
+        let rightStart = app.coordinate(
+            withNormalizedOffset: CGVector(dx: 0.78, dy: 0.68))
+        let rightEnd = app.coordinate(
+            withNormalizedOffset: CGVector(dx: 0.78, dy: 0.38))
+        rightStart.press(forDuration: 0.05, thenDragTo: rightEnd,
+                         withVelocity: .slow,
+                         thenHoldForDuration: 0.6)
+        let volumeHUD = element(app, "player-volume-hud")
+        XCTAssertTrue(
+            volumeHUD.waitForExistence(timeout: 3)
+                || labelExists(app, containing: "音量", timeout: 2),
+            "right drag should show volume HUD")
     }
 
     /// Magnet self-test (v1.4.1): paste a known magnet link on the

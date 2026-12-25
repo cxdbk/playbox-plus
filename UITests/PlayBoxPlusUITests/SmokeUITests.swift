@@ -25,7 +25,13 @@ final class SmokeUITests: XCTestCase {
 
     private func element(_ app: XCUIApplication,
                          _ identifier: String) -> XCUIElement {
-        app.descendants(matching: .any)[identifier]
+        // firstMatch: SwiftUI containers (e.g. DisclosureGroup label)
+        // can surface the same accessibilityIdentifier on both the
+        // control and its inner text, and reading .label on a
+        // multi-match query fails the test (CI run #19,
+        // diagnostics-toggle). Identifiers are unique by design,
+        // so the first match is the intended element.
+        app.descendants(matching: .any)[identifier].firstMatch
     }
 
     private func scrollUntilHittable(_ app: XCUIApplication,
@@ -178,7 +184,13 @@ final class SmokeUITests: XCTestCase {
         }
         XCTAssertTrue(diagnostics.waitForExistence(timeout: 5),
                       "diagnostics toggle should exist")
-        XCTAssertTrue(diagnostics.label.contains("连接诊断"),
-                      "diagnostics title: \(diagnostics.label)")
+        // Title text itself, not diagnostics.label: the
+        // DisclosureGroup may expose the identifier on multiple
+        // elements whose labels differ.
+        XCTAssertTrue(
+            app.staticTexts.matching(NSPredicate(
+                format: "label CONTAINS '连接诊断'"))
+                .firstMatch.waitForExistence(timeout: 5),
+            "diagnostics title should be visible")
     }
 }

@@ -516,7 +516,10 @@ final class PlayerLayerView: UIView {
 // MARK: - VLCKit backend
 
 final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
-    let view = VLCVideoView()
+    // Stored subtype does not satisfy `var view: UIView { get }`
+    // (run #37 compile error); expose it computed, like AV/MPV.
+    private let videoView = VLCVideoView()
+    var view: UIView { videoView }
     private let player = VLCMediaPlayer()
     private(set) var errorText: String?
     private var pendingStart: Double = 0
@@ -528,10 +531,10 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
 
     override init() {
         super.init()
-        view.backgroundColor = .black
-        player.drawable = view
+        videoView.backgroundColor = .black
+        player.drawable = videoView
         player.delegate = self
-        view.onLayout = { [weak self] in
+        videoView.onLayout = { [weak self] in
             guard let self, self.player.isPlaying else { return }
             self.applyAspect()
         }
@@ -596,8 +599,8 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         // in landscape UIScreen.main.bounds still reported the
         // portrait size on the user's iOS, so crop/stretch used
         // a transposed ratio and looked unchanged.
-        let size = view.bounds.size.width > 0
-            ? view.bounds.size : UIScreen.main.bounds.size
+        let size = videoView.bounds.size.width > 0
+            ? videoView.bounds.size : UIScreen.main.bounds.size
         let w = max(UInt32(size.width.rounded()), 1)
         let h = max(UInt32(size.height.rounded()), 1)
         player.scaleFactor = 0

@@ -1,4 +1,12 @@
 import Foundation
+import os
+
+/// Breadcrumbs for CI crash triage (run #30: app died mid-test
+/// with no log artifact). Visible in Console / crash reports.
+enum PBLog {
+    static let logger = Logger(subsystem: "com.blmay.playboxplus", category: "lifecycle")
+    static func info(_ message: String) { logger.info("\(message, privacy: .public)") }
+}
 
 /// Owns the task list, persists it as JSON in Documents, and routes
 /// start/pause/remove to the right engine. Engine failures (including
@@ -34,6 +42,17 @@ final class TaskStore: ObservableObject {
         documentsDirectory.appendingPathComponent("tasks.json")
     }
 
+    /// Any --uitest-* launch: fully isolated from persisted
+    /// tasks, real engines and network polling. CI tests share
+    /// one app container, so a downloading task left by the
+    /// magnet test was restarted by bootstrap() 1.5s into
+    /// every later test launch, creating a libtorrent session
+    /// mid-test (run #30: testTabsAndPlayer crashed,
+    /// testLocalFilesDelete app not running, cloud-play
+    /// kernel menu never appeared).
+    static let isUITest = ProcessInfo.processInfo.arguments
+        .contains { $0.hasPrefix("--uitest") }
+
     private var bootstrapped = false
     private var lastProgressSave = Date.distantPast
 
@@ -48,6 +67,8 @@ final class TaskStore: ObservableObject {
         // and resumable-task restart happen in bootstrap(),
         // after the UI is up.
         try? fileManager.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+        PBLog.info("TaskStore init uitest=\(Self.isUITest)")
+        guard !Self.isUITest else { return }
         load()
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -60,7 +81,8 @@ final class TaskStore: ObservableObject {
     /// user-initiated engine actions so a tap in the first
     /// seconds never races the delayed bootstrap.
     func bootstrap() {
-        guard !bootstrapped else { return }
+        guard !Self.isUITest, !bootstrapped else { return }
+        PBLog.info("bootstrap: engine wiring + resumable restart")
         bootstrapped = true
         startCloudPolling()
         if let bitTorrent = engines.bitTorrent as? LibtorrentEngineAdapter {
@@ -200,6 +222,10 @@ final class TaskStore: ObservableObject {
     // MARK: - Engine actions
 
     func start(_ task: DownloadTask) async {
+        if Self.isUITest {
+            update(task.id) { $0.status = .downloading; $0.lastError = nil }
+            return
+        }
         bootstrap()
         if task.isCloudTask {
             await refreshCloudTask(task)
@@ -222,6 +248,10 @@ final class TaskStore: ObservableObject {
     }
 
     func pause(_ task: DownloadTask) async {
+        if Self.isUITest {
+            update(task.id) { $0.status = .paused }
+            return
+        }
         // Cloud offline tasks run server-side; pausing locally only
         // stops polling, it does not cancel the cloud task.
         if task.isCloudTask {
@@ -240,6 +270,15 @@ final class TaskStore: ObservableObject {
     /// magnet/torrent task, starting it first if needed, and refresh
     /// the diagnostics timestamp so the UI shows the attempt.
     func reannounce(_ task: DownloadTask) async {
+        if Self.isUITest {
+            var snapshot = diagnostics[task.id]
+                ?? EngineDiagnostics(taskID: task.id)
+            snapshot.updatedAt = Date()
+            snapshot.lastEvent = "已手动重新找源：重新向 Tracker 和 DHT 询问"
+            diagnostics[task.id] = snapshot
+            update(task.id) { $0.status = .downloading; $0.lastError = nil }
+            return
+        }
         guard !task.isCloudTask,
               task.kind == .magnet || task.kind == .torrentFile,
               let adapter = engines.bitTorrent as? LibtorrentEngineAdapter
@@ -508,6 +547,7 @@ final class TaskStore: ObservableObject {
     }
 
     func save() {
+        guard !Self.isUITest else { return }
         guard let data = try? JSONEncoder().encode(tasks) else { return }
         try? data.write(to: storeURL, options: .atomic)
     }

@@ -325,8 +325,7 @@ struct PlayerView: View {
                     // the final percent is readable (and testable;
                     // longer under --uitest-player, see flashHUD).
                     let hold: TimeInterval =
-                        ProcessInfo.processInfo.arguments
-                            .contains("--uitest-player") ? 3 : 0.9
+                        TaskStore.isUITest ? 3 : 0.9
                     let generation = levelHUDGeneration
                     DispatchQueue.main.asyncAfter(
                         deadline: .now() + hold) {
@@ -928,8 +927,7 @@ struct PlayerView: View {
         // first accessibility snapshot landed). Same rationale
         // as scheduleHideControls keeping controls up.
         let hold: TimeInterval =
-            ProcessInfo.processInfo.arguments
-                .contains("--uitest-player") ? 4 : 1.6
+            TaskStore.isUITest ? 4 : 1.6
         DispatchQueue.main.asyncAfter(deadline: .now() + hold) {
             if hudText == text { hudText = nil }
         }
@@ -939,8 +937,7 @@ struct PlayerView: View {
         // Simulator self-test (--uitest-player): keep controls up
         // so assertions are deterministic instead of racing the
         // 4s auto-hide (CI run #18 failure).
-        guard !ProcessInfo.processInfo.arguments
-            .contains("--uitest-player") else { return }
+        guard !TaskStore.isUITest else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
             // Never auto-hide while resolving a cloud URL or
             // showing an error: the back button must stay

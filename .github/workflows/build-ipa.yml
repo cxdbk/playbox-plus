@@ -91,6 +91,23 @@ jobs:
             fi
           done
           ls -la build/screenshots || true
+      # Crash evidence (run #30: app died mid-test, no log to
+      # inspect): xcresults + simulator crash reports, always.
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p build/diagnostics
+          cp -R build/TestResults.xcresult build/diagnostics/ 2>/dev/null || true
+          cp -R build/TestResults-iPad.xcresult build/diagnostics/ 2>/dev/null || true
+          find ~/Library/Logs -name '*PlayBoxPlus*' -o -name '*playboxplus*' 2>/dev/null | head -20 | while read f; do cp "$f" build/diagnostics/ 2>/dev/null || true; done
+          ls -la build/diagnostics || true
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-diagnostics
+          path: build/diagnostics
+          if-no-files-found: ignore
       - name: Upload simulator screenshots
         if: always()
         uses: actions/upload-artifact@v4

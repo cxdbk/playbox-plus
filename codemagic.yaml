@@ -1,0 +1,43 @@
+# Codemagic backup CI (free plan: 500 macOS M2 minutes/month).
+# Manual trigger only, so pushes don't burn free minutes twice
+# (GitHub Actions is the primary CI).
+workflows:
+  playbox-plus-unsigned:
+    name: PlayBox+ unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/Vendor
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Build libtorrent XCFramework
+        script: bash scripts/build-libtorrent-ios.sh
+      - name: Generate project
+        script: xcodegen generate
+      - name: Build (no signing)
+        script: |
+          xcodebuild build \
+            -project PlayBoxPlus.xcodeproj \
+            -scheme PlayBoxPlus \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        script: |
+          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos \
+            -maxdepth 1 -name '*.app' | head -n 1)
+          echo "App bundle: $APP_PATH"
+          test -n "$APP_PATH"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build && zip -r PlayBoxPlus-unsigned.ipa Payload
+    artifacts:
+      - build/PlayBoxPlus-unsigned.ipa

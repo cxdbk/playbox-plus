@@ -156,9 +156,19 @@ private struct PBToastModifier: ViewModifier {
                         .transition(.move(edge: .bottom)
                             .combined(with: .opacity))
                         .accessibilityIdentifier("pb-toast")
+                        // Toast must never swallow taps meant for
+                        // controls underneath it (segmented picker
+                        // at the bottom of 我的, retry buttons).
+                        .allowsHitTesting(false)
                         .task(id: toast.id) {
-                            try? await Task.sleep(
-                                nanoseconds: 2_400_000_000)
+                            // UI tests on a slow simulator can take
+                            // >2.4s for one accessibility snapshot;
+                            // hold the toast so the assertion can
+                            // observe it (Codemagic run: network-mode
+                            // toast expired before XCUI saw it).
+                            let hold: UInt64 = TaskStore.isUITest
+                                ? 12_000_000_000 : 2_400_000_000
+                            try? await Task.sleep(nanoseconds: hold)
                             withAnimation { self.toast = nil }
                         }
                 }

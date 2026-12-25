@@ -219,13 +219,27 @@ final class PlayerController: ObservableObject {
         objectWillChange.send()
     }
 
+    private var lastPositionSave = Date.distantPast
+
     private func poll() {
         guard let backend else { return }
-        currentTime = backend.currentTime
-        duration = backend.duration
-        isPlaying = backend.isPlaying
-        isBuffering = backend.isBuffering
-        bufferedFraction = backend.bufferedFraction
+        // Publish only on real change: assigning every @Published
+        // 2x/s re-rendered the whole player (bars, menus, gesture
+        // layer) even when nothing moved, which on a slow device /
+        // simulator keeps the main thread busy enough that taps
+        // and XCUI snapshots time out (user: 点视频延迟数秒卡).
+        let newTime = backend.currentTime
+        if abs(newTime - currentTime) >= 0.25 { currentTime = newTime }
+        let newDuration = backend.duration
+        if abs(newDuration - duration) >= 0.25 { duration = newDuration }
+        if backend.isPlaying != isPlaying { isPlaying = backend.isPlaying }
+        if backend.isBuffering != isBuffering {
+            isBuffering = backend.isBuffering
+        }
+        let newBuffered = backend.bufferedFraction
+        if abs(newBuffered - bufferedFraction) >= 0.01 {
+            bufferedFraction = newBuffered
+        }
         if duration > 0 || currentTime > 0 || isPlaying {
             sawFirstFrame = true
         }
@@ -261,7 +275,12 @@ final class PlayerController: ObservableObject {
                 isBuffering = false
             }
         }
-        if let url, duration > 0 {
+        // Resume position: persist at most every 5s (and on stop),
+        // not on every 0.5s poll — UserDefaults writes on the main
+        // thread 2x/s for the whole playback are pure churn.
+        if let url, duration > 0,
+           Date().timeIntervalSince(lastPositionSave) > 5 {
+            lastPositionSave = Date()
             if currentTime > 5, currentTime < duration - 10 {
                 UserDefaults.standard.set(
                     currentTime, forKey: positionKey(for: url))
@@ -323,6 +342,11 @@ final class PlayerController: ObservableObject {
     }
 
     func stop() {
+        if let url, duration > 0, currentTime > 5,
+           currentTime < duration - 10 {
+            UserDefaults.standard.set(
+                currentTime, forKey: positionKey(for: url))
+        }
         timer?.invalidate()
         timer = nil
         backend?.teardown()

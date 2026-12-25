@@ -117,6 +117,12 @@ final class SmokeUITests: XCTestCase {
 
     func testTabsAndPlayer() throws {
         let app = XCUIApplication()
+        // --uitest-* isolation like every other test: a plain
+        // launch loads persisted tasks and bootstrap() restarts
+        // leftover downloads + cloud polling mid-test, which
+        // kept the main thread busy for 30s on the slow
+        // Codemagic simulator.
+        app.launchArguments = ["--uitest-tabs"]
         app.launch()
         XCTAssertTrue(sectionExists(app, "首页"),
                       "home section should appear (tab bar or sidebar)")
@@ -539,8 +545,9 @@ final class SmokeUITests: XCTestCase {
                       "settings reannounce should toast")
         let vpnSegment = app.buttons["VPN 兼容"].firstMatch
         if vpnSegment.waitForExistence(timeout: 5) {
+            scrollUntilHittable(app, vpnSegment)
             vpnSegment.tap()
-            XCTAssertTrue(toast(app, containing: "网络模式", timeout: 8),
+            XCTAssertTrue(toast(app, containing: "网络模式", timeout: 12),
                           "network mode picker should toast")
             let autoSegment = app.buttons["自动"].firstMatch
             if autoSegment.exists { autoSegment.tap() }
@@ -583,18 +590,18 @@ final class SmokeUITests: XCTestCase {
         // before the mock signed-URL fetch (1.2s) returns.
         XCTAssertTrue(
             element(app, "player-loading")
-                .waitForExistence(timeout: 3),
+                .waitForExistence(timeout: 8),
             "player loading stage should appear immediately")
         // Back must be reachable during the loading stage too
         // (CI runs #28/#29: back vanished after kernel menu).
         XCTAssertTrue(
             element(app, "player-back")
-                .waitForExistence(timeout: 3),
+                .waitForExistence(timeout: 8),
             "back button should exist during loading stage")
         screenshot(app, "23-cloud-play-loading")
         XCTAssertTrue(
             element(app, "player-kernel-menu")
-                .waitForExistence(timeout: 15),
+                .waitForExistence(timeout: 25),
             "player should open after mock URL fetch")
         screenshot(app, "14-cloud-play")
         let back = element(app, "player-back")
@@ -606,11 +613,11 @@ final class SmokeUITests: XCTestCase {
         element(app, "cloud-play-mock-fail").tap()
         XCTAssertTrue(
             element(app, "player-loading")
-                .waitForExistence(timeout: 3),
+                .waitForExistence(timeout: 8),
             "failure path also opens player with loading stage")
         XCTAssertTrue(
             labelExists(app, containing: "获取播放地址失败",
-                        timeout: 8),
+                        timeout: 15),
             "fetch failure should land on error overlay, not freeze")
         XCTAssertTrue(
             element(app, "player-retry").waitForExistence(timeout: 5),
@@ -701,10 +708,11 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(retry.waitForExistence(timeout: 15),
                       "persistent failure should show error page + retry")
         screenshot(app, "25-guangya-error-page")
+        XCTAssertTrue(retry.isHittable, "retry button hittable")
         retry.tap()
         XCTAssertTrue(
             element(app, "gy-cell-mock-bbb")
-                .waitForExistence(timeout: 15),
+                .waitForExistence(timeout: 20),
             "manual retry should load the grid")
     }
 
@@ -747,19 +755,27 @@ final class SmokeUITests: XCTestCase {
         // swipeActions); coordinate drag as fallback. Assert on
         // the swipe action's own identifier so the always-visible
         // trash button cannot satisfy this by accident.
-        rowA.swipeLeft()
         let swipeDelete = element(app, "local-swipe-delete")
-        if !swipeDelete.waitForExistence(timeout: 4) {
-            let swipeStart = rowA.coordinate(
-                withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
-            let swipeEnd = rowA.coordinate(
-                withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
-            swipeStart.press(forDuration: 0.05, thenDragTo: swipeEnd,
-                             withVelocity: .slow,
-                             thenHoldForDuration: 0.5)
+        // Slow simulators drop fast flicks and short drags;
+        // alternate swipeLeft with a long slow drag, up to
+        // three attempts, before asserting.
+        var revealed = false
+        for attempt in 0..<3 where !revealed {
+            if attempt % 2 == 0 {
+                rowA.swipeLeft()
+            } else {
+                let swipeStart = rowA.coordinate(
+                    withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+                let swipeEnd = rowA.coordinate(
+                    withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+                swipeStart.press(forDuration: 0.2,
+                                 thenDragTo: swipeEnd,
+                                 withVelocity: .slow,
+                                 thenHoldForDuration: 1)
+            }
+            revealed = swipeDelete.waitForExistence(timeout: 4)
         }
-        XCTAssertTrue(swipeDelete.waitForExistence(timeout: 8),
-                      "swipe should reveal delete")
+        XCTAssertTrue(revealed, "swipe should reveal delete")
         screenshot(app, "26b-local-swipe-delete")
         swipeDelete.tap()
         confirmDelete()

@@ -20,19 +20,28 @@ workflows:
         script: xcodegen generate
       - name: Simulator smoke test
         script: |
-          UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          # Prefer a base iPhone over Pro/Max: smaller render
+          # surface, faster XCUI snapshots on the M2 mini.
+          UDID=$(xcrun simctl list devices available | grep -E 'iPhone (16e|16|15|SE)' | grep -vE 'Pro|Plus|mini' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          fi
+          echo "iPhone simulator UDID: $UDID"
+          mkdir -p build
+          echo 0 > build/test-status
           if [ -n "$UDID" ]; then
             xcodebuild test -project PlayBoxPlus.xcodeproj -scheme PlayBoxPlus \
               -destination "platform=iOS Simulator,id=$UDID" \
               -resultBundlePath build/TestResults.xcresult \
-              CODE_SIGNING_ALLOWED=NO
+              CODE_SIGNING_ALLOWED=NO || echo 1 > build/test-status
             IPAD_UDID=$(xcrun simctl list devices available | grep -E 'iPad' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+            echo "iPad simulator UDID: $IPAD_UDID"
             if [ -n "$IPAD_UDID" ]; then
               xcodebuild test -project PlayBoxPlus.xcodeproj -scheme PlayBoxPlus \
                 -destination "platform=iOS Simulator,id=$IPAD_UDID" \
                 -only-testing:PlayBoxPlusUITests \
                 -resultBundlePath build/TestResults-iPad.xcresult \
-                CODE_SIGNING_ALLOWED=NO
+                CODE_SIGNING_ALLOWED=NO || echo 1 > build/test-status
             fi
             mkdir -p build/screenshots
             for bundle in build/TestResults.xcresult build/TestResults-iPad.xcresult; do
@@ -42,7 +51,10 @@ workflows:
                   --output-path build/screenshots || true
               fi
             done
+          else
+            echo 1 > build/test-status
           fi
+          echo "test-status: $(cat build/test-status)"
       - name: Build (no signing)
         script: |
           xcodebuild build \
@@ -64,6 +76,20 @@ workflows:
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           cd build && zip -r PlayBoxPlus-unsigned.ipa Payload
+      # Gate: a finished build must mean tests passed. Previously
+      # the smoke script swallowed xcodebuild failures, so a
+      # build with 4-5 failing UI tests still showed finished
+      # and produced an IPA that must not be sent ("先测好再发包").
+      # IPA/screenshots are packaged first for diagnosis, then
+      # the build is failed here if any test run failed.
+      - name: Fail build if tests failed
+        script: |
+          STATUS=$(cat build/test-status 2>/dev/null || echo 1)
+          echo "test-status: $STATUS"
+          if [ "$STATUS" != "0" ]; then
+            echo "UI/unit tests failed; failing build (IPA kept as artifact for diagnosis only, do not send)."
+            exit 1
+          fi
     artifacts:
       - build/PlayBoxPlus-unsigned.ipa
       - build/screenshots/**

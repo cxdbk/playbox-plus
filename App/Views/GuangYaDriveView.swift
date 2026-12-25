@@ -71,7 +71,11 @@ struct GuangYaDriveView: View {
     /// earlier failure could overwrite a later success with an
     /// error toast — "进光鸭云盘有概率报错" (v1.8).
     @State private var loadGeneration = 0
-    @State private var mockLoadAttempts = 0
+    // Process-wide, not @State: on iPad the split-view detail
+    // can recreate this view, resetting @State attempts so the
+    // manual-retry reload failed its injected failures all over
+    // again and the grid never loaded (Codemagic iPad run).
+    private static var mockLoadAttempts = 0
     @State private var downloadProgress: Double?
     @State private var dropTargetID: String?
 
@@ -586,9 +590,9 @@ struct GuangYaDriveView: View {
             do {
                 let loaded: [GuangYaClient.CloudFile]
                 if Self.isMock {
-                    mockLoadAttempts += 1
+                    Self.mockLoadAttempts += 1
                     try? await Task.sleep(nanoseconds: 200_000_000)
-                    if mockLoadAttempts
+                    if Self.mockLoadAttempts
                         <= Self.mockFailuresBeforeSuccess {
                         throw GuangYaClient.GuangYaError.server(
                             "模拟加载失败（自测注入）")

@@ -54,6 +54,16 @@ struct PlayBoxPlusApp: App {
     @UIApplicationDelegateAdaptor(PlayBoxAppDelegate.self)
     private var appDelegate
     @StateObject private var store = TaskStore()
+
+    init() {
+        // UI-test determinism/speed on slow simulators: XCUI
+        // waits for animations to settle before snapshots and
+        // taps; disabling them under --uitest-* only (real use
+        // unchanged) removes a whole class of timing flakes.
+        if TaskStore.isUITest {
+            UIView.setAnimationsEnabled(false)
+        }
+    }
     @State private var injectedUITestMagnet = false
 
     /// Magnet injected by `--uitest-magnet` for the simulator
@@ -152,7 +162,7 @@ private struct UITestCloudPlayView: View {
     /// XCUI's first accessibility snapshot on a slow runner).
     private func play(fail: Bool) {
         playItem = CloudPlayItem(title: "uitest-sample.mp4") {
-            try await Task.sleep(nanoseconds: 3_000_000_000)
+            try await Task.sleep(nanoseconds: 6_000_000_000)
             if fail {
                 throw GuangYaClient.GuangYaError.server(
                     "获取播放地址超时，请重试")

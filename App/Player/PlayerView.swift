@@ -325,7 +325,7 @@ struct PlayerView: View {
                     // the final percent is readable (and testable;
                     // longer under --uitest-player, see flashHUD).
                     let hold: TimeInterval =
-                        TaskStore.isUITest ? 3 : 0.9
+                        TaskStore.isUITest ? 8 : 0.9
                     let generation = levelHUDGeneration
                     DispatchQueue.main.asyncAfter(
                         deadline: .now() + hold) {
@@ -927,7 +927,7 @@ struct PlayerView: View {
         // first accessibility snapshot landed). Same rationale
         // as scheduleHideControls keeping controls up.
         let hold: TimeInterval =
-            TaskStore.isUITest ? 4 : 1.6
+            TaskStore.isUITest ? 10 : 1.6
         DispatchQueue.main.asyncAfter(deadline: .now() + hold) {
             if hudText == text { hudText = nil }
         }

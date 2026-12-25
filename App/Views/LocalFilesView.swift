@@ -95,7 +95,36 @@ struct LocalFilesView: View {
         // trash button guarantees delete is reachable even if a
         // swipe is missed.
         HStack(spacing: 12) {
-            Button {
+            // No Button covering the row body: a full-row control
+            // plus contextMenu fought the List swipe recognizer
+            // (swipe-to-delete never revealed under XCUI on the
+            // Codemagic simulator, and is fragile on device too).
+            // Plain content + tap gesture; the trash button and
+            // swipe/long-press delete remain separate controls.
+            HStack(spacing: 12) {
+                if selecting {
+                    Image(systemName: selected.contains(url)
+                          ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(selected.contains(url)
+                                         ? PBTheme.accent : .secondary)
+                }
+                Image(systemName: "film")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(url.lastPathComponent).lineLimit(2)
+                    Text(fileSizeText(url))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !selecting {
+                    Image(systemName: "play.circle")
+                        .foregroundStyle(PBTheme.accent)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
                 PBHaptics.tap()
                 if selecting {
                     if selected.contains(url) {
@@ -106,32 +135,7 @@ struct LocalFilesView: View {
                 } else {
                     playURL = url
                 }
-            } label: {
-                HStack(spacing: 12) {
-                    if selecting {
-                        Image(systemName: selected.contains(url)
-                              ? "checkmark.circle.fill" : "circle")
-                            .font(.title3)
-                            .foregroundStyle(selected.contains(url)
-                                             ? PBTheme.accent : .secondary)
-                    }
-                    Image(systemName: "film")
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(url.lastPathComponent).lineLimit(2)
-                        Text(fileSizeText(url))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if !selecting {
-                        Image(systemName: "play.circle")
-                            .foregroundStyle(PBTheme.accent)
-                    }
-                }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             if !selecting {
                 Button {
                     PBHaptics.tap()

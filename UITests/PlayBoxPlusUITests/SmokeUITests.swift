@@ -87,13 +87,13 @@ final class SmokeUITests: XCTestCase {
                               timeout: timeout) == .completed
     }
 
-    /// Presented SwiftUI Menu items duplicate their identifier:
-    /// a hidden zero-frame copy from the menu definition plus
-    /// the real popover/pull-down copy. element()'s firstMatch
-    /// resolves to the hidden copy, so isHittable never turns
-    /// true and tapping fails "Activation point invalid"
-    /// (CI runs #43/#44: player-rate-1.5, player-kernel-system).
-    /// Poll every match and return the hittable one.
+    /// Player kernel/rate/more items live in custom glass
+    /// panels since 1.8.17 (SwiftUI Menu duplicated item
+    /// identifiers with a hidden zero-frame copy; runs
+    /// #43-#45 kept resolving to the dead copy, lastly
+    /// player-screenshot). Every panel-item tap/assert in
+    /// this suite goes through here: poll all matches and
+    /// return the hittable one, never firstMatch.
     private func hittableMenuItem(_ app: XCUIApplication,
                                   _ identifier: String,
                                   timeout: TimeInterval = 10)

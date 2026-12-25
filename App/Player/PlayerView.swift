@@ -23,6 +23,10 @@ import UIKit
 /// anchored to the value at drag start, volume goes through an
 /// embedded MPVolumeView, and the bars only cover their own
 /// strips so the middle of the screen always receives gestures.
+private enum PlayerPanel: Equatable {
+    case kernel, rate, more
+}
+
 struct PlayerView: View {
     /// Nil while a cloud signed URL is still being fetched: the
     /// player opens *immediately* on tap with a loading stage
@@ -100,6 +104,14 @@ struct PlayerView: View {
     /// on a remote asset and stall the main thread.
     @State private var cachedAudioTracks: [PlayerTrack] = []
     @State private var cachedSubtitleTracks: [PlayerTrack] = []
+    /// Which custom glass panel is open (kernel / rate / more).
+    /// SwiftUI Menu was dropped for these (CI runs #43-#45):
+    /// presented menu items duplicate their accessibility
+    /// identifier with a hidden zero-frame copy, so taps and
+    /// hittability checks resolved to the dead copy — and on
+    /// device the nested 音轨/字幕 submenu was fiddly. A plain
+    /// overlay panel has one copy of every row.
+    @State private var openPanel: PlayerPanel?
     @State private var screenshot: UIImage?
     @State private var showShare = false
     @State private var dragAnchor: DragAnchor?
@@ -211,6 +223,11 @@ struct PlayerView: View {
                 bottomBar
             }
         }
+        .overlay {
+            if let openPanel, !locked {
+                panelOverlay(openPanel)
+            }
+        }
         .preferredColorScheme(.dark)
         .navigationBarHidden(true)
         .toolbar(.hidden, for: .tabBar)
@@ -257,6 +274,13 @@ struct PlayerView: View {
         // the fullscreen button only.
         .onChange(of: controller.stallHint) { hint in
             if let hint { flashHUD(hint) }
+        }
+        .onChange(of: openPanel) { panel in
+            // Panel closed: restart the auto-hide countdown
+            // that was suppressed while it was open.
+            if panel == nil, controlsVisible {
+                scheduleHideControls()
+            }
         }
         .onChange(of: controller.duration) { duration in
             if duration > 0, cachedAudioTracks.isEmpty,
@@ -732,20 +756,8 @@ struct PlayerView: View {
     }
 
     private var kernelMenu: some View {
-        Menu {
-            ForEach(PlayerKernel.allCases) { kernel in
-                Button {
-                    preference = kernel
-                    PlayerKernel.stored = kernel
-                    controller.switchKernel(kernel)
-                    flashHUD("内核：\(kernel.label)")
-                } label: {
-                    Label(kernel.label,
-                          systemImage: preference == kernel
-                          ? "checkmark" : "circle")
-                }
-                .accessibilityIdentifier("player-kernel-\(kernel.rawValue)")
-            }
+        Button {
+            openPanel = openPanel == .kernel ? nil : .kernel
         } label: {
             Text("内核 \(controller.kernel.label)")
                 .font(.caption.bold())
@@ -754,64 +766,34 @@ struct PlayerView: View {
                 .frame(height: 36)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
+                .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
         .accessibilityIdentifier("player-kernel-menu")
     }
 
     private var rateMenu: some View {
-        Menu {
-            ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2, 3],
-                    id: \.self) { rate in
-                Button {
-                    controller.setRate(rate)
-                    flashHUD("倍速 \(String(format: "%g", rate))x")
-                } label: {
-                    Label("\(rate, specifier: "%g")x",
-                          systemImage: controller.rate == rate
-                          ? "checkmark" : "circle")
-                }
-                .accessibilityIdentifier(
-                    "player-rate-\(String(format: "%g", rate))")
-            }
+        Button {
+            openPanel = openPanel == .rate ? nil : .rate
         } label: {
             Text("\(controller.rate, specifier: "%g")x")
                 .font(.subheadline.bold().monospacedDigit())
+                .foregroundStyle(.white)
                 .frame(width: 48, height: 36)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
         .accessibilityLabel("倍速")
         .accessibilityIdentifier("player-rate-menu")
     }
 
     /// Secondary controls (screenshot / PiP / tracks / lock)
-    /// folded into one menu; aspect moved to the bottom bar.
+    /// folded into one panel; aspect moved to the bottom bar.
     private var moreMenu: some View {
-        Menu {
-            Button { takeScreenshot() } label: {
-                Label("截图", systemImage: "camera")
-            }
-            .accessibilityIdentifier("player-screenshot")
-            if controller.kernel == .system {
-                Button { startPiP() } label: {
-                    Label("画中画", systemImage: "pip.enter")
-                }
-                .accessibilityIdentifier("player-pip")
-            }
-            Menu {
-                trackMenuContent
-            } label: {
-                Label("音轨/字幕", systemImage: "captions.bubble")
-            }
-            Button {
-                locked = true
-                controlsVisible = false
-                flashHUD("已锁屏，点锁图标解锁")
-            } label: {
-                Label("锁屏", systemImage: "lock.open")
-            }
-            .accessibilityIdentifier("player-lock")
+        Button {
+            openPanel = openPanel == .more ? nil : .more
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 16, weight: .bold))
@@ -821,40 +803,187 @@ struct PlayerView: View {
                 .overlay(Circle().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Circle())
         }
+        .buttonStyle(.plain)
         .accessibilityLabel("更多")
         .accessibilityIdentifier("player-more-menu")
     }
 
+    // MARK: Custom glass panels (replacing SwiftUI Menu)
+
+    private func panelOverlay(_ panel: PlayerPanel) -> some View {
+        ZStack {
+            Color.black.opacity(0.25)
+                .ignoresSafeArea()
+                .onTapGesture { openPanel = nil }
+            VStack {
+                if panel == .rate { Spacer() }
+                HStack {
+                    Spacer()
+                    panelCard(panel)
+                }
+                if panel != .rate { Spacer() }
+            }
+            .padding(.horizontal, barPadding)
+            .padding(.top, 64)
+            .padding(.bottom, 84)
+        }
+        .transition(.opacity)
+    }
+
+    private func panelCard(_ panel: PlayerPanel) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                switch panel {
+                case .kernel:
+                    ForEach(PlayerKernel.allCases) { kernel in
+                        panelItem(
+                            kernel.label,
+                            icon: preference == kernel
+                                ? "checkmark" : "circle",
+                            identifier:
+                                "player-kernel-\(kernel.rawValue)"
+                        ) {
+                            preference = kernel
+                            PlayerKernel.stored = kernel
+                            controller.switchKernel(kernel)
+                            flashHUD("内核：\(kernel.label)")
+                        }
+                    }
+                case .rate:
+                    ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2, 3],
+                            id: \.self) { rate in
+                        panelItem(
+                            "\(String(format: "%g", rate))x",
+                            icon: controller.rate == rate
+                                ? "checkmark" : "circle",
+                            identifier:
+                                "player-rate-\(String(format: "%g", rate))"
+                        ) {
+                            controller.setRate(rate)
+                            flashHUD(
+                                "倍速 \(String(format: "%g", rate))x")
+                        }
+                    }
+                case .more:
+                    panelItem("截图", icon: "camera",
+                              identifier: "player-screenshot") {
+                        takeScreenshot()
+                    }
+                    if controller.kernel == .system {
+                        panelItem("画中画", icon: "pip.enter",
+                                  identifier: "player-pip") {
+                            startPiP()
+                        }
+                    }
+                    trackPanelContent
+                    panelItem("锁屏", icon: "lock.open",
+                              identifier: "player-lock") {
+                        locked = true
+                        controlsVisible = false
+                        flashHUD("已锁屏，点锁图标解锁")
+                    }
+                }
+            }
+            .padding(8)
+        }
+        .frame(width: 240, height: panelHeight(panel))
+        .background(.ultraThinMaterial,
+                    in: RoundedRectangle(cornerRadius: 18))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18)
+                .stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
+        .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+        .accessibilityIdentifier("player-panel")
+    }
+
+    /// ScrollView is greedy, so size the card to its rows
+    /// (44pt each + padding), capped so long track lists
+    /// scroll instead of covering the screen.
+    private func panelHeight(_ panel: PlayerPanel) -> CGFloat {
+        let rows: Int
+        switch panel {
+        case .kernel:
+            rows = PlayerKernel.allCases.count
+        case .rate:
+            rows = 7
+        case .more:
+            var count = 2 // screenshot + lock
+            if controller.kernel == .system { count += 1 }
+            let audio = cachedAudioTracks.count
+            let subs = cachedSubtitleTracks.count
+            if audio == 0 && subs == 0 {
+                count += 2 // header + empty note
+            } else {
+                if audio > 0 { count += 1 + audio }
+                if subs > 0 { count += 2 + subs }
+            }
+            rows = count
+        }
+        return min(440, CGFloat(rows) * 44 + 24)
+    }
+
+    private func panelItem(_ title: String, icon: String,
+                           identifier: String,
+                           action: @escaping () -> Void) -> some View {
+        Button {
+            openPanel = nil
+            action()
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.subheadline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .frame(height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func panelHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.caption.bold())
+            .foregroundStyle(.white.opacity(0.6))
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
+    }
+
     @ViewBuilder
-    private var trackMenuContent: some View {
+    private var trackPanelContent: some View {
         let audio = cachedAudioTracks
         let subs = cachedSubtitleTracks
         if audio.isEmpty && subs.isEmpty {
+            panelHeader("音轨/字幕")
             Text("无可选音轨/字幕")
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.7))
+                .padding(.horizontal, 12)
+                .frame(height: 40, alignment: .leading)
         }
         if !audio.isEmpty {
-            Section("音轨") {
-                ForEach(audio) { track in
-                    Button(track.name) {
-                        controller.backend?
-                            .selectAudioTrack(track.id)
-                        flashHUD("音轨：\(track.name)")
-                    }
+            panelHeader("音轨")
+            ForEach(audio) { track in
+                panelItem(track.name, icon: "waveform",
+                          identifier: "player-audio-\(track.id)") {
+                    controller.backend?.selectAudioTrack(track.id)
+                    flashHUD("音轨：\(track.name)")
                 }
             }
         }
         if !subs.isEmpty {
-            Section("字幕") {
-                Button("关闭字幕") {
-                    controller.backend?.selectSubtitleTrack(-1)
-                    flashHUD("字幕已关闭")
-                }
-                ForEach(subs) { track in
-                    Button(track.name) {
-                        controller.backend?
-                            .selectSubtitleTrack(track.id)
-                        flashHUD("字幕：\(track.name)")
-                    }
+            panelHeader("字幕")
+            panelItem("关闭字幕", icon: "captions.bubble",
+                      identifier: "player-subtitle-off") {
+                controller.backend?.selectSubtitleTrack(-1)
+                flashHUD("字幕已关闭")
+            }
+            ForEach(subs) { track in
+                panelItem(track.name, icon: "captions.bubble",
+                          identifier: "player-subtitle-\(track.id)") {
+                    controller.backend?.selectSubtitleTrack(track.id)
+                    flashHUD("字幕：\(track.name)")
                 }
             }
         }
@@ -1023,6 +1152,7 @@ struct PlayerView: View {
             // showing an error: the back button must stay
             // reachable (CI runs #28/#29, user freeze reports).
             if controller.isPlaying, !locked, !resolving,
+               openPanel == nil,
                resolveError == nil, controller.errorText == nil {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     controlsVisible = false

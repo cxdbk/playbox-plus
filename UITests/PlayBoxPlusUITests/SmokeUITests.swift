@@ -44,35 +44,38 @@ final class SmokeUITests: XCTestCase {
         }
     }
 
+    /// Sidebar rows carry section-<id> identifiers; label-only
+    /// lookup is unreliable on iPad (CI run #20: sidebar hidden in
+    /// portrait, and the detail navigation title shares the label,
+    /// e.g. 解析, so a label tap can hit the title, not the row).
+    private func sectionID(_ name: String) -> Int {
+        ["首页": 0, "解析": 1, "任务": 2, "我的": 3][name] ?? 0
+    }
+
     /// Tap a top-level section whether it lives in the iPhone tab
     /// bar or the iPad sidebar. Returns false if neither is present.
     @discardableResult
     private func tapSection(_ app: XCUIApplication,
                             _ name: String) -> Bool {
-        let tab = app.tabBars.buttons[name]
-        if tab.waitForExistence(timeout: 3) {
-            tab.tap()
-            return true
-        }
-        // iPad sidebar rows surface as cells/buttons with the label.
-        let row = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label == %@", name))
-            .firstMatch
-        if row.waitForExistence(timeout: 5) {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let row = element(app, "section-\(sectionID(name))")
+            guard row.waitForExistence(timeout: 10) else { return false }
             row.tap()
             return true
         }
-        return false
+        let tab = app.tabBars.buttons[name]
+        guard tab.waitForExistence(timeout: 10) else { return false }
+        tab.tap()
+        return true
     }
 
     private func sectionExists(_ app: XCUIApplication,
                                _ name: String) -> Bool {
-        if app.tabBars.buttons[name].waitForExistence(timeout: 5) {
-            return true
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return element(app, "section-\(sectionID(name))")
+                .waitForExistence(timeout: 15)
         }
-        return app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label == %@", name))
-            .firstMatch.waitForExistence(timeout: 10)
+        return app.tabBars.buttons[name].waitForExistence(timeout: 15)
     }
 
     func testTabsAndPlayer() throws {

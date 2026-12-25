@@ -9,6 +9,11 @@ struct ContentView: View {
     @EnvironmentObject private var store: TaskStore
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selectedTab = 0
+    // iPad portrait: NavigationSplitView hides the sidebar by
+    // default (detail full-width, toggle to reveal), so the four
+    // sections are not visible/tappable on launch. Force both
+    // columns visible; also what the iPad canvas wants.
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     private struct Section: Identifiable {
         let id: Int
@@ -57,11 +62,12 @@ struct ContentView: View {
     // MARK: - Regular (iPad)
 
     private var splitShell: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             List(selection: sidebarSelection) {
                 SwiftUI.Section {
                     ForEach(sections) { section in
                         Label(section.title, systemImage: section.systemImage)
+                            .accessibilityIdentifier("section-\(section.id)")
                             .tag(section.id)
                             .listRowBackground(PBTheme.background)
                     }

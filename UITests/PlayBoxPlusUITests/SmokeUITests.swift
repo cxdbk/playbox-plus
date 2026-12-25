@@ -239,6 +239,17 @@ final class SmokeUITests: XCTestCase {
             }
             XCTAssertTrue(fullscreen.waitForExistence(timeout: 5),
                           "fullscreen button should exist (round \(round))")
+            // Wait out the rotation debounce: tapping a disabled
+            // button is a silent no-op and the expected HUD
+            // never comes (CI run #33 round 1).
+            let enabled = XCTNSPredicateExpectation(
+                predicate: NSPredicate(
+                    format: "isEnabled == true AND isHittable == true"),
+                object: fullscreen)
+            XCTAssertEqual(
+                XCTWaiter.wait(for: [enabled], timeout: 8),
+                .completed,
+                "fullscreen button enabled (round \(round))")
             fullscreen.tap()
             let expected = round % 2 == 0 ? "全屏" : "退出全屏"
             XCTAssertTrue(
@@ -543,15 +554,19 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(toast(app, containing: "重新找源", timeout: 8)
                         || toast(app, containing: "没有下载中", timeout: 8),
                       "settings reannounce should toast")
-        let vpnSegment = app.buttons["VPN 兼容"].firstMatch
-        if vpnSegment.waitForExistence(timeout: 5) {
-            scrollUntilHittable(app, vpnSegment)
-            vpnSegment.tap()
-            XCTAssertTrue(toast(app, containing: "网络模式", timeout: 12),
-                          "network mode picker should toast")
-            let autoSegment = app.buttons["自动"].firstMatch
-            if autoSegment.exists { autoSegment.tap() }
-        }
+        // Custom segmented buttons (v1.8.6): every tap toasts,
+        // even re-tapping the stored mode (CI run #33: Picker
+        // onChange never fired when VPN 兼容 was already the
+        // stored mode). Locate by identifier, not label.
+        let vpnSegment = element(app, "me-network-on")
+        XCTAssertTrue(vpnSegment.waitForExistence(timeout: 5),
+                      "network mode VPN segment should exist")
+        scrollUntilHittable(app, vpnSegment)
+        vpnSegment.tap()
+        XCTAssertTrue(toast(app, containing: "网络模式", timeout: 12),
+                      "network mode picker should toast")
+        let autoSegment = element(app, "me-network-auto")
+        if autoSegment.exists { autoSegment.tap() }
         screenshot(app, "13-settings-feedback")
     }
 
@@ -755,7 +770,15 @@ final class SmokeUITests: XCTestCase {
         // swipeActions); coordinate drag as fallback. Assert on
         // the swipe action's own identifier so the always-visible
         // trash button cannot satisfy this by accident.
-        let swipeDelete = element(app, "local-swipe-delete")
+        // SwiftUI does not reliably surface accessibility
+        // identifiers on swipe-action buttons; the revealed
+        // action's exact label 删除 is equally specific here
+        // (the always-visible trash button is 删除文件, and no
+        // menu is open yet), so accept either locator. The
+        // assertion is unchanged: swipe must reveal delete.
+        let swipeDelete = app.buttons.matching(NSPredicate(
+            format: "identifier == 'local-swipe-delete' "
+                + "OR label == '删除'")).firstMatch
         // Slow simulators drop fast flicks and short drags;
         // alternate swipeLeft with a long slow drag, up to
         // three attempts, before asserting.

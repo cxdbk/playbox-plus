@@ -49,23 +49,53 @@ struct MeView: View {
                 }
 
                 Section("本地下载") {
-                    Picker("网络模式", selection: $vpnMode) {
-                        ForEach(VPNCompatMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
+                    // Custom segmented control, not Picker: tapping
+                    // the already-selected segment of a Picker
+                    // fires no onChange, so the tap produced zero
+                    // feedback (CI run #33: stored mode was already
+                    // VPN 兼容 from an earlier run, tap -> no toast,
+                    // 12s timeout; same dead tap on a real device).
+                    // Every tap here re-applies the profile and
+                    // toasts, selected or not.
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("网络模式")
+                        HStack(spacing: 4) {
+                            ForEach(VPNCompatMode.allCases) { mode in
+                                Button {
+                                    applyNetworkMode(mode)
+                                } label: {
+                                    Text(mode.label)
+                                        .font(.subheadline
+                                            .weight(vpnMode == mode
+                                                    ? .bold : .regular))
+                                        .foregroundStyle(
+                                            vpnMode == mode
+                                                ? Color.white
+                                                : Color.secondary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            vpnMode == mode
+                                                ? PBTheme.accent
+                                                    .opacity(0.85)
+                                                : Color.clear,
+                                            in: RoundedRectangle(
+                                                cornerRadius: 8))
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier(
+                                    "me-network-\(mode.rawValue)")
+                                .accessibilityAddTraits(
+                                    vpnMode == mode
+                                        ? .isSelected : [])
+                            }
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier("me-network-mode")
-                    .onChange(of: vpnMode) { newValue in
-                        PBHaptics.tap()
-                        toast = .ok("网络模式：\(newValue.label)，已立即生效")
-                        VPNCompatMode.stored = newValue
-                        if let adapter = EngineRegistry.shared.bitTorrent
-                            as? LibtorrentEngineAdapter {
-                            networkEnv = adapter.refreshNetworkProfile()
-                        } else {
-                            networkEnv = NetworkEnvironment.current()
-                        }
+                        .padding(4)
+                        .background(PBTheme.card,
+                                    in: RoundedRectangle(
+                                        cornerRadius: 10))
+                        .accessibilityIdentifier("me-network-mode")
                     }
                     LabeledContent(
                         "当前网络",
@@ -139,7 +169,7 @@ struct MeView: View {
 
                 Section("关于") {
                     LabeledContent("应用", value: "PlayBox+ 解析版")
-                    LabeledContent("版本", value: "1.8.5 (19)")
+                    LabeledContent("版本", value: "1.8.6 (20)")
                     LabeledContent("最低系统", value: "iOS 16.0")
                     Text("只处理你自己提供的链接和文件，不内置资源站。")
                         .font(.caption)
@@ -181,6 +211,19 @@ struct MeView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
+        }
+    }
+
+    private func applyNetworkMode(_ mode: VPNCompatMode) {
+        PBHaptics.tap()
+        vpnMode = mode
+        VPNCompatMode.stored = mode
+        toast = .ok("网络模式：\(mode.label)，已立即生效")
+        if let adapter = EngineRegistry.shared.bitTorrent
+            as? LibtorrentEngineAdapter {
+            networkEnv = adapter.refreshNetworkProfile()
+        } else {
+            networkEnv = NetworkEnvironment.current()
         }
     }
 

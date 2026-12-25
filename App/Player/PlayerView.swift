@@ -71,6 +71,7 @@ struct PlayerView: View {
     @State private var locked = false
     @State private var scrubPreview: Double?
     @State private var hudText: String?
+    @State private var hudGeneration = 0
     @State private var levelHUD: LevelHUD?
     /// Bumped every time the level HUD is (re)set, so a clear
     /// timer scheduled by an earlier drag cannot wipe a newer
@@ -86,6 +87,10 @@ struct PlayerView: View {
     /// update is in flight; iPad uses `immersive` (hide bars)
     /// instead of rotating at all.
     @State private var rotating = false
+    /// Bumped per fullscreen tap; a stale geometry-update
+    /// completion (or the debounce fallback) from an earlier tap
+    /// must not clear a newer tap's state.
+    @State private var rotationGeneration = 0
     @State private var immersive = false
     @State private var resolving = false
     @State private var resolveError: String?
@@ -594,29 +599,49 @@ struct PlayerView: View {
             return
         }
         guard !rotating else { return }
-        let targetLandscape = !currentInterfaceOrientation.isLandscape
+        // Toggle the *intended* state, not the scene's current
+        // orientation: on a slow device/simulator the scene can
+        // still report portrait seconds after a landscape
+        // request, so deriving the target from the scene made
+        // the second tap re-request landscape and flash 全屏
+        // again instead of exiting (CI run #33 round 1 never
+        // saw 退出全屏). isLandscape flips immediately so the
+        // button icon/label always matches the last tap; the
+        // orientation notification re-syncs it when the user
+        // physically rotates while not debouncing.
+        let targetLandscape = !isLandscape
+        isLandscape = targetLandscape
         rotating = true
+        rotationGeneration += 1
+        let generation = rotationGeneration
         OrientationLock.pin(targetLandscape ? .landscape : .portrait)
         flashHUD(targetLandscape ? "全屏" : "退出全屏")
         controlsVisible = true
+        // Debounce fallback: requestGeometryUpdate's completion
+        // is not guaranteed to fire promptly (or at all when
+        // the requested orientation is already in effect), and
+        // a stuck `rotating` leaves the button disabled — the
+        // "second tap does nothing" freeze. Release after
+        // 1.2s regardless; the completion below only handles
+        // the error revert.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            guard rotationGeneration == generation, rotating
+            else { return }
+            OrientationLock.release()
+            rotating = false
+            scheduleHideControls()
+        }
         requestOrientation(targetLandscape ? .landscape : .portrait) { error in
             DispatchQueue.main.async {
+                guard rotationGeneration == generation else { return }
                 if error != nil {
                     OrientationLock.release()
+                    rotating = false
                     isLandscape = currentInterfaceOrientation.isLandscape
                     flashHUD("旋转失败，请再试一次")
-                } else {
-                    isLandscape = targetLandscape
                 }
-                // Debounce: ignore taps until the rotation
-                // animation has settled, then release the mask
-                // so physical rotation works again.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
-                    OrientationLock.release()
-                    isLandscape = currentInterfaceOrientation.isLandscape
-                    rotating = false
-                    scheduleHideControls()
-                }
+                // Success: keep intended isLandscape; the
+                // fallback above releases the debounce/mask.
             }
         }
     }
@@ -921,6 +946,8 @@ struct PlayerView: View {
 
     private func flashHUD(_ text: String) {
         hudText = text
+        hudGeneration += 1
+        let generation = hudGeneration
         // Simulator self-test: keep the HUD up long enough for
         // XCUI polling to observe it (CI run #25: the 6s sample
         // had already ended and the 1.6s HUD was gone before the
@@ -929,7 +956,10 @@ struct PlayerView: View {
         let hold: TimeInterval =
             TaskStore.isUITest ? 10 : 1.6
         DispatchQueue.main.asyncAfter(deadline: .now() + hold) {
-            if hudText == text { hudText = nil }
+            // Generation, not text equality: flashing 全屏,
+            // 退出全屏, 全屏 in quick succession must not let
+            // the first timer clear the third HUD early.
+            if hudGeneration == generation { hudText = nil }
         }
     }
 

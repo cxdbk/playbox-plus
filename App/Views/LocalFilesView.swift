@@ -15,6 +15,11 @@ struct LocalFilesView: View {
     @State private var selected: Set<URL> = []
     @State private var deleteTargets: [URL] = []
     @State private var showDeleteConfirm = false
+    @State private var menuTarget: URL?
+    @State private var showRowMenu = false
+    /// Long-press release must not fall through to the row tap
+    /// (which would start playback under the menu).
+    @State private var suppressTapUntil = Date.distantPast
     @State private var toast: PBToast?
     @State private var playURL: URL?
 
@@ -57,6 +62,28 @@ struct LocalFilesView: View {
         }
         .fullScreenCover(item: playItemBinding) { item in
             PlayerView(url: item.url, title: item.url.lastPathComponent)
+        }
+        .confirmationDialog(
+            menuTarget?.lastPathComponent ?? "本地文件",
+            isPresented: $showRowMenu,
+            titleVisibility: .visible
+        ) {
+            Button("播放") {
+                if let menuTarget { playURL = menuTarget }
+                menuTarget = nil
+            }
+            Button("删除", role: .destructive) {
+                if let menuTarget { deleteTargets = [menuTarget] }
+                menuTarget = nil
+                // Present after the menu dismisses; stacking
+                // two dialogs in the same runloop can drop the
+                // second one.
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    showDeleteConfirm = true
+                }
+            }
+            Button("取消", role: .cancel) { menuTarget = nil }
         }
         .confirmationDialog(
             "删除本地文件？",
@@ -125,6 +152,7 @@ struct LocalFilesView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
+                guard Date() >= suppressTapUntil else { return }
                 PBHaptics.tap()
                 if selecting {
                     if selected.contains(url) {
@@ -153,14 +181,19 @@ struct LocalFilesView: View {
                     "local-delete-\(url.lastPathComponent)")
             }
         }
-        .contextMenu {
-            Button {
-                playURL = url
-            } label: { Label("播放", systemImage: "play.circle.fill") }
-            Button(role: .destructive) {
-                deleteTargets = [url]
-                showDeleteConfirm = true
-            } label: { Label("删除", systemImage: "trash") }
+        // Long-press menu via gesture + confirmationDialog, NOT
+        // .contextMenu: contextMenu installs its own long-press
+        // recognizer + preview interaction on the cell, which
+        // fights the List swipe recognizer — swipe-to-delete
+        // never revealed in CI runs #28/#29/#33 and is fragile
+        // on device. A plain long-press gesture coexists with
+        // swipeActions.
+        .onLongPressGesture(minimumDuration: 0.6) {
+            guard !selecting else { return }
+            PBHaptics.tap()
+            suppressTapUntil = Date().addingTimeInterval(1)
+            menuTarget = url
+            showRowMenu = true
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {

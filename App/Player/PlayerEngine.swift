@@ -351,7 +351,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     }
 
     var currentTime: Double {
-        Double(player.time?.intValue ?? 0) / 1000
+        Double(player.time.intValue) / 1000
     }
     var duration: Double {
         Double(player.media?.length.intValue ?? 0) / 1000
@@ -363,7 +363,10 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
 
     func load(url: URL, headers: [String: String], startAt: Double) {
         pendingStart = startAt
-        let media = VLCMedia(url: url)
+        guard let media = VLCMedia(url: url) else {
+            errorText = "VLC 内核无法打开该地址"
+            return
+        }
         var options: [String: Any] = ["network-caching": 3000]
         if let ua = headers["User-Agent"] {
             options["http-user-agent"] = ua

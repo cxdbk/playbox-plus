@@ -89,46 +89,42 @@ struct PlayerView: View {
     // MARK: Gestures
 
     private var gestureLayer: some View {
-        Color.clear
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) { location in
+        GestureLayer(
+            onSingleTap: {
+                guard !locked else { return }
+                controlsVisible.toggle()
+                if controlsVisible { scheduleHideControls() }
+            },
+            onDoubleTap: { x in
                 guard !locked else { return }
                 let width = UIScreen.main.bounds.width
-                if location.x < width / 3 {
+                if x < width / 3 {
                     controller.seek(by: -10)
                     flashHUD("-10 秒")
-                } else if location.x > width * 2 / 3 {
+                } else if x > width * 2 / 3 {
                     controller.seek(by: 10)
                     flashHUD("+10 秒")
                 } else {
                     controller.togglePlay()
                 }
-            }
-            .onTapGesture(count: 1) {
+            },
+            onDrag: { translation, startX, ended in
                 guard !locked else { return }
-                controlsVisible.toggle()
-                if controlsVisible { scheduleHideControls() }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 24)
-                    .onChanged { value in
-                        guard !locked else { return }
-                        handleDrag(value)
+                if ended {
+                    if let preview = scrubPreview {
+                        controller.seek(to: preview)
                     }
-                    .onEnded { value in
-                        if let preview = scrubPreview {
-                            controller.seek(to: preview)
-                        }
-                        scrubPreview = nil
-                        hudText = nil
-                        _ = value
-                    }
-            )
+                    scrubPreview = nil
+                    hudText = nil
+                } else {
+                    handleDrag(translation: translation, startX: startX)
+                }
+            })
     }
 
-    private func handleDrag(_ value: DragGesture.Value) {
-        let dx = value.translation.width
-        let dy = value.translation.height
+    private func handleDrag(translation: CGSize, startX: CGFloat) {
+        let dx = translation.width
+        let dy = translation.height
         if abs(dx) > abs(dy) * 1.4, controller.duration > 0 {
             // Horizontal: scrub, 1 screen width ≈ 120 seconds.
             let width = max(UIScreen.main.bounds.width, 1)
@@ -138,7 +134,7 @@ struct PlayerView: View {
         } else if abs(dy) > 24 {
             let height = max(UIScreen.main.bounds.height, 1)
             let fraction = -dy / height
-            if value.startLocation.x < UIScreen.main.bounds.width / 2 {
+            if startX < UIScreen.main.bounds.width / 2 {
                 let level = min(max(
                     UIScreen.main.brightness + fraction * 0.02, 0), 1)
                 UIScreen.main.brightness = level
@@ -452,4 +448,65 @@ private struct ShareSheet: UIViewControllerRepresentable {
     }
     func updateUIViewController(
         _ vc: UIActivityViewController, context: Context) {}
+}
+
+
+/// UIKit gesture recognizers (single tap waits for double tap to
+/// fail; pan for scrub/brightness/volume). Avoids iOS 17-only
+/// SwiftUI tap-location APIs.
+private struct GestureLayer: UIViewRepresentable {
+    var onSingleTap: () -> Void
+    var onDoubleTap: (CGFloat) -> Void
+    var onDrag: (CGSize, CGFloat, Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let single = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.singleTap))
+        let double = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.doubleTap(_:)))
+        double.numberOfTapsRequired = 2
+        single.require(toFail: double)
+        let pan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.pan(_:)))
+        view.addGestureRecognizer(single)
+        view.addGestureRecognizer(double)
+        view.addGestureRecognizer(pan)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    final class Coordinator: NSObject {
+        var parent: GestureLayer
+        private var panStartX: CGFloat = 0
+        init(_ parent: GestureLayer) { self.parent = parent }
+
+        @objc func singleTap() { parent.onSingleTap() }
+        @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {
+            parent.onDoubleTap(
+                recognizer.location(in: recognizer.view).x)
+        }
+        @objc func pan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            if recognizer.state == .began {
+                panStartX = recognizer.location(in: view).x
+            }
+            let translation = recognizer.translation(in: view)
+            let ended = recognizer.state == .ended
+                || recognizer.state == .cancelled
+            if abs(translation.x) > 24 || abs(translation.y) > 24
+                || ended {
+                parent.onDrag(translation, panStartX, ended)
+            }
+        }
+    }
 }

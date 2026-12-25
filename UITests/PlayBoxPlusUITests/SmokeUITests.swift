@@ -87,6 +87,31 @@ final class SmokeUITests: XCTestCase {
                               timeout: timeout) == .completed
     }
 
+    /// Presented SwiftUI Menu items duplicate their identifier:
+    /// a hidden zero-frame copy from the menu definition plus
+    /// the real popover/pull-down copy. element()'s firstMatch
+    /// resolves to the hidden copy, so isHittable never turns
+    /// true and tapping fails "Activation point invalid"
+    /// (CI runs #43/#44: player-rate-1.5, player-kernel-system).
+    /// Poll every match and return the hittable one.
+    private func hittableMenuItem(_ app: XCUIApplication,
+                                  _ identifier: String,
+                                  timeout: TimeInterval = 10)
+        -> XCUIElement? {
+        let query = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == %@",
+                                  identifier))
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            for match in query.allElementsBoundByIndex
+            where match.isHittable {
+                return match
+            }
+            Thread.sleep(forTimeInterval: 0.3)
+        } while Date() < deadline
+        return nil
+    }
+
     private func scrollUntilHittable(_ app: XCUIApplication,
                                      _ element: XCUIElement,
                                      maxSwipes: Int = 6) {
@@ -222,47 +247,43 @@ final class SmokeUITests: XCTestCase {
         playPause.tap()
 
         element(app, "player-kernel-menu").tap()
-        let vlc = element(app, "player-kernel-vlc")
-        XCTAssertTrue(vlc.waitForExistence(timeout: 5),
-                      "kernel menu should list VLC")
-        XCTAssertTrue(waitHittable(vlc),
-                      "kernel menu VLC item should be hittable")
-        vlc.tap()
+        let vlc = hittableMenuItem(app, "player-kernel-vlc")
+        XCTAssertNotNil(vlc, "kernel menu VLC item should be hittable")
+        vlc?.tap()
         XCTAssertTrue(
             hudExists(app, containing: "内核：VLC", timeout: 3)
                 || element(app, "player-kernel-menu").label.contains("VLC"),
             "kernel switch should show feedback")
         // Back to system kernel for the rest of the flow.
         element(app, "player-kernel-menu").tap()
-        let system = element(app, "player-kernel-system")
-        if system.waitForExistence(timeout: 5), waitHittable(system) {
+        if let system = hittableMenuItem(app, "player-kernel-system") {
             system.tap()
+        } else {
+            // Never leave a menu open: the next tap would only
+            // dismiss it instead of opening the rate menu.
+            app.coordinate(withNormalizedOffset:
+                CGVector(dx: 0.5, dy: 0.5)).tap()
+            Thread.sleep(forTimeInterval: 0.6)
         }
 
         let rate = element(app, "player-rate-menu")
         XCTAssertTrue(rate.waitForExistence(timeout: 5),
                       "rate menu should exist")
         rate.tap()
-        let rate15 = element(app, "player-rate-1.5")
-        XCTAssertTrue(rate15.waitForExistence(timeout: 5),
-                      "rate menu should list 1.5x")
-        XCTAssertTrue(waitHittable(rate15),
-                      "rate menu 1.5x item should be hittable")
-        rate15.tap()
+        let rate15 = hittableMenuItem(app, "player-rate-1.5")
+        XCTAssertNotNil(rate15,
+                        "rate menu 1.5x item should be hittable")
+        rate15?.tap()
         XCTAssertTrue(hudExists(app, containing: "倍速", timeout: 3)
                         || rate.label.contains("1.5"),
                       "rate change should show feedback")
 
         element(app, "player-more-menu").tap()
-        XCTAssertTrue(element(app, "player-screenshot")
-                        .waitForExistence(timeout: 5),
-                      "more menu should list screenshot")
-        let lock = element(app, "player-lock")
-        XCTAssertTrue(lock.waitForExistence(timeout: 5),
-                      "more menu should list lock")
-        XCTAssertTrue(waitHittable(lock),
-                      "more menu lock item should be hittable")
-        lock.tap()
+        XCTAssertNotNil(hittableMenuItem(app, "player-screenshot"),
+                        "more menu should list screenshot")
+        let lock = hittableMenuItem(app, "player-lock")
+        XCTAssertNotNil(lock, "more menu lock item should be hittable")
+        lock?.tap()
         let unlock = element(app, "player-unlock")
         XCTAssertTrue(unlock.waitForExistence(timeout: 5),
                       "lock should reveal unlock button")

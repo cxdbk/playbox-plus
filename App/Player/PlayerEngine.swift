@@ -405,9 +405,18 @@ final class AVBackend: NSObject, PlayerBackend {
             errorText = item?.error?.localizedDescription
                 ?? "系统内核无法播放该文件"
         }
+        // Guard on the current value: assigning
+        // automaticallyWaitsToMinimizeStalling makes AVPlayer
+        // fire a timeControlStatus KVO notification even when
+        // the value is unchanged, so an unconditional assignment
+        // here re-enters observeValue forever and overflows the
+        // stack (CI run #31: all three crashes are this exact
+        // recursion, SIGSEGV in os_log under the setter).
         if keyPath == "timeControlStatus",
-           player?.timeControlStatus == .playing {
-            player?.automaticallyWaitsToMinimizeStalling = true
+           let player,
+           player.timeControlStatus == .playing,
+           !player.automaticallyWaitsToMinimizeStalling {
+            player.automaticallyWaitsToMinimizeStalling = true
         }
     }
 

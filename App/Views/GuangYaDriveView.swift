@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 
 /// 光鸭云盘文件管理 (v1.7): nine-grid （九宫格） browsing of the
@@ -308,16 +309,14 @@ struct GuangYaDriveView: View {
     private var skeletonGrid: some View {
         ScrollView {
             LazyVGrid(
-                columns: [GridItem(
-                    .adaptive(minimum: sizeClass == .regular ? 140 : 104),
-                    spacing: 12)],
-                spacing: 16
+                columns: gridColumns,
+                spacing: 18
             ) {
                 ForEach(0..<12, id: \.self) { _ in
                     VStack(spacing: 6) {
                         RoundedRectangle(cornerRadius: 14)
                             .fill(PBTheme.card)
-                            .frame(height: sizeClass == .regular ? 96 : 76)
+                            .aspectRatio(4 / 3, contentMode: .fit)
                         RoundedRectangle(cornerRadius: 4)
                             .fill(PBTheme.card)
                             .frame(height: 12)
@@ -342,10 +341,8 @@ struct GuangYaDriveView: View {
     private var grid: some View {
         ScrollView {
             LazyVGrid(
-                columns: [GridItem(
-                    .adaptive(minimum: sizeClass == .regular ? 140 : 104),
-                    spacing: 12)],
-                spacing: 16
+                columns: gridColumns,
+                spacing: 18
             ) {
                 ForEach(visibleFiles) { file in
                     cell(file)
@@ -363,7 +360,7 @@ struct GuangYaDriveView: View {
         return VStack(spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 cover(file)
-                    .frame(height: sizeClass == .regular ? 96 : 76)
+                    .aspectRatio(4 / 3, contentMode: .fit)
                     .frame(maxWidth: .infinity)
                     .background(PBTheme.card)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -422,21 +419,32 @@ struct GuangYaDriveView: View {
         .accessibilityIdentifier("gy-cell-\(file.fileID)")
     }
 
+    /// Fixed 3 columns on iPhone (adaptive minimum squeezed
+    /// columns together and covers overlapped neighbours,
+    /// v1.8.7 report); iPad gets roomier adaptive columns.
+    private var gridColumns: [GridItem] {
+        if sizeClass == .regular {
+            return [GridItem(.adaptive(minimum: 150), spacing: 16)]
+        }
+        return Array(
+            repeating: GridItem(.flexible(), spacing: 14), count: 3)
+    }
+
     @ViewBuilder
     private func cover(_ file: GuangYaClient.CloudFile) -> some View {
-        if let coverURL = file.coverURL, !file.isDir {
-            AsyncImage(url: coverURL) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().scaledToFill()
-                default:
+        // Color.clear pins the cell size; the image fills via
+        // overlay and is clipped to the cell. Plain
+        // AsyncImage+scaledToFill sized itself to the cover's
+        // intrinsic pixels and overflowed into adjacent cells.
+        Color.clear
+            .overlay {
+                if let coverURL = file.coverURL, !file.isDir {
+                    CoverImage(url: coverURL) { iconView(file) }
+                } else {
                     iconView(file)
                 }
             }
             .clipped()
-        } else {
-            iconView(file)
-        }
     }
 
     private func iconView(_ file: GuangYaClient.CloudFile) -> some View {
@@ -963,4 +971,68 @@ private struct MovePickerView: View {
             errorText = "加载失败：\(error.localizedDescription)"
         }
     }
+}
+
+
+/// Cover thumbnail with memory cache + downsampling: covers
+/// are decoded at cell size off the main thread instead of
+/// AsyncImage decoding full-size posters during scroll,
+/// which stuttered the drive grid (v1.8.7 流畅度 report).
+struct CoverImage<Placeholder: View>: View {
+    let url: URL
+    @ViewBuilder var placeholder: () -> Placeholder
+    @State private var image: UIImage?
+
+    private static var cache: NSCache<NSURL, UIImage> {
+        CoverImageCache.shared
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: url) {
+            if let cached = Self.cache.object(forKey: url as NSURL) {
+                image = cached
+                return
+            }
+            let loaded = await Self.load(url)
+            if let loaded {
+                Self.cache.setObject(loaded, forKey: url as NSURL)
+                image = loaded
+            }
+        }
+    }
+
+    private static func load(_ url: URL) async -> UIImage? {
+        var request = URLRequest(url: url)
+        request.cachePolicy = .returnCacheDataElseLoad
+        guard let (data, _) = try? await URLSession.shared
+            .data(for: request) else { return nil }
+        return await Task.detached(priority: .utility) {
+            guard let source = CGImageSourceCreateWithData(
+                data as CFData, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 360,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, options as CFDictionary)
+            else { return nil }
+            return UIImage(cgImage: cg)
+        }.value
+    }
+}
+
+enum CoverImageCache {
+    static let shared: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 300
+        return cache
+    }()
 }

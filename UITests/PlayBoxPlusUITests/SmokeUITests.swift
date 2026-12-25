@@ -276,10 +276,15 @@ final class SmokeUITests: XCTestCase {
         let aspect = element(app, "player-aspect")
         XCTAssertTrue(aspect.waitForExistence(timeout: 5),
                       "aspect button should exist")
-        aspect.tap()
-        XCTAssertTrue(
-            hudExists(app, containing: "画面比例", timeout: 3),
-            "aspect tap should flash mode HUD")
+        // Cycle all three modes; each tap must flash its HUD
+        // (VLC crop/stretch regression, v1.8.7).
+        for _ in 0..<3 {
+            aspect.tap()
+            XCTAssertTrue(
+                hudExists(app, containing: "画面比例", timeout: 3),
+                "aspect tap should flash mode HUD")
+            Thread.sleep(forTimeInterval: 0.4)
+        }
         screenshot(app, "17-player-aspect")
 
         // Left-half vertical drag = brightness HUD.

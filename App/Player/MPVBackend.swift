@@ -16,6 +16,11 @@ final class MPVBackend: PlayerBackend {
     private(set) var errorText: String?
     private var pendingStart: Double = 0
     private var loaded = false
+    /// Last mpv log lines (warn level), shown in the error
+    /// overlay so a device failure says why instead of the
+    /// generic 文件损坏或网络中断 (v1.8.7 user report: mpv
+    /// unusable, no diagnosable reason on screen).
+    private var recentLog: [String] = []
 
     init() {
         setup()
@@ -27,7 +32,13 @@ final class MPVBackend: PlayerBackend {
             return
         }
         mpv = handle
-        mpv_request_log_messages(handle, "no")
+        mpv_request_log_messages(handle, "warn")
+        // Non-zero frame before first layout: gpu-next/MoltenVK
+        // reads the layer size when the VO opens; a 0x0 drawable
+        // (view not yet in the hierarchy during prepare()) made
+        // VO init fail and loadfile end in MPV_END_FILE_REASON_ERROR
+        // on device even for healthy files.
+        metalView.frame = UIScreen.main.bounds
         // Hand mpv the metal layer to render into (wid option).
         var layerPointer = Unmanaged.passUnretained(metalView.metalLayer)
             .toOpaque()
@@ -36,6 +47,11 @@ final class MPVBackend: PlayerBackend {
         setOption("gpu-api", "vulkan")
         setOption("gpu-context", "moltenvk")
         setOption("hwdec", "videotoolbox")
+        // iOS has no coreaudio AO; without this mpv can fail
+        // audio init and abort playback on some files.
+        setOption("ao", "audiounit")
+        setOption("force-window", "yes")
+        setOption("keep-open", "yes")
         setOption("video-rotate", "no")
         setOption("subs-match-os-language", "yes")
         setOption("subs-fallback", "yes")
@@ -60,17 +76,27 @@ final class MPVBackend: PlayerBackend {
 
     func load(url: URL, headers: [String: String], startAt: Double) {
         pendingStart = startAt
-        if !headers.isEmpty {
-            let joined = headers
-                .map { "\($0.key): \($0.value)" }
-                .joined(separator: ",")
-            setOption("http-header-fields", joined)
-            if let ua = headers["User-Agent"] {
-                setOption("user-agent", ua)
-            }
-        }
-        command(["loadfile", url.absoluteString, "replace"])
+        errorText = nil
+        // Runtime options must go through properties:
+        // mpv_set_option_string after mpv_initialize silently
+        // fails for these, so cloud direct links were fetched
+        // without the required UA/headers and the CDN refused.
+        let joined = headers
+            .map { "\($0.key): \($0.value)" }
+            .joined(separator: ",")
+        setPropertyString("http-header-fields", joined)
+        setPropertyString("user-agent",
+                          headers["User-Agent"] ?? "PlayBoxPlus")
+        // Local files: plain path (file:// with percent-escapes
+        // breaks mpv's demuxer probe for names with spaces/CJK).
+        let target = url.isFileURL ? url.path : url.absoluteString
+        command(["loadfile", target, "replace"])
         loaded = true
+    }
+
+    private func setPropertyString(_ name: String, _ value: String) {
+        guard let mpv else { return }
+        mpv_set_property_string(mpv, name, value)
     }
 
     private func readEvents() {
@@ -81,19 +107,41 @@ final class MPVBackend: PlayerBackend {
                       event.pointee.event_id != MPV_EVENT_NONE
                 else { break }
                 switch event.pointee.event_id {
+                case MPV_EVENT_LOG_MESSAGE:
+                    if let data = event.pointee.data {
+                        let log = data.assumingMemoryBound(
+                            to: mpv_event_log_message.self).pointee
+                        if let text = log.text {
+                            let line = String(cString: text)
+                                .trimmingCharacters(
+                                    in: .whitespacesAndNewlines)
+                            if !line.isEmpty {
+                                self.recentLog.append(line)
+                                if self.recentLog.count > 6 {
+                                    self.recentLog.removeFirst()
+                                }
+                            }
+                        }
+                    }
                 case MPV_EVENT_END_FILE:
                     if let data = event.pointee.data {
                         let end = data.assumingMemoryBound(
                             to: mpv_event_end_file.self).pointee
                         if end.reason == MPV_END_FILE_REASON_ERROR {
+                            let code = end.error
+                            let reason = mpv_error_string(code)
+                                .map { String(cString: $0) } ?? ""
+                            let detail = self.recentLog.last ?? reason
                             DispatchQueue.main.async {
-                                self.errorText =
-                                    "mpv 内核播放失败（文件损坏或网络中断）"
+                                self.errorText = detail.isEmpty
+                                    ? "mpv 内核播放失败（文件损坏或网络中断）"
+                                    : "mpv 播放失败：\(String(detail.prefix(90)))"
                             }
                         }
                     }
                 case MPV_EVENT_FILE_LOADED:
                     DispatchQueue.main.async {
+                        self.errorText = nil
                         if self.pendingStart > 0 {
                             self.seek(to: self.pendingStart)
                             self.pendingStart = 0
@@ -127,17 +175,21 @@ final class MPVBackend: PlayerBackend {
         setDouble("speed", Double(rate))
     }
     func setAspect(_ aspect: PlayerAspect) {
+        // Properties, not options: set_option after initialize
+        // is a no-op for these (same bug as http headers).
         switch aspect {
         case .fit:
-            setOption("video-aspect-override", "no")
+            setPropertyString("video-aspect-override", "no")
             setDouble("panscan", 0)
         case .fill:
-            setOption("video-aspect-override", "no")
+            setPropertyString("video-aspect-override", "no")
             setDouble("panscan", 1)
         case .stretch:
-            let size = UIScreen.main.bounds.size
-            setOption("video-aspect-override",
-                      "\(size.width / max(size.height, 1))")
+            let size = metalView.bounds.size.width > 0
+                ? metalView.bounds.size : UIScreen.main.bounds.size
+            setPropertyString(
+                "video-aspect-override",
+                "\(size.width / max(size.height, 1))")
             setDouble("panscan", 0)
         }
     }
@@ -172,6 +224,7 @@ final class MPVBackend: PlayerBackend {
     func teardown() {
         guard let mpv else { return }
         self.mpv = nil
+        mpv_set_wakeup_callback(mpv, nil, nil)
         command(on: mpv, ["quit"])
         mpv_terminate_destroy(mpv)
     }
@@ -239,6 +292,17 @@ final class MPVMetalView: UIView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.contentsScale = UIScreen.main.nativeScale
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // MoltenVK swapchain follows drawableSize; without
+        // updating it on rotation/resize mpv renders into a
+        // stale (or zero) surface and playback errors out.
+        let scale = UIScreen.main.nativeScale
+        metalLayer.contentsScale = scale
+        metalLayer.drawableSize = CGSize(
+            width: bounds.width * scale,
+            height: bounds.height * scale)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
 }

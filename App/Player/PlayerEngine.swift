@@ -291,9 +291,16 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    /// Auto mode error recovery: system → VLC → mpv → VLC.
+    /// Auto mode error recovery: mpv failure goes straight to
+    /// VLC (user report: mpv error overlay instead of playing);
+    /// system → VLC → mpv, VLC → mpv → system.
     private func fallback() {
-        let order: [PlayerKernel] = [.system, .vlc, .mpv]
+        let order: [PlayerKernel]
+        switch kernel {
+        case .mpv: order = [.vlc, .system]
+        case .vlc: order = [.mpv, .system]
+        default: order = [.vlc, .mpv]
+        }
         guard let next = order.first(where: { !triedKernels.contains($0) })
         else { return }
         activate(next, startAt: currentTime)
@@ -509,16 +516,25 @@ final class PlayerLayerView: UIView {
 // MARK: - VLCKit backend
 
 final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
-    let view = UIView()
+    let view = VLCVideoView()
     private let player = VLCMediaPlayer()
     private(set) var errorText: String?
     private var pendingStart: Double = 0
+    /// Aspect is (re)applied after the video output exists:
+    /// setAspect runs in activate() before load(), and libVLC
+    /// resets crop/aspect when the vout is created, so 填充裁剪/
+    /// 拉伸 silently did nothing on device (v1.8.7 report).
+    private var aspect: PlayerAspect = .fit
 
     override init() {
         super.init()
         view.backgroundColor = .black
         player.drawable = view
         player.delegate = self
+        view.onLayout = { [weak self] in
+            guard let self, self.player.isPlaying else { return }
+            self.applyAspect()
+        }
     }
 
     var currentTime: Double {
@@ -546,6 +562,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         media.addOptions(options)
         player.media = media
         player.play()
+        applyAspect()
     }
 
     func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
@@ -553,6 +570,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         case .error:
             errorText = "VLC 内核播放失败（文件损坏或网络中断）"
         case .playing:
+            applyAspect()
             if pendingStart > 0, duration > 0 {
                 seek(to: pendingStart)
                 pendingStart = 0
@@ -569,21 +587,32 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     }
     func setRate(_ rate: Float) { player.rate = rate }
     func setAspect(_ aspect: PlayerAspect) {
+        self.aspect = aspect
+        applyAspect()
+    }
+
+    private func applyAspect() {
+        // View bounds (orientation-correct), not screen bounds:
+        // in landscape UIScreen.main.bounds still reported the
+        // portrait size on the user's iOS, so crop/stretch used
+        // a transposed ratio and looked unchanged.
+        let size = view.bounds.size.width > 0
+            ? view.bounds.size : UIScreen.main.bounds.size
+        let w = max(UInt32(size.width.rounded()), 1)
+        let h = max(UInt32(size.height.rounded()), 1)
+        player.scaleFactor = 0
         switch aspect {
         case .fit:
-            player.scaleFactor = 0
             player.videoAspectRatio = nil
             player.setCropRatioWithNumerator(0, denominator: 0)
         case .fill:
-            player.scaleFactor = 0
+            // Clear aspect first: a leftover stretch ratio plus
+            // crop cancel each other out.
             player.videoAspectRatio = nil
-            let size = UIScreen.main.bounds.size
-            player.setCropRatioWithNumerator(
-                UInt32(size.width), denominator: UInt32(size.height))
+            player.setCropRatioWithNumerator(w, denominator: h)
         case .stretch:
-            player.scaleFactor = 0
-            let size = UIScreen.main.bounds.size
-            player.videoAspectRatio = "\(Int(size.width)):\(Int(size.height))"
+            player.setCropRatioWithNumerator(0, denominator: 0)
+            player.videoAspectRatio = "\(w):\(h)"
         }
     }
     func audioTracks() -> [PlayerTrack] {
@@ -610,5 +639,19 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         player.stop()
         player.delegate = nil
         player.drawable = nil
+    }
+}
+
+/// VLC drawable that reports layout changes so crop/stretch
+/// ratios track rotation and split-view resizing.
+final class VLCVideoView: UIView {
+    var onLayout: (() -> Void)?
+    private var lastSize: CGSize = .zero
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != lastSize {
+            lastSize = bounds.size
+            onLayout?()
+        }
     }
 }

@@ -322,16 +322,16 @@ lt::settings_pack BuildSettingsPack(bool vpnCompat,
     std::unordered_map<std::string, std::string> _lastPeerError;
     std::unordered_map<std::string, std::string> _lastEvent;
     std::unordered_map<std::string, int64_t> _lastDiagEmit;
-    int _dhtNodes = -1;
-    bool _dhtBootstrapped = false;
+    int _dhtNodes;
+    bool _dhtBootstrapped;
     std::set<int> _listenPorts;
     std::string _externalIP;
     std::string _portMapping;
     // Network profile (v1.3): normal vs VPN-compatible. Set from
     // Swift (interface detection + user setting) before the session
     // starts and whenever the VPN state changes.
-    bool _vpnCompat = false;
-    int _uploadRateLimit = -1;
+    bool _vpnCompat;
+    int _uploadRateLimit;
     // Auto re-announce throttle for 0-peer tasks (v1.3).
     std::unordered_map<std::string, int64_t> _lastAutoReannounce;
     std::unordered_map<std::string, int> _autoReannounceCount;
@@ -377,6 +377,10 @@ lt::settings_pack BuildSettingsPack(bool vpnCompat,
     self = [super init];
     if (self) {
         _alertThreadRunning.store(false);
+        _dhtNodes = -1;
+        _dhtBootstrapped = false;
+        _vpnCompat = false;
+        _uploadRateLimit = -1;
     }
     return self;
 }
@@ -1191,7 +1195,10 @@ lt::settings_pack BuildSettingsPack(bool vpnCompat,
             if (auto const *a = lt::alert_cast<lt::external_ip_alert>(alert)) {
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
-                    _externalIP = a->external_address.get().to_string();
+                    std::string msg = a->message();
+                    auto colon = msg.rfind(':');
+                    _externalIP = colon == std::string::npos
+                        ? msg : msg.substr(colon + 2);
                 }
                 [self emitDiagnosticsForAllTasks];
                 continue;

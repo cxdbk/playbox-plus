@@ -71,6 +71,22 @@ final class SmokeUITests: XCTestCase {
             || labelExists(app, containing: text, timeout: 1)
     }
 
+    /// Menu items exist in the accessibility tree before the
+    /// iPad popover finishes presenting, with a zero/inf frame;
+    /// tapping then fails with "Activation point invalid"
+    /// (CI run #43: 1.5x rate item, frame {{0,0},{0,0}}).
+    /// Wait for a real hit point before tapping a menu item.
+    @discardableResult
+    private func waitHittable(_ element: XCUIElement,
+                              timeout: TimeInterval = 8) -> Bool {
+        if element.isHittable { return true }
+        let expectation = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "isHittable == true"),
+            object: element)
+        return XCTWaiter.wait(for: [expectation],
+                              timeout: timeout) == .completed
+    }
+
     private func scrollUntilHittable(_ app: XCUIApplication,
                                      _ element: XCUIElement,
                                      maxSwipes: Int = 6) {
@@ -209,6 +225,8 @@ final class SmokeUITests: XCTestCase {
         let vlc = element(app, "player-kernel-vlc")
         XCTAssertTrue(vlc.waitForExistence(timeout: 5),
                       "kernel menu should list VLC")
+        XCTAssertTrue(waitHittable(vlc),
+                      "kernel menu VLC item should be hittable")
         vlc.tap()
         XCTAssertTrue(
             hudExists(app, containing: "内核：VLC", timeout: 3)
@@ -217,15 +235,19 @@ final class SmokeUITests: XCTestCase {
         // Back to system kernel for the rest of the flow.
         element(app, "player-kernel-menu").tap()
         let system = element(app, "player-kernel-system")
-        if system.waitForExistence(timeout: 5) { system.tap() }
+        if system.waitForExistence(timeout: 5), waitHittable(system) {
+            system.tap()
+        }
 
         let rate = element(app, "player-rate-menu")
         XCTAssertTrue(rate.waitForExistence(timeout: 5),
                       "rate menu should exist")
         rate.tap()
-        let rate15 = app.buttons["1.5x"].firstMatch
+        let rate15 = element(app, "player-rate-1.5")
         XCTAssertTrue(rate15.waitForExistence(timeout: 5),
                       "rate menu should list 1.5x")
+        XCTAssertTrue(waitHittable(rate15),
+                      "rate menu 1.5x item should be hittable")
         rate15.tap()
         XCTAssertTrue(hudExists(app, containing: "倍速", timeout: 3)
                         || rate.label.contains("1.5"),
@@ -238,6 +260,8 @@ final class SmokeUITests: XCTestCase {
         let lock = element(app, "player-lock")
         XCTAssertTrue(lock.waitForExistence(timeout: 5),
                       "more menu should list lock")
+        XCTAssertTrue(waitHittable(lock),
+                      "more menu lock item should be hittable")
         lock.tap()
         let unlock = element(app, "player-unlock")
         XCTAssertTrue(unlock.waitForExistence(timeout: 5),

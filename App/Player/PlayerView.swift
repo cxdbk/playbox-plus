@@ -770,6 +770,8 @@ struct PlayerView: View {
                           systemImage: controller.rate == rate
                           ? "checkmark" : "circle")
                 }
+                .accessibilityIdentifier(
+                    "player-rate-\(String(format: "%g", rate))")
             }
         } label: {
             Text("\(controller.rate, specifier: "%g")x")

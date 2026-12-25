@@ -354,11 +354,11 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         Double(player.time?.intValue ?? 0) / 1000
     }
     var duration: Double {
-        Double(player.media?.length?.intValue ?? 0) / 1000
+        Double(player.media?.length.intValue ?? 0) / 1000
     }
     var isPlaying: Bool { player.isPlaying }
     var isBuffering: Bool {
-        player.state == .buffering || player.state == .opening
+        player.state == .opening || player.state == .nothingSpecial
     }
 
     func load(url: URL, headers: [String: String], startAt: Double) {
@@ -373,8 +373,8 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         player.play()
     }
 
-    func mediaPlayerStateChanged(_ aNotification: Notification) {
-        switch player.state {
+    func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
+        switch newState {
         case .error:
             errorText = "VLC 内核播放失败（文件损坏或网络中断）"
         case .playing:
@@ -398,11 +398,13 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         case .fit:
             player.scaleFactor = 0
             player.videoAspectRatio = nil
+            player.setCropRatioWithNumerator(0, denominator: 0)
         case .fill:
             player.scaleFactor = 0
-            player.videoCropGeometry = nil
+            player.videoAspectRatio = nil
             let size = UIScreen.main.bounds.size
-            player.videoAspectRatio = "\(Int(size.width)):\(Int(size.height))"
+            player.setCropRatioWithNumerator(
+                UInt32(size.width), denominator: UInt32(size.height))
         case .stretch:
             player.scaleFactor = 0
             let size = UIScreen.main.bounds.size
@@ -410,22 +412,24 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         }
     }
     func audioTracks() -> [PlayerTrack] {
-        zip(player.audioTrackIndexes ?? [],
-            player.audioTrackNames ?? []).map {
-            PlayerTrack(id: $0.0.intValue, name: "\($0.1)")
+        player.audioTracks.enumerated().map {
+            PlayerTrack(id: $0.offset, name: $0.element.trackName)
         }
     }
     func subtitleTracks() -> [PlayerTrack] {
-        zip(player.videoSubTitlesIndexes ?? [],
-            player.videoSubTitlesNames ?? []).map {
-            PlayerTrack(id: $0.0.intValue, name: "\($0.1)")
+        player.textTracks.enumerated().map {
+            PlayerTrack(id: $0.offset, name: $0.element.trackName)
         }
     }
     func selectAudioTrack(_ id: Int) {
-        player.currentAudioTrackIndex = Int32(id)
+        player.selectTrackAtIndex(id, type: .audio)
     }
     func selectSubtitleTrack(_ id: Int) {
-        player.currentVideoSubTitleIndex = Int32(id)
+        if id < 0 {
+            player.deselectAllTextTracks()
+        } else {
+            player.selectTrackAtIndex(id, type: .text)
+        }
     }
     func teardown() {
         player.stop()

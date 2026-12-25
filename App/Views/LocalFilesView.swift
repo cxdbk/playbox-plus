@@ -22,6 +22,15 @@ struct LocalFilesView: View {
     @State private var suppressTapUntil = Date.distantPast
     @State private var toast: PBToast?
     @State private var playURL: URL?
+    /// Custom swipe-to-delete offsets per file (run #41:
+    /// List swipeActions never revealed under XCUI across
+    /// runs #28-#41 whatever the row structure — hierarchy
+    /// shows the cell untouched, no swipe action element).
+    /// A hand-rolled horizontal drag revealing a delete
+    /// button works the same for a real finger.
+    @State private var swipeOffsets: [URL: CGFloat] = [:]
+    @State private var lastSwipeEnd = Date.distantPast
+    @State private var swipeStart: [URL: CGFloat] = [:]
 
     /// UI-test mock: seed three media files so delete flows can
     /// be asserted without a real download.
@@ -38,12 +47,17 @@ struct LocalFilesView: View {
                     systemImage: "folder",
                     message: "下载完成的文件会出现在这里；也可以通过「文件」App 把视频拷进本应用的 Downloads 文件夹。")
             } else {
-                List {
-                    ForEach(files, id: \.self) { url in
-                        row(url)
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(files, id: \.self) { url in
+                            row(url)
+                            Divider()
+                                .overlay(Color.white.opacity(0.12))
+                                .padding(.leading, 20)
+                        }
                     }
+                    .padding(.vertical, 6)
                 }
-                .listStyle(.plain)
             }
         }
         .navigationTitle("本地文件")
@@ -115,112 +129,142 @@ struct LocalFilesView: View {
     }
 
     private func row(_ url: URL) -> some View {
-        // Plain HStack row (CI runs #28/#29: both the
-        // onTapGesture row and the Button row failed to reveal
-        // swipe actions under XCUI — a Button cell with
-        // contextMenu makes the List treat the whole row as a
-        // control whose recognizers fight the swipe). Plain
-        // content + swipeActions is the configuration List
-        // handles natively; long-press menu kept, and a visible
-        // trash button guarantees delete is reachable even if a
-        // swipe is missed.
-        HStack(spacing: 12) {
-            // Standard List row: main area is a plain Button.
-            // The previous onTapGesture + onLongPressGesture on
-            // cell content installs SwiftUI gesture recognizers
-            // that swallow the List swipe pan — swipe-to-delete
-            // never revealed in CI runs #28-#40 (run #40 failure
-            // hierarchy: rows untouched, no swipe action, after
-            // four swipe attempts). Buttons inside a cell are
-            // what List swipeActions are built for. Long-press
-            // menu is a simultaneousGesture below so it cannot
-            // block the pan either.
-            Button {
-                guard Date() >= suppressTapUntil else { return }
-                PBHaptics.tap()
-                if selecting {
-                    if selected.contains(url) {
-                        selected.remove(url)
-                    } else {
-                        selected.insert(url)
-                    }
-                } else {
-                    playURL = url
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    if selecting {
-                        Image(systemName: selected.contains(url)
-                              ? "checkmark.circle.fill" : "circle")
-                            .font(.title3)
-                            .foregroundStyle(selected.contains(url)
-                                             ? PBTheme.accent : .secondary)
-                    }
-                    Image(systemName: "film")
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(url.lastPathComponent).lineLimit(2)
-                        Text(fileSizeText(url))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if !selecting {
-                        Image(systemName: "play.circle")
-                            .foregroundStyle(PBTheme.accent)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if !selecting {
-                Button {
+        // Custom swipe-to-delete (run #41 evidence: List
+        // swipeActions never revealed in runs #28-#41 under
+        // any row structure; failure hierarchy shows the cell
+        // untouched with no swipe-action element). The row
+        // content slides left over a red delete button; a
+        // real finger and XCUI both drive the same drag.
+        let offset = swipeOffsets[url] ?? 0
+        return ZStack(alignment: .trailing) {
+            if !selecting, offset < -4 {
+                Button(role: .destructive) {
                     PBHaptics.tap()
+                    swipeOffsets[url] = 0
                     deleteTargets = [url]
                     showDeleteConfirm = true
                 } label: {
-                    Image(systemName: "trash")
-                        .foregroundStyle(.red.opacity(0.85))
-                        .frame(width: 36, height: 36)
+                    Label("删除", systemImage: "trash")
+                        .foregroundStyle(.white)
+                        .frame(width: 84)
+                        .frame(maxHeight: .infinity)
+                        .background(Color.red.opacity(0.9))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("删除文件")
-                .accessibilityIdentifier(
-                    "local-delete-\(url.lastPathComponent)")
+                .accessibilityIdentifier("local-swipe-delete")
             }
-        }
-        // Long-press menu via simultaneousGesture +
-        // confirmationDialog, NOT .contextMenu and NOT
-        // .onLongPressGesture: both install recognizers that
-        // fight the List swipe pan (swipe-to-delete never
-        // revealed in CI runs #28-#40). Simultaneous lets the
-        // pan run; maximumDistance 5 fails the long-press as
-        // soon as a swipe actually moves.
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.6,
-                             maximumDistance: 5)
-                .onEnded { _ in
-                    guard !selecting else { return }
+            HStack(spacing: 12) {
+                Button {
+                    guard Date() >= suppressTapUntil,
+                          Date().timeIntervalSince(lastSwipeEnd) > 0.35
+                    else { return }
                     PBHaptics.tap()
-                    suppressTapUntil = Date().addingTimeInterval(1)
-                    menuTarget = url
-                    showRowMenu = true
-                })
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                deleteTargets = [url]
-                showDeleteConfirm = true
-            } label: { Label("删除", systemImage: "trash") }
-            .accessibilityIdentifier("local-swipe-delete")
+                    if selecting {
+                        if selected.contains(url) {
+                            selected.remove(url)
+                        } else {
+                            selected.insert(url)
+                        }
+                    } else if offset < -4 {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            swipeOffsets[url] = 0
+                        }
+                    } else {
+                        playURL = url
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        if selecting {
+                            Image(systemName: selected.contains(url)
+                                  ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(selected.contains(url)
+                                                 ? PBTheme.accent : .secondary)
+                        }
+                        Image(systemName: "film")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(url.lastPathComponent).lineLimit(2)
+                            Text(fileSizeText(url))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if !selecting {
+                            Image(systemName: "play.circle")
+                                .foregroundStyle(PBTheme.accent)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if !selecting {
+                    Button {
+                        PBHaptics.tap()
+                        deleteTargets = [url]
+                        showDeleteConfirm = true
+                    } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(.red.opacity(0.85))
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("删除文件")
+                    .accessibilityIdentifier(
+                        "local-delete-\(url.lastPathComponent)")
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 11)
+            .background {
+                // Opaque base so the delete button behind does
+                // not show through the translucent glass fill.
+                (PBTheme.isLight ? Color.white : PBTheme.background)
+                PBTheme.rowFill
+            }
+            .offset(x: offset)
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.6,
+                                 maximumDistance: 5)
+                    .onEnded { _ in
+                        guard !selecting else { return }
+                        PBHaptics.tap()
+                        suppressTapUntil =
+                            Date().addingTimeInterval(1)
+                        menuTarget = url
+                        showRowMenu = true
+                    })
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        guard !selecting,
+                              abs(value.translation.width)
+                                > abs(value.translation.height)
+                        else { return }
+                        if swipeStart[url] == nil {
+                            swipeStart[url] = swipeOffsets[url] ?? 0
+                        }
+                        swipeOffsets[url] = min(
+                            0, max(-84, (swipeStart[url] ?? 0)
+                                   + value.translation.width))
+                    }
+                    .onEnded { value in
+                        guard !selecting else { return }
+                        swipeStart[url] = nil
+                        lastSwipeEnd = Date()
+                        let open = (swipeOffsets[url] ?? 0) < -40
+                            || value.predictedEndTranslation.width
+                                < -120
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            swipeOffsets[url] = open ? -84 : 0
+                        }
+                    })
         }
-        // .contain: an identified container otherwise merges
-        // the row into one accessibility element, swallowing
-        // the trash button and confusing the List swipe
-        // recognizer's element frame (CI run #39).
+        .clipped()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("local-file-\(url.lastPathComponent)")
-        .listRowBackground(Color.clear)
     }
 
     @ToolbarContentBuilder

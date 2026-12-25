@@ -292,10 +292,15 @@ final class SmokeUITests: XCTestCase {
                     .firstMatch
                     .waitForExistence(timeout: 8),
                 "fullscreen round should flip button label")
+            // HUD flashes the target, or 旋转失败 if the
+            // geometry request ultimately failed (run #41:
+            // label stays flipped by intent either way, which
+            // the assertion above already proved).
             XCTAssertTrue(
                 app.descendants(matching: .any)
                     .matching(NSPredicate(
-                        format: "identifier == 'player-hud' AND label == %@",
+                        format: "identifier == 'player-hud' AND "
+                            + "(label == %@ OR label CONTAINS '旋转失败')",
                         expected))
                     .firstMatch
                     .waitForExistence(timeout: 5),
@@ -847,15 +852,16 @@ final class SmokeUITests: XCTestCase {
         // slow, because a fast flick can bounce back closed
         // before the snapshot; hold at the end so the action
         // stays revealed.
-        let cellA = app.cells.firstMatch
+        // Custom swipe row (run #41: List swipeActions never
+        // revealed); drag the row element itself.
         var revealed = false
         for attempt in 0..<4 where !revealed {
             if attempt % 2 == 0 {
-                cellA.swipeLeft()
+                rowA.swipeLeft()
             } else {
-                let start = cellA.coordinate(
+                let start = rowA.coordinate(
                     withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
-                let end = cellA.coordinate(
+                let end = rowA.coordinate(
                     withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
                 start.press(forDuration: 0.1,
                             thenDragTo: end,

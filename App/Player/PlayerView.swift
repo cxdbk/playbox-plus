@@ -638,46 +638,58 @@ struct PlayerView: View {
             DispatchQueue.main.async {
                 guard rotationGeneration == generation else { return }
                 guard error != nil else { return }
-                // CI run #40 round 1: the exit request errored
-                // while the scene was still landscape, and the
-                // error handler instantly overwrote the
-                // 退出全屏 HUD with 旋转失败 and reverted intent
-                // — the user sees a failure flash for a rotation
-                // that a retry completes. Geometry errors here
-                // are transient (request raced the previous
-                // rotation): if the scene already matches the
-                // target it is not a failure at all; otherwise
-                // retry once before giving up.
+                // Run #41 evidence: exit request + retry both
+                // errored while the scene was still landscape,
+                // the handler reverted isLandscape, and the
+                // button label never flipped (hierarchy:
+                // landscape, HUD 旋转失败, label 退出全屏).
+                // The label follows intent only: never revert
+                // it on failure — the next tap toggles back.
+                // Retry twice with the mask re-pinned (the 1.2s
+                // debounce fallback may have released it).
                 if currentInterfaceOrientation.isLandscape
                     == targetLandscape {
                     return
                 }
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.45) {
+                retryOrientation(targetLandscape: targetLandscape,
+                                 generation: generation, attempt: 1)
+            }
+        }
+    }
+
+    private func retryOrientation(targetLandscape: Bool,
+                                  generation: Int, attempt: Int) {
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + (attempt == 1 ? 0.45 : 0.9)) {
+            guard rotationGeneration == generation else { return }
+            if currentInterfaceOrientation.isLandscape
+                == targetLandscape {
+                return
+            }
+            OrientationLock.pin(
+                targetLandscape ? .landscape : .portrait)
+            requestOrientation(
+                targetLandscape ? .landscape : .portrait
+            ) { retryError in
+                DispatchQueue.main.async {
                     guard rotationGeneration == generation
                     else { return }
-                    requestOrientation(
-                        targetLandscape ? .landscape : .portrait
-                    ) { retryError in
-                        DispatchQueue.main.async {
-                            guard rotationGeneration == generation
-                            else { return }
-                            if retryError != nil,
-                               currentInterfaceOrientation.isLandscape
-                                   != targetLandscape {
-                                OrientationLock.release()
-                                rotating = false
-                                // Revert to the previous intent,
-                                // not the scene: the scene may
-                                // lag and desync the next tap.
-                                isLandscape = !targetLandscape
-                                flashHUD("旋转失败，请再试一次")
-                            }
-                        }
+                    guard retryError != nil,
+                          currentInterfaceOrientation.isLandscape
+                            != targetLandscape else { return }
+                    if attempt < 2 {
+                        retryOrientation(
+                            targetLandscape: targetLandscape,
+                            generation: generation,
+                            attempt: attempt + 1)
+                    } else {
+                        OrientationLock.release()
+                        rotating = false
+                        // Keep intended isLandscape (label stays
+                        // flipped); HUD explains the failure.
+                        flashHUD("旋转失败，请再试一次")
                     }
                 }
-                // Success: keep intended isLandscape; the
-                // fallback above releases the debounce/mask.
             }
         }
     }

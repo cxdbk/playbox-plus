@@ -85,6 +85,24 @@ struct LocalFilesView: View {
     }
 
     private func row(_ url: URL) -> some View {
+        // A real Button, not onTapGesture on an HStack (CI run
+        // #28: XCUI swipeLeft on the gesture row never revealed
+        // swipe actions and the event loop went unresponsive —
+        // the tap+context-menu recognizers fight the List's
+        // swipe recognizer; a Button cell is the standard
+        // swipe/context-menu host).
+        Button {
+            PBHaptics.tap()
+            if selecting {
+                if selected.contains(url) {
+                    selected.remove(url)
+                } else {
+                    selected.insert(url)
+                }
+            } else {
+                playURL = url
+            }
+        } label: {
         HStack(spacing: 12) {
             if selecting {
                 Image(systemName: selected.contains(url)
@@ -108,18 +126,8 @@ struct LocalFilesView: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture {
-            PBHaptics.tap()
-            if selecting {
-                if selected.contains(url) {
-                    selected.remove(url)
-                } else {
-                    selected.insert(url)
-                }
-            } else {
-                playURL = url
-            }
         }
+        .buttonStyle(.pbPlain)
         .contextMenu {
             Button {
                 playURL = url

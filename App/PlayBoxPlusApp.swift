@@ -147,10 +147,12 @@ private struct UITestCloudPlayView: View {
 
     /// v1.8: the player opens immediately and resolves inside,
     /// exactly like the real cloud paths; the mock fetch takes
-    /// 1.2s so CI can assert the loading stage appears first.
+    /// 3s so CI can assert the loading stage appears first
+    /// (CI run #28: at 1.2s the stage could be gone before
+    /// XCUI's first accessibility snapshot on a slow runner).
     private func play(fail: Bool) {
         playItem = CloudPlayItem(title: "uitest-sample.mp4") {
-            try await Task.sleep(nanoseconds: 1_200_000_000)
+            try await Task.sleep(nanoseconds: 3_000_000_000)
             if fail {
                 throw GuangYaClient.GuangYaError.server(
                     "获取播放地址超时，请重试")

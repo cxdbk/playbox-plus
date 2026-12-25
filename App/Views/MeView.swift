@@ -139,7 +139,7 @@ struct MeView: View {
 
                 Section("关于") {
                     LabeledContent("应用", value: "PlayBox+ 解析版")
-                    LabeledContent("版本", value: "1.8.0 (14)")
+                    LabeledContent("版本", value: "1.8.1 (15)")
                     LabeledContent("最低系统", value: "iOS 16.0")
                     Text("只处理你自己提供的链接和文件，不内置资源站。")
                         .font(.caption)

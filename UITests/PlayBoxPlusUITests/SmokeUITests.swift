@@ -129,9 +129,21 @@ final class SmokeUITests: XCTestCase {
         }
 
         // Player page on the bundled sample video.
+        // CI run #28: terminate+relaunch crashed once with no
+        // detail (simulator relaunch race after the tab walk).
+        // Settle after terminate and retry the launch once if
+        // the process is not foreground; the player assertions
+        // below are unchanged.
         app.terminate()
+        Thread.sleep(forTimeInterval: 1.5)
         app.launchArguments = ["--uitest-player"]
         app.launch()
+        if app.state != .runningForeground {
+            Thread.sleep(forTimeInterval: 1.5)
+            app.launch()
+        }
+        XCTAssertEqual(app.state, .runningForeground,
+                       "player relaunch should reach foreground")
         Thread.sleep(forTimeInterval: 3)
         screenshot(app, "05-player")
         // Kernel menu proves the triple-kernel UI is present.
@@ -719,8 +731,17 @@ final class SmokeUITests: XCTestCase {
             confirm.tap()
         }
 
-        // Swipe-to-delete A.
-        rowA.swipeLeft()
+        // Swipe-to-delete A. Coordinate drag instead of
+        // swipeLeft (CI run #28: swipeLeft on the row left the
+        // event loop unresponsive and no action appeared; a
+        // slow press-drag is how a finger reveals swipe actions
+        // and is not swallowed by the context-menu recognizer).
+        XCTAssertTrue(rowA.isHittable, "row A hittable before swipe")
+        let swipeStart = rowA.coordinate(
+            withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+        let swipeEnd = rowA.coordinate(
+            withNormalizedOffset: CGVector(dx: 0.30, dy: 0.5))
+        swipeStart.press(forDuration: 0.1, thenDragTo: swipeEnd)
         let swipeDelete = app.buttons["删除"].firstMatch
         XCTAssertTrue(swipeDelete.waitForExistence(timeout: 8),
                       "swipe should reveal delete")

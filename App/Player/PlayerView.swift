@@ -40,6 +40,7 @@ struct PlayerView: View {
         self.headers = headers
         self.title = title
         self.resolveURL = nil
+        _resolving = State(initialValue: false)
     }
 
     init(title: String,
@@ -48,6 +49,12 @@ struct PlayerView: View {
         self.url = nil
         self.title = title
         self.resolveURL = resolve
+        // Loading stage from the very first frame (CI run #28:
+        // resolving only flipped in onAppear, after backend
+        // prepare, so the loading stage could miss its window
+        // entirely on a slow simulator — and on device the user
+        // saw a buffering spinner instead of 获取地址).
+        _resolving = State(initialValue: true)
     }
 
     init(cloudItem item: CloudPlayItem) {
@@ -55,6 +62,7 @@ struct PlayerView: View {
         self.headers = item.headers
         self.title = item.title
         self.resolveURL = item.resolve
+        _resolving = State(initialValue: item.resolve != nil)
     }
 
     @StateObject private var controller = PlayerController()
@@ -123,6 +131,7 @@ struct PlayerView: View {
                         .foregroundStyle(.white.opacity(0.9))
                 }
                 .accessibilityElement(children: .combine)
+                .accessibilityLabel("正在获取播放地址")
                 .accessibilityIdentifier("player-loading")
             } else if controller.isBuffering,
                       controller.errorText == nil {
@@ -185,10 +194,11 @@ struct PlayerView: View {
                                  title: displayTitle,
                                  preference: preference)
             } else if resolveURL != nil {
-                // Backend init overlaps the signed-URL fetch.
+                // Fetch first, then backend init overlaps it
+                // (prepare must not delay the resolve task).
+                startResolve()
                 controller.prepare(title: displayTitle,
                                    preference: preference)
-                startResolve()
             }
             scheduleHideControls()
         }

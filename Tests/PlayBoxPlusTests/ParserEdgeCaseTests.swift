@@ -30,7 +30,7 @@ final class MagnetEdgeCaseTests: XCTestCase {
 }
 
 final class Ed2kEdgeCaseTests: XCTestCase {
-    private let hash = "0123456789abcdef0123456789abcdef"
+    private let sampleHash = "0123456789abcdef0123456789abcdef"
 
     func testRejectsEmptyAndGarbage() {
         XCTAssertThrowsError(try Ed2kLinkParser.parse(""))
@@ -42,16 +42,16 @@ final class Ed2kEdgeCaseTests: XCTestCase {
 
     func testRejectsZeroAndNegativeSize() {
         XCTAssertThrowsError(try Ed2kLinkParser.parse(
-            "ed2k://|file|a.bin|0|\(hash)|/"))
+            "ed2k://|file|a.bin|0|\(sampleHash)|/"))
         XCTAssertThrowsError(try Ed2kLinkParser.parse(
-            "ed2k://|file|a.bin|-1|\(hash)|/"))
+            "ed2k://|file|a.bin|-1|\(sampleHash)|/"))
     }
 
     func testRejectsWrongHashLengthAndNonHex() {
         XCTAssertThrowsError(try Ed2kLinkParser.parse(
-            "ed2k://|file|a.bin|100|\(String(hash.dropLast()))|/")) // 31
+            "ed2k://|file|a.bin|100|\(String(sampleHash.dropLast()))|/")) // 31
         XCTAssertThrowsError(try Ed2kLinkParser.parse(
-            "ed2k://|file|a.bin|100|\(hash)a|/")) // 33
+            "ed2k://|file|a.bin|100|\(sampleHash)a|/")) // 33
         XCTAssertThrowsError(try Ed2kLinkParser.parse(
             "ed2k://|file|a.bin|100|\(String(repeating: "z", count: 32))|/"))
     }
@@ -91,7 +91,7 @@ final class DuplicateIdentityTests: XCTestCase {
     func testSameMagnetParsesToSamePrimaryInfoHash() throws {
         let hash = "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c"
         let first = try MagnetLinkParser.parse(
-            "magnet:?xt=urn:btih:\(hash)&dn=Big+Buck+Bunny")
+            "magnet:?xt=urn:btih:\(sampleHash)&dn=Big+Buck+Bunny")
         // Same torrent, different name/trackers and uppercase hash.
         let second = try MagnetLinkParser.parse(
             "magnet:?xt=urn:btih:\(hash.uppercased())&dn=Other+Name"
@@ -99,8 +99,8 @@ final class DuplicateIdentityTests: XCTestCase {
         XCTAssertEqual(first.primaryInfoHash, hash)
         XCTAssertEqual(first.primaryInfoHash, second.primaryInfoHash)
 
-        let taskA = DownloadTask.from(magnet: first, raw: "magnet:?xt=urn:btih:\(hash)")
-        let taskB = DownloadTask.from(magnet: second, raw: "magnet:?xt=urn:btih:\(hash)")
+        let taskA = DownloadTask.from(magnet: first, raw: "magnet:?xt=urn:btih:\(sampleHash)")
+        let taskB = DownloadTask.from(magnet: second, raw: "magnet:?xt=urn:btih:\(sampleHash)")
         XCTAssertEqual(taskA.infoHash, taskB.infoHash)
     }
 

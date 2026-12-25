@@ -20,6 +20,11 @@ struct PlayerView: View {
     @State private var screenshot: UIImage?
     @State private var showShare = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    /// iPad (regular width): roomier control bar, larger type.
+    private var isRegular: Bool { sizeClass == .regular }
+    private var barPadding: CGFloat { isRegular ? 32 : 18 }
 
     private var displayTitle: String {
         title.isEmpty ? url.lastPathComponent : title
@@ -69,7 +74,7 @@ struct PlayerView: View {
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(!controlsVisible)
         .onAppear {
-            requestOrientation(.landscape)
+            if !isRegular { requestOrientation(.landscape) }
             controller.start(url: url, headers: headers,
                              title: displayTitle,
                              preference: preference)
@@ -77,13 +82,39 @@ struct PlayerView: View {
         }
         .onDisappear {
             controller.stop()
-            requestOrientation(.portrait)
+            if !isRegular { requestOrientation(.portrait) }
         }
+        .background { keyboardShortcuts }
         .sheet(isPresented: $showShare) {
             if let screenshot {
                 ShareSheet(items: [screenshot])
             }
         }
+    }
+
+    /// Hardware-keyboard shortcuts (iPad): space play/pause,
+    /// ←/→ seek ±10s, ↑/↓ volume, F toggle controls, Esc exit.
+    /// Hidden buttons carry the shortcuts; they never render.
+    private var keyboardShortcuts: some View {
+        Group {
+            Button("") { if !locked { controller.togglePlay() } }
+                .keyboardShortcut(.space, modifiers: [])
+            Button("") { if !locked { controller.seek(by: -10); flashHUD("-10 秒") } }
+                .keyboardShortcut(.leftArrow, modifiers: [])
+            Button("") { if !locked { controller.seek(by: 10); flashHUD("+10 秒") } }
+                .keyboardShortcut(.rightArrow, modifiers: [])
+            Button("") { adjustVolume(by: 0.05); flashHUD("音量 +") }
+                .keyboardShortcut(.upArrow, modifiers: [])
+            Button("") { adjustVolume(by: -0.05); flashHUD("音量 -") }
+                .keyboardShortcut(.downArrow, modifiers: [])
+            Button("") { controlsVisible.toggle() }
+                .keyboardShortcut("f", modifiers: [])
+            Button("") { dismiss() }
+                .keyboardShortcut(.escape, modifiers: [])
+        }
+        .opacity(0)
+        .frame(width: 1, height: 1)
+        .accessibilityHidden(true)
     }
 
     // MARK: Gestures
@@ -164,15 +195,16 @@ struct PlayerView: View {
                         .font(.headline)
                 }
                 Text(displayTitle)
-                    .font(.headline)
+                    .font(isRegular ? .title3.bold() : .headline)
                     .lineLimit(1)
                 Spacer()
                 kernelMenu
                 moreMenu
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, 18)
-            .padding(.top, 10)
+            .padding(.horizontal, barPadding)
+            .padding(.top, isRegular ? 18 : 10)
+            .pbContentWidth(PBLayout.playerBar)
 
             Spacer()
 
@@ -203,7 +235,7 @@ struct PlayerView: View {
                     Button { controller.togglePlay() } label: {
                         Image(systemName: controller.isPlaying
                               ? "pause.fill" : "play.fill")
-                            .font(.system(size: 34))
+                            .font(.system(size: isRegular ? 46 : 34))
                     }
                     Spacer()
                     rateMenu
@@ -211,8 +243,9 @@ struct PlayerView: View {
                 }
                 .foregroundStyle(.white)
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 14)
+            .padding(.horizontal, barPadding)
+            .padding(.bottom, isRegular ? 24 : 14)
+            .pbContentWidth(PBLayout.playerBar)
             .background(
                 LinearGradient(colors: [.clear, .black.opacity(0.65)],
                                startPoint: .top, endPoint: .bottom)

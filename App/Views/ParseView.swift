@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// then download or stream while downloading.
 struct ParseView: View {
     @EnvironmentObject private var store: TaskStore
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var text = ""
     @State private var torrentPreview: (name: String, data: Data, meta: TorrentMetainfo)?
     @State private var selectedIndexes: Set<Int> = []
@@ -64,27 +65,24 @@ struct ParseView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    inputSection
-                    if let inputError {
-                        Label(inputError, systemImage: "exclamationmark.triangle.fill")
-                            .font(.callout)
-                            .foregroundStyle(.orange)
-                            .pbCard()
+                // iPad (regular width): input on the left, preview +
+                // actions on the right. Compact stays single column.
+                if sizeClass == .regular {
+                    HStack(alignment: .top, spacing: 20) {
+                        inputSection
+                            .frame(maxWidth: 460)
+                        previewColumn
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    if let magnet { magnetPreview(magnet) }
-                    if let ed2k { ed2kPreview(ed2k) }
-                    if let torrentPreview { torrentPreviewSection(torrentPreview.meta) }
-                    if let httpLink { httpPreview(httpLink) }
-                    if hasPreview { actionSection }
-                    if let errorMessage {
-                        Label(errorMessage, systemImage: "xmark.octagon.fill")
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                            .pbCard()
+                    .padding(24)
+                    .pbContentWidth(PBLayout.wide)
+                } else {
+                    VStack(alignment: .leading, spacing: 16) {
+                        inputSection
+                        previewColumn
                     }
+                    .padding(16)
                 }
-                .padding(16)
             }
             .background(PBTheme.background)
             .navigationTitle("解析")
@@ -125,6 +123,37 @@ struct ParseView: View {
         }
     }
 
+    /// Preview cards + actions + errors (right column on iPad,
+    /// below the input on iPhone).
+    @ViewBuilder
+    private var previewColumn: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if let inputError {
+                Label(inputError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .pbCard()
+            }
+            if let magnet { magnetPreview(magnet) }
+            if let ed2k { ed2kPreview(ed2k) }
+            if let torrentPreview { torrentPreviewSection(torrentPreview.meta) }
+            if let httpLink { httpPreview(httpLink) }
+            if hasPreview { actionSection }
+            if let errorMessage {
+                Label(errorMessage, systemImage: "xmark.octagon.fill")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .pbCard()
+            }
+            if !hasPreview && inputError == nil {
+                Text("粘贴链接后，这里显示预览和下载选项。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .pbCard()
+            }
+        }
+    }
+
     // MARK: - Sections
 
     private var inputSection: some View {
@@ -132,7 +161,7 @@ struct ParseView: View {
             Text("链接").font(.headline)
             TextEditor(text: $text)
                 .accessibilityIdentifier("parse-input")
-                .frame(minHeight: 72)
+                .frame(minHeight: sizeClass == .regular ? 160 : 72)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .font(.callout.monospaced())

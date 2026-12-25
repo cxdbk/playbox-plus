@@ -26,10 +26,22 @@ workflows:
               -destination "platform=iOS Simulator,id=$UDID" \
               -resultBundlePath build/TestResults.xcresult \
               CODE_SIGNING_ALLOWED=NO
+            IPAD_UDID=$(xcrun simctl list devices available | grep -E 'iPad' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+            if [ -n "$IPAD_UDID" ]; then
+              xcodebuild test -project PlayBoxPlus.xcodeproj -scheme PlayBoxPlus \
+                -destination "platform=iOS Simulator,id=$IPAD_UDID" \
+                -only-testing:PlayBoxPlusUITests \
+                -resultBundlePath build/TestResults-iPad.xcresult \
+                CODE_SIGNING_ALLOWED=NO
+            fi
             mkdir -p build/screenshots
-            xcrun xcresulttool export attachments \
-              --path build/TestResults.xcresult \
-              --output-path build/screenshots || true
+            for bundle in build/TestResults.xcresult build/TestResults-iPad.xcresult; do
+              if [ -d "$bundle" ]; then
+                xcrun xcresulttool export attachments \
+                  --path "$bundle" \
+                  --output-path build/screenshots || true
+              fi
+            done
           fi
       - name: Build (no signing)
         script: |

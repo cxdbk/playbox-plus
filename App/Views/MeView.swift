@@ -4,6 +4,7 @@ import SwiftUI
 /// cleanup, about (v1.1 cloud-first scope).
 struct MeView: View {
     @EnvironmentObject private var store: TaskStore
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @ObservedObject private var guangya = GuangYaClient.shared
     @ObservedObject private var pan115 = Pan115Client.shared
     @State private var downloadsBytes: Int64 = 0
@@ -113,7 +114,7 @@ struct MeView: View {
 
                 Section("关于") {
                     LabeledContent("应用", value: "PlayBox+ 解析版")
-                    LabeledContent("版本", value: "1.4.1 (6)")
+                    LabeledContent("版本", value: "1.5.0 (7)")
                     LabeledContent("最低系统", value: "iOS 16.0")
                     Text("只处理你自己提供的链接和文件，不内置资源站。")
                         .font(.caption)
@@ -121,6 +122,8 @@ struct MeView: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .pbContentWidth(sizeClass == .regular
+                            ? PBLayout.column : .infinity)
             .background(PBTheme.background)
             .navigationTitle("我的")
             .onAppear {

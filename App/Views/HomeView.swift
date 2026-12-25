@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// sources are not replicated in this build).
 struct HomeView: View {
     @EnvironmentObject private var store: TaskStore
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showingTorrentImporter = false
     @State private var importError: String?
 
@@ -19,7 +20,8 @@ struct HomeView: View {
                     recentSection
                     localSection
                 }
-                .padding(16)
+                .padding(sizeClass == .regular ? 24 : 16)
+                .pbContentWidth(PBLayout.wide)
             }
             .background(PBTheme.background)
             .navigationTitle("PlayBox+")
@@ -58,7 +60,7 @@ struct HomeView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("磁力 · ed2k · torrent 解析")
-                .font(.title2.bold())
+                .font(sizeClass == .regular ? .largeTitle.bold() : .title2.bold())
             Text("粘贴链接或导入种子，云下载优先，本地兜底。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -67,7 +69,12 @@ struct HomeView: View {
     }
 
     private var quickActions: some View {
-        VStack(spacing: 10) {
+        // iPad: the two entries sit side by side instead of stacking
+        // full-width bars across a wide canvas.
+        let layout = sizeClass == .regular
+            ? AnyLayout(HStackLayout(spacing: 12))
+            : AnyLayout(VStackLayout(spacing: 10))
+        return layout {
             Button {
                 if let pasted = UIPasteboard.general.string,
                    !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -108,6 +115,20 @@ struct HomeView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .pbCard()
+            } else if sizeClass == .regular {
+                // iPad: recent tasks as a multi-column card grid.
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 300), spacing: 12)],
+                    spacing: 12
+                ) {
+                    ForEach(Array(store.tasks.prefix(8))) { task in
+                        NavigationLink(value: task.id) {
+                            TaskRow(task: task)
+                                .pbCard()
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             } else {
                 ForEach(Array(store.tasks.prefix(5))) { task in
                     NavigationLink(value: task.id) {

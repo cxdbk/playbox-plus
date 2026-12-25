@@ -1,24 +1,35 @@
 import SwiftUI
 
-/// PlayBox+ shell: 首页 / 解析 / 任务 / 我的 (dark UI, v1 design).
+/// PlayBox+ shell: 首页 / 解析 / 任务 / 我的 (dark UI).
+/// v1.5 iPad canvas: regular width (iPad full screen, either
+/// orientation) gets a NavigationSplitView sidebar; compact width
+/// (iPhone, iPad split-screen narrow window) keeps the tab bar.
+/// Switching is driven purely by horizontalSizeClass.
 struct ContentView: View {
     @EnvironmentObject private var store: TaskStore
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selectedTab = 0
 
+    private struct Section: Identifiable {
+        let id: Int
+        let title: String
+        let systemImage: String
+    }
+
+    private let sections = [
+        Section(id: 0, title: "首页", systemImage: "house.fill"),
+        Section(id: 1, title: "解析", systemImage: "link.badge.plus"),
+        Section(id: 2, title: "任务", systemImage: "arrow.down.circle.fill"),
+        Section(id: 3, title: "我的", systemImage: "person.crop.circle.fill"),
+    ]
+
     var body: some View {
-        TabView(selection: $selectedTab) {
-            HomeView()
-                .tabItem { Label("首页", systemImage: "house.fill") }
-                .tag(0)
-            ParseView()
-                .tabItem { Label("解析", systemImage: "link.badge.plus") }
-                .tag(1)
-            TaskListView()
-                .tabItem { Label("任务", systemImage: "arrow.down.circle.fill") }
-                .tag(2)
-            MeView()
-                .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
-                .tag(3)
+        Group {
+            if sizeClass == .regular {
+                splitShell
+            } else {
+                tabShell
+            }
         }
         .tint(PBTheme.accent)
         .onChange(of: store.requestedTab) { tab in
@@ -26,6 +37,63 @@ struct ContentView: View {
                 selectedTab = tab
                 store.requestedTab = nil
             }
+        }
+    }
+
+    // MARK: - Compact (iPhone / narrow split-screen)
+
+    private var tabShell: some View {
+        TabView(selection: $selectedTab) {
+            ForEach(sections) { section in
+                sectionView(section.id)
+                    .tabItem {
+                        Label(section.title, systemImage: section.systemImage)
+                    }
+                    .tag(section.id)
+            }
+        }
+    }
+
+    // MARK: - Regular (iPad)
+
+    private var splitShell: some View {
+        NavigationSplitView {
+            List(selection: sidebarSelection) {
+                SwiftUI.Section {
+                    ForEach(sections) { section in
+                        Label(section.title, systemImage: section.systemImage)
+                            .tag(section.id)
+                            .listRowBackground(PBTheme.background)
+                    }
+                } header: {
+                    Text("PlayBox+")
+                        .font(.title3.bold())
+                        .foregroundStyle(.primary)
+                        .textCase(nil)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(PBTheme.background)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 300)
+        } detail: {
+            sectionView(selectedTab)
+        }
+        .navigationSplitViewStyle(.balanced)
+    }
+
+    private var sidebarSelection: Binding<Int?> {
+        Binding(
+            get: { selectedTab },
+            set: { if let value = $0 { selectedTab = value } })
+    }
+
+    @ViewBuilder
+    private func sectionView(_ id: Int) -> some View {
+        switch id {
+        case 1: ParseView()
+        case 2: TaskListView()
+        case 3: MeView()
+        default: HomeView()
         }
     }
 }

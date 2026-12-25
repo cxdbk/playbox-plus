@@ -5,6 +5,7 @@ import SwiftUI
 /// navigation into task detail (playback there).
 struct TaskListView: View {
     @EnvironmentObject private var store: TaskStore
+    @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
         NavigationStack {
@@ -46,6 +47,9 @@ struct TaskListView: View {
                         }
                     }
                     .scrollContentBackground(.hidden)
+                    // iPad: readable column, centered, not stretched.
+                    .pbContentWidth(sizeClass == .regular
+                                    ? PBLayout.column : .infinity)
                 }
             }
             .background(PBTheme.background)

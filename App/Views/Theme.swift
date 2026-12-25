@@ -33,7 +33,28 @@ struct EmptyStateView: View {
     }
 }
 
+/// Adaptive layout tokens (v1.5 iPad canvas): content never stretches
+/// edge-to-edge on a big screen; columns cap at readable widths and
+/// center. All decisions key off horizontalSizeClass, not device model,
+/// so iPad split-screen narrow windows fall back to the phone layout.
+enum PBLayout {
+    /// Settings / task list / detail readable column.
+    static let column: CGFloat = 820
+    /// Home / parse wide canvas.
+    static let wide: CGFloat = 1120
+    /// Player control bar.
+    static let playerBar: CGFloat = 1180
+}
+
 extension View {
+    /// Cap width and center horizontally (no-op effect on phones,
+    /// where the screen is narrower than the cap).
+    func pbContentWidth(_ maxWidth: CGFloat) -> some View {
+        self
+            .frame(maxWidth: maxWidth)
+            .frame(maxWidth: .infinity)
+    }
+
     func pbCard() -> some View {
         self
             .padding(14)

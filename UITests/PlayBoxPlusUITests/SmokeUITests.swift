@@ -10,9 +10,15 @@ final class SmokeUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    /// Screenshot names carry the device family so iPhone and iPad
+    /// artifacts never collide (v1.5 iPad canvas self-test).
+    private var devicePrefix: String {
+        UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+    }
+
     private func screenshot(_ app: XCUIApplication, _ name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = name
+        attachment.name = "\(devicePrefix)-\(name)"
         attachment.lifetime = .keepAlways
         add(attachment)
     }
@@ -32,18 +38,46 @@ final class SmokeUITests: XCTestCase {
         }
     }
 
+    /// Tap a top-level section whether it lives in the iPhone tab
+    /// bar or the iPad sidebar. Returns false if neither is present.
+    @discardableResult
+    private func tapSection(_ app: XCUIApplication,
+                            _ name: String) -> Bool {
+        let tab = app.tabBars.buttons[name]
+        if tab.waitForExistence(timeout: 3) {
+            tab.tap()
+            return true
+        }
+        // iPad sidebar rows surface as cells/buttons with the label.
+        let row = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@", name))
+            .firstMatch
+        if row.waitForExistence(timeout: 5) {
+            row.tap()
+            return true
+        }
+        return false
+    }
+
+    private func sectionExists(_ app: XCUIApplication,
+                               _ name: String) -> Bool {
+        if app.tabBars.buttons[name].waitForExistence(timeout: 5) {
+            return true
+        }
+        return app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@", name))
+            .firstMatch.waitForExistence(timeout: 10)
+    }
+
     func testTabsAndPlayer() throws {
         let app = XCUIApplication()
         app.launch()
-        XCTAssertTrue(
-            app.tabBars.buttons["首页"].waitForExistence(timeout: 15),
-            "home tab should appear")
+        XCTAssertTrue(sectionExists(app, "首页"),
+                      "home section should appear (tab bar or sidebar)")
         screenshot(app, "01-home")
 
         for (index, tab) in ["解析", "任务", "我的"].enumerated() {
-            let button = app.tabBars.buttons[tab]
-            XCTAssertTrue(button.exists, "\(tab) tab exists")
-            button.tap()
+            XCTAssertTrue(tapSection(app, tab), "\(tab) section tappable")
             Thread.sleep(forTimeInterval: 1)
             screenshot(app, "0\(index + 2)-\(tab)")
         }
@@ -83,10 +117,8 @@ final class SmokeUITests: XCTestCase {
             + "&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F"
         let app = XCUIApplication()
         app.launch()
-        let parseTab = app.tabBars.buttons["解析"]
-        XCTAssertTrue(parseTab.waitForExistence(timeout: 15),
-                      "parse tab should appear")
-        parseTab.tap()
+        XCTAssertTrue(tapSection(app, "解析"),
+                      "parse section should appear and be tappable")
 
         let input = element(app, "parse-input")
         XCTAssertTrue(input.waitForExistence(timeout: 10),

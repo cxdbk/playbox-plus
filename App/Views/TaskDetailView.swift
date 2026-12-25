@@ -2,6 +2,7 @@ import SwiftUI
 
 struct TaskDetailView: View {
     @EnvironmentObject private var store: TaskStore
+    @Environment(\.horizontalSizeClass) private var sizeClass
     let task: DownloadTask
     @State private var streamItem: StreamItem?
     @State private var streamError: String?
@@ -222,6 +223,7 @@ struct TaskDetailView: View {
             Button("取消", role: .cancel) {}
         }
         .scrollContentBackground(.hidden)
+        .pbContentWidth(sizeClass == .regular ? PBLayout.column : .infinity)
         .background(PBTheme.background)
         .navigationTitle(current.title)
         .navigationBarTitleDisplayMode(.inline)

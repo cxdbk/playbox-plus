@@ -254,6 +254,13 @@ final class SmokeUITests: XCTestCase {
                          withVelocity: .slow,
                          thenHoldForDuration: 0.6)
         let volumeHUD = element(app, "player-volume-hud")
+        // Same retry as the brightness drag above: one missed
+        // pan recognition should not fail the whole flow.
+        if !volumeHUD.exists {
+            rightStart.press(forDuration: 0.05, thenDragTo: rightEnd,
+                             withVelocity: .slow,
+                             thenHoldForDuration: 0.6)
+        }
         XCTAssertTrue(
             volumeHUD.waitForExistence(timeout: 3)
                 || labelExists(app, containing: "音量", timeout: 2),

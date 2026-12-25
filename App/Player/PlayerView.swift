@@ -35,6 +35,12 @@ struct PlayerView: View {
     @State private var scrubPreview: Double?
     @State private var hudText: String?
     @State private var levelHUD: LevelHUD?
+    /// Bumped every time the level HUD is (re)set, so a clear
+    /// timer scheduled by an earlier drag cannot wipe a newer
+    /// HUD (CI run #26: the brightness drag's 3s clear fired
+    /// after the volume drag ended and removed the volume HUD
+    /// before XCUI's first snapshot landed).
+    @State private var levelHUDGeneration = 0
     @State private var seekFlash: SeekFlash?
     @State private var isLandscape = false
     @State private var screenshot: UIImage?
@@ -186,9 +192,11 @@ struct PlayerView: View {
                     let hold: TimeInterval =
                         ProcessInfo.processInfo.arguments
                             .contains("--uitest-player") ? 3 : 0.9
+                    let generation = levelHUDGeneration
                     DispatchQueue.main.asyncAfter(
                         deadline: .now() + hold) {
-                        if dragAnchor == nil {
+                        if dragAnchor == nil,
+                           levelHUDGeneration == generation {
                             withAnimation(.easeOut(duration: 0.25)) {
                                 levelHUD = nil
                             }
@@ -232,11 +240,13 @@ struct PlayerView: View {
             let level = min(max(
                 anchor.startBrightness - dy / height, 0.01), 1)
             UIScreen.main.brightness = level
+            levelHUDGeneration += 1
             levelHUD = LevelHUD(kind: .brightness, value: level)
         case .volume:
             let level = min(max(
                 anchor.startVolume - Float(dy / height), 0), 1)
             setSystemVolume(level)
+            levelHUDGeneration += 1
             levelHUD = LevelHUD(kind: .volume, value: CGFloat(level))
         }
     }
@@ -245,9 +255,12 @@ struct PlayerView: View {
         let level = min(max(
             AVAudioSession.sharedInstance().outputVolume + delta, 0), 1)
         setSystemVolume(level)
+        levelHUDGeneration += 1
         levelHUD = LevelHUD(kind: .volume, value: CGFloat(level))
+        let generation = levelHUDGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-            if levelHUD?.kind == .volume {
+            if levelHUD?.kind == .volume,
+               levelHUDGeneration == generation {
                 withAnimation { levelHUD = nil }
             }
         }

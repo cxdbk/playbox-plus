@@ -36,8 +36,7 @@ extension TaskStore {
         )
         task.cloudProviderRaw = provider.rawValue
         task.cloudStatusText = "正在提交到\(provider.label)云端…"
-        tasks.insert(task, at: 0)
-        save()
+        insertTask(task)
         do {
             try await performCloudSubmit(taskID: task.id)
         } catch {
@@ -92,7 +91,7 @@ extension TaskStore {
             $0.cloudStatusText = "已提交，云端下载中"
             $0.lastError = nil
         }
-        if let updated = task(id: taskID) {
+        if let updated = self.task(id: taskID) {
             await refreshCloudTask(updated)
         }
     }

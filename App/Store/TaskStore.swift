@@ -168,6 +168,14 @@ final class TaskStore: ObservableObject {
 
     func task(id: UUID) -> DownloadTask? { tasks.first(where: { $0.id == id }) }
 
+    /// Inserts a task at the head of the list. Used by the cloud
+    /// extension (separate file), which cannot mutate the
+    /// `private(set)` tasks array directly.
+    func insertTask(_ task: DownloadTask) {
+        tasks.insert(task, at: 0)
+        save()
+    }
+
     // MARK: - Engine actions
 
     func start(_ task: DownloadTask) async {

@@ -170,6 +170,7 @@ def parse_ed2k(raw):
     if kind == "file":
         name = unquote(fields[2])
         size = int(fields[3])
+        assert size > 0
         h = fields[4].lower()
         assert len(h) == 32 and all(c in "0123456789abcdef" for c in h)
         link = {"kind": "file", "name": name, "size": size, "hash": h,
@@ -207,6 +208,8 @@ def test_ed2k():
     link = parse_ed2k("ed2k://|server|192.0.2.1|4661|/")
     check("ed2k server", link == {"kind": "server", "host": "192.0.2.1", "port": 4661})
     for bad in ["ed2k://|file|a.bin|100|xyz|/",
+                "ed2k://|file|a.bin|0|0123456789abcdef0123456789abcdef|/",
+                "ed2k://|file|a.bin|-5|0123456789abcdef0123456789abcdef|/",
                 "ed2k://|file|a.bin|notanumber|0123456789abcdef0123456789abcdef|/"]:
         try:
             parse_ed2k(bad)

@@ -141,7 +141,10 @@ struct BencodeParser {
         }
         guard index < data.endIndex else { throw BencodeError.unexpectedEnd }
         let lengthText = String(decoding: data[start..<index], as: UTF8.self)
-        guard let length = Int(lengthText), length >= 0 else {
+        // length <= data.count also rejects forged huge prefixes
+        // before `index + length` can overflow.
+        guard let length = Int(lengthText), length >= 0,
+              length <= data.count else {
             throw BencodeError.invalidStringLength
         }
         index += 1 // consume ':'

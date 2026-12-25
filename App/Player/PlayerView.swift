@@ -168,20 +168,7 @@ struct PlayerView: View {
                     .lineLimit(1)
                 Spacer()
                 kernelMenu
-                Button { takeScreenshot() } label: {
-                    Image(systemName: "camera")
-                }
-                if controller.kernel == .system {
-                    Button { startPiP() } label: {
-                        Image(systemName: "pip.enter")
-                    }
-                }
-                Button {
-                    locked = true
-                    controlsVisible = false
-                } label: {
-                    Image(systemName: "lock.open")
-                }
+                moreMenu
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 18)
@@ -211,23 +198,16 @@ struct PlayerView: View {
                         .font(.caption.monospacedDigit())
                 }
                 HStack(spacing: 26) {
-                    Button { controller.seek(by: -10) } label: {
-                        Image(systemName: "gobackward.10")
-                            .font(.title2)
-                    }
+                    Color.clear.frame(width: 48, height: 1)
+                    Spacer()
                     Button { controller.togglePlay() } label: {
                         Image(systemName: controller.isPlaying
                               ? "pause.fill" : "play.fill")
                             .font(.system(size: 34))
                     }
-                    Button { controller.seek(by: 10) } label: {
-                        Image(systemName: "goforward.10")
-                            .font(.title2)
-                    }
                     Spacer()
                     rateMenu
-                    aspectMenu
-                    trackMenu
+                        .frame(width: 48, alignment: .trailing)
                 }
                 .foregroundStyle(.white)
             }
@@ -280,54 +260,77 @@ struct PlayerView: View {
         }
     }
 
-    private var aspectMenu: some View {
+    /// Secondary controls (screenshot / PiP / aspect / tracks / lock)
+    /// folded into one menu so the top bar stays back+title+kernel.
+    private var moreMenu: some View {
         Menu {
-            ForEach(PlayerAspect.allCases) { aspect in
-                Button {
-                    controller.setAspect(aspect)
-                } label: {
-                    Label(aspect.label,
-                          systemImage: controller.aspect == aspect
-                          ? "checkmark" : "circle")
+            Button { takeScreenshot() } label: {
+                Label("截图", systemImage: "camera")
+            }
+            if controller.kernel == .system {
+                Button { startPiP() } label: {
+                    Label("画中画", systemImage: "pip.enter")
                 }
             }
+            Menu {
+                ForEach(PlayerAspect.allCases) { aspect in
+                    Button {
+                        controller.setAspect(aspect)
+                    } label: {
+                        Label(aspect.label,
+                              systemImage: controller.aspect == aspect
+                              ? "checkmark" : "circle")
+                    }
+                }
+            } label: {
+                Label("画面比例", systemImage: "aspectratio")
+            }
+            Menu {
+                trackMenuContent
+            } label: {
+                Label("音轨/字幕", systemImage: "captions.bubble")
+            }
+            Button {
+                locked = true
+                controlsVisible = false
+            } label: {
+                Label("锁屏", systemImage: "lock.open")
+            }
         } label: {
-            Image(systemName: "aspectratio")
+            Image(systemName: "ellipsis.circle")
+                .font(.headline)
         }
     }
 
-    private var trackMenu: some View {
-        Menu {
-            let audio = controller.backend?.audioTracks() ?? []
-            let subs = controller.backend?.subtitleTracks() ?? []
-            if audio.isEmpty && subs.isEmpty {
-                Text("无可选音轨/字幕")
-            }
-            if !audio.isEmpty {
-                Section("音轨") {
-                    ForEach(audio) { track in
-                        Button(track.name) {
-                            controller.backend?
-                                .selectAudioTrack(track.id)
-                        }
+    @ViewBuilder
+    private var trackMenuContent: some View {
+        let audio = controller.backend?.audioTracks() ?? []
+        let subs = controller.backend?.subtitleTracks() ?? []
+        if audio.isEmpty && subs.isEmpty {
+            Text("无可选音轨/字幕")
+        }
+        if !audio.isEmpty {
+            Section("音轨") {
+                ForEach(audio) { track in
+                    Button(track.name) {
+                        controller.backend?
+                            .selectAudioTrack(track.id)
                     }
                 }
             }
-            if !subs.isEmpty {
-                Section("字幕") {
-                    Button("关闭字幕") {
-                        controller.backend?.selectSubtitleTrack(-1)
-                    }
-                    ForEach(subs) { track in
-                        Button(track.name) {
-                            controller.backend?
-                                .selectSubtitleTrack(track.id)
-                        }
+        }
+        if !subs.isEmpty {
+            Section("字幕") {
+                Button("关闭字幕") {
+                    controller.backend?.selectSubtitleTrack(-1)
+                }
+                ForEach(subs) { track in
+                    Button(track.name) {
+                        controller.backend?
+                            .selectSubtitleTrack(track.id)
                     }
                 }
             }
-        } label: {
-            Image(systemName: "captions.bubble")
         }
     }
 

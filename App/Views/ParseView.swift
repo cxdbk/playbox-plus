@@ -131,7 +131,8 @@ struct ParseView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("链接").font(.headline)
             TextEditor(text: $text)
-                .frame(minHeight: 96)
+                .accessibilityIdentifier("parse-input")
+                .frame(minHeight: 72)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .font(.callout.monospaced())
@@ -164,19 +165,18 @@ struct ParseView: View {
                 }
                 .buttonStyle(.bordered)
 
-                Button(role: .destructive) {
-                    text = ""
-                    torrentPreview = nil
-                    selectedIndexes = []
-                    errorMessage = nil
-                } label: {
-                    Label("清空", systemImage: "trash")
+                if !text.isEmpty || torrentPreview != nil {
+                    Button(role: .destructive) {
+                        text = ""
+                        torrentPreview = nil
+                        selectedIndexes = []
+                        errorMessage = nil
+                    } label: {
+                        Label("清空", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
             }
-            Text("支持 magnet: 磁力链接、ed2k:// 文件链接、http(s) 直链和 .torrent 种子文件，粘贴后自动识别。推荐云下载：光鸭/115 服务器缓存命中时秒完成。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -185,7 +185,8 @@ struct ParseView: View {
             Label("磁力链接", systemImage: "magnet")
                 .font(.headline)
                 .foregroundStyle(PBTheme.accent)
-            infoRow("名称", magnet.displayName ?? "（链接未带名称，下载后显示）")
+            infoRow("名称", magnet.displayName ?? "（链接未带名称，下载后显示）",
+                    valueIdentifier: "preview-name")
             infoRow("哈希", magnet.primaryInfoHash ?? "-")
             infoRow("大小", magnet.exactLength.map {
                 ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
@@ -194,9 +195,6 @@ struct ParseView: View {
             if !magnet.webSeeds.isEmpty {
                 infoRow("网页种子", "\(magnet.webSeeds.count) 个（可走 HTTPS 直接拿数据）")
             }
-            Text("本地下载的文件列表要等连接 peer 交换元数据后才能看到；云下载不用等，提交后在任务页看云端进度。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .pbCard()
     }
@@ -206,7 +204,7 @@ struct ParseView: View {
             Label("ed2k 文件链接", systemImage: "link")
                 .font(.headline)
                 .foregroundStyle(PBTheme.accent)
-            infoRow("名称", ed2k.fileName ?? "-")
+            infoRow("名称", ed2k.fileName ?? "-", valueIdentifier: "preview-name")
             infoRow("大小", ed2k.fileSize.map {
                 ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
             } ?? "-")
@@ -227,7 +225,8 @@ struct ParseView: View {
             Label("HTTP 链接", systemImage: "globe")
                 .font(.headline)
                 .foregroundStyle(PBTheme.accent)
-            infoRow("名称", URL(string: link)?.lastPathComponent ?? link)
+            infoRow("名称", URL(string: link)?.lastPathComponent ?? link,
+                    valueIdentifier: "preview-name")
             Text("HTTP 链接走光鸭/115 云下载（离线缓存），本地下载不支持直链。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -240,7 +239,7 @@ struct ParseView: View {
             Label("torrent 种子文件", systemImage: "doc.fill")
                 .font(.headline)
                 .foregroundStyle(PBTheme.accent)
-            infoRow("名称", meta.name)
+            infoRow("名称", meta.name, valueIdentifier: "preview-name")
             infoRow("大小", ByteCountFormatter.string(
                 fromByteCount: meta.totalLength, countStyle: .file))
             infoRow("哈希", meta.infoHashV1)
@@ -283,44 +282,37 @@ struct ParseView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(provider == .guangya ? PBTheme.accent : PBTheme.accentSecondary)
                 .disabled(submittingProvider != nil)
-            }
-            Text("云下载把链接提交到你的光鸭/115 账号离线下载，消耗云盘离线配额；服务器已缓存的资源秒完成。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if torrentPreview != nil {
-                Text("种子文件提交云端时会自动转成磁力链接，云端下载整个种子（本地勾选只对本地下载生效）。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .accessibilityIdentifier(provider == .guangya
+                                         ? "cloud-guangya" : "cloud-pan115")
             }
 
             Divider()
 
-            Button {
-                startDownload(stream: false)
-            } label: {
-                Label("本地下载（兜底）", systemImage: "arrow.down.circle")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-            }
-            .buttonStyle(.bordered)
-            .disabled(httpLink != nil
-                      || (torrentPreview != nil && selectedIndexes.isEmpty))
+            HStack(spacing: 10) {
+                Button {
+                    startDownload(stream: false)
+                } label: {
+                    Label("本地下载", systemImage: "arrow.down.circle")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.bordered)
+                .disabled(httpLink != nil
+                          || (torrentPreview != nil && selectedIndexes.isEmpty))
+                .accessibilityIdentifier("local-download")
 
-            Button {
-                startDownload(stream: true)
-            } label: {
-                Label(preparingStream ? "正在准备播放…" : "本地边下边播",
-                      systemImage: "play.circle.fill")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-            }
-            .buttonStyle(.bordered)
-            .disabled(httpLink != nil || preparingStream
-                      || (torrentPreview != nil && selectedIndexes.isEmpty))
-            if magnet != nil {
-                Text("本地边下边播：先开始下载，元数据到达后在任务详情里点视频文件的「在线播放」。没速度就改用上面的云下载。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Button {
+                    startDownload(stream: true)
+                } label: {
+                    Label(preparingStream ? "准备中…" : "边下边播",
+                          systemImage: "play.circle.fill")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.bordered)
+                .disabled(httpLink != nil || preparingStream
+                          || (torrentPreview != nil && selectedIndexes.isEmpty))
+                .accessibilityIdentifier("local-stream")
             }
         }
     }
@@ -395,7 +387,8 @@ struct ParseView: View {
 
     // MARK: - Rows
 
-    private func infoRow(_ title: String, _ value: String) -> some View {
+    private func infoRow(_ title: String, _ value: String,
+                         valueIdentifier: String? = nil) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Text(title)
                 .font(.callout)
@@ -404,6 +397,7 @@ struct ParseView: View {
             Text(value)
                 .font(.callout)
                 .textSelection(.enabled)
+                .accessibilityIdentifier(valueIdentifier ?? "")
             Spacer()
         }
     }

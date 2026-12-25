@@ -155,7 +155,8 @@ private struct InfoRangeScanner {
         let start = index
         while index < data.endIndex, data[index] != UInt8(ascii: ":") { index += 1 }
         guard index < data.endIndex,
-              let length = Int(String(decoding: data[start..<index], as: UTF8.self))
+              let length = Int(String(decoding: data[start..<index], as: UTF8.self)),
+              length >= 0, length <= data.count
         else { throw BencodeError.invalidStringLength }
         index += 1
         let end = index + length

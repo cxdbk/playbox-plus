@@ -6,6 +6,9 @@ struct TaskDetailView: View {
     @State private var streamItem: StreamItem?
     @State private var streamError: String?
     @State private var preparingStream = false
+    @State private var diagnosticsExpanded = false
+    @State private var moreInfoExpanded = false
+    @State private var confirmingDelete = false
     @ObservedObject private var networkMonitor = NetworkMonitor.shared
 
     /// Always read the freshest copy from the store so status updates show.
@@ -40,10 +43,10 @@ struct TaskDetailView: View {
             }
 
             Section("任务") {
-                LabeledContent("名称", value: current.title)
-                LabeledContent("类型", value: current.kind.label)
-                LabeledContent("来源", value: current.isCloudTask
-                               ? "\(current.cloudProvider?.label ?? "")云下载" : "本地下载")
+                LabeledContent("类型", value: "\(current.kind.label) · "
+                               + (current.isCloudTask
+                                  ? "\(current.cloudProvider?.label ?? "")云下载"
+                                  : "本地下载"))
                 LabeledContent("大小", value: current.formattedSize)
                 LabeledContent("状态", value: current.isCloudTask
                                ? (current.cloudStatusText ?? current.status.label)
@@ -75,8 +78,8 @@ struct TaskDetailView: View {
                             let env = NetworkEnvironment.current()
                             if !env.vpnInterfaces.isEmpty {
                                 Text(env.vpnCompatActive
-                                     ? "还没连上任何 peer。已自动切到 VPN 兼容档（HTTPS Tracker + TCP + 网页种子），但 UDP Tracker/DHT 仍被 VPN 挡住超时；连接中 peer 长期连不上说明隧道出口禁 P2P 或 peer 不可达。建议给本 App 分流直连、换 VPN 节点，或改用光鸭/115 云下载。"
-                                     : "还没连上任何 peer，且检测到 VPN（\(env.interfaceNames.joined(separator: ", "))）。部分 VPN 会挡 UDP/P2P，UDP Tracker、DHT 和 uTP 都可能超时。先切到 VPN 兼容模式走 HTTPS Tracker + TCP + 网页种子；仍为 0 时，可能是 VPN 服务商直接禁 P2P，建议给本 App 分流直连、换节点，或改用光鸭/115 云下载。")
+                                     ? "还没连上 peer，已切 VPN 兼容档（HTTPS Tracker + TCP + 网页种子）。仍为 0 多半是隧道出口禁 P2P，建议分流直连、换节点或改用云下载。"
+                                     : "检测到 VPN，UDP 找源可能被挡。先切 VPN 兼容模式；仍为 0 建议分流直连、换节点或改用云下载。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 if !env.vpnCompatActive {
@@ -89,7 +92,7 @@ struct TaskDetailView: View {
                                     .buttonStyle(.borderedProminent)
                                 }
                             } else {
-                                Text("还没连上任何 peer。看下面「连接诊断」：Tracker 都没回复多半是网络挡住了找源（5G/运营商 NAT、VPN/代理常见），Tracker 有回复但 peer 为 0 才是资源没人做种。保持 App 在前台，连 Wi-Fi 再试；也可以点「重新找源」，或改用光鸭/115 云下载。")
+                                Text("还没连上 peer，看下方「连接诊断」判断是网络挡找源还是资源没人做种。保持前台、连 Wi-Fi 点「重新找源」，或改用云下载。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -171,47 +174,52 @@ struct TaskDetailView: View {
                             }
                         }
                     }
-                    if current.kind != .ed2k {
-                        Text("取消勾选的文件不会下载（已下载部分保留）。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text("在线播放为边下边播：引擎优先下载文件头尾与播放位置附近的数据。MKV/AVI 等容器由 VLC/mpv 内核播放。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             } else if !current.isCloudTask && current.kind == .magnet {
                 Section("文件") {
-                    Text("磁力链接的文件列表需要先开始下载、连接 peer 交换元数据后显示；元数据到达后视频文件可直接在线播放。")
+                    Text("连接 peer 交换元数据后显示文件列表，可直接在线播放。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
 
             Section {
-                Button("删除任务（保留文件）", role: .destructive) {
-                    Task { await store.remove(current, deleteFiles: false) }
-                }
-                Button("删除任务和已下载文件", role: .destructive) {
-                    Task { await store.remove(current, deleteFiles: true) }
+                Button("删除任务", role: .destructive) {
+                    confirmingDelete = true
                 }
             }
 
-            if !current.trackers.isEmpty {
-                Section("Tracker（\(current.trackers.count)）") {
-                    ForEach(current.trackers, id: \.self) { tracker in
-                        Text(tracker)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
+            Section {
+                DisclosureGroup(isExpanded: $moreInfoExpanded) {
+                    if !current.trackers.isEmpty {
+                        Text("Tracker（\(current.trackers.count)）")
+                            .font(.subheadline.bold())
+                        ForEach(current.trackers, id: \.self) { tracker in
+                            Text(tracker)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
                     }
+                    Text("原始链接")
+                        .font(.subheadline.bold())
+                    Text(current.source)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                } label: {
+                    Text("更多信息")
                 }
             }
-
-            Section("原始链接") {
-                Text(current.source)
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
+        }
+        .confirmationDialog("删除任务？",
+                            isPresented: $confirmingDelete,
+                            titleVisibility: .visible) {
+            Button("删除任务（保留文件）", role: .destructive) {
+                Task { await store.remove(current, deleteFiles: false) }
             }
+            Button("删除任务和已下载文件", role: .destructive) {
+                Task { await store.remove(current, deleteFiles: true) }
+            }
+            Button("取消", role: .cancel) {}
         }
         .scrollContentBackground(.hidden)
         .background(PBTheme.background)
@@ -237,10 +245,20 @@ struct TaskDetailView: View {
     /// Connection diagnostics for local magnet/torrent tasks: shows
     /// whether DHT/trackers answer at all, so 0 peers is explainable
     /// (network blocking peer discovery vs. a dead torrent).
+    /// Collapsed diagnostics title carries the Tracker summary so
+    /// 0-peer state is visible without expanding.
+    private var diagnosticsTitle: String {
+        if let diag = store.diagnostics[current.id] {
+            return "连接诊断 · Tracker 成功 \(diag.trackersOK) · 失败 \(diag.trackersFailed)"
+        }
+        return "连接诊断 · 等待回复"
+    }
+
     @ViewBuilder
     private var diagnosticsSection: some View {
         if current.kind == .magnet || current.kind == .torrentFile {
-            Section("连接诊断") {
+            Section {
+                DisclosureGroup(isExpanded: $diagnosticsExpanded) {
                 if let diag = store.diagnostics[current.id] {
                     LabeledContent(
                         "当前网络",
@@ -284,7 +302,7 @@ struct TaskDetailView: View {
                         "UDP Tracker",
                         value: Self.trackerSummary(diag.trackerResults, schemes: ["udp"]))
                     if diag.trackerResults.isEmpty {
-                        Text("尚未收到 tracker 回复。刚开始下载时先等十几秒；一直没有回复，检查无线数据/本地网络权限，确认 VPN 兼容模式已开启，或换 Wi-Fi 再点「重新找源」。")
+                        Text("尚未收到 Tracker 回复，先等十几秒。一直没有就检查网络权限、开 VPN 兼容模式，或换 Wi-Fi 重新找源。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -322,9 +340,16 @@ struct TaskDetailView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("尚未收到 tracker 回复。开始下载后这里会显示 DHT 节点数、监听端口和每个 Tracker 的结果；一直空白说明引擎还没开始找源，点「重新找源」试试。")
+                    Text("开始下载后这里显示 DHT、端口与 Tracker 结果。一直空白点「重新找源」试试。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Text("截图反馈时请带上这一区。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                } label: {
+                    Text(diagnosticsTitle)
+                        .accessibilityIdentifier("diagnostics-toggle")
                 }
             }
         }

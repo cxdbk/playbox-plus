@@ -59,7 +59,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("磁力 · ed2k · torrent 解析")
                 .font(.title2.bold())
-            Text("粘贴链接或导入种子，优先用光鸭/115 云下载（缓存命中秒完成），本地下载兜底。只处理你自己提供的链接和文件。")
+            Text("粘贴链接或导入种子，云下载优先，本地兜底。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -82,25 +82,14 @@ struct HomeView: View {
             .buttonStyle(.borderedProminent)
             .tint(PBTheme.accent)
 
-            HStack(spacing: 10) {
-                Button {
-                    store.requestedTab = 1
-                } label: {
-                    Label("手动输入", systemImage: "keyboard")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.bordered)
-
-                Button {
-                    showingTorrentImporter = true
-                } label: {
-                    Label("导入 .torrent", systemImage: "doc.badge.plus")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.bordered)
+            Button {
+                showingTorrentImporter = true
+            } label: {
+                Label("导入 .torrent", systemImage: "doc.badge.plus")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
             }
+            .buttonStyle(.bordered)
         }
     }
 
@@ -115,7 +104,7 @@ struct HomeView: View {
                 }
             }
             if store.tasks.isEmpty {
-                Text("暂无任务。解析一个磁力、ed2k 链接或 .torrent 文件后会出现在这里。")
+                Text("暂无任务，解析链接后会出现在这里。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .pbCard()
@@ -132,28 +121,20 @@ struct HomeView: View {
     }
 
     private var localSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("本地视频").font(.headline)
-            NavigationLink {
-                LocalFilesView()
-            } label: {
-                HStack {
-                    Image(systemName: "film.stack")
-                        .foregroundStyle(PBTheme.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("已下载与本地文件")
-                        Text("播放 Downloads 文件夹里的视频")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .pbCard()
+        NavigationLink {
+            LocalFilesView()
+        } label: {
+            HStack {
+                Image(systemName: "film.stack")
+                    .foregroundStyle(PBTheme.accent)
+                Text("本地视频")
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .pbCard()
         }
+        .buttonStyle(.plain)
     }
 }

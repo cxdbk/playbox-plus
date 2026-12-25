@@ -100,7 +100,7 @@ enum Ed2kLinkParser {
             throw Ed2kParseError.malformed("file 链接字段不足")
         }
         let name = percentDecode(fields[2])
-        guard let size = Int64(fields[3]), size >= 0 else {
+        guard let size = Int64(fields[3]), size > 0 else {
             throw Ed2kParseError.invalidSize(fields[3])
         }
         let hash = fields[4].lowercased()

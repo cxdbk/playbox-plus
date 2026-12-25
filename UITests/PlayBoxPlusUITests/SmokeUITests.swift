@@ -89,10 +89,10 @@ final class SmokeUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 3)
         screenshot(app, "05-player")
         // Kernel menu proves the triple-kernel UI is present.
+        // Controls stay visible under --uitest-player (no auto-hide).
         XCTAssertTrue(
-            app.buttons.matching(
-                NSPredicate(format: "label CONTAINS '内核'"))
-                .firstMatch.waitForExistence(timeout: 10),
+            element(app, "player-kernel-menu")
+                .waitForExistence(timeout: 10),
             "player kernel menu should be visible")
     }
 
@@ -103,19 +103,17 @@ final class SmokeUITests: XCTestCase {
     /// the (always present) diagnostics disclosure title, never via
     /// a peer count.
     ///
-    /// Input method: clipboard + the app's 粘贴 button first — typing
-    /// ~180 chars of `?xt=urn:btih:...&tr=https%3A%2F%2F...` with
-    /// typeText is slow and brittle around symbol keyboards. The
-    /// iOS 16 paste-permission alert is handled if it appears. If
-    /// the preview still does not show (e.g. pasteboard not shared),
-    /// fall back to tapping the input and typeText; the field has
-    /// autocorrection/autocapitalization disabled.
+    /// Input method: `--uitest-magnet` launch argument. The app
+    /// injects the known magnet through pendingParseText (same
+    /// path as opening a magnet: URL from another app). The
+    /// pasteboard route is unusable in the simulator: reading a
+    /// pasteboard written by the test runner blocks the app's
+    /// main thread on the paste-permission prompt (CI run #18:
+    /// "process main thread busy for 30.0s" after tapping 粘贴),
+    /// and typeText of ~180 symbol-heavy chars is brittle.
     func testMagnetParseFlow() throws {
-        let magnet = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c"
-            + "&dn=Big+Buck+Bunny"
-            + "&tr=https%3A%2F%2Ftracker.tamersunion.org%3A443%2Fannounce"
-            + "&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F"
         let app = XCUIApplication()
+        app.launchArguments = ["--uitest-magnet"]
         app.launch()
         XCTAssertTrue(tapSection(app, "解析"),
                       "parse section should appear and be tappable")
@@ -124,30 +122,6 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(input.waitForExistence(timeout: 10),
                       "parse input should appear")
         let previewName = element(app, "preview-name")
-
-        UIPasteboard.general.string = magnet
-        let pasteButton = app.buttons["粘贴"]
-        if pasteButton.waitForExistence(timeout: 5) {
-            pasteButton.tap()
-        }
-        let deadline = Date().addingTimeInterval(8)
-        while Date() < deadline && !previewName.exists {
-            for label in ["允许粘贴", "Allow Paste", "允许", "Allow"] {
-                let allow = app.alerts.buttons[label]
-                if allow.exists {
-                    allow.tap()
-                    break
-                }
-            }
-            if previewName.exists { break }
-            Thread.sleep(forTimeInterval: 0.5)
-        }
-        if !previewName.exists {
-            let clear = app.buttons["清空"]
-            if clear.exists { clear.tap() }
-            input.tap()
-            input.typeText(magnet)
-        }
 
         XCTAssertTrue(previewName.waitForExistence(timeout: 10),
                       "magnet preview should appear")

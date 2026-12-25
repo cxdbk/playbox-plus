@@ -273,6 +273,7 @@ struct PlayerView: View {
                 .padding(.vertical, 5)
                 .background(.white.opacity(0.18), in: Capsule())
         }
+        .accessibilityIdentifier("player-kernel-menu")
     }
 
     private var rateMenu: some View {
@@ -418,6 +419,11 @@ struct PlayerView: View {
     }
 
     private func scheduleHideControls() {
+        // Simulator self-test (--uitest-player): keep controls up
+        // so the kernel menu assertion is deterministic instead
+        // of racing the 4s auto-hide (CI run #18 failure).
+        guard !ProcessInfo.processInfo.arguments
+            .contains("--uitest-player") else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
             if controller.isPlaying, !locked {
                 controlsVisible = false

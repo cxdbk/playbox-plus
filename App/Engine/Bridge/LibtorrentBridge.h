@@ -69,7 +69,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Restricts downloading to the given file indexes (nil = all files).
 /// Remembered and applied when magnet metadata arrives.
 - (void)setFilePrioritiesForTaskID:(NSString *)taskID
-                   selectedIndexes:(nullable NSArray<NSNumber *> *)selectedIndexes;
+                   selectedIndexes:(nullable NSArray<NSNumber *> *)selectedIndexes
+    NS_SWIFT_NAME(setFilePriorities(forTaskID:selectedIndexes:));
 - (void)pauseTaskWithID:(NSString *)taskID;
 - (void)resumeTaskWithID:(NSString *)taskID;
 /// Force a fresh tracker announce + DHT announce and resume the task

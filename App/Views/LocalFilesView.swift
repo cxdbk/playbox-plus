@@ -20,7 +20,7 @@ struct LocalFilesView: View {
                                 Image(systemName: "film")
                                     .foregroundStyle(.secondary)
                                 VStack(alignment: .leading) {
-                                    Text(title.isEmpty ? url.lastPathComponent : title).lineLimit(2)
+                                    Text(url.lastPathComponent).lineLimit(2)
                                     Text(fileSizeText(url))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)

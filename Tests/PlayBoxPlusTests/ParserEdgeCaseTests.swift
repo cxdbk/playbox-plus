@@ -91,7 +91,7 @@ final class DuplicateIdentityTests: XCTestCase {
     func testSameMagnetParsesToSamePrimaryInfoHash() throws {
         let hash = "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c"
         let first = try MagnetLinkParser.parse(
-            "magnet:?xt=urn:btih:\(sampleHash)&dn=Big+Buck+Bunny")
+            "magnet:?xt=urn:btih:\(hash)&dn=Big+Buck+Bunny")
         // Same torrent, different name/trackers and uppercase hash.
         let second = try MagnetLinkParser.parse(
             "magnet:?xt=urn:btih:\(hash.uppercased())&dn=Other+Name"
@@ -99,8 +99,8 @@ final class DuplicateIdentityTests: XCTestCase {
         XCTAssertEqual(first.primaryInfoHash, hash)
         XCTAssertEqual(first.primaryInfoHash, second.primaryInfoHash)
 
-        let taskA = DownloadTask.from(magnet: first, raw: "magnet:?xt=urn:btih:\(sampleHash)")
-        let taskB = DownloadTask.from(magnet: second, raw: "magnet:?xt=urn:btih:\(sampleHash)")
+        let taskA = DownloadTask.from(magnet: first, raw: "magnet:?xt=urn:btih:\(hash)")
+        let taskB = DownloadTask.from(magnet: second, raw: "magnet:?xt=urn:btih:\(hash)")
         XCTAssertEqual(taskA.infoHash, taskB.infoHash)
     }
 

@@ -113,6 +113,12 @@ final class PlayerController: ObservableObject {
     @Published var rate: Float = 1
     @Published private(set) var bufferedFraction: Double = 0
     @Published var aspect: PlayerAspect = PlayerAspect.stored
+    /// Set once when playback stalls >8s after the first frame,
+    /// so the UI can hint instead of spinning silently (v1.8).
+    @Published private(set) var stallHint: String?
+    private var bufferingSince: Date?
+    private var stallHintShown = false
+    private var preparedKernel: PlayerKernel?
 
     private(set) var backend: PlayerBackend?
     private var url: URL?
@@ -129,6 +135,31 @@ final class PlayerController: ObservableObject {
     private var activatedAt = Date()
     private var sawFirstFrame = false
     static let firstFrameDeadline: TimeInterval = 12
+
+    /// Create the backend early (VLC/mpv init is not free) while
+    /// the cloud signed URL is still being fetched, so the two
+    /// waits overlap instead of stacking (v1.8 slow-start fix).
+    func prepare(title: String, preference: PlayerKernel) {
+        self.title = title
+        autoMode = preference == .auto
+        let resolved = autoMode
+            ? PlayerKernel.resolved(url: URL(fileURLWithPath: title),
+                                    title: title)
+            : preference
+        guard backend == nil else { return }
+        preparedKernel = resolved
+        kernel = resolved
+        let created: PlayerBackend
+        switch resolved {
+        case .vlc: created = VLCBackend()
+        case .mpv: created = MPVBackend()
+        default: created = AVBackend()
+        }
+        backend = created
+        created.setAspect(aspect)
+        created.setRate(rate)
+        objectWillChange.send()
+    }
 
     func start(url: URL, headers: [String: String], title: String,
                preference: PlayerKernel) {
@@ -156,19 +187,29 @@ final class PlayerController: ObservableObject {
     }
 
     private func activate(_ kernel: PlayerKernel, startAt: Double) {
-        backend?.teardown()
         self.kernel = kernel
         triedKernels.insert(kernel)
         errorText = nil
         isBuffering = true
         activatedAt = Date()
         sawFirstFrame = false
+        bufferingSince = nil
+        stallHintShown = false
+        stallHint = nil
         let created: PlayerBackend
-        switch kernel {
-        case .vlc: created = VLCBackend()
-        case .mpv: created = MPVBackend()
-        default: created = AVBackend()
+        if let backend, preparedKernel == kernel {
+            // Reuse the backend created by prepare() during the
+            // signed-URL fetch instead of paying init again.
+            created = backend
+        } else {
+            backend?.teardown()
+            switch kernel {
+            case .vlc: created = VLCBackend()
+            case .mpv: created = MPVBackend()
+            default: created = AVBackend()
+            }
         }
+        preparedKernel = nil
         backend = created
         created.setAspect(aspect)
         created.setRate(rate)
@@ -187,6 +228,20 @@ final class PlayerController: ObservableObject {
         bufferedFraction = backend.bufferedFraction
         if duration > 0 || currentTime > 0 || isPlaying {
             sawFirstFrame = true
+        }
+        // Mid-playback stall: hint once after 8s of buffering
+        // past the first frame (v1.8 "很卡" report — silent
+        // spinning gave the user nothing to act on).
+        if sawFirstFrame, isBuffering, !isPlaying, errorText == nil {
+            if bufferingSince == nil { bufferingSince = Date() }
+            if let since = bufferingSince,
+               Date().timeIntervalSince(since) > 8, !stallHintShown {
+                stallHintShown = true
+                stallHint = "网络卡顿：可稍等缓冲，或点内核换 VLC/mpv 试试"
+            }
+        } else {
+            bufferingSince = nil
+            if isPlaying { stallHintShown = false }
         }
         if let error = backend.errorText, errorText == nil {
             errorText = error
@@ -317,9 +372,17 @@ final class AVBackend: NSObject, PlayerBackend {
             : AVURLAsset(url: url, options: [
                 "AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
+        // Start as soon as the first frames arrive instead of
+        // waiting for a deep buffer (cloud CDN first byte is the
+        // slow part); once playing, switch to minimise-stalling
+        // so rebuffers are rarer. See observeValue.
+        item.preferredForwardBufferDuration = 8
         self.item = item
         let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = false
         self.player = player
+        player.addObserver(self, forKeyPath: "timeControlStatus",
+                           options: [.new], context: nil)
         layerView.playerLayer.player = player
         item.addObserver(self, forKeyPath: "status",
                          options: [.new], context: nil)
@@ -341,6 +404,10 @@ final class AVBackend: NSObject, PlayerBackend {
         if item?.status == .failed {
             errorText = item?.error?.localizedDescription
                 ?? "系统内核无法播放该文件"
+        }
+        if keyPath == "timeControlStatus",
+           player?.timeControlStatus == .playing {
+            player?.automaticallyWaitsToMinimizeStalling = true
         }
     }
 
@@ -388,6 +455,7 @@ final class AVBackend: NSObject, PlayerBackend {
     }
     func teardown() {
         item?.removeObserver(self, forKeyPath: "status")
+        player?.removeObserver(self, forKeyPath: "timeControlStatus")
         player?.pause()
         player = nil
         item = nil
@@ -438,7 +506,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
             errorText = "VLC 内核无法打开该地址"
             return
         }
-        var options: [String: Any] = ["network-caching": 3000]
+        var options: [String: Any] = ["network-caching": 1500]
         if let ua = headers["User-Agent"] {
             options["http-user-agent"] = ua
         }

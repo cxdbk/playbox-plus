@@ -324,8 +324,7 @@ struct TaskDetailView: View {
             }
         }
         .fullScreenCover(item: $cloudPlayItem) { item in
-            PlayerView(url: item.url, headers: item.headers,
-                       title: item.title)
+            PlayerView(cloudItem: item)
         }
         .pbToast($cloudToast)
     }

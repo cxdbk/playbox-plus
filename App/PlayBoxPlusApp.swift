@@ -1,7 +1,58 @@
 import SwiftUI
+import UIKit
+
+/// Orientation mask pinned during player fullscreen transitions
+/// (v1.8 freeze fix). requestGeometryUpdate alone can be dropped
+/// or race the fullScreenCover transition; the app delegate
+/// reporting the pinned mask makes the rotation authoritative.
+/// Released back to all-but-upside-down once settled so physical
+/// rotation keeps working. iPad is never pinned.
+enum OrientationLock {
+    private(set) static var mask: UIInterfaceOrientationMask =
+        .allButUpsideDown
+    private static var generation = 0
+
+    static func pin(_ newMask: UIInterfaceOrientationMask) {
+        generation += 1
+        mask = newMask
+    }
+
+    static func release() {
+        mask = .allButUpsideDown
+    }
+
+    /// Leaving the player: back to portrait, then release.
+    static func restorePortrait() {
+        pin(.portrait)
+        let gen = generation
+        if let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first,
+           scene.interfaceOrientation.isLandscape {
+            scene.requestGeometryUpdate(
+                .iOS(interfaceOrientations: .portrait)) { _ in }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            if generation == gen { release() }
+        }
+    }
+}
+
+final class PlayBoxAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return .all
+        }
+        return OrientationLock.mask
+    }
+}
 
 @main
 struct PlayBoxPlusApp: App {
+    @UIApplicationDelegateAdaptor(PlayBoxAppDelegate.self)
+    private var appDelegate
     @StateObject private var store = TaskStore()
     @State private var injectedUITestMagnet = false
 
@@ -77,44 +128,39 @@ struct PlayBoxPlusApp: App {
 /// player opens, controls respond, back returns, and the
 /// fetch-failure path toasts instead of freezing.
 private struct UITestCloudPlayView: View {
-    @State private var busy = false
     @State private var playItem: CloudPlayItem?
     @State private var toast: PBToast?
 
     var body: some View {
         VStack(spacing: 20) {
             Text("云端文件（自测）")
-            Button {
-                fetch(fail: false)
-            } label: {
-                PBActionLabel(title: "云端播放",
-                              systemImage: "play.circle.fill",
-                              busyTitle: "正在获取播放地址…",
-                              isBusy: busy)
-            }
-            .accessibilityIdentifier("cloud-play-mock")
-            Button("云端播放（模拟失败）") { fetch(fail: true) }
+            Button("云端播放") { play(fail: false) }
+                .accessibilityIdentifier("cloud-play-mock")
+            Button("云端播放（模拟失败）") { play(fail: true) }
                 .accessibilityIdentifier("cloud-play-mock-fail")
         }
         .pbToast($toast)
         .fullScreenCover(item: $playItem) { item in
-            PlayerView(url: item.url, headers: item.headers,
-                       title: item.title)
+            PlayerView(cloudItem: item)
         }
     }
 
-    private func fetch(fail: Bool) {
-        busy = true
-        Task {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            busy = false
+    /// v1.8: the player opens immediately and resolves inside,
+    /// exactly like the real cloud paths; the mock fetch takes
+    /// 1.2s so CI can assert the loading stage appears first.
+    private func play(fail: Bool) {
+        playItem = CloudPlayItem(title: "uitest-sample.mp4") {
+            try await Task.sleep(nanoseconds: 1_200_000_000)
             if fail {
-                toast = .warn("云端播放失败：获取播放地址超时，请重试")
-            } else if let sample = Bundle.main.url(
-                forResource: "uitest-sample", withExtension: "mp4") {
-                playItem = CloudPlayItem(url: sample,
-                                         title: "uitest-sample.mp4")
+                throw GuangYaClient.GuangYaError.server(
+                    "获取播放地址超时，请重试")
             }
+            guard let sample = Bundle.main.url(
+                forResource: "uitest-sample", withExtension: "mp4")
+            else {
+                throw GuangYaClient.GuangYaError.emptyResponse("自测样本")
+            }
+            return (sample, [:])
         }
     }
 }

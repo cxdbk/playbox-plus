@@ -17,8 +17,20 @@ struct GuangYaDriveView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     static var isMock: Bool {
-        ProcessInfo.processInfo.arguments
-            .contains("--uitest-guangya-drive")
+        let args = ProcessInfo.processInfo.arguments
+        return args.contains("--uitest-guangya-drive")
+            || args.contains("--uitest-guangya-flaky")
+            || args.contains("--uitest-guangya-error")
+    }
+    /// Mock load-failure injection (v1.8): flaky fails the first
+    /// attempt only (auto-retry must recover silently); error
+    /// fails the first two (initial + auto-retry) so the error
+    /// page + manual 重试 path is exercised.
+    private static var mockFailuresBeforeSuccess: Int {
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("--uitest-guangya-error") { return 2 }
+        if args.contains("--uitest-guangya-flaky") { return 1 }
+        return 0
     }
 
     private struct Crumb: Identifiable, Equatable {
@@ -53,7 +65,13 @@ struct GuangYaDriveView: View {
     @State private var showNewFolder = false
     @State private var newFolderText = ""
     @State private var playItem: CloudPlayItem?
-    @State private var playBusyID: String?
+    /// Reload generation: only the newest reload may publish
+    /// results/errors. Overlapping reloads (.task + breadcrumb +
+    /// pull-to-refresh + login sheet) used to race, and a slow
+    /// earlier failure could overwrite a later success with an
+    /// error toast — "进光鸭云盘有概率报错" (v1.8).
+    @State private var loadGeneration = 0
+    @State private var mockLoadAttempts = 0
     @State private var downloadProgress: Double?
     @State private var dropTargetID: String?
 
@@ -115,8 +133,7 @@ struct GuangYaDriveView: View {
                 })
         }
         .fullScreenCover(item: $playItem) { item in
-            PlayerView(url: item.url, headers: item.headers,
-                       title: item.title)
+            PlayerView(cloudItem: item)
         }
         .alert("重命名", isPresented: renamePresented) {
             TextField("新名称", text: $renameText)
@@ -218,9 +235,7 @@ struct GuangYaDriveView: View {
         VStack(spacing: 0) {
             breadcrumb
             if loading && files.isEmpty {
-                Spacer()
-                ProgressView("正在加载云盘文件…")
-                Spacer()
+                skeletonGrid
             } else if let loadError, files.isEmpty {
                 Spacer()
                 EmptyStateView(title: "加载失败",
@@ -228,6 +243,7 @@ struct GuangYaDriveView: View {
                                message: loadError)
                 Button("重试") { Task { await reload() } }
                     .buttonStyle(.pbProminent())
+                    .accessibilityIdentifier("gy-retry")
                     .padding(.bottom, 24)
                 Spacer()
             } else if visibleFiles.isEmpty {
@@ -282,6 +298,41 @@ struct GuangYaDriveView: View {
         }
     }
 
+    /// Placeholder grid while the first load is in flight, so
+    /// entering the drive shows structure immediately instead of
+    /// a bare spinner (v1.8).
+    private var skeletonGrid: some View {
+        ScrollView {
+            LazyVGrid(
+                columns: [GridItem(
+                    .adaptive(minimum: sizeClass == .regular ? 140 : 104),
+                    spacing: 12)],
+                spacing: 16
+            ) {
+                ForEach(0..<12, id: \.self) { _ in
+                    VStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 14)
+                            .fill(PBTheme.card)
+                            .frame(height: sizeClass == .regular ? 96 : 76)
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(PBTheme.card)
+                            .frame(height: 12)
+                            .padding(.horizontal, 10)
+                    }
+                }
+            }
+            .padding(16)
+            .pbContentWidth(PBLayout.wide)
+            .accessibilityIdentifier("gy-skeleton")
+        }
+        .overlay {
+            ProgressView("正在加载云盘文件…")
+                .padding(14)
+                .background(.ultraThinMaterial,
+                            in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
     // MARK: - Grid
 
     private var grid: some View {
@@ -330,10 +381,6 @@ struct GuangYaDriveView: View {
                         .padding(6)
                         .accessibilityIdentifier(
                             "gy-check-\(file.fileID)")
-                }
-                if playBusyID == file.fileID {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             Text(file.name)
@@ -520,21 +567,52 @@ struct GuangYaDriveView: View {
         Task { await reload() }
     }
 
+    /// Load the current folder with generation guard + one
+    /// automatic retry (backoff) before surfacing an error.
+    /// Transient failures and token expiry (handled in the
+    /// client) must not land the user on a dead error page.
     private func reload() async {
+        loadGeneration += 1
+        let generation = loadGeneration
+        let parentID = currentParentID
         loading = true
-        defer { loading = false }
-        do {
-            if Self.isMock {
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                files = mockFiles[currentParentID] ?? []
-            } else {
-                files = try await client.listFiles(
-                    parentID: currentParentID)
+        defer { if generation == loadGeneration { loading = false } }
+        var lastError: Error?
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard generation == loadGeneration else { return }
             }
-            loadError = nil
-        } catch {
-            loadError = error.localizedDescription
-            toast = .warn("加载失败：\(error.localizedDescription)")
+            do {
+                let loaded: [GuangYaClient.CloudFile]
+                if Self.isMock {
+                    mockLoadAttempts += 1
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    if mockLoadAttempts
+                        <= Self.mockFailuresBeforeSuccess {
+                        throw GuangYaClient.GuangYaError.server(
+                            "模拟加载失败（自测注入）")
+                    }
+                    loaded = mockFiles[parentID] ?? []
+                } else {
+                    loaded = try await client.listFiles(
+                        parentID: parentID)
+                }
+                guard generation == loadGeneration else { return }
+                files = loaded
+                loadError = nil
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        guard generation == loadGeneration else { return }
+        let message = lastError?.localizedDescription ?? "未知错误"
+        loadError = message
+        // Only toast when there is nothing on screen; with files
+        // already shown the error page is not displayed either.
+        if files.isEmpty {
+            toast = .warn("加载失败：\(message)")
         }
     }
 
@@ -713,48 +791,39 @@ struct GuangYaDriveView: View {
         }
     }
 
-    /// Same 15s hard deadline + toast discipline as the task
-    /// detail cloud-play path (v1.5.2 freeze fix).
+    /// v1.8 instant-open: present the player immediately; the
+    /// signed URL resolves inside it (loading stage, back to
+    /// cancel, 15s deadline, error overlay with retry).
     private func play(_ file: GuangYaClient.CloudFile) {
-        guard playBusyID == nil else { return }
-        playBusyID = file.fileID
-        Task {
-            defer { playBusyID = nil }
-            do {
-                let url: URL
-                if Self.isMock {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                    guard let sample = Bundle.main.url(
-                        forResource: "uitest-sample",
-                        withExtension: "mp4") else {
-                        throw GuangYaClient.GuangYaError
-                            .emptyResponse("自测样本")
-                    }
-                    url = sample
-                } else {
-                    url = try await withThrowingTaskGroup(
-                        of: URL.self
-                    ) { group in
-                        group.addTask {
-                            try await client.downloadURL(
-                                fileID: file.fileID)
-                        }
-                        group.addTask {
-                            try await Task.sleep(
-                                nanoseconds: 15_000_000_000)
-                            throw GuangYaClient.GuangYaError.server(
-                                "获取播放地址超时（15 秒）")
-                        }
-                        let first = try await group.next()!
-                        group.cancelAll()
-                        return first
-                    }
+        let client = client
+        playItem = CloudPlayItem(title: file.name) {
+            if Self.isMock {
+                try await Task.sleep(nanoseconds: 1_200_000_000)
+                guard let sample = Bundle.main.url(
+                    forResource: "uitest-sample",
+                    withExtension: "mp4") else {
+                    throw GuangYaClient.GuangYaError
+                        .emptyResponse("自测样本")
                 }
-                playItem = CloudPlayItem(url: url, title: file.name)
-            } catch {
-                PBHaptics.warning()
-                toast = .warn("云端播放失败：\(error.localizedDescription)")
+                return (sample, [:])
             }
+            let url = try await withThrowingTaskGroup(
+                of: URL.self
+            ) { group in
+                group.addTask {
+                    try await client.downloadURL(fileID: file.fileID)
+                }
+                group.addTask {
+                    try await Task.sleep(
+                        nanoseconds: 15_000_000_000)
+                    throw GuangYaClient.GuangYaError.server(
+                        "获取播放地址超时（15 秒）")
+                }
+                let first = try await group.next()!
+                group.cancelAll()
+                return first
+            }
+            return (url, [:])
         }
     }
 

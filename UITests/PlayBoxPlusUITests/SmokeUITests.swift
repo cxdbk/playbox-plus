@@ -206,14 +206,43 @@ final class SmokeUITests: XCTestCase {
         // v1.6 player UI: fullscreen + aspect buttons visible,
         // brightness/volume side drags show percent HUDs.
         screenshot(app, "16-player-ui")
-        let fullscreen = element(app, "player-fullscreen")
-        XCTAssertTrue(fullscreen.waitForExistence(timeout: 5),
-                      "fullscreen button should exist")
-        fullscreen.tap()
-        XCTAssertTrue(
-            hudExists(app, containing: "全屏", timeout: 3),
-            "fullscreen tap should flash HUD")
-        fullscreen.tap() // back to previous orientation
+        // v1.8 freeze fix: tap fullscreen four times
+        // (enter-exit-enter-exit); each tap must flash the
+        // matching HUD and leave controls interactive. The old
+        // build froze on the second tap on a real device.
+        for round in 0..<4 {
+            let fullscreen = element(app, "player-fullscreen")
+            if !fullscreen.isHittable {
+                // iPad immersive hides the bars; tap centre to
+                // reveal them again.
+                app.coordinate(withNormalizedOffset:
+                    CGVector(dx: 0.5, dy: 0.5)).tap()
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+            XCTAssertTrue(fullscreen.waitForExistence(timeout: 5),
+                          "fullscreen button should exist (round \(round))")
+            fullscreen.tap()
+            let expected = round % 2 == 0 ? "全屏" : "退出全屏"
+            XCTAssertTrue(
+                app.descendants(matching: .any)
+                    .matching(NSPredicate(
+                        format: "identifier == 'player-hud' AND label == %@",
+                        expected))
+                    .firstMatch
+                    .waitForExistence(timeout: 5),
+                "fullscreen round \(round) should flash \(expected)")
+            // Let the rotation debounce settle before next tap.
+            Thread.sleep(forTimeInterval: 1.2)
+            if !element(app, "player-play-pause").isHittable {
+                app.coordinate(withNormalizedOffset:
+                    CGVector(dx: 0.5, dy: 0.5)).tap()
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+            XCTAssertTrue(
+                element(app, "player-play-pause").exists,
+                "controls still present after fullscreen round \(round)")
+        }
+        screenshot(app, "22-player-fullscreen-x4")
 
         let aspect = element(app, "player-aspect")
         XCTAssertTrue(aspect.waitForExistence(timeout: 5),
@@ -538,6 +567,13 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(play.waitForExistence(timeout: 10),
                       "mock cloud play button should appear")
         play.tap()
+        // v1.8 instant-open: loading stage appears immediately,
+        // before the mock signed-URL fetch (1.2s) returns.
+        XCTAssertTrue(
+            element(app, "player-loading")
+                .waitForExistence(timeout: 3),
+            "player loading stage should appear immediately")
+        screenshot(app, "23-cloud-play-loading")
         XCTAssertTrue(
             element(app, "player-kernel-menu")
                 .waitForExistence(timeout: 15),
@@ -551,10 +587,19 @@ final class SmokeUITests: XCTestCase {
                       "back should return to cloud file list")
         element(app, "cloud-play-mock-fail").tap()
         XCTAssertTrue(
-            element(app, "pb-toast").waitForExistence(timeout: 5)
-                || labelExists(app, containing: "云端播放失败",
-                               timeout: 5),
-            "fetch failure should toast, not freeze")
+            element(app, "player-loading")
+                .waitForExistence(timeout: 3),
+            "failure path also opens player with loading stage")
+        XCTAssertTrue(
+            labelExists(app, containing: "获取播放地址失败",
+                        timeout: 8),
+            "fetch failure should land on error overlay, not freeze")
+        XCTAssertTrue(
+            element(app, "player-retry").waitForExistence(timeout: 5),
+            "error overlay should offer retry")
+        app.buttons["返回"].firstMatch.tap()
+        XCTAssertTrue(play.waitForExistence(timeout: 10),
+                      "error overlay back should return to list")
         screenshot(app, "15-cloud-play-fail")
     }
 
@@ -608,5 +653,105 @@ final class SmokeUITests: XCTestCase {
                       "selection count should show 2")
         screenshot(app, "21-guangya-select")
         toggle.tap()
+    }
+
+    /// GuangYa drive intermittent-error fix (v1.8): a transient
+    /// first-load failure auto-retries and recovers; a persistent
+    /// failure lands on an error page whose 重试 button works.
+    func testGuangYaDriveRetry() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-guangya-flaky"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
+        let entry = element(app, "home-guangya-drive")
+        scrollUntilHittable(app, entry)
+        entry.tap()
+        XCTAssertTrue(
+            element(app, "gy-cell-mock-bbb")
+                .waitForExistence(timeout: 15),
+            "flaky first load should auto-retry and show the grid")
+        screenshot(app, "24-guangya-flaky-recovered")
+
+        app.terminate()
+        app.launchArguments = ["--uitest-guangya-error"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
+        let entry2 = element(app, "home-guangya-drive")
+        scrollUntilHittable(app, entry2)
+        entry2.tap()
+        let retry = element(app, "gy-retry")
+        XCTAssertTrue(retry.waitForExistence(timeout: 15),
+                      "persistent failure should show error page + retry")
+        screenshot(app, "25-guangya-error-page")
+        retry.tap()
+        XCTAssertTrue(
+            element(app, "gy-cell-mock-bbb")
+                .waitForExistence(timeout: 15),
+            "manual retry should load the grid")
+    }
+
+    /// Local file delete (v1.8): swipe, long-press menu, and
+    /// multi-select batch delete, each behind confirmation.
+    func testLocalFilesDelete() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-local-files"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
+        let entry = element(app, "home-local-files")
+        scrollUntilHittable(app, entry)
+        XCTAssertTrue(entry.isHittable, "local files entry tappable")
+        entry.tap()
+        let rowA = element(app, "local-file-uitest-a.mp4")
+        let rowB = element(app, "local-file-uitest-b.mp4")
+        let rowC = element(app, "local-file-uitest-c.mp4")
+        XCTAssertTrue(rowA.waitForExistence(timeout: 10),
+                      "mock local file A should render")
+        XCTAssertTrue(rowB.exists && rowC.exists,
+                      "mock local files B/C should render")
+        screenshot(app, "26-local-files")
+
+        func confirmDelete() {
+            let confirm = app.buttons.matching(NSPredicate(
+                format: "label CONTAINS '删除' AND label CONTAINS '个文件'"))
+                .firstMatch
+            XCTAssertTrue(confirm.waitForExistence(timeout: 8),
+                          "delete confirmation should appear")
+            confirm.tap()
+        }
+
+        // Swipe-to-delete A.
+        rowA.swipeLeft()
+        let swipeDelete = app.buttons["删除"].firstMatch
+        XCTAssertTrue(swipeDelete.waitForExistence(timeout: 8),
+                      "swipe should reveal delete")
+        swipeDelete.tap()
+        confirmDelete()
+        XCTAssertTrue(toast(app, containing: "已删除 1 个文件", timeout: 8),
+                      "swipe delete should toast")
+        XCTAssertFalse(rowA.exists, "A should be gone after swipe delete")
+
+        // Long-press menu delete B.
+        rowB.press(forDuration: 1.2)
+        let menuDelete = app.buttons.matching(NSPredicate(
+            format: "label == '删除'")).firstMatch
+        XCTAssertTrue(menuDelete.waitForExistence(timeout: 8),
+                      "context menu should offer delete")
+        menuDelete.tap()
+        confirmDelete()
+        XCTAssertTrue(toast(app, containing: "已删除 1 个文件", timeout: 8),
+                      "menu delete should toast")
+        XCTAssertFalse(rowB.exists, "B should be gone after menu delete")
+
+        // Multi-select batch delete C.
+        element(app, "local-select-toggle").tap()
+        rowC.tap()
+        XCTAssertTrue(labelExists(app, containing: "已选 1", timeout: 8),
+                      "selection count should show 1")
+        element(app, "local-batch-delete").tap()
+        confirmDelete()
+        XCTAssertTrue(toast(app, containing: "已删除 1 个文件", timeout: 8),
+                      "batch delete should toast")
+        XCTAssertFalse(rowC.exists, "C should be gone after batch delete")
+        screenshot(app, "27-local-files-deleted")
     }
 }

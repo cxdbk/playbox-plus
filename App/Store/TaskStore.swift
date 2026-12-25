@@ -370,6 +370,54 @@ final class TaskStore: ObservableObject {
         }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
+    /// Delete local media files (v1.8): removes the payload,
+    /// clears resume-position records, and resets any task file
+    /// pointing at it (downloadedBytes/status) so the task list
+    /// does not claim a deleted file is still complete.
+    /// Returns total bytes freed.
+    @discardableResult
+    func deleteLocalFiles(_ urls: [URL]) -> Int64 {
+        var freed: Int64 = 0
+        let deletedPaths = Set(urls.map { $0.standardizedFileURL.path })
+        for url in urls {
+            let size = Int64((try? url.resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            if (try? fileManager.removeItem(at: url)) != nil {
+                freed += size
+            }
+            UserDefaults.standard.removeObject(
+                forKey: "playbox.resume." + url.absoluteString)
+        }
+        var changed = false
+        for index in tasks.indices where !tasks[index].isCloudTask {
+            var taskTouched = false
+            for fileIndex in tasks[index].files.indices {
+                let file = tasks[index].files[fileIndex]
+                let candidates = [
+                    file.localRelativePath.map {
+                        documentsDirectory.appendingPathComponent($0)
+                            .standardizedFileURL.path
+                    },
+                    downloadsDirectory.appendingPathComponent(file.path)
+                        .standardizedFileURL.path,
+                ].compactMap { $0 }
+                if candidates.contains(where: deletedPaths.contains) {
+                    tasks[index].files[fileIndex].downloadedBytes = 0
+                    taskTouched = true
+                }
+            }
+            if taskTouched {
+                changed = true
+                if tasks[index].status == .completed {
+                    tasks[index].status = .paused
+                    tasks[index].progress = 0
+                }
+            }
+        }
+        if changed { save() }
+        return freed
+    }
+
     // MARK: - Storage / cleanup
 
     /// Total bytes under Documents/Downloads (downloaded files + .torrent copies).

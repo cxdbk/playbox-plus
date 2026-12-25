@@ -53,6 +53,14 @@ final class GuangYaClient: ObservableObject {
     private var refreshToken: String? { KeychainStore.get("guangya.refreshToken") }
     private var captchaToken: String?
     private var verificationID: String?
+    /// In-flight token refresh, shared by concurrent callers so a
+    /// burst of requests after expiry refreshes once instead of
+    /// stampeding /v1/auth/token (v1.8 intermittent-error fix).
+    private var refreshTask: Task<Void, Error>?
+    /// Signed play/download URLs cached per file for 10 minutes:
+    /// re-tapping a video (or play after download) must not pay
+    /// the signed-URL round trip again (v1.8 slow-start fix).
+    private var signedURLCache: [String: (url: URL, at: Date)] = [:]
 
     private init() {
         isLoggedIn = KeychainStore.get("guangya.accessToken") != nil
@@ -213,6 +221,7 @@ final class GuangYaClient: ObservableObject {
         isLoggedIn = false
         verificationID = nil
         captchaToken = nil
+        signedURLCache.removeAll()
     }
 
     // MARK: - Offline download (server cache)
@@ -285,7 +294,7 @@ final class GuangYaClient: ObservableObject {
                 "pageSize": 100,
                 "orderBy": 3,
                 "sortType": 1,
-            ])
+            ], timeout: 15, retryTransient: true)
             try Self.checkSuccess(resp, what: "列出云端文件")
             let data = resp["data"] as? [String: Any] ?? [:]
             let list = data["list"] as? [[String: Any]] ?? []
@@ -309,25 +318,49 @@ final class GuangYaClient: ObservableObject {
     }
 
     /// Direct (signed) download/play URL for a cloud file.
+    /// v1.8 slow-start fix: the two documented path spellings used
+    /// to be tried *sequentially* (8s timeout each), so a slow 404
+    /// on the first spelling delayed playback by seconds. They now
+    /// race in parallel and the first success wins; results are
+    /// cached for 10 minutes so re-tapping the same video starts
+    /// immediately.
     func downloadURL(fileID: String) async throws -> URL {
-        // Two path spellings are seen in public clients; try both.
-        var lastError: Error?
-        for path in ["/userres/v1/get_res_download_url",
-                     "/nd.bizuserres.s/v1/get_res_download_url"] {
-            do {
-                let resp = try await apiPost(path, body: ["fileId": fileID],
-                                             timeout: 8)
-                let data = resp["data"] as? [String: Any] ?? [:]
-                let raw = (data["signedURL"] as? String) ?? (data["downloadUrl"] as? String) ?? ""
-                if let url = URL(string: raw), url.scheme?.hasPrefix("http") == true {
+        if let cached = signedURLCache[fileID],
+           Date().timeIntervalSince(cached.at) < 600 {
+            return cached.url
+        }
+        let paths = ["/userres/v1/get_res_download_url",
+                     "/nd.bizuserres.s/v1/get_res_download_url"]
+        let url = try await withThrowingTaskGroup(of: URL.self) { group in
+            for path in paths {
+                group.addTask { @MainActor in
+                    let resp = try await self.apiPost(
+                        path, body: ["fileId": fileID],
+                        timeout: 8, retryTransient: true)
+                    let data = resp["data"] as? [String: Any] ?? [:]
+                    let raw = (data["signedURL"] as? String)
+                        ?? (data["downloadUrl"] as? String) ?? ""
+                    guard let url = URL(string: raw),
+                          url.scheme?.hasPrefix("http") == true else {
+                        throw GuangYaError.emptyResponse("获取直链")
+                    }
                     return url
                 }
-                lastError = GuangYaError.emptyResponse("获取直链")
-            } catch {
-                lastError = error
             }
+            var lastError: Error?
+            while let result = await group.nextResult() {
+                switch result {
+                case .success(let url):
+                    group.cancelAll()
+                    return url
+                case .failure(let error):
+                    lastError = error
+                }
+            }
+            throw lastError ?? GuangYaError.emptyResponse("获取直链")
         }
-        throw lastError ?? GuangYaError.emptyResponse("获取直链")
+        signedURLCache[fileID] = (url, Date())
+        return url
     }
 
     /// Download a cloud file into Documents/Downloads via its direct URL.
@@ -454,16 +487,31 @@ final class GuangYaClient: ObservableObject {
         return try await postJSON(base: accountBase, path: path, body: body, headers: headers)
     }
 
+    /// Authenticated API call with the two recoveries that were
+    /// missing when entering the drive "sometimes errored" (v1.8):
+    /// 1. GuangYa reports an expired access token as HTTP 200 with
+    ///    a non-success `msg` envelope, not HTTP 401 — the old code
+    ///    only refreshed on 401/403, so the first drive entry after
+    ///    token expiry failed until some other call refreshed it.
+    ///    Envelope auth errors now refresh once and retry.
+    /// 2. Read-only calls (`retryTransient`) retry once after a
+    ///    short backoff on network-level failures (timeout / lost
+    ///    connection), instead of surfacing a dead error page.
     private func apiPost(_ path: String, body: [String: Any],
-                         timeout: TimeInterval = 30) async throws -> [String: Any] {
+                         timeout: TimeInterval = 30,
+                         retryTransient: Bool = false) async throws -> [String: Any] {
         if accessToken == nil {
             guard refreshToken != nil else { throw GuangYaError.notLoggedIn }
             try await refreshAccessToken()
         }
         do {
-            return try await apiPostOnce(path, body: body, timeout: timeout)
+            let resp = try await apiPostOnce(path, body: body, timeout: timeout)
+            if Self.isAuthExpiredEnvelope(resp), refreshToken != nil {
+                try await refreshAccessToken()
+                return try await apiPostOnce(path, body: body, timeout: timeout)
+            }
+            return resp
         } catch let error as GuangYaError {
-            // Token may have expired; refresh once and retry.
             if case .server(let message) = error,
                message.hasPrefix("HTTP 401") || message.hasPrefix("HTTP 403"),
                refreshToken != nil {
@@ -471,7 +519,26 @@ final class GuangYaClient: ObservableObject {
                 return try await apiPostOnce(path, body: body, timeout: timeout)
             }
             throw error
+        } catch let error as URLError where retryTransient
+            && Self.isTransient(error) {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            return try await apiPostOnce(path, body: body, timeout: timeout)
         }
+    }
+
+    private static func isTransient(_ error: URLError) -> Bool {
+        [.timedOut, .networkConnectionLost, .cannotConnectToHost,
+         .dnsLookupFailed, .notConnectedToInternet].contains(error.code)
+    }
+
+    /// True when the JSON envelope says the access token is no
+    /// longer accepted (msg/code spellings vary by endpoint).
+    private static func isAuthExpiredEnvelope(_ resp: [String: Any]) -> Bool {
+        let msg = ((resp["msg"] as? String) ?? "").lowercased()
+        if msg.isEmpty || msg == "success" { return false }
+        let markers = ["token", "unauthorized", "未登录", "登录过期",
+                       "登陆过期", "请重新登录", "401"]
+        return markers.contains { msg.contains($0) }
     }
 
     private func apiPostOnce(_ path: String, body: [String: Any],
@@ -559,14 +626,22 @@ final class GuangYaClient: ObservableObject {
     }
 
     private func refreshAccessToken() async throws {
-        guard let refresh = refreshToken else { throw GuangYaError.notLoggedIn }
-        let resp = try await accountPost("/v1/auth/token", body: [
-            "client_id": clientID,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh,
-        ])
-        try storeTokens(from: resp, keepExistingRefresh: true)
-        isLoggedIn = true
+        if let refreshTask { return try await refreshTask.value }
+        let task = Task { @MainActor in
+            guard let refresh = self.refreshToken else {
+                throw GuangYaError.notLoggedIn
+            }
+            let resp = try await self.accountPost("/v1/auth/token", body: [
+                "client_id": self.clientID,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh,
+            ])
+            try self.storeTokens(from: resp, keepExistingRefresh: true)
+            self.isLoggedIn = true
+        }
+        refreshTask = task
+        defer { refreshTask = nil }
+        try await task.value
     }
 
     private func validateToken() async throws {

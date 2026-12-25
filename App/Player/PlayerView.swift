@@ -24,9 +24,38 @@ import UIKit
 /// embedded MPVolumeView, and the bars only cover their own
 /// strips so the middle of the screen always receives gestures.
 struct PlayerView: View {
-    let url: URL
+    /// Nil while a cloud signed URL is still being fetched: the
+    /// player opens *immediately* on tap with a loading stage
+    /// instead of leaving the user on the file list for seconds
+    /// (v1.8 slow-start fix).
+    let url: URL?
     var headers: [String: String] = [:]
     var title: String = ""
+    var resolveURL: (() async throws
+        -> (url: URL, headers: [String: String]))?
+
+    init(url: URL, headers: [String: String] = [:],
+         title: String = "") {
+        self.url = url
+        self.headers = headers
+        self.title = title
+        self.resolveURL = nil
+    }
+
+    init(title: String,
+         resolve: @escaping () async throws
+            -> (url: URL, headers: [String: String])) {
+        self.url = nil
+        self.title = title
+        self.resolveURL = resolve
+    }
+
+    init(cloudItem item: CloudPlayItem) {
+        self.url = item.url
+        self.headers = item.headers
+        self.title = item.title
+        self.resolveURL = item.resolve
+    }
 
     @StateObject private var controller = PlayerController()
     @State private var preference = PlayerKernel.stored
@@ -43,6 +72,16 @@ struct PlayerView: View {
     @State private var levelHUDGeneration = 0
     @State private var seekFlash: SeekFlash?
     @State private var isLandscape = false
+    /// Fullscreen state machine (v1.8 freeze fix): `isLandscape`
+    /// is synced from the *scene's* interface orientation, never
+    /// blindly toggled; `rotating` debounces taps while a geometry
+    /// update is in flight; iPad uses `immersive` (hide bars)
+    /// instead of rotating at all.
+    @State private var rotating = false
+    @State private var immersive = false
+    @State private var resolving = false
+    @State private var resolveError: String?
+    @State private var resolveTask: Task<Void, Never>?
     @State private var screenshot: UIImage?
     @State private var showShare = false
     @State private var dragAnchor: DragAnchor?
@@ -53,7 +92,11 @@ struct PlayerView: View {
     private var barPadding: CGFloat { isRegular ? 32 : 16 }
 
     private var displayTitle: String {
-        title.isEmpty ? url.lastPathComponent : title
+        title.isEmpty ? (url?.lastPathComponent ?? "") : title
+    }
+
+    private var effectiveFullscreen: Bool {
+        isRegular ? immersive : isLandscape
     }
 
     var body: some View {
@@ -70,10 +113,29 @@ struct PlayerView: View {
                 .frame(width: 1, height: 1)
                 .opacity(0.01)
                 .allowsHitTesting(false)
-            if controller.isBuffering, controller.errorText == nil {
-                ProgressView()
-                    .tint(.white)
-                    .scaleEffect(1.4)
+            if resolving {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(1.4)
+                    Text("正在获取播放地址…")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("player-loading")
+            } else if controller.isBuffering,
+                      controller.errorText == nil {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(1.4)
+                    Text("正在缓冲…")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("player-buffering")
             }
             if let seekFlash {
                 seekRipple(seekFlash)
@@ -86,7 +148,7 @@ struct PlayerView: View {
             if let levelHUD {
                 levelIndicator(levelHUD)
             }
-            if let error = controller.errorText {
+            if let error = resolveError ?? controller.errorText {
                 errorOverlay(error)
             } else if controlsVisible, !locked {
                 topBar
@@ -110,19 +172,44 @@ struct PlayerView: View {
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(!controlsVisible)
         .onAppear {
-            isLandscape = UIDevice.current.orientation.isLandscape
-            if !isRegular {
-                requestOrientation(.landscape)
-                isLandscape = true
+            // v1.8: do NOT force landscape on open. The old code
+            // rotated to landscape and set isLandscape=true
+            // unconditionally, so the first fullscreen tap
+            // "exited" to portrait and the second tap raced a
+            // geometry update against the fullScreenCover and
+            // froze (user device report). Open in the current
+            // orientation; the button enters landscape.
+            isLandscape = currentInterfaceOrientation.isLandscape
+            if let url {
+                controller.start(url: url, headers: headers,
+                                 title: displayTitle,
+                                 preference: preference)
+            } else if resolveURL != nil {
+                // Backend init overlaps the signed-URL fetch.
+                controller.prepare(title: displayTitle,
+                                   preference: preference)
+                startResolve()
             }
-            controller.start(url: url, headers: headers,
-                             title: displayTitle,
-                             preference: preference)
             scheduleHideControls()
         }
         .onDisappear {
+            resolveTask?.cancel()
+            resolveTask = nil
             controller.stop()
-            if !isRegular { requestOrientation(.portrait) }
+            if !isRegular {
+                OrientationLock.restorePortrait()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIDevice.orientationDidChangeNotification)) { _ in
+            // Physical rotation: sync from the scene, the single
+            // source of truth, instead of trusting our toggle.
+            if !rotating {
+                isLandscape = currentInterfaceOrientation.isLandscape
+            }
+        }
+        .onChange(of: controller.stallHint) { hint in
+            if let hint { flashHUD(hint) }
         }
         .background { keyboardShortcuts }
         .sheet(isPresented: $showShare) {
@@ -430,7 +517,7 @@ struct PlayerView: View {
 
     private var fullscreenButton: some View {
         Button { toggleFullscreen() } label: {
-            Image(systemName: isLandscape
+            Image(systemName: effectiveFullscreen
                   ? "arrow.down.right.and.arrow.up.left"
                   : "arrow.up.left.and.arrow.down.right")
                 .font(.system(size: 17, weight: .semibold))
@@ -439,17 +526,94 @@ struct PlayerView: View {
                 .overlay(Circle().stroke(.white.opacity(0.18)))
                 .contentShape(Circle())
         }
-        .accessibilityLabel(isLandscape ? "退出全屏" : "全屏")
+        .accessibilityLabel(effectiveFullscreen ? "退出全屏" : "全屏")
         .accessibilityIdentifier("player-fullscreen")
+        .disabled(rotating)
+        .opacity(rotating ? 0.5 : 1)
     }
 
+    /// Fullscreen toggle, v1.8 redo. Root causes of the freeze:
+    /// state was blindly toggled (desynced from the real
+    /// interface orientation), geometry updates were fired with
+    /// no completion handling or debounce (a second tap raced
+    /// the first rotation inside fullScreenCover), and there was
+    /// no app-delegate orientation mask, so requests could be
+    /// silently dropped mid-transition. Now: one source of truth
+    /// (scene orientation), taps debounced while rotating, mask
+    /// pinned to the target during the transition then released,
+    /// errors revert state. iPad never rotates: fullscreen =
+    /// immersive (bars hidden).
     private func toggleFullscreen() {
         PBHaptics.tap()
-        isLandscape.toggle()
-        requestOrientation(isLandscape ? .landscape : .portrait)
-        flashHUD(isLandscape ? "全屏" : "退出全屏")
+        if isRegular {
+            immersive.toggle()
+            controlsVisible = !immersive
+            flashHUD(immersive ? "全屏" : "退出全屏")
+            if !immersive { scheduleHideControls() }
+            return
+        }
+        guard !rotating else { return }
+        let targetLandscape = !currentInterfaceOrientation.isLandscape
+        rotating = true
+        OrientationLock.pin(targetLandscape ? .landscape : .portrait)
+        flashHUD(targetLandscape ? "全屏" : "退出全屏")
         controlsVisible = true
-        scheduleHideControls()
+        requestOrientation(targetLandscape ? .landscape : .portrait) { error in
+            DispatchQueue.main.async {
+                if error != nil {
+                    OrientationLock.release()
+                    isLandscape = currentInterfaceOrientation.isLandscape
+                    flashHUD("旋转失败，请再试一次")
+                } else {
+                    isLandscape = targetLandscape
+                }
+                // Debounce: ignore taps until the rotation
+                // animation has settled, then release the mask
+                // so physical rotation works again.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                    OrientationLock.release()
+                    isLandscape = currentInterfaceOrientation.isLandscape
+                    rotating = false
+                    scheduleHideControls()
+                }
+            }
+        }
+    }
+
+    private var currentInterfaceOrientation: UIInterfaceOrientation {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.interfaceOrientation ?? .portrait
+    }
+
+    /// Fetch the cloud signed URL inside the already-open player.
+    /// Back/cancel dismisses the cover, which cancels this task
+    /// in onDisappear; failure lands on the error overlay with
+    /// retry instead of a dead spinner.
+    private func startResolve() {
+        guard let resolveURL, resolveTask == nil else { return }
+        resolving = true
+        resolveError = nil
+        resolveTask = Task {
+            do {
+                let result = try await resolveURL()
+                guard !Task.isCancelled else { return }
+                resolving = false
+                resolveTask = nil
+                controller.start(url: result.url,
+                                 headers: result.headers,
+                                 title: displayTitle,
+                                 preference: preference)
+            } catch is CancellationError {
+                resolving = false
+                resolveTask = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                resolving = false
+                resolveTask = nil
+                resolveError = "获取播放地址失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private var kernelMenu: some View {
@@ -664,8 +828,13 @@ struct PlayerView: View {
                 .multilineTextAlignment(.center)
             HStack(spacing: 14) {
                 Button("重试") {
-                    controller.retry()
-                    flashHUD("正在重试…")
+                    if resolveError != nil {
+                        flashHUD("正在重试…")
+                        startResolve()
+                    } else {
+                        controller.retry()
+                        flashHUD("正在重试…")
+                    }
                 }
                 .accessibilityIdentifier("player-retry")
                     .buttonStyle(.pbProminent())
@@ -781,12 +950,16 @@ struct PlayerView: View {
         scheduleHideControls()
     }
 
-    private func requestOrientation(_ mask: UIInterfaceOrientationMask) {
+    private func requestOrientation(
+        _ mask: UIInterfaceOrientationMask,
+        completion: @escaping (Error?) -> Void) {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first
-        else { return }
+        else { completion(nil); return }
         scene.requestGeometryUpdate(
-            .iOS(interfaceOrientations: mask)) { _ in }
+            .iOS(interfaceOrientations: mask)) { error in
+            completion(error)
+        }
     }
 
     private func timeText(_ seconds: Double) -> String {

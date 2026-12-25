@@ -29,9 +29,6 @@ struct CloudTaskSection: View {
     private var busy: Bool { busyAction != nil }
     @State private var message: String?
     @State private var pendingProvider: CloudProvider?
-    /// In-flight cloud-play URL fetch; cancellable so a stalled
-    /// signed-URL request can never wedge the page (v1.5.2).
-    @State private var playTask: Task<Void, Never>?
     @State private var downloadProgress: Double?
 
     private var current: DownloadTask {
@@ -47,12 +44,6 @@ struct CloudTaskSection: View {
             }
             if busy {
                 HStack { ProgressView(); Text("处理中…") }
-            }
-            if playTask != nil {
-                Button("取消获取播放地址", role: .cancel) {
-                    playTask?.cancel()
-                }
-                .accessibilityIdentifier("cloud-play-cancel")
             }
             if let downloadProgress {
                 ProgressView(value: downloadProgress) {
@@ -303,50 +294,28 @@ struct CloudTaskSection: View {
         }
     }
 
-    /// Fetch the signed play URL with a hard 15s deadline and a
-    /// cancel button. Before v1.5.2 this awaited two sequential
-    /// 30s-timeout requests with only a small spinner: on a
-    /// stalled connection the page looked frozen for a minute.
+    /// v1.8 slow-start fix: open the player *immediately* and
+    /// fetch the signed URL inside it (loading stage + back to
+    /// cancel). Before, the tap awaited the fetch on this page
+    /// for seconds with only a small spinner, which read as
+    /// "点视频要过好几秒、很卡".
     private func play(_ file: CloudFileItem) {
-        guard playTask == nil else { return }
-        busyAction = "play-\(file.id)"
-        message = "正在获取播放地址…"
         let task = current
-        playTask = Task {
-            defer {
-                busyAction = nil
-                playTask = nil
-            }
-            do {
-                let result = try await withThrowingTaskGroup(
-                    of: (url: URL, headers: [String: String]).self
-                ) { group in
-                    group.addTask {
-                        try await store.cloudPlayURL(for: task,
-                                                     file: file)
-                    }
-                    group.addTask {
-                        try await Task.sleep(
-                            nanoseconds: 15_000_000_000)
-                        throw CloudPlayTimeout()
-                    }
-                    let first = try await group.next()!
-                    group.cancelAll()
-                    return first
+        let store = store
+        playItem = CloudPlayItem(title: file.name) {
+            try await withThrowingTaskGroup(
+                of: (url: URL, headers: [String: String]).self
+            ) { group in
+                group.addTask {
+                    try await store.cloudPlayURL(for: task, file: file)
                 }
-                guard !Task.isCancelled else { return }
-                message = nil
-                playItem = CloudPlayItem(url: result.url,
-                                         headers: result.headers,
-                                         title: file.name)
-            } catch is CancellationError {
-                message = "已取消获取播放地址"
-            } catch is CloudPlayTimeout {
-                message = "获取播放地址超时（15 秒），请检查网络后重试"
-                toast = .warn("获取播放地址超时，请重试")
-            } catch {
-                message = error.localizedDescription
-                toast = .warn("云端播放失败：\(error.localizedDescription)")
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 15_000_000_000)
+                    throw CloudPlayTimeout()
+                }
+                let first = try await group.next()!
+                group.cancelAll()
+                return first
             }
         }
     }
@@ -376,11 +345,34 @@ struct CloudTaskSection: View {
     }
 }
 
-private struct CloudPlayTimeout: Error {}
+struct CloudPlayTimeout: LocalizedError {
+    var errorDescription: String? {
+        "获取播放地址超时（15 秒），请检查网络后重试"
+    }
+}
 
+/// A cloud video handed to the player. Either the URL is already
+/// known, or `resolve` fetches the signed URL while the player
+/// shows its loading stage (v1.8 instant-open).
 struct CloudPlayItem: Identifiable {
-    let url: URL
+    let id = UUID()
+    var url: URL?
     var headers: [String: String] = [:]
     var title: String = ""
-    var id: String { url.absoluteString }
+    var resolve: (() async throws
+        -> (url: URL, headers: [String: String]))?
+
+    init(url: URL, headers: [String: String] = [:],
+         title: String = "") {
+        self.url = url
+        self.headers = headers
+        self.title = title
+    }
+
+    init(title: String,
+         resolve: @escaping () async throws
+            -> (url: URL, headers: [String: String])) {
+        self.title = title
+        self.resolve = resolve
+    }
 }

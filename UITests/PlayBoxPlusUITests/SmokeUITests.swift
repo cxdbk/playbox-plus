@@ -585,6 +585,12 @@ final class SmokeUITests: XCTestCase {
             element(app, "player-loading")
                 .waitForExistence(timeout: 3),
             "player loading stage should appear immediately")
+        // Back must be reachable during the loading stage too
+        // (CI runs #28/#29: back vanished after kernel menu).
+        XCTAssertTrue(
+            element(app, "player-back")
+                .waitForExistence(timeout: 3),
+            "back button should exist during loading stage")
         screenshot(app, "23-cloud-play-loading")
         XCTAssertTrue(
             element(app, "player-kernel-menu")
@@ -737,14 +743,24 @@ final class SmokeUITests: XCTestCase {
         // slow press-drag is how a finger reveals swipe actions
         // and is not swallowed by the context-menu recognizer).
         XCTAssertTrue(rowA.isHittable, "row A hittable before swipe")
-        let swipeStart = rowA.coordinate(
-            withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
-        let swipeEnd = rowA.coordinate(
-            withNormalizedOffset: CGVector(dx: 0.30, dy: 0.5))
-        swipeStart.press(forDuration: 0.1, thenDragTo: swipeEnd)
-        let swipeDelete = app.buttons["删除"].firstMatch
+        // Standard swipeLeft first (row is now plain content +
+        // swipeActions); coordinate drag as fallback. Assert on
+        // the swipe action's own identifier so the always-visible
+        // trash button cannot satisfy this by accident.
+        rowA.swipeLeft()
+        let swipeDelete = element(app, "local-swipe-delete")
+        if !swipeDelete.waitForExistence(timeout: 4) {
+            let swipeStart = rowA.coordinate(
+                withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+            let swipeEnd = rowA.coordinate(
+                withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
+            swipeStart.press(forDuration: 0.05, thenDragTo: swipeEnd,
+                             withVelocity: .slow,
+                             thenHoldForDuration: 0.5)
+        }
         XCTAssertTrue(swipeDelete.waitForExistence(timeout: 8),
                       "swipe should reveal delete")
+        screenshot(app, "26b-local-swipe-delete")
         swipeDelete.tap()
         confirmDelete()
         XCTAssertTrue(toast(app, containing: "已删除 1 个文件", timeout: 8),

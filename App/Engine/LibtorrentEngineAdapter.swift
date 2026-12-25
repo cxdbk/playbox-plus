@@ -137,23 +137,41 @@ final class LibtorrentEngineAdapter: DownloadEngine {
                 reason: unavailableReason ?? "未知原因"
             )
         }
-        refreshNetworkProfile()
-        let bridge = LibtorrentBridge.shared()
-        try bridge.startSession(withDownloadDirectory: downloadDirectory.path)
-        // Remember the file selection before adding, so it is applied as
-        // soon as metadata is available (magnet links included).
-        applyFileSelection(taskID: task.id, indexes: task.selectedFileIndexes)
-        switch task.kind {
-        case .magnet:
-            try bridge.addMagnetURI(task.source, taskID: task.id.uuidString)
-        case .torrentFile:
-            let path = downloadDirectory
-                .appendingPathComponent("Torrents")
-                .appendingPathComponent(task.source).path
-            try bridge.addTorrentFile(atPath: path, taskID: task.id.uuidString)
-        case .ed2k, .http:
-            throw EngineError.unsupportedTaskKind
-        }
+        // Session creation (lt::session ctor + DHT state restore
+        // + add torrent) is synchronous C++ work; running it on
+        // the caller's actor (MainActor via TaskStore) blocked
+        // launch when resumable tasks restarted (CI #28/#29
+        // "Unable to monitor event loop"). Bridge methods are
+        // mutex-guarded, so run them on a background queue.
+        let env = NetworkEnvironment.current()
+        let selected = (task.selectedFileIndexes?.isEmpty == true)
+            ? nil : task.selectedFileIndexes
+        try await Task.detached(priority: .userInitiated) {
+            let bridge = LibtorrentBridge.shared()
+            bridge.applyNetworkProfile(
+                withVPNCompat: env.vpnCompatActive,
+                interfaceNames: env.interfaceNames,
+                tunnelIPv4: env.tunnelIPv4,
+                uploadRateLimit: env.uploadLimit.bridgeValue)
+            try bridge.startSession(
+                withDownloadDirectory: downloadDirectory.path)
+            bridge.setFilePriorities(
+                forTaskID: task.id.uuidString,
+                selectedIndexes: selected?.map { NSNumber(value: $0) })
+            switch task.kind {
+            case .magnet:
+                try bridge.addMagnetURI(task.source,
+                                        taskID: task.id.uuidString)
+            case .torrentFile:
+                let path = downloadDirectory
+                    .appendingPathComponent("Torrents")
+                    .appendingPathComponent(task.source).path
+                try bridge.addTorrentFile(atPath: path,
+                                          taskID: task.id.uuidString)
+            case .ed2k, .http:
+                throw EngineError.unsupportedTaskKind
+            }
+        }.value
     }
 
     func applyFileSelection(taskID: UUID, indexes: [Int]?) {

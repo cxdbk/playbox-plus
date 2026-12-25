@@ -34,9 +34,34 @@ final class TaskStore: ObservableObject {
         documentsDirectory.appendingPathComponent("tasks.json")
     }
 
+    private var bootstrapped = false
+    private var lastProgressSave = Date.distantPast
+
     init() {
+        // Launch path stays light (CI runs #28/#29: relaunch
+        // hung with "Unable to monitor event loop" — init wired
+        // engine callbacks, which created the libtorrent bridge,
+        // and immediately restarted every downloading task,
+        // creating the lt::session + DHT restore synchronously
+        // on the main actor before the first frame). Init only
+        // loads persisted tasks; engine wiring, cloud polling
+        // and resumable-task restart happen in bootstrap(),
+        // after the UI is up.
         try? fileManager.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
         load()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            self?.bootstrap()
+        }
+    }
+
+    /// Engine wiring + cloud polling + restart of tasks left
+    /// downloading. Idempotent; also called synchronously from
+    /// user-initiated engine actions so a tap in the first
+    /// seconds never races the delayed bootstrap.
+    func bootstrap() {
+        guard !bootstrapped else { return }
+        bootstrapped = true
         startCloudPolling()
         if let bitTorrent = engines.bitTorrent as? LibtorrentEngineAdapter {
             bitTorrent.onProgress = { [weak self] progress in
@@ -61,16 +86,12 @@ final class TaskStore: ObservableObject {
                 }
             }
         }
-        // Re-evaluate the engine profile live when the network
-        // changes (VPN toggled, Wi-Fi <-> cellular): apply the
-        // matching profile and re-announce active local tasks so
-        // peer discovery restarts on the new path immediately.
         NetworkMonitor.shared.onChange = { [weak self] in
             Task { @MainActor in self?.handleNetworkChange() }
         }
         // Tasks left in "downloading" from a previous run have no
-        // engine session after relaunch; without this they sit at
-        // 0 peers forever. Restart them.
+        // engine session after relaunch; restart them (engine
+        // start itself now runs off the main thread).
         let resumable = tasks.filter {
             $0.status == .downloading && !$0.isCloudTask && $0.kind != .http
         }
@@ -179,6 +200,7 @@ final class TaskStore: ObservableObject {
     // MARK: - Engine actions
 
     func start(_ task: DownloadTask) async {
+        bootstrap()
         if task.isCloudTask {
             await refreshCloudTask(task)
             return
@@ -291,7 +313,13 @@ final class TaskStore: ObservableObject {
 
     func applyProgress(_ progress: EngineProgress) {
         liveStats[progress.taskID] = progress
-        update(progress.taskID) {
+        // Progress ticks arrive ~1/s per task; persisting JSON
+        // atomically on the main actor every tick is needless
+        // launch/runtime jank. Persist at most every 5s here;
+        // status-changing actions still save immediately.
+        let shouldPersist = Date().timeIntervalSince(lastProgressSave) > 5
+        if shouldPersist { lastProgressSave = Date() }
+        update(progress.taskID, persist: shouldPersist) {
             $0.progress = progress.fractionComplete
             if let totalSize = progress.totalSize, totalSize > 0 {
                 $0.totalSize = totalSize
@@ -465,10 +493,11 @@ final class TaskStore: ObservableObject {
 
     // MARK: - Persistence
 
-    func update(_ id: UUID, mutate: (inout DownloadTask) -> Void) {
+    func update(_ id: UUID, persist: Bool = true,
+                mutate: (inout DownloadTask) -> Void) {
         guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
         mutate(&tasks[index])
-        save()
+        if persist { save() }
     }
 
     private func load() {

@@ -85,49 +85,70 @@ struct LocalFilesView: View {
     }
 
     private func row(_ url: URL) -> some View {
-        // A real Button, not onTapGesture on an HStack (CI run
-        // #28: XCUI swipeLeft on the gesture row never revealed
-        // swipe actions and the event loop went unresponsive —
-        // the tap+context-menu recognizers fight the List's
-        // swipe recognizer; a Button cell is the standard
-        // swipe/context-menu host).
-        Button {
-            PBHaptics.tap()
-            if selecting {
-                if selected.contains(url) {
-                    selected.remove(url)
-                } else {
-                    selected.insert(url)
-                }
-            } else {
-                playURL = url
-            }
-        } label: {
+        // Plain HStack row (CI runs #28/#29: both the
+        // onTapGesture row and the Button row failed to reveal
+        // swipe actions under XCUI — a Button cell with
+        // contextMenu makes the List treat the whole row as a
+        // control whose recognizers fight the swipe). Plain
+        // content + swipeActions is the configuration List
+        // handles natively; long-press menu kept, and a visible
+        // trash button guarantees delete is reachable even if a
+        // swipe is missed.
         HStack(spacing: 12) {
-            if selecting {
-                Image(systemName: selected.contains(url)
-                      ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(selected.contains(url)
-                                     ? PBTheme.accent : .secondary)
+            Button {
+                PBHaptics.tap()
+                if selecting {
+                    if selected.contains(url) {
+                        selected.remove(url)
+                    } else {
+                        selected.insert(url)
+                    }
+                } else {
+                    playURL = url
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    if selecting {
+                        Image(systemName: selected.contains(url)
+                              ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(selected.contains(url)
+                                             ? PBTheme.accent : .secondary)
+                    }
+                    Image(systemName: "film")
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(url.lastPathComponent).lineLimit(2)
+                        Text(fileSizeText(url))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !selecting {
+                        Image(systemName: "play.circle")
+                            .foregroundStyle(PBTheme.accent)
+                    }
+                }
+                .contentShape(Rectangle())
             }
-            Image(systemName: "film")
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(url.lastPathComponent).lineLimit(2)
-                Text(fileSizeText(url))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
+            .buttonStyle(.plain)
             if !selecting {
-                Image(systemName: "play.circle")
-                    .foregroundStyle(PBTheme.accent)
+                Button {
+                    PBHaptics.tap()
+                    deleteTargets = [url]
+                    showDeleteConfirm = true
+                } label: {
+                    Image(systemName: "trash")
+                        .foregroundStyle(.red.opacity(0.85))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("删除文件")
+                .accessibilityIdentifier(
+                    "local-delete-\(url.lastPathComponent)")
             }
         }
-        .contentShape(Rectangle())
-        }
-        .buttonStyle(.pbPlain)
         .contextMenu {
             Button {
                 playURL = url
@@ -142,6 +163,7 @@ struct LocalFilesView: View {
                 deleteTargets = [url]
                 showDeleteConfirm = true
             } label: { Label("删除", systemImage: "trash") }
+            .accessibilityIdentifier("local-swipe-delete")
         }
         .accessibilityIdentifier("local-file-\(url.lastPathComponent)")
         .listRowBackground(PBTheme.background)

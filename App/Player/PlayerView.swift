@@ -90,6 +90,11 @@ struct PlayerView: View {
     @State private var resolving = false
     @State private var resolveError: String?
     @State private var resolveTask: Task<Void, Never>?
+    /// Cached track lists: querying mediaSelectionGroup on every
+    /// body render (poll publishes 2x/s) can synchronously wait
+    /// on a remote asset and stall the main thread.
+    @State private var cachedAudioTracks: [PlayerTrack] = []
+    @State private var cachedSubtitleTracks: [PlayerTrack] = []
     @State private var screenshot: UIImage?
     @State private var showShare = false
     @State private var dragAnchor: DragAnchor?
@@ -159,10 +164,20 @@ struct PlayerView: View {
             }
             if let error = resolveError ?? controller.errorText {
                 errorOverlay(error)
-            } else if controlsVisible, !locked {
-                topBar
-                bottomBar
             }
+            // Back must stay visible/tappable while resolving and
+            // on the error overlay (CI runs #28/#29: kernel menu
+            // was found, then player-back vanished — the error
+            // overlay replaced both bars, and the auto-hide timer
+            // could also fire mid-resolve). Top bar therefore
+            // shows whenever resolving/error, regardless of the
+            // auto-hide state; bottom bar follows controlsVisible.
+            // Bars are overlays sized to their own strips (see
+            // .overlay modifiers below), not full-screen
+            // VStack+Spacer stacks: the old bottom bar's Spacer
+            // covered the whole screen above the top bar in the
+            // ZStack, swallowing taps meant for the back button
+            // and the gesture layer.
             if locked {
                 VStack {
                     Spacer()
@@ -175,6 +190,20 @@ struct PlayerView: View {
                     .accessibilityIdentifier("player-unlock")
                     .padding(.bottom, 28)
                 }
+            }
+        }
+        .overlay(alignment: .top) {
+            if !locked,
+               controlsVisible || resolving
+                || resolveError != nil
+                || controller.errorText != nil {
+                topBar
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if controlsVisible, !locked,
+               resolveError == nil, controller.errorText == nil {
+                bottomBar
             }
         }
         .navigationBarHidden(true)
@@ -220,6 +249,15 @@ struct PlayerView: View {
         }
         .onChange(of: controller.stallHint) { hint in
             if let hint { flashHUD(hint) }
+        }
+        .onChange(of: controller.duration) { duration in
+            if duration > 0, cachedAudioTracks.isEmpty,
+               cachedSubtitleTracks.isEmpty {
+                cachedAudioTracks = controller.backend?
+                    .audioTracks() ?? []
+                cachedSubtitleTracks = controller.backend?
+                    .subtitleTracks() ?? []
+            }
         }
         .background { keyboardShortcuts }
         .sheet(isPresented: $showShare) {
@@ -379,7 +417,6 @@ struct PlayerView: View {
     // MARK: Bars
 
     private var topBar: some View {
-        VStack(spacing: 0) {
             HStack(spacing: 12) {
                 glassButton(systemImage: "chevron.left", size: 40) {
                     dismiss()
@@ -405,14 +442,10 @@ struct PlayerView: View {
                     colors: [.black.opacity(0.65), .clear],
                     startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea(edges: .top))
-            Spacer()
-        }
         .transition(.opacity)
     }
 
     private var bottomBar: some View {
-        VStack(spacing: 0) {
-            Spacer()
             VStack(spacing: 10) {
                 progressBar
                 HStack(spacing: isRegular ? 22 : 14) {
@@ -446,7 +479,6 @@ struct PlayerView: View {
                     colors: [.clear, .black.opacity(0.7)],
                     startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea(edges: .bottom))
-        }
         .transition(.opacity)
     }
 
@@ -610,6 +642,7 @@ struct PlayerView: View {
                 guard !Task.isCancelled else { return }
                 resolving = false
                 resolveTask = nil
+                controlsVisible = true
                 controller.start(url: result.url,
                                  headers: result.headers,
                                  title: displayTitle,
@@ -720,8 +753,8 @@ struct PlayerView: View {
 
     @ViewBuilder
     private var trackMenuContent: some View {
-        let audio = controller.backend?.audioTracks() ?? []
-        let subs = controller.backend?.subtitleTracks() ?? []
+        let audio = cachedAudioTracks
+        let subs = cachedSubtitleTracks
         if audio.isEmpty && subs.isEmpty {
             Text("无可选音轨/字幕")
         }
@@ -909,7 +942,11 @@ struct PlayerView: View {
         guard !ProcessInfo.processInfo.arguments
             .contains("--uitest-player") else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-            if controller.isPlaying, !locked {
+            // Never auto-hide while resolving a cloud URL or
+            // showing an error: the back button must stay
+            // reachable (CI runs #28/#29, user freeze reports).
+            if controller.isPlaying, !locked, !resolving,
+               resolveError == nil, controller.errorText == nil {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     controlsVisible = false
                 }

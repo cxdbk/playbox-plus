@@ -40,7 +40,7 @@ struct CloudFileItem: Identifiable, Equatable {
     }
 
     var isMedia: Bool {
-        ["mp4", "m4v", "mov", "mkv", "avi", "mp3", "m4a", "aac", "flac", "wav"]
+        ["mp4", "m4v", "mov", "mkv", "avi", "rmvb", "rm", "flv", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg", "vob", "asf", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus"]
             .contains((name as NSString).pathExtension.lowercased())
     }
 }

@@ -51,7 +51,7 @@ struct TaskFile: Identifiable, Codable, Equatable {
 
     var isMedia: Bool {
         let ext = (path as NSString).pathExtension.lowercased()
-        return ["mp4", "m4v", "mov", "mkv", "avi", "mp3", "m4a", "aac", "flac", "wav"].contains(ext)
+        return ["mp4", "m4v", "mov", "mkv", "avi", "rmvb", "rm", "flv", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg", "vob", "asf", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus"].contains(ext)
     }
 
     /// AVPlayer can play these containers natively; MKV/AVI need VLCKit.

@@ -97,18 +97,14 @@ struct CloudTaskSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack {
-                    if file.isAVPlayerPlayable {
+                    if file.isMedia {
                         Button {
                             play(file)
                         } label: {
                             Label("云端播放", systemImage: "play.circle.fill")
                         }
                         .buttonStyle(.bordered)
-                    } else if file.isMedia {
-                        Text("需 VLCKit 播放，可先下载到本地")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
+                                        }
                     Button {
                         download(file)
                     } label: {

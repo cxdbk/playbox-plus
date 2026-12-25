@@ -1,0 +1,435 @@
+import AVFoundation
+import AVKit
+import SwiftUI
+import UIKit
+import VLCKit
+
+/// Playback kernels (v1.4): system AVPlayer + VLCKit (libVLC) + mpv
+/// (libmpv via MPVKit). AVPlayer is best for MP4/HLS (hardware decode,
+/// PiP); VLC/mpv cover MKV/HEVC/AVI/RMVB and odd codecs AVPlayer
+/// refuses. All three sit behind `PlayerBackend` so the UI has one
+/// control surface.
+enum PlayerKernel: String, CaseIterable, Identifiable {
+    case auto, system, vlc, mpv
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "自动"
+        case .system: return "系统"
+        case .vlc: return "VLC"
+        case .mpv: return "mpv"
+        }
+    }
+    private static let key = "playbox.playerKernel"
+    static var stored: PlayerKernel {
+        get {
+            UserDefaults.standard.string(forKey: key)
+                .flatMap(PlayerKernel.init(rawValue:)) ?? .auto
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+    }
+
+    /// Auto routing by container (title extension wins for cloud
+    /// direct links whose URL has no meaningful extension).
+    static func resolved(url: URL, title: String) -> PlayerKernel {
+        let ext = (title as NSString).pathExtension.lowercased().isEmpty
+            ? url.pathExtension.lowercased()
+            : (title as NSString).pathExtension.lowercased()
+        switch ext {
+        case "mp4", "m4v", "mov", "m3u8", "mp3", "m4a", "aac", "wav":
+            return .system
+        case "mkv", "avi", "rmvb", "rm", "flv", "wmv", "ts", "m2ts",
+             "webm", "mpg", "mpeg", "vob", "asf", "divx":
+            return .mpv
+        default:
+            return url.isFileURL ? .vlc : .system
+        }
+    }
+}
+
+enum PlayerAspect: String, CaseIterable, Identifiable {
+    case fit, fill, stretch
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .fit: return "适应"
+        case .fill: return "填充"
+        case .stretch: return "拉伸"
+        }
+    }
+}
+
+struct PlayerTrack: Identifiable, Equatable {
+    var id: Int
+    var name: String
+}
+
+protocol PlayerBackend: AnyObject {
+    var view: UIView { get }
+    var currentTime: Double { get }
+    var duration: Double { get }
+    var isPlaying: Bool { get }
+    var isBuffering: Bool { get }
+    var errorText: String? { get }
+    func load(url: URL, headers: [String: String], startAt: Double)
+    func play()
+    func pause()
+    func seek(to seconds: Double)
+    func setRate(_ rate: Float)
+    func setAspect(_ aspect: PlayerAspect)
+    func audioTracks() -> [PlayerTrack]
+    func subtitleTracks() -> [PlayerTrack]
+    func selectAudioTrack(_ id: Int)
+    func selectSubtitleTrack(_ id: Int)
+    func teardown()
+}
+
+/// Owns the active backend, polls state for SwiftUI, remembers
+/// position per URL (断点续播) and falls back to another kernel on
+/// hard errors when in auto mode.
+final class PlayerController: ObservableObject {
+    @Published private(set) var kernel: PlayerKernel = .system
+    @Published private(set) var isPlaying = false
+    @Published private(set) var isBuffering = true
+    @Published private(set) var currentTime: Double = 0
+    @Published private(set) var duration: Double = 0
+    @Published private(set) var errorText: String?
+    @Published var rate: Float = 1
+    @Published var aspect: PlayerAspect = .fit
+
+    private(set) var backend: PlayerBackend?
+    private var url: URL?
+    private var headers: [String: String] = [:]
+    private var title = ""
+    private var timer: Timer?
+    private var triedKernels: Set<PlayerKernel> = []
+    private var autoMode = true
+
+    func start(url: URL, headers: [String: String], title: String,
+               preference: PlayerKernel) {
+        self.url = url
+        self.headers = headers
+        self.title = title
+        autoMode = preference == .auto
+        triedKernels = []
+        let resolved = autoMode
+            ? PlayerKernel.resolved(url: url, title: title) : preference
+        activate(resolved, startAt: savedPosition(for: url))
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5,
+                                     repeats: true) { [weak self] _ in
+            self?.poll()
+        }
+    }
+
+    func switchKernel(_ next: PlayerKernel) {
+        guard let url else { return }
+        autoMode = next == .auto
+        let resolved = autoMode
+            ? PlayerKernel.resolved(url: url, title: title) : next
+        activate(resolved, startAt: currentTime)
+    }
+
+    private func activate(_ kernel: PlayerKernel, startAt: Double) {
+        backend?.teardown()
+        self.kernel = kernel
+        triedKernels.insert(kernel)
+        errorText = nil
+        isBuffering = true
+        let created: PlayerBackend
+        switch kernel {
+        case .vlc: created = VLCBackend()
+        case .mpv: created = MPVBackend()
+        default: created = AVBackend()
+        }
+        backend = created
+        created.setAspect(aspect)
+        created.setRate(rate)
+        if let url {
+            created.load(url: url, headers: headers, startAt: startAt)
+        }
+        objectWillChange.send()
+    }
+
+    private func poll() {
+        guard let backend else { return }
+        currentTime = backend.currentTime
+        duration = backend.duration
+        isPlaying = backend.isPlaying
+        isBuffering = backend.isBuffering
+        if let error = backend.errorText, errorText == nil {
+            errorText = error
+            if autoMode { fallback() }
+        }
+        if let url, duration > 0 {
+            if currentTime > 5, currentTime < duration - 10 {
+                UserDefaults.standard.set(
+                    currentTime, forKey: positionKey(for: url))
+            } else if currentTime >= duration - 10 {
+                UserDefaults.standard.removeObject(
+                    forKey: positionKey(for: url))
+            }
+        }
+    }
+
+    /// Auto mode error recovery: system → VLC → mpv → VLC.
+    private func fallback() {
+        let order: [PlayerKernel] = [.system, .vlc, .mpv]
+        guard let next = order.first(where: { !triedKernels.contains($0) })
+        else { return }
+        activate(next, startAt: currentTime)
+    }
+
+    func retry() {
+        guard let url else { return }
+        triedKernels = []
+        activate(kernel, startAt: currentTime)
+        _ = url
+    }
+
+    func togglePlay() {
+        guard let backend else { return }
+        if backend.isPlaying { backend.pause() } else { backend.play() }
+        poll()
+    }
+
+    func seek(to seconds: Double) {
+        backend?.seek(to: max(0, seconds))
+        currentTime = max(0, seconds)
+    }
+
+    func seek(by delta: Double) { seek(to: currentTime + delta) }
+
+    func setRate(_ newRate: Float) {
+        rate = newRate
+        backend?.setRate(newRate)
+    }
+
+    func setAspect(_ newAspect: PlayerAspect) {
+        aspect = newAspect
+        backend?.setAspect(newAspect)
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        backend?.teardown()
+        backend = nil
+    }
+
+    private func positionKey(for url: URL) -> String {
+        "playbox.resume." + url.absoluteString
+    }
+    private func savedPosition(for url: URL) -> Double {
+        UserDefaults.standard.double(forKey: positionKey(for: url))
+    }
+}
+
+// MARK: - AVPlayer backend
+
+final class AVBackend: NSObject, PlayerBackend {
+    let view = PlayerLayerView()
+    private var player: AVPlayer?
+    private var item: AVPlayerItem?
+    private(set) var errorText: String?
+    var pipController: AVPictureInPictureController?
+
+    var currentTime: Double {
+        player?.currentTime().seconds ?? 0
+    }
+    var duration: Double {
+        let value = item?.duration.seconds ?? 0
+        return value.isFinite ? value : 0
+    }
+    var isPlaying: Bool { player?.timeControlStatus == .playing }
+    var isBuffering: Bool {
+        player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+    }
+
+    func load(url: URL, headers: [String: String], startAt: Double) {
+        let asset = headers.isEmpty
+            ? AVURLAsset(url: url)
+            : AVURLAsset(url: url, options: [
+                "AVURLAssetHTTPHeaderFieldsKey": headers])
+        let item = AVPlayerItem(asset: asset)
+        self.item = item
+        let player = AVPlayer(playerItem: item)
+        self.player = player
+        view.playerLayer.player = player
+        item.addObserver(self, forKeyPath: "status",
+                         options: [.new], context: nil)
+        if startAt > 0 {
+            player.seek(to: CMTime(seconds: startAt,
+                                   preferredTimescale: 600))
+        }
+        player.play()
+        if AVPictureInPictureController.isPictureInPictureSupported() {
+            pipController = AVPictureInPictureController(
+                playerLayer: view.playerLayer)
+        }
+    }
+
+    override func observeValue(forKeyPath keyPath: String?,
+                               of object: Any?,
+                               change: [NSKeyValueChangeKey: Any]?,
+                               context: UnsafeMutableRawPointer?) {
+        if item?.status == .failed {
+            errorText = item?.error?.localizedDescription
+                ?? "系统内核无法播放该文件"
+        }
+    }
+
+    func play() { player?.play() }
+    func pause() { player?.pause() }
+    func seek(to seconds: Double) {
+        player?.seek(to: CMTime(seconds: seconds,
+                                preferredTimescale: 600),
+                     toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+    func setRate(_ rate: Float) {
+        if isPlaying || rate != 1 { player?.rate = rate }
+    }
+    func setAspect(_ aspect: PlayerAspect) {
+        switch aspect {
+        case .fit: view.playerLayer.videoGravity = .resizeAspect
+        case .fill: view.playerLayer.videoGravity = .resizeAspectFill
+        case .stretch: view.playerLayer.videoGravity = .resize
+        }
+    }
+    func audioTracks() -> [PlayerTrack] { tracks(.audible) }
+    func subtitleTracks() -> [PlayerTrack] { tracks(.legible) }
+    private func tracks(
+        _ characteristic: AVMediaCharacteristic) -> [PlayerTrack] {
+        guard let group = item?.asset.mediaSelectionGroup(
+            forMediaCharacteristic: characteristic) else { return [] }
+        return group.options.enumerated().map {
+            PlayerTrack(id: $0.offset,
+                        name: $0.element.displayName)
+        }
+    }
+    func selectAudioTrack(_ id: Int) { select(id, .audible) }
+    func selectSubtitleTrack(_ id: Int) { select(id, .legible) }
+    private func select(_ id: Int,
+                        _ characteristic: AVMediaCharacteristic) {
+        guard let group = item?.asset.mediaSelectionGroup(
+            forMediaCharacteristic: characteristic),
+              group.options.indices.contains(id) else { return }
+        item?.select(group.options[id], in: group)
+    }
+    func teardown() {
+        item?.removeObserver(self, forKeyPath: "status")
+        player?.pause()
+        player = nil
+        item = nil
+    }
+}
+
+final class PlayerLayerView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        playerLayer.videoGravity = .resizeAspect
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:)") }
+}
+
+// MARK: - VLCKit backend
+
+final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
+    let view = UIView()
+    private let player = VLCMediaPlayer()
+    private(set) var errorText: String?
+    private var pendingStart: Double = 0
+
+    override init() {
+        super.init()
+        view.backgroundColor = .black
+        player.drawable = view
+        player.delegate = self
+    }
+
+    var currentTime: Double {
+        Double(player.time?.intValue ?? 0) / 1000
+    }
+    var duration: Double {
+        Double(player.media?.length?.intValue ?? 0) / 1000
+    }
+    var isPlaying: Bool { player.isPlaying }
+    var isBuffering: Bool {
+        player.state == .buffering || player.state == .opening
+    }
+
+    func load(url: URL, headers: [String: String], startAt: Double) {
+        pendingStart = startAt
+        let media = VLCMedia(url: url)
+        var options: [String: Any] = ["network-caching": 3000]
+        if let ua = headers["User-Agent"] {
+            options["http-user-agent"] = ua
+        }
+        media.addOptions(options)
+        player.media = media
+        player.play()
+    }
+
+    func mediaPlayerStateChanged(_ aNotification: Notification) {
+        switch player.state {
+        case .error:
+            errorText = "VLC 内核播放失败（文件损坏或网络中断）"
+        case .playing:
+            if pendingStart > 0, duration > 0 {
+                seek(to: pendingStart)
+                pendingStart = 0
+            }
+        default:
+            break
+        }
+    }
+
+    func play() { player.play() }
+    func pause() { player.pause() }
+    func seek(to seconds: Double) {
+        player.time = VLCTime(int: Int32(seconds * 1000))
+    }
+    func setRate(_ rate: Float) { player.rate = rate }
+    func setAspect(_ aspect: PlayerAspect) {
+        switch aspect {
+        case .fit:
+            player.scaleFactor = 0
+            player.videoAspectRatio = nil
+        case .fill:
+            player.scaleFactor = 0
+            player.videoCropGeometry = nil
+            let size = UIScreen.main.bounds.size
+            player.videoAspectRatio = "\(Int(size.width)):\(Int(size.height))"
+        case .stretch:
+            player.scaleFactor = 0
+            let size = UIScreen.main.bounds.size
+            player.videoAspectRatio = "\(Int(size.width)):\(Int(size.height))"
+        }
+    }
+    func audioTracks() -> [PlayerTrack] {
+        zip(player.audioTrackIndexes ?? [],
+            player.audioTrackNames ?? []).map {
+            PlayerTrack(id: $0.0.intValue, name: "\($0.1)")
+        }
+    }
+    func subtitleTracks() -> [PlayerTrack] {
+        zip(player.videoSubTitlesIndexes ?? [],
+            player.videoSubTitlesNames ?? []).map {
+            PlayerTrack(id: $0.0.intValue, name: "\($0.1)")
+        }
+    }
+    func selectAudioTrack(_ id: Int) {
+        player.currentAudioTrackIndex = Int32(id)
+    }
+    func selectSubtitleTrack(_ id: Int) {
+        player.currentVideoSubTitleIndex = Int32(id)
+    }
+    func teardown() {
+        player.stop()
+        player.delegate = nil
+        player.drawable = nil
+    }
+}

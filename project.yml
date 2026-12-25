@@ -9,14 +9,16 @@ options:
     iOS: "16.0"
   createIntermediateGroups: true
 
-# Optional: VLCKit for MKV/AVI playback (LGPL-2.1-or-later; see RESEARCH.md).
-# Stable 3.7.x ships via CocoaPods (MobileVLCKit); official SPM is reported
-# from 4.0.0-a22 (alpha) — verify Package.swift/tag upstream before enabling.
-# Uncomment to link it, then use VLCMediaPlayer in PlayerView.
-# packages:
-#   VLCKit:
-#     url: https://github.com/videolan/vlckit.git
-#     from: 4.0.0-a22
+# Player kernels (v1.4): VLCKit official SPM (LGPL-2.1-or-later) and
+# MPVKit LGPL build (libmpv + FFmpeg, LGPL-3.0). Exact versions pinned
+# for reproducible CI.
+packages:
+  VLCKit:
+    url: https://code.videolan.org/videolan/VLCKit.git
+    exactVersion: 4.0.0-b1
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    exactVersion: 1.1.1
 
 targets:
   PlayBoxPlus:
@@ -36,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.3.0"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "1.4.0"
+        CURRENT_PROJECT_VERSION: "5"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -70,8 +72,10 @@ targets:
       # OpenSSL/libtorrent platform glue.
       - sdk: Security.framework
       - sdk: CoreFoundation.framework
-    #   - package: VLCKit
-    #     product: VLCKit
+      - package: VLCKit
+        product: VLCKit
+      - package: MPVKit
+        product: MPVKit
 
   PlayBoxPlusTests:
     type: bundle.unit-test
@@ -89,15 +93,32 @@ targets:
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/PlayBoxPlus.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/PlayBoxPlus
         BUNDLE_LOADER: $(TEST_HOST)
 
+  PlayBoxPlusUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: UITests/PlayBoxPlusUITests
+    dependencies:
+      - target: PlayBoxPlus
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus.uitests
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: PlayBoxPlus
+
 schemes:
   PlayBoxPlus:
     build:
       targets:
         PlayBoxPlus: all
         PlayBoxPlusTests: [test]
+        PlayBoxPlusUITests: [test]
     test:
       targets:
         - PlayBoxPlusTests
+        - PlayBoxPlusUITests
     run:
       config: Debug
     archive:

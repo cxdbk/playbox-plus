@@ -1,4 +1,4 @@
-# Codemagic backup CI (free plan: 500 macOS M2 minutes/month).
+# Codemagic backup CI (free plan: 250 macOS M2 minutes/month).
 # Manual trigger only, so pushes don't burn free minutes twice
 # (GitHub Actions is the primary CI).
 workflows:
@@ -18,6 +18,19 @@ workflows:
         script: bash scripts/build-libtorrent-ios.sh
       - name: Generate project
         script: xcodegen generate
+      - name: Simulator smoke test
+        script: |
+          UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          if [ -n "$UDID" ]; then
+            xcodebuild test -project PlayBoxPlus.xcodeproj -scheme PlayBoxPlus \
+              -destination "platform=iOS Simulator,id=$UDID" \
+              -resultBundlePath build/TestResults.xcresult \
+              CODE_SIGNING_ALLOWED=NO
+            mkdir -p build/screenshots
+            xcrun xcresulttool export attachments \
+              --path build/TestResults.xcresult \
+              --output-path build/screenshots || true
+          fi
       - name: Build (no signing)
         script: |
           xcodebuild build \
@@ -41,3 +54,4 @@ workflows:
           cd build && zip -r PlayBoxPlus-unsigned.ipa Payload
     artifacts:
       - build/PlayBoxPlus-unsigned.ipa
+      - build/screenshots/**

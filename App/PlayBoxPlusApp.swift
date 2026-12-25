@@ -6,7 +6,17 @@ struct PlayBoxPlusApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            Group {
+                if ProcessInfo.processInfo.arguments
+                    .contains("--uitest-player"),
+                   let sample = Bundle.main.url(
+                       forResource: "uitest-sample",
+                       withExtension: "mp4") {
+                    PlayerView(url: sample, title: "uitest-sample.mp4")
+                } else {
+                    ContentView()
+                }
+            }
                 .environmentObject(store)
                 .preferredColorScheme(.dark)
                 .onOpenURL { url in

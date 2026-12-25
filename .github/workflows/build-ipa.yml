@@ -38,6 +38,7 @@ jobs:
             -project PlayBoxPlus.xcodeproj \
             -scheme PlayBoxPlus \
             -destination "platform=iOS Simulator,id=$UDID" \
+            -resultBundlePath build/TestResults.xcresult \
             CODE_SIGNING_ALLOWED=NO
       - name: Build (no signing)
         run: |
@@ -60,6 +61,23 @@ jobs:
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           cd build && zip -r PlayBoxPlus-unsigned.ipa Payload
+      - name: Export simulator screenshots
+        if: always()
+        run: |
+          mkdir -p build/screenshots
+          if [ -d build/TestResults.xcresult ]; then
+            xcrun xcresulttool export attachments \
+              --path build/TestResults.xcresult \
+              --output-path build/screenshots || true
+          fi
+          ls -la build/screenshots || true
+      - name: Upload simulator screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-screenshots
+          path: build/screenshots
+          if-no-files-found: ignore
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

@@ -1,0 +1,455 @@
+import MediaPlayer
+import SwiftUI
+import UIKit
+
+/// Full-screen player (v1.4): system / VLC / mpv kernels behind one
+/// control surface. Gestures: tap toggles controls, double-tap sides
+/// seek ±10s, vertical drag left = brightness / right = volume,
+/// horizontal drag = scrub with preview.
+struct PlayerView: View {
+    let url: URL
+    var headers: [String: String] = [:]
+    var title: String = ""
+
+    @StateObject private var controller = PlayerController()
+    @State private var preference = PlayerKernel.stored
+    @State private var controlsVisible = true
+    @State private var locked = false
+    @State private var scrubPreview: Double?
+    @State private var hudText: String?
+    @State private var screenshot: UIImage?
+    @State private var showShare = false
+    @Environment(\.dismiss) private var dismiss
+
+    private var displayTitle: String {
+        title.isEmpty ? url.lastPathComponent : title
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let backend = controller.backend {
+                BackendView(backend: backend)
+                    .ignoresSafeArea()
+            }
+            gestureLayer
+            if controller.isBuffering, controller.errorText == nil {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.4)
+            }
+            if let preview = scrubPreview {
+                hud("\(timeText(preview)) / \(timeText(controller.duration))")
+            } else if let hudText {
+                hud(hudText)
+            }
+            if let error = controller.errorText {
+                errorOverlay(error)
+            } else if controlsVisible {
+                controlsOverlay
+            }
+            if locked {
+                VStack {
+                    Spacer()
+                    Button {
+                        locked = false
+                        controlsVisible = true
+                    } label: {
+                        Image(systemName: "lock.fill")
+                            .font(.title2)
+                            .padding(14)
+                            .background(.black.opacity(0.45), in: Circle())
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.bottom, 28)
+                }
+            }
+        }
+        .navigationBarHidden(true)
+        .toolbar(.hidden, for: .tabBar)
+        .statusBarHidden(!controlsVisible)
+        .onAppear {
+            requestOrientation(.landscape)
+            controller.start(url: url, headers: headers,
+                             title: displayTitle,
+                             preference: preference)
+            scheduleHideControls()
+        }
+        .onDisappear {
+            controller.stop()
+            requestOrientation(.portrait)
+        }
+        .sheet(isPresented: $showShare) {
+            if let screenshot {
+                ShareSheet(items: [screenshot])
+            }
+        }
+    }
+
+    // MARK: Gestures
+
+    private var gestureLayer: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { location in
+                guard !locked else { return }
+                let width = UIScreen.main.bounds.width
+                if location.x < width / 3 {
+                    controller.seek(by: -10)
+                    flashHUD("-10 秒")
+                } else if location.x > width * 2 / 3 {
+                    controller.seek(by: 10)
+                    flashHUD("+10 秒")
+                } else {
+                    controller.togglePlay()
+                }
+            }
+            .onTapGesture(count: 1) {
+                guard !locked else { return }
+                controlsVisible.toggle()
+                if controlsVisible { scheduleHideControls() }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 24)
+                    .onChanged { value in
+                        guard !locked else { return }
+                        handleDrag(value)
+                    }
+                    .onEnded { value in
+                        if let preview = scrubPreview {
+                            controller.seek(to: preview)
+                        }
+                        scrubPreview = nil
+                        hudText = nil
+                        _ = value
+                    }
+            )
+    }
+
+    private func handleDrag(_ value: DragGesture.Value) {
+        let dx = value.translation.width
+        let dy = value.translation.height
+        if abs(dx) > abs(dy) * 1.4, controller.duration > 0 {
+            // Horizontal: scrub, 1 screen width ≈ 120 seconds.
+            let width = max(UIScreen.main.bounds.width, 1)
+            let delta = Double(dx / width) * 120
+            scrubPreview = min(max(controller.currentTime + delta, 0),
+                               controller.duration)
+        } else if abs(dy) > 24 {
+            let height = max(UIScreen.main.bounds.height, 1)
+            let fraction = -dy / height
+            if value.startLocation.x < UIScreen.main.bounds.width / 2 {
+                let level = min(max(
+                    UIScreen.main.brightness + fraction * 0.02, 0), 1)
+                UIScreen.main.brightness = level
+                hudText = "亮度 \(Int(level * 100))%"
+            } else {
+                adjustVolume(by: Float(fraction * 0.02))
+                hudText = "音量"
+            }
+        }
+    }
+
+    private func adjustVolume(by delta: Float) {
+        let volumeView = MPVolumeView()
+        if let slider = volumeView.subviews.compactMap(
+            { $0 as? UISlider }).first {
+            slider.value = min(max(slider.value + delta, 0), 1)
+        }
+    }
+
+    // MARK: Overlays
+
+    private var controlsOverlay: some View {
+        VStack {
+            HStack(spacing: 14) {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.headline)
+                }
+                Text(displayTitle)
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                kernelMenu
+                Button { takeScreenshot() } label: {
+                    Image(systemName: "camera")
+                }
+                if controller.kernel == .system {
+                    Button { startPiP() } label: {
+                        Image(systemName: "pip.enter")
+                    }
+                }
+                Button {
+                    locked = true
+                    controlsVisible = false
+                } label: {
+                    Image(systemName: "lock.open")
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+
+            Spacer()
+
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    Text(timeText(scrubPreview ?? controller.currentTime))
+                        .font(.caption.monospacedDigit())
+                    Slider(
+                        value: Binding(
+                            get: {
+                                scrubPreview ?? controller.currentTime
+                            },
+                            set: { scrubPreview = $0 }),
+                        in: 0...max(controller.duration, 1),
+                        onEditingChanged: { editing in
+                            if !editing, let preview = scrubPreview {
+                                controller.seek(to: preview)
+                                scrubPreview = nil
+                            }
+                        })
+                    .tint(PBTheme.accent)
+                    Text(timeText(controller.duration))
+                        .font(.caption.monospacedDigit())
+                }
+                HStack(spacing: 26) {
+                    Button { controller.seek(by: -10) } label: {
+                        Image(systemName: "gobackward.10")
+                            .font(.title2)
+                    }
+                    Button { controller.togglePlay() } label: {
+                        Image(systemName: controller.isPlaying
+                              ? "pause.fill" : "play.fill")
+                            .font(.system(size: 34))
+                    }
+                    Button { controller.seek(by: 10) } label: {
+                        Image(systemName: "goforward.10")
+                            .font(.title2)
+                    }
+                    Spacer()
+                    rateMenu
+                    aspectMenu
+                    trackMenu
+                }
+                .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 14)
+            .background(
+                LinearGradient(colors: [.clear, .black.opacity(0.65)],
+                               startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea(edges: .bottom))
+        }
+    }
+
+    private var kernelMenu: some View {
+        Menu {
+            ForEach(PlayerKernel.allCases) { kernel in
+                Button {
+                    preference = kernel
+                    PlayerKernel.stored = kernel
+                    controller.switchKernel(kernel)
+                } label: {
+                    Label(kernel.label,
+                          systemImage: preference == kernel
+                          ? "checkmark" : "circle")
+                }
+            }
+        } label: {
+            Text("内核 \(controller.kernel.label)")
+                .font(.caption.bold())
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.white.opacity(0.18), in: Capsule())
+        }
+    }
+
+    private var rateMenu: some View {
+        Menu {
+            ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2, 3],
+                    id: \.self) { rate in
+                Button {
+                    controller.setRate(rate)
+                } label: {
+                    Label("\(rate, specifier: "%g")x",
+                          systemImage: controller.rate == rate
+                          ? "checkmark" : "circle")
+                }
+            }
+        } label: {
+            Text("\(controller.rate, specifier: "%g")x")
+                .font(.subheadline.bold())
+        }
+    }
+
+    private var aspectMenu: some View {
+        Menu {
+            ForEach(PlayerAspect.allCases) { aspect in
+                Button {
+                    controller.setAspect(aspect)
+                } label: {
+                    Label(aspect.label,
+                          systemImage: controller.aspect == aspect
+                          ? "checkmark" : "circle")
+                }
+            }
+        } label: {
+            Image(systemName: "aspectratio")
+        }
+    }
+
+    private var trackMenu: some View {
+        Menu {
+            let audio = controller.backend?.audioTracks() ?? []
+            let subs = controller.backend?.subtitleTracks() ?? []
+            if audio.isEmpty && subs.isEmpty {
+                Text("无可选音轨/字幕")
+            }
+            if !audio.isEmpty {
+                Section("音轨") {
+                    ForEach(audio) { track in
+                        Button(track.name) {
+                            controller.backend?
+                                .selectAudioTrack(track.id)
+                        }
+                    }
+                }
+            }
+            if !subs.isEmpty {
+                Section("字幕") {
+                    Button("关闭字幕") {
+                        controller.backend?.selectSubtitleTrack(-1)
+                    }
+                    ForEach(subs) { track in
+                        Button(track.name) {
+                            controller.backend?
+                                .selectSubtitleTrack(track.id)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "captions.bubble")
+        }
+    }
+
+    private func errorOverlay(_ error: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.largeTitle)
+                .foregroundStyle(.orange)
+            Text(error)
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 14) {
+                Button("重试") { controller.retry() }
+                    .buttonStyle(.borderedProminent)
+                Menu("换内核") {
+                    ForEach([PlayerKernel.system, .vlc, .mpv]) { kernel in
+                        Button(kernel.label) {
+                            preference = kernel
+                            PlayerKernel.stored = kernel
+                            controller.switchKernel(kernel)
+                        }
+                    }
+                }
+                .buttonStyle(.bordered)
+                Button("返回") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
+        }
+        .padding(24)
+        .background(.black.opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 32)
+    }
+
+    private func hud(_ text: String) -> some View {
+        Text(text)
+            .font(.headline.monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.black.opacity(0.55),
+                        in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: Actions
+
+    private func flashHUD(_ text: String) {
+        hudText = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            if hudText == text { hudText = nil }
+        }
+    }
+
+    private func scheduleHideControls() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            if controller.isPlaying, !locked {
+                controlsVisible = false
+            }
+        }
+    }
+
+    private func takeScreenshot() {
+        guard let view = controller.backend?.view else { return }
+        let renderer = UIGraphicsImageRenderer(bounds: view.bounds)
+        let image = renderer.image { _ in
+            view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+        }
+        screenshot = image
+        // Keep a copy in Documents/Screenshots as well as sharing.
+        if let data = image.pngData(),
+           let docs = FileManager.default.urls(
+               for: .documentDirectory, in: .userDomainMask).first {
+            let dir = docs.appendingPathComponent("Screenshots")
+            try? FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            let name = "shot-\(Int(Date().timeIntervalSince1970)).png"
+            try? data.write(to: dir.appendingPathComponent(name))
+        }
+        showShare = true
+    }
+
+    private func startPiP() {
+        (controller.backend as? AVBackend)?
+            .pipController?.startPictureInPicture()
+    }
+
+    private func requestOrientation(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first
+        else { return }
+        scene.requestGeometryUpdate(
+            .iOS(interfaceOrientations: mask)) { _ in }
+    }
+
+    private func timeText(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
+        let total = Int(seconds)
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d",
+                          total / 3600, (total % 3600) / 60, total % 60)
+        }
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+private struct BackendView: UIViewRepresentable {
+    let backend: PlayerBackend
+    func makeUIView(context: Context) -> UIView { backend.view }
+    func updateUIView(_ uiView: UIView, context: Context) {}
+}
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(
+        context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items,
+                                 applicationActivities: nil)
+    }
+    func updateUIViewController(
+        _ vc: UIActivityViewController, context: Context) {}
+}

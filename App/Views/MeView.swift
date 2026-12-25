@@ -107,7 +107,7 @@ struct MeView: View {
                 Section("引擎状态") {
                     engineRow(EngineRegistry.shared.bitTorrent)
                     engineRow(EngineRegistry.shared.ed2k)
-                    Text("BitTorrent 由 libtorrent 驱动，ed2k 为自研协议层（暂无 Kad/LowID）；两者均支持边下边播。MKV/AVI 需 VLCKit 才能播放。")
+                    Text("BitTorrent 由 libtorrent 驱动，ed2k 为自研协议层（暂无 Kad/LowID）；两者均支持边下边播。播放器三内核：系统 / VLC / mpv，MKV/HEVC 等自动走 mpv。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -126,7 +126,7 @@ struct MeView: View {
 
                 Section("关于") {
                     LabeledContent("应用", value: "PlayBox+ 解析版")
-                    LabeledContent("版本", value: "1.3.0 (v1.3 本地下载提速 + VPN 兼容模式)")
+                    LabeledContent("版本", value: "1.4.0 (VLC/mpv 双内核播放器)")
                     LabeledContent("最低系统", value: "iOS 16.0")
                     Text("v1.3 范围：磁力 / ed2k / torrent / http 解析，光鸭与 115 云下载优先（云端播放/下载到本地），本地 P2P 下载与边下边播兜底（含 0 peer 连接诊断、重新找源与 VPN 兼容模式），任务与本地文件管理。原 PlayBox 的视频源未在本版复刻，后续版本再逐步补。本应用只处理你自己提供的链接和文件，不内置任何资源站或片源。")
                         .font(.callout)

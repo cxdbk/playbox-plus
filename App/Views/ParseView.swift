@@ -511,7 +511,7 @@ struct ParseView: View {
         }
     }
 
-    /// First selected AVPlayer-playable media file, for stream-while-downloading.
+    /// First selected media file (any kernel), for stream-while-downloading.
     private func playableFile(in task: DownloadTask) -> TaskFile? {
         let files = task.files.isEmpty
             ? (torrentPreview?.meta.files.enumerated().map {
@@ -519,7 +519,7 @@ struct ParseView: View {
             } ?? [])
             : task.files
         return files.first {
-            $0.isAVPlayerPlayable
+            $0.isMedia
                 && (selectedIndexes.isEmpty || selectedIndexes.contains($0.index ?? -1))
         }
     }

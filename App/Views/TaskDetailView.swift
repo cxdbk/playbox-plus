@@ -74,16 +74,20 @@ struct TaskDetailView: View {
                         if stats.peers == 0 {
                             let env = NetworkEnvironment.current()
                             if !env.vpnInterfaces.isEmpty {
-                                Text("还没连上任何 peer，且检测到 VPN（\(env.interfaceNames.joined(separator: ", "))）。部分 VPN 会挡 UDP/P2P，UDP Tracker、DHT 和 uTP 都可能超时。先切到 VPN 兼容模式走 HTTPS Tracker + TCP + 网页种子；仍为 0 时，可能是 VPN 服务商直接禁 P2P，建议给本 App 分流直连、换节点，或改用光鸭/115 云下载。")
+                                Text(env.vpnCompatActive
+                                     ? "还没连上任何 peer。已自动切到 VPN 兼容档（HTTPS Tracker + TCP + 网页种子），但 UDP Tracker/DHT 仍被 VPN 挡住超时；连接中 peer 长期连不上说明隧道出口禁 P2P 或 peer 不可达。建议给本 App 分流直连、换 VPN 节点，或改用光鸭/115 云下载。"
+                                     : "还没连上任何 peer，且检测到 VPN（\(env.interfaceNames.joined(separator: ", "))）。部分 VPN 会挡 UDP/P2P，UDP Tracker、DHT 和 uTP 都可能超时。先切到 VPN 兼容模式走 HTTPS Tracker + TCP + 网页种子；仍为 0 时，可能是 VPN 服务商直接禁 P2P，建议给本 App 分流直连、换节点，或改用光鸭/115 云下载。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                Button("切换 VPN 兼容模式并重新找源",
-                                       systemImage: "shield.lefthalf.filled") {
-                                    Task {
-                                        await store.enableVPNCompatAndReannounce(current)
+                                if !env.vpnCompatActive {
+                                    Button("切换 VPN 兼容模式并重新找源",
+                                           systemImage: "shield.lefthalf.filled") {
+                                        Task {
+                                            await store.enableVPNCompatAndReannounce(current)
+                                        }
                                     }
+                                    .buttonStyle(.borderedProminent)
                                 }
-                                .buttonStyle(.borderedProminent)
                             } else {
                                 Text("还没连上任何 peer。看下面「连接诊断」：Tracker 都没回复多半是网络挡住了找源（5G/运营商 NAT、VPN/代理常见），Tracker 有回复但 peer 为 0 才是资源没人做种。保持 App 在前台，连 Wi-Fi 再试；也可以点「重新找源」，或改用光鸭/115 云下载。")
                                     .font(.caption)
@@ -150,19 +154,13 @@ struct TaskDetailView: View {
                                 }
                                 Spacer()
                                 if file.isMedia {
-                                    if file.isAVPlayerPlayable {
-                                        Button {
-                                            playOnline(file)
-                                        } label: {
-                                            Label("在线播放", systemImage: "play.circle.fill")
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .disabled(preparingStream)
-                                    } else {
-                                        Text("需 VLCKit")
-                                            .font(.caption)
-                                            .foregroundStyle(.orange)
+                                    Button {
+                                        playOnline(file)
+                                    } label: {
+                                        Label("在线播放", systemImage: "play.circle.fill")
                                     }
+                                    .buttonStyle(.bordered)
+                                    .disabled(preparingStream)
                                 }
                             }
                             if file.length > 0 && file.downloadedBytes > 0
@@ -178,7 +176,7 @@ struct TaskDetailView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text("在线播放为边下边播：引擎优先下载文件头尾与播放位置附近的数据。MKV/AVI 等容器 AVPlayer 不支持，需集成 VLCKit 后才能播放。")
+                    Text("在线播放为边下边播：引擎优先下载文件头尾与播放位置附近的数据。MKV/AVI 等容器由 VLC/mpv 内核播放。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -279,12 +277,18 @@ struct TaskDetailView: View {
                     LabeledContent(
                         "Tracker",
                         value: "成功 \(diag.trackersOK) · 失败 \(diag.trackersFailed) · 等待回复 \(diag.trackersWaiting)")
+                    LabeledContent(
+                        "HTTPS Tracker",
+                        value: Self.trackerSummary(diag.trackerResults, schemes: ["https", "http"]))
+                    LabeledContent(
+                        "UDP Tracker",
+                        value: Self.trackerSummary(diag.trackerResults, schemes: ["udp"]))
                     if diag.trackerResults.isEmpty {
                         Text("尚未收到 tracker 回复。刚开始下载时先等十几秒；一直没有回复，检查无线数据/本地网络权限，确认 VPN 兼容模式已开启，或换 Wi-Fi 再点「重新找源」。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    ForEach(diag.trackerResults) { row in
+                    ForEach(diag.trackerResults.sorted { Self.trackerRank($0.url) < Self.trackerRank($1.url) }) { row in
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Image(systemName: row.ok == true
@@ -324,6 +328,20 @@ struct TaskDetailView: View {
                 }
             }
         }
+    }
+
+    private static func trackerRank(_ url: String) -> Int {
+        url.hasPrefix("https") || url.hasPrefix("http") ? 0 : 1
+    }
+    private static func trackerSummary(
+        _ rows: [TrackerDiagnostic], schemes: [String]) -> String {
+        let subset = rows.filter { row in
+            schemes.contains { row.url.hasPrefix($0 + "://") }
+        }
+        if subset.isEmpty { return "尚未报告" }
+        let ok = subset.filter { $0.ok == true }.count
+        let failed = subset.filter { $0.ok == false }.count
+        return "成功 \(ok) · 失败 \(failed) · 共 \(subset.count)"
     }
 
     private func isSelected(_ file: TaskFile) -> Bool {

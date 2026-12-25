@@ -125,36 +125,17 @@ struct LocalFilesView: View {
         // trash button guarantees delete is reachable even if a
         // swipe is missed.
         HStack(spacing: 12) {
-            // No Button covering the row body: a full-row control
-            // plus contextMenu fought the List swipe recognizer
-            // (swipe-to-delete never revealed under XCUI on the
-            // Codemagic simulator, and is fragile on device too).
-            // Plain content + tap gesture; the trash button and
-            // swipe/long-press delete remain separate controls.
-            HStack(spacing: 12) {
-                if selecting {
-                    Image(systemName: selected.contains(url)
-                          ? "checkmark.circle.fill" : "circle")
-                        .font(.title3)
-                        .foregroundStyle(selected.contains(url)
-                                         ? PBTheme.accent : .secondary)
-                }
-                Image(systemName: "film")
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(url.lastPathComponent).lineLimit(2)
-                    Text(fileSizeText(url))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if !selecting {
-                    Image(systemName: "play.circle")
-                        .foregroundStyle(PBTheme.accent)
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
+            // Standard List row: main area is a plain Button.
+            // The previous onTapGesture + onLongPressGesture on
+            // cell content installs SwiftUI gesture recognizers
+            // that swallow the List swipe pan — swipe-to-delete
+            // never revealed in CI runs #28-#40 (run #40 failure
+            // hierarchy: rows untouched, no swipe action, after
+            // four swipe attempts). Buttons inside a cell are
+            // what List swipeActions are built for. Long-press
+            // menu is a simultaneousGesture below so it cannot
+            // block the pan either.
+            Button {
                 guard Date() >= suppressTapUntil else { return }
                 PBHaptics.tap()
                 if selecting {
@@ -166,7 +147,32 @@ struct LocalFilesView: View {
                 } else {
                     playURL = url
                 }
+            } label: {
+                HStack(spacing: 12) {
+                    if selecting {
+                        Image(systemName: selected.contains(url)
+                              ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(selected.contains(url)
+                                             ? PBTheme.accent : .secondary)
+                    }
+                    Image(systemName: "film")
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(url.lastPathComponent).lineLimit(2)
+                        Text(fileSizeText(url))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !selecting {
+                        Image(systemName: "play.circle")
+                            .foregroundStyle(PBTheme.accent)
+                    }
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             if !selecting {
                 Button {
                     PBHaptics.tap()
@@ -184,24 +190,23 @@ struct LocalFilesView: View {
                     "local-delete-\(url.lastPathComponent)")
             }
         }
-        // Long-press menu via gesture + confirmationDialog, NOT
-        // .contextMenu: contextMenu installs its own long-press
-        // recognizer + preview interaction on the cell, which
-        // fights the List swipe recognizer — swipe-to-delete
-        // never revealed in CI runs #28/#29/#33 and is fragile
-        // on device. A plain long-press gesture coexists with
-        // swipeActions.
-        // maximumDistance 5 (not the default 10): horizontal
-        // movement must fail the long-press quickly so the
-        // List swipe-to-delete pan wins the gesture.
-        .onLongPressGesture(minimumDuration: 0.6,
-                            maximumDistance: 5) {
-            guard !selecting else { return }
-            PBHaptics.tap()
-            suppressTapUntil = Date().addingTimeInterval(1)
-            menuTarget = url
-            showRowMenu = true
-        }
+        // Long-press menu via simultaneousGesture +
+        // confirmationDialog, NOT .contextMenu and NOT
+        // .onLongPressGesture: both install recognizers that
+        // fight the List swipe pan (swipe-to-delete never
+        // revealed in CI runs #28-#40). Simultaneous lets the
+        // pan run; maximumDistance 5 fails the long-press as
+        // soon as a swipe actually moves.
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.6,
+                             maximumDistance: 5)
+                .onEnded { _ in
+                    guard !selecting else { return }
+                    PBHaptics.tap()
+                    suppressTapUntil = Date().addingTimeInterval(1)
+                    menuTarget = url
+                    showRowMenu = true
+                })
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 deleteTargets = [url]

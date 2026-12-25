@@ -279,6 +279,19 @@ final class SmokeUITests: XCTestCase {
                 "fullscreen button enabled (round \(round))")
             fullscreen.tap()
             let expected = round % 2 == 0 ? "全屏" : "退出全屏"
+            // Button label flips to the opposite action and
+            // stays (run #40: HUD alone was overwritten by a
+            // transient 旋转失败 flash); assert both signals.
+            let expectedLabel = round % 2 == 0 ? "退出全屏" : "全屏"
+            XCTAssertTrue(
+                app.descendants(matching: .any)
+                    .matching(NSPredicate(
+                        format: "identifier == 'player-fullscreen' "
+                            + "AND label == %@",
+                        expectedLabel))
+                    .firstMatch
+                    .waitForExistence(timeout: 8),
+                "fullscreen round should flip button label")
             XCTAssertTrue(
                 app.descendants(matching: .any)
                     .matching(NSPredicate(
@@ -597,6 +610,12 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(reveal(app, vpnSegment, preferDown: true),
                       "network mode VPN segment should exist")
         vpnSegment.tap()
+        // Inline status + toast double signal (run #40: toast
+        // alone was cleared by the previous toast's cancelled
+        // timer; inline text persists).
+        XCTAssertTrue(element(app, "me-network-status")
+                        .waitForExistence(timeout: 8),
+                      "network mode inline status should show")
         XCTAssertTrue(toast(app, containing: "网络模式", timeout: 12),
                       "network mode picker should toast")
         let autoSegment = element(app, "me-network-auto")
@@ -820,23 +839,28 @@ final class SmokeUITests: XCTestCase {
         // attempts, before asserting. The drag must be fast:
         // a slow press-drag trips the row's 0.6s long-press
         // menu instead of the List swipe pan (CI run #38).
+        // Drag the CELL, not the identified inner row element
+        // (run #40 hierarchy: local-file-* element is only the
+        // 36.7pt content inside the 58.7pt cell; swiping it
+        // never engaged the cell pan). Alternate cell
+        // swipeLeft with a slow press-drag across the cell —
+        // slow, because a fast flick can bounce back closed
+        // before the snapshot; hold at the end so the action
+        // stays revealed.
+        let cellA = app.cells.firstMatch
         var revealed = false
         for attempt in 0..<4 where !revealed {
             if attempt % 2 == 0 {
-                rowA.swipeLeft()
+                cellA.swipeLeft()
             } else {
-                // Start mid-row, not at dx 0.9: that lands on
-                // the always-visible trash button, whose own
-                // recognizer eats the drag and the List pan
-                // never starts (CI run #39).
-                let swipeStart = rowA.coordinate(
-                    withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5))
-                let swipeEnd = rowA.coordinate(
-                    withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5))
-                swipeStart.press(forDuration: 0.05,
-                                 thenDragTo: swipeEnd,
-                                 withVelocity: .fast,
-                                 thenHoldForDuration: 0.5)
+                let start = cellA.coordinate(
+                    withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+                let end = cellA.coordinate(
+                    withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
+                start.press(forDuration: 0.1,
+                            thenDragTo: end,
+                            withVelocity: .slow,
+                            thenHoldForDuration: 0.6)
             }
             revealed = swipeDelete.waitForExistence(timeout: 4)
         }

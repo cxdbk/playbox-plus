@@ -17,6 +17,12 @@ struct MeView: View {
     @ObservedObject private var themeStore = PBThemeStore.shared
     @State private var toast: PBToast?
     @State private var reannouncing = false
+    /// Inline confirmation under the network segments, shown
+    /// alongside the toast: a transient banner alone is easy
+    /// to miss (and was invisible in CI run #40 when a previous
+    /// toast's timer cleared it); persistent inline text is
+    /// the reliable signal the tap took effect.
+    @State private var networkStatusText: String?
 
     var body: some View {
         NavigationStack {
@@ -102,6 +108,14 @@ struct MeView: View {
                         // VoiceOver could reach them (CI run #39).
                         // .contain keeps each segment separate.
                         .accessibilityElement(children: .contain)
+                        if let networkStatusText {
+                            Label(networkStatusText,
+                                  systemImage: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                                .accessibilityIdentifier(
+                                    "me-network-status")
+                        }
                     }
                     LabeledContent(
                         "当前网络",
@@ -262,6 +276,7 @@ struct MeView: View {
         PBHaptics.tap()
         vpnMode = mode
         VPNCompatMode.stored = mode
+        networkStatusText = "网络模式：\(mode.label)，已立即生效"
         toast = .ok("网络模式：\(mode.label)，已立即生效")
         if let adapter = EngineRegistry.shared.bitTorrent
             as? LibtorrentEngineAdapter {

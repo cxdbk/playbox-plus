@@ -212,7 +212,19 @@ private struct PBToastModifier: ViewModifier {
                             // toast expired before XCUI saw it).
                             let hold: UInt64 = TaskStore.isUITest
                                 ? 12_000_000_000 : 2_400_000_000
+                            let shownID = toast.id
                             try? await Task.sleep(nanoseconds: hold)
+                            // Replacing a toast cancels this task;
+                            // Task.sleep then throws immediately and
+                            // the cancelled task must NOT clear the
+                            // new toast (CI run #40: 重新找源 toast
+                            // was still up when 网络模式 replaced it,
+                            // the cancelled timer nilled the new
+                            // toast in the same instant, so it never
+                            // appeared despite the segment switching).
+                            guard !Task.isCancelled,
+                                  self.toast?.id == shownID
+                            else { return }
                             withAnimation { self.toast = nil }
                         }
                 }

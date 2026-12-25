@@ -149,9 +149,32 @@ struct HomeView: View {
     }
 
     private var localSection: some View {
-        NavigationLink {
-            LocalFilesView()
-        } label: {
+        VStack(spacing: 10) {
+            NavigationLink {
+                GuangYaDriveView()
+            } label: {
+                HStack {
+                    Image(systemName: "cloud.fill")
+                        .foregroundStyle(PBTheme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("光鸭云盘")
+                        Text("九宫格管理云端文件：重命名、删除、拖动、下载")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .pbCard()
+            }
+            .buttonStyle(.pbPlain)
+            .accessibilityIdentifier("home-guangya-drive")
+
+            NavigationLink {
+                LocalFilesView()
+            } label: {
             HStack {
                 Image(systemName: "film.stack")
                     .foregroundStyle(PBTheme.accent)
@@ -161,8 +184,10 @@ struct HomeView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .pbCard()
+                .pbCard()
+            }
+            .buttonStyle(.pbPlain)
+            .accessibilityIdentifier("home-local-files")
         }
-        .buttonStyle(.pbPlain)
     }
 }

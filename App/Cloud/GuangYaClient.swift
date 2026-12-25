@@ -111,6 +111,11 @@ final class GuangYaClient: ObservableObject {
         let name: String
         let size: Int64
         let isDir: Bool
+        /// Optional metadata when the list payload carries it
+        /// (key names vary; parsed defensively, may be nil).
+        var modifiedAt: Date? = nil
+        var coverURL: URL? = nil
+        var durationSeconds: Int? = nil
 
         var isAVPlayerPlayable: Bool {
             ["mp4", "m4v", "mov", "mp3", "m4a", "aac", "wav"]
@@ -290,7 +295,11 @@ final class GuangYaClient: ObservableObject {
                     fileID: fileID,
                     name: item["fileName"] as? String ?? fileID,
                     size: Self.int64Value(item["fileSize"]) ?? 0,
-                    isDir: (Self.intValue(item["resType"]) ?? 0) == 2
+                    isDir: (Self.intValue(item["resType"]) ?? 0) == 2,
+                    modifiedAt: Self.dateValue(item),
+                    coverURL: Self.coverValue(item),
+                    durationSeconds: Self.intValue(item["duration"])
+                        ?? Self.intValue(item["videoDuration"])
                 )
             }
             if list.count < 100 { break }
@@ -343,6 +352,78 @@ final class GuangYaClient: ObservableObject {
             request: request, to: destination,
             expectedSize: file.size, progress: progress)
         return destination
+    }
+
+    // MARK: - File management (v1.7 drive grid)
+    //
+    // Endpoint shapes from public documentation of the GuangYaPan
+    // web API (OpenList/AList GuangYaPan driver docs and the
+    // `guangyapan` package docs): rename/delete/move live under
+    // /nd.bizuserres.s/v1/file/, create_dir under /userres/v1/file/.
+    // NOT yet verified against a real account in this app: payload
+    // key spellings follow the documented convention (fileId /
+    // fileIds / parentId / newName / dirName), both path spellings
+    // are tried, and any non-success msg is surfaced as an error —
+    // never reported as success. Delete/move may run as async
+    // server tasks (taskId in data); callers refresh the listing
+    // afterwards to confirm the result.
+
+    func renameFile(fileID: String, newName: String) async throws {
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            throw GuangYaError.server("新名称不能为空")
+        }
+        try await fileOp(paths: ["/nd.bizuserres.s/v1/file/rename",
+                                 "/userres/v1/file/rename"],
+                         body: ["fileId": fileID, "newName": name],
+                         what: "重命名")
+    }
+
+    func deleteFiles(fileIDs: [String]) async throws {
+        guard !fileIDs.isEmpty else { return }
+        try await fileOp(paths: ["/nd.bizuserres.s/v1/file/delete_file",
+                                 "/userres/v1/file/delete_file"],
+                         body: ["fileIds": fileIDs],
+                         what: "删除")
+    }
+
+    func moveFiles(fileIDs: [String], toParentID: String) async throws {
+        guard !fileIDs.isEmpty else { return }
+        try await fileOp(paths: ["/nd.bizuserres.s/v1/file/move_file",
+                                 "/userres/v1/file/move_file"],
+                         body: ["fileIds": fileIDs,
+                                "parentId": toParentID],
+                         what: "移动")
+    }
+
+    func createDirectory(name: String, parentID: String) async throws {
+        let dirName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dirName.isEmpty else {
+            throw GuangYaError.server("文件夹名称不能为空")
+        }
+        try await fileOp(paths: ["/userres/v1/file/create_dir",
+                                 "/nd.bizuserres.s/v1/file/create_dir"],
+                         body: ["dirName": dirName,
+                                "parentId": parentID,
+                                "failIfNameExist": true],
+                         what: "新建文件夹")
+    }
+
+    /// Try each documented path spelling; succeed only on an
+    /// explicit success envelope, otherwise throw the server msg.
+    private func fileOp(paths: [String], body: [String: Any],
+                        what: String) async throws {
+        var lastError: Error?
+        for path in paths {
+            do {
+                let resp = try await apiPost(path, body: body, timeout: 20)
+                try Self.checkSuccess(resp, what: what)
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? GuangYaError.emptyResponse(what)
     }
 
     // MARK: - HTTP plumbing
@@ -566,6 +647,36 @@ final class GuangYaClient: ObservableObject {
     private static func intValue(_ value: Any?) -> Int? {
         if let number = value as? NSNumber { return number.intValue }
         if let string = value as? String { return Int(string) }
+        return nil
+    }
+
+    /// List payloads carry timestamps under varying keys/units;
+    /// accept seconds or milliseconds since epoch, or ISO strings.
+    private static func dateValue(_ item: [String: Any]) -> Date? {
+        for key in ["updateTime", "modifyTime", "modifiedTime",
+                    "createTime", "createdTime", "ctime", "mtime"] {
+            if let raw = int64Value(item[key]), raw > 0 {
+                let seconds = raw > 10_000_000_000
+                    ? Double(raw) / 1000 : Double(raw)
+                return Date(timeIntervalSince1970: seconds)
+            }
+            if let string = item[key] as? String, !string.isEmpty {
+                let formatter = ISO8601DateFormatter()
+                if let date = formatter.date(from: string) { return date }
+            }
+        }
+        return nil
+    }
+
+    private static func coverValue(_ item: [String: Any]) -> URL? {
+        for key in ["coverUrl", "cover", "thumbnail", "thumbUrl",
+                    "picUrl", "poster", "snapshotUrl"] {
+            if let raw = item[key] as? String,
+               let url = URL(string: raw),
+               url.scheme?.hasPrefix("http") == true {
+                return url
+            }
+        }
         return nil
     }
 

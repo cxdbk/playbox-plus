@@ -527,4 +527,50 @@ final class SmokeUITests: XCTestCase {
             "fetch failure should toast, not freeze")
         screenshot(app, "15-cloud-play-fail")
     }
+
+    /// GuangYa drive grid (v1.7): mock files render as a grid,
+    /// long-press opens the context menu, rename dialog appears,
+    /// multi-select toggles with a count. Real account APIs are
+    /// not exercised (no credentials in CI).
+    func testGuangYaDriveGrid() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-guangya-drive"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
+        let entry = element(app, "home-guangya-drive")
+        scrollUntilHittable(app, entry)
+        XCTAssertTrue(entry.isHittable, "guangya drive entry tappable")
+        entry.tap()
+        let cell = element(app, "gy-cell-mock-bbb")
+        XCTAssertTrue(cell.waitForExistence(timeout: 10),
+                      "mock grid cell should render")
+        XCTAssertTrue(element(app, "gy-cell-mock-dir-movies").exists,
+                      "folder cell should render")
+        screenshot(app, "19-guangya-grid")
+        // Long-press context menu -> rename dialog.
+        cell.press(forDuration: 1.2)
+        let rename = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS '重命名'")).firstMatch
+        XCTAssertTrue(rename.waitForExistence(timeout: 8),
+                      "context menu should offer rename")
+        rename.tap()
+        let field = element(app, "gy-rename-field")
+        XCTAssertTrue(field.waitForExistence(timeout: 8),
+                      "rename dialog should appear")
+        screenshot(app, "20-guangya-rename")
+        let cancel = app.buttons.matching(NSPredicate(
+            format: "label == '取消'")).firstMatch
+        if cancel.waitForExistence(timeout: 5) { cancel.tap() }
+        // Multi-select: enter, pick two cells, count shows.
+        let toggle = element(app, "gy-select-toggle")
+        XCTAssertTrue(toggle.waitForExistence(timeout: 8),
+                      "select toggle should exist")
+        toggle.tap()
+        element(app, "gy-cell-mock-bbb").tap()
+        element(app, "gy-cell-mock-poster").tap()
+        XCTAssertTrue(labelExists(app, containing: "已选 2", timeout: 8),
+                      "selection count should show 2")
+        screenshot(app, "21-guangya-select")
+        toggle.tap()
+    }
 }

@@ -181,9 +181,13 @@ struct PlayerView: View {
                     scrubPreview = nil
                     dragAnchor = nil
                     // Keep the level HUD briefly after release so
-                    // the final percent is readable (and testable).
+                    // the final percent is readable (and testable;
+                    // longer under --uitest-player, see flashHUD).
+                    let hold: TimeInterval =
+                        ProcessInfo.processInfo.arguments
+                            .contains("--uitest-player") ? 3 : 0.9
                     DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.9) {
+                        deadline: .now() + hold) {
                         if dragAnchor == nil {
                             withAnimation(.easeOut(duration: 0.25)) {
                                 levelHUD = nil
@@ -686,13 +690,22 @@ struct PlayerView: View {
             .overlay(RoundedRectangle(cornerRadius: 12)
                 .stroke(.white.opacity(0.15)))
             .allowsHitTesting(false)
+            .accessibilityIdentifier("player-hud")
     }
 
     // MARK: Actions
 
     private func flashHUD(_ text: String) {
         hudText = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+        // Simulator self-test: keep the HUD up long enough for
+        // XCUI polling to observe it (CI run #25: the 6s sample
+        // had already ended and the 1.6s HUD was gone before the
+        // first accessibility snapshot landed). Same rationale
+        // as scheduleHideControls keeping controls up.
+        let hold: TimeInterval =
+            ProcessInfo.processInfo.arguments
+                .contains("--uitest-player") ? 4 : 1.6
+        DispatchQueue.main.asyncAfter(deadline: .now() + hold) {
             if hudText == text { hudText = nil }
         }
     }

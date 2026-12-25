@@ -7,6 +7,19 @@ import SwiftUI
 ///   highlighted when local speed is stuck at zero.
 struct CloudTaskSection: View {
     let task: DownloadTask
+    /// Presentation state lives in TaskDetailView (List level).
+    /// v1.7.1 fix: sheet/fullScreenCover/toast modifiers attached
+    /// to the Section itself never presented (CI run #25:
+    /// tapping 改用光鸭云下载 set the message but no login sheet
+    /// appeared) — Section is not a rendered view, so its
+    /// presentation modifiers are dropped inside a List. The
+    /// parent owns the bindings and attaches the modifiers to
+    /// the List; `loginDone` carries the login-success signal
+    /// back here so the pending submit still fires.
+    @Binding var loginProvider: CloudProvider?
+    @Binding var playItem: CloudPlayItem?
+    @Binding var toast: PBToast?
+    @Binding var loginDone: CloudProvider?
     @EnvironmentObject private var store: TaskStore
     @State private var files: [CloudFileItem] = []
     /// Which action is running; drives per-button spinner labels.
@@ -15,10 +28,7 @@ struct CloudTaskSection: View {
     @State private var busyAction: String?
     private var busy: Bool { busyAction != nil }
     @State private var message: String?
-    @State private var playItem: CloudPlayItem?
-    @State private var loginProvider: CloudProvider?
     @State private var pendingProvider: CloudProvider?
-    @State private var toast: PBToast?
     /// In-flight cloud-play URL fetch; cancellable so a stalled
     /// signed-URL request can never wedge the page (v1.5.2).
     @State private var playTask: Task<Void, Never>?
@@ -29,9 +39,7 @@ struct CloudTaskSection: View {
     }
 
     var body: some View {
-        Section(current.isCloudTask
-                ? "\(current.cloudProvider?.label ?? "云")云下载"
-                : "云下载（推荐）") {
+        Section {
             if current.isCloudTask {
                 cloudTaskContent
             } else {
@@ -54,27 +62,27 @@ struct CloudTaskSection: View {
             if let message {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
-        }
-        .task(id: current.status) {
-            if current.isCloudTask, current.status == .completed, files.isEmpty {
-                await loadFiles()
-            }
-        }
-        // fullScreenCover, not sheet: the player requests
-        // landscape on appear, which fights sheet presentation
-        // geometry and could leave a frozen half-rotated page.
-        .fullScreenCover(item: $playItem) { item in
-            PlayerView(url: item.url, headers: item.headers,
-                       title: item.title)
-        }
-        .pbToast($toast)
-        .sheet(item: $loginProvider) { provider in
-            CloudLoginSheet(provider: provider) {
-                if let pending = pendingProvider {
-                    pendingProvider = nil
-                    submit(to: pending)
+        } header: {
+            // Lifecycle modifiers hang off the header Text (a real
+            // rendered view), not the Section — see the binding
+            // note above for why Section modifiers are dropped.
+            Text(current.isCloudTask
+                 ? "\(current.cloudProvider?.label ?? "云")云下载"
+                 : "云下载（推荐）")
+                .task(id: current.status) {
+                    if current.isCloudTask,
+                       current.status == .completed, files.isEmpty {
+                        await loadFiles()
+                    }
                 }
-            }
+                .onChange(of: loginDone) { done in
+                    guard done != nil else { return }
+                    loginDone = nil
+                    if let pending = pendingProvider {
+                        pendingProvider = nil
+                        submit(to: pending)
+                    }
+                }
         }
     }
 

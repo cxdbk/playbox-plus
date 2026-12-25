@@ -16,6 +16,14 @@ struct TaskDetailView: View {
     @State private var busyAction: String?
     @State private var preparingFileIndex: Int?
     @State private var toast: PBToast?
+    /// Cloud-section presentation (v1.7.1): owned here and
+    /// attached to the List below — modifiers on the Section
+    /// itself never presented (login sheet / cloud player /
+    /// toast all silently dropped, CI run #25).
+    @State private var cloudLoginProvider: CloudProvider?
+    @State private var cloudPlayItem: CloudPlayItem?
+    @State private var cloudToast: PBToast?
+    @State private var cloudLoginDone: CloudProvider?
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var networkMonitor = NetworkMonitor.shared
 
@@ -176,7 +184,11 @@ struct TaskDetailView: View {
             }
             }
 
-            CloudTaskSection(task: current)
+            CloudTaskSection(task: current,
+                             loginProvider: $cloudLoginProvider,
+                             playItem: $cloudPlayItem,
+                             toast: $cloudToast,
+                             loginDone: $cloudLoginDone)
 
             if !current.isCloudTask {
             diagnosticsSection
@@ -302,6 +314,20 @@ struct TaskDetailView: View {
         } message: {
             Text(streamError ?? "")
         }
+        // Cloud-section presentation, attached at List level
+        // (v1.7.1, see cloudLoginProvider note). fullScreenCover,
+        // not sheet, for the player: it requests landscape on
+        // appear, which fights sheet presentation geometry.
+        .sheet(item: $cloudLoginProvider) { provider in
+            CloudLoginSheet(provider: provider) {
+                cloudLoginDone = provider
+            }
+        }
+        .fullScreenCover(item: $cloudPlayItem) { item in
+            PlayerView(url: item.url, headers: item.headers,
+                       title: item.title)
+        }
+        .pbToast($cloudToast)
     }
 
     /// Connection diagnostics for local magnet/torrent tasks: shows

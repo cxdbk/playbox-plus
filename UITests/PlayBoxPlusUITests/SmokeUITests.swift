@@ -56,6 +56,21 @@ final class SmokeUITests: XCTestCase {
             .waitForExistence(timeout: timeout)
     }
 
+    /// Player HUD by identifier (v1.7.1): the HUD Text carries
+    /// player-hud; querying staticTexts by label raced the
+    /// HUD's auto-dismiss in CI run #25.
+    private func hudExists(_ app: XCUIApplication,
+                           containing text: String,
+                           timeout: TimeInterval = 5) -> Bool {
+        app.descendants(matching: .any)
+            .matching(NSPredicate(
+                format: "identifier == 'player-hud' "
+                    + "AND label CONTAINS %@", text))
+            .firstMatch
+            .waitForExistence(timeout: timeout)
+            || labelExists(app, containing: text, timeout: 1)
+    }
+
     private func scrollUntilHittable(_ app: XCUIApplication,
                                      _ element: XCUIElement,
                                      maxSwipes: Int = 6) {
@@ -131,9 +146,17 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(playPause.waitForExistence(timeout: 5),
                       "play/pause button should exist")
         playPause.tap()
+        // One predicate for both states: checking 已暂停 first
+        // would burn the HUD's whole hold time when the tap
+        // actually resumed playback.
         XCTAssertTrue(
-            labelExists(app, containing: "已暂停", timeout: 3)
-                || labelExists(app, containing: "播放中", timeout: 3),
+            app.descendants(matching: .any)
+                .matching(NSPredicate(
+                    format: "identifier == 'player-hud' AND "
+                        + "(label CONTAINS '已暂停' "
+                        + "OR label CONTAINS '播放中')"))
+                .firstMatch
+                .waitForExistence(timeout: 5),
             "play/pause tap should flash a HUD")
         playPause.tap()
 
@@ -143,7 +166,7 @@ final class SmokeUITests: XCTestCase {
                       "kernel menu should list VLC")
         vlc.tap()
         XCTAssertTrue(
-            labelExists(app, containing: "内核：VLC", timeout: 3)
+            hudExists(app, containing: "内核：VLC", timeout: 3)
                 || element(app, "player-kernel-menu").label.contains("VLC"),
             "kernel switch should show feedback")
         // Back to system kernel for the rest of the flow.
@@ -159,7 +182,7 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(rate15.waitForExistence(timeout: 5),
                       "rate menu should list 1.5x")
         rate15.tap()
-        XCTAssertTrue(labelExists(app, containing: "倍速", timeout: 3)
+        XCTAssertTrue(hudExists(app, containing: "倍速", timeout: 3)
                         || rate.label.contains("1.5"),
                       "rate change should show feedback")
 
@@ -188,7 +211,7 @@ final class SmokeUITests: XCTestCase {
                       "fullscreen button should exist")
         fullscreen.tap()
         XCTAssertTrue(
-            labelExists(app, containing: "全屏", timeout: 3),
+            hudExists(app, containing: "全屏", timeout: 3),
             "fullscreen tap should flash HUD")
         fullscreen.tap() // back to previous orientation
 
@@ -197,7 +220,7 @@ final class SmokeUITests: XCTestCase {
                       "aspect button should exist")
         aspect.tap()
         XCTAssertTrue(
-            labelExists(app, containing: "画面比例", timeout: 3),
+            hudExists(app, containing: "画面比例", timeout: 3),
             "aspect tap should flash mode HUD")
         screenshot(app, "17-player-aspect")
 
@@ -554,12 +577,18 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(rename.waitForExistence(timeout: 8),
                       "context menu should offer rename")
         rename.tap()
-        let field = element(app, "gy-rename-field")
+        // SwiftUI alert text fields ignore accessibilityIdentifier
+        // (CI run #25 hierarchy: the 重命名 alert was up with the
+        // field prefilled, but no gy-rename-field element), so
+        // locate the field inside the alert itself.
+        let field = app.alerts.textFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 8),
                       "rename dialog should appear")
+        XCTAssertTrue((field.value as? String)?
+                        .contains("Big Buck Bunny") ?? false,
+                      "rename field prefilled: \(String(describing: field.value))")
         screenshot(app, "20-guangya-rename")
-        let cancel = app.buttons.matching(NSPredicate(
-            format: "label == '取消'")).firstMatch
+        let cancel = app.alerts.buttons["取消"].firstMatch
         if cancel.waitForExistence(timeout: 5) { cancel.tap() }
         // Multi-select: enter, pick two cells, count shows.
         let toggle = element(app, "gy-select-toggle")

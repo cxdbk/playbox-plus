@@ -234,7 +234,18 @@ final class PlayerController: ObservableObject {
 
     func togglePlay() {
         guard let backend else { return }
-        if backend.isPlaying { backend.pause() } else { backend.play() }
+        if backend.isPlaying {
+            backend.pause()
+        } else {
+            // Finished playback: play() at the end is a no-op on
+            // every kernel, so the button looked dead (CI run
+            // #25 sample had ended at 00:06/00:06). Restart.
+            if duration > 0, currentTime >= duration - 0.5 {
+                backend.seek(to: 0)
+                currentTime = 0
+            }
+            backend.play()
+        }
         poll()
     }
 

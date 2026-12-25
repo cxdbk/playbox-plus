@@ -104,6 +104,14 @@ final class PlayerController: ObservableObject {
     private var timer: Timer?
     private var triedKernels: Set<PlayerKernel> = []
     private var autoMode = true
+    /// Watchdog (v1.5.2): cloud-play freeze report — a signed URL
+    /// that stalls (expired link, CDN never answers) left the
+    /// player spinning forever with no error and no way out but
+    /// force-quit. If no first frame / duration within the
+    /// deadline, surface an error (auto mode tries next kernel).
+    private var activatedAt = Date()
+    private var sawFirstFrame = false
+    static let firstFrameDeadline: TimeInterval = 12
 
     func start(url: URL, headers: [String: String], title: String,
                preference: PlayerKernel) {
@@ -136,6 +144,8 @@ final class PlayerController: ObservableObject {
         triedKernels.insert(kernel)
         errorText = nil
         isBuffering = true
+        activatedAt = Date()
+        sawFirstFrame = false
         let created: PlayerBackend
         switch kernel {
         case .vlc: created = VLCBackend()
@@ -157,9 +167,26 @@ final class PlayerController: ObservableObject {
         duration = backend.duration
         isPlaying = backend.isPlaying
         isBuffering = backend.isBuffering
+        if duration > 0 || currentTime > 0 || isPlaying {
+            sawFirstFrame = true
+        }
         if let error = backend.errorText, errorText == nil {
             errorText = error
             if autoMode { fallback() }
+        } else if !sawFirstFrame, errorText == nil,
+                  Date().timeIntervalSince(activatedAt)
+                    > Self.firstFrameDeadline {
+            // No frame and no error: stalled direct link. Auto
+            // mode walks to the next kernel; otherwise show the
+            // error overlay (retry / switch kernel / back).
+            if autoMode,
+               [.system, .vlc, .mpv].contains(
+                   where: { !triedKernels.contains($0) }) {
+                fallback()
+            } else {
+                errorText = "加载超时：播放地址没有响应（直链可能已过期），请重试或换内核"
+                isBuffering = false
+            }
         }
         if let url, duration > 0 {
             if currentTime > 5, currentTime < duration - 10 {
@@ -301,7 +328,11 @@ final class AVBackend: NSObject, PlayerBackend {
     func subtitleTracks() -> [PlayerTrack] { tracks(.legible) }
     private func tracks(
         _ characteristic: AVMediaCharacteristic) -> [PlayerTrack] {
-        guard let group = item?.asset.mediaSelectionGroup(
+        // mediaSelectionGroup can synchronously wait for the
+        // remote asset to load; only query once ready so opening
+        // the track menu never stalls the main thread.
+        guard item?.status == .readyToPlay,
+              let group = item?.asset.mediaSelectionGroup(
             forMediaCharacteristic: characteristic) else { return [] }
         return group.options.enumerated().map {
             PlayerTrack(id: $0.offset,
@@ -312,7 +343,8 @@ final class AVBackend: NSObject, PlayerBackend {
     func selectSubtitleTrack(_ id: Int) { select(id, .legible) }
     private func select(_ id: Int,
                         _ characteristic: AVMediaCharacteristic) {
-        guard let group = item?.asset.mediaSelectionGroup(
+        guard item?.status == .readyToPlay,
+              let group = item?.asset.mediaSelectionGroup(
             forMediaCharacteristic: characteristic),
               group.options.indices.contains(id) else { return }
         item?.select(group.options[id], in: group)

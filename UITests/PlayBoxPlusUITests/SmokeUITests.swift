@@ -441,4 +441,34 @@ final class SmokeUITests: XCTestCase {
         XCTAssertFalse(element(app, "preview-name").exists,
                        "preview should disappear after clear")
     }
+    /// Cloud-play path (v1.5.2 freeze fix): mock signed-URL fetch
+    /// presents the player (fullScreenCover), controls respond,
+    /// back returns without hanging; fetch failure toasts.
+    func testCloudPlayFlow() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-cloud-play", "--uitest-player"]
+        app.launch()
+        let play = element(app, "cloud-play-mock")
+        XCTAssertTrue(play.waitForExistence(timeout: 10),
+                      "mock cloud play button should appear")
+        play.tap()
+        XCTAssertTrue(
+            element(app, "player-kernel-menu")
+                .waitForExistence(timeout: 15),
+            "player should open after mock URL fetch")
+        screenshot(app, "14-cloud-play")
+        let back = element(app, "player-back")
+        XCTAssertTrue(back.waitForExistence(timeout: 5),
+                      "player back button should exist")
+        back.tap()
+        XCTAssertTrue(play.waitForExistence(timeout: 10),
+                      "back should return to cloud file list")
+        element(app, "cloud-play-mock-fail").tap()
+        XCTAssertTrue(
+            element(app, "pb-toast").waitForExistence(timeout: 5)
+                || labelExists(app, containing: "云端播放失败",
+                               timeout: 5),
+            "fetch failure should toast, not freeze")
+        screenshot(app, "15-cloud-play-fail")
+    }
 }

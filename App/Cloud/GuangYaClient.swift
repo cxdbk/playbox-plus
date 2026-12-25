@@ -306,7 +306,8 @@ final class GuangYaClient: ObservableObject {
         for path in ["/userres/v1/get_res_download_url",
                      "/nd.bizuserres.s/v1/get_res_download_url"] {
             do {
-                let resp = try await apiPost(path, body: ["fileId": fileID])
+                let resp = try await apiPost(path, body: ["fileId": fileID],
+                                             timeout: 8)
                 let data = resp["data"] as? [String: Any] ?? [:]
                 let raw = (data["signedURL"] as? String) ?? (data["downloadUrl"] as? String) ?? ""
                 if let url = URL(string: raw), url.scheme?.hasPrefix("http") == true {
@@ -321,12 +322,11 @@ final class GuangYaClient: ObservableObject {
     }
 
     /// Download a cloud file into Documents/Downloads via its direct URL.
-    func downloadToLocal(file: CloudFile, downloadsDirectory: URL) async throws -> URL {
+    func downloadToLocal(
+        file: CloudFile, downloadsDirectory: URL,
+        progress: @escaping @Sendable (Double) -> Void = { _ in }
+    ) async throws -> URL {
         let url = try await downloadURL(fileID: file.fileID)
-        let (tempURL, response) = try await session.download(from: url)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw GuangYaError.server("下载失败：HTTP \(http.statusCode)")
-        }
         try FileManager.default.createDirectory(at: downloadsDirectory,
                                                 withIntermediateDirectories: true)
         let safeName = file.name.replacingOccurrences(of: "/", with: "_")
@@ -337,7 +337,11 @@ final class GuangYaClient: ObservableObject {
             destination = downloadsDirectory.appendingPathComponent(
                 ext.isEmpty ? "\(base)-guangya" : "\(base)-guangya.\(ext)")
         }
-        try FileManager.default.moveItem(at: tempURL, to: destination)
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 60
+        try await CloudFileDownloader.download(
+            request: request, to: destination,
+            expectedSize: file.size, progress: progress)
         return destination
     }
 
@@ -369,28 +373,31 @@ final class GuangYaClient: ObservableObject {
         return try await postJSON(base: accountBase, path: path, body: body, headers: headers)
     }
 
-    private func apiPost(_ path: String, body: [String: Any]) async throws -> [String: Any] {
+    private func apiPost(_ path: String, body: [String: Any],
+                         timeout: TimeInterval = 30) async throws -> [String: Any] {
         if accessToken == nil {
             guard refreshToken != nil else { throw GuangYaError.notLoggedIn }
             try await refreshAccessToken()
         }
         do {
-            return try await apiPostOnce(path, body: body)
+            return try await apiPostOnce(path, body: body, timeout: timeout)
         } catch let error as GuangYaError {
             // Token may have expired; refresh once and retry.
             if case .server(let message) = error,
                message.hasPrefix("HTTP 401") || message.hasPrefix("HTTP 403"),
                refreshToken != nil {
                 try await refreshAccessToken()
-                return try await apiPostOnce(path, body: body)
+                return try await apiPostOnce(path, body: body, timeout: timeout)
             }
             throw error
         }
     }
 
-    private func apiPostOnce(_ path: String, body: [String: Any]) async throws -> [String: Any] {
+    private func apiPostOnce(_ path: String, body: [String: Any],
+                             timeout: TimeInterval = 30) async throws -> [String: Any] {
         guard let token = accessToken else { throw GuangYaError.notLoggedIn }
-        return try await postJSON(base: apiBase, path: path, body: body, headers: [
+        return try await postJSON(base: apiBase, path: path, body: body,
+                                  timeout: timeout, headers: [
             "Accept": "application/json, text/plain, */*",
             "Content-Type": "application/json",
             "Authorization": "Bearer \(token)",
@@ -400,10 +407,11 @@ final class GuangYaClient: ObservableObject {
     }
 
     private func postJSON(base: URL, path: String, body: [String: Any],
+                          timeout: TimeInterval = 30,
                           headers: [String: String]) async throws -> [String: Any] {
         var request = URLRequest(url: base.appendingPathComponent(path))
         request.httpMethod = "POST"
-        request.timeoutInterval = 30
+        request.timeoutInterval = timeout
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }

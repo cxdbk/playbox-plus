@@ -532,8 +532,35 @@ struct PlayerView: View {
 
 private struct BackendView: UIViewRepresentable {
     let backend: PlayerBackend
-    func makeUIView(context: Context) -> UIView { backend.view }
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .black
+        embed(backend.view, in: container)
+        return container
+    }
+    /// v1.5.2 freeze fix: updateUIView used to be empty, so after
+    /// a kernel switch / auto-fallback the screen kept showing
+    /// the torn-down backend's view (black, frozen) while the new
+    /// kernel played invisibly. Swap the embedded view whenever
+    /// the backend instance changes.
+    func updateUIView(_ uiView: UIView, context: Context) {
+        guard uiView.subviews.first !== backend.view else { return }
+        uiView.subviews.forEach { $0.removeFromSuperview() }
+        embed(backend.view, in: uiView)
+    }
+    private func embed(_ view: UIView, in container: UIView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(view)
+        NSLayoutConstraint.activate([
+            view.leadingAnchor.constraint(
+                equalTo: container.leadingAnchor),
+            view.trailingAnchor.constraint(
+                equalTo: container.trailingAnchor),
+            view.topAnchor.constraint(equalTo: container.topAnchor),
+            view.bottomAnchor.constraint(
+                equalTo: container.bottomAnchor),
+        ])
+    }
 }
 
 private struct ShareSheet: UIViewControllerRepresentable {

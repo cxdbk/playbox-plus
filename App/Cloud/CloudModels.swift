@@ -79,3 +79,99 @@ enum CloudLinkBuilder {
         return parts.joined(separator: "&")
     }
 }
+
+
+/// Downloads a direct URL reporting progress, instead of
+/// URLSession.download(for:) which gave the UI nothing until
+/// done (a 276 MB cloud file looked frozen). Throws on
+/// non-2xx; partial file removed on failure/cancel.
+enum CloudFileDownloader {
+    static func download(
+        request: URLRequest, to destination: URL,
+        expectedSize: Int64,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let delegate = DownloadDelegate(
+            destination: destination, expectedSize: expectedSize,
+            progress: progress)
+        let session = URLSession(configuration: .default,
+                                 delegate: delegate,
+                                 delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.downloadTask(with: request)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (cont: CheckedContinuation<Void, Error>) in
+                delegate.continuation = cont
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private final class DownloadDelegate: NSObject,
+        URLSessionDownloadDelegate, @unchecked Sendable {
+        let destination: URL
+        let expectedSize: Int64
+        let progress: @Sendable (Double) -> Void
+        var continuation: CheckedContinuation<Void, Error>?
+        private var finished = false
+
+        init(destination: URL, expectedSize: Int64,
+             progress: @escaping @Sendable (Double) -> Void) {
+            self.destination = destination
+            self.expectedSize = expectedSize
+            self.progress = progress
+        }
+
+        func urlSession(_ session: URLSession,
+                        downloadTask: URLSessionDownloadTask,
+                        didWriteData bytesWritten: Int64,
+                        totalBytesWritten: Int64,
+                        totalBytesExpectedToWrite: Int64) {
+            let total = expectedSize > 0 ? expectedSize
+                : totalBytesExpectedToWrite
+            if total > 0 {
+                progress(min(Double(totalBytesWritten)
+                             / Double(total), 1))
+            }
+        }
+
+        func urlSession(_ session: URLSession,
+                        downloadTask: URLSessionDownloadTask,
+                        didFinishDownloadingTo location: URL) {
+            if let http = downloadTask.response
+                as? HTTPURLResponse,
+               !(200..<300).contains(http.statusCode) {
+                finish(.failure(NSError(
+                    domain: "CloudFileDownloader",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "下载失败：HTTP \(http.statusCode)（直链可能已过期）"])))
+                return
+            }
+            do {
+                try FileManager.default.moveItem(
+                    at: location, to: destination)
+                progress(1)
+                finish(.success(()))
+            } catch {
+                finish(.failure(error))
+            }
+        }
+
+        func urlSession(_ session: URLSession,
+                        task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            if let error { finish(.failure(error)) }
+        }
+
+        private func finish(_ result: Result<Void, Error>) {
+            guard !finished else { return }
+            finished = true
+            continuation?.resume(with: result)
+            continuation = nil
+        }
+    }
+}

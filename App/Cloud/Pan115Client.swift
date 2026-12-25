@@ -281,7 +281,8 @@ final class Pan115Client: ObservableObject {
         let encoded = file.fileID.addingPercentEncoding(
             withAllowedCharacters: .urlQueryAllowed) ?? file.fileID
         let json = try await getJSON(
-            "https://webapi.115.com/files/download?pickcode=\(encoded)")
+            "https://webapi.115.com/files/download?pickcode=\(encoded)",
+            timeout: 10)
         let raw = Self.stringValue(json["file_url"])
             ?? Self.stringValue((json["data"] as? [String: Any])?["file_url"])
             ?? Self.stringValue(json["url"])
@@ -295,16 +296,15 @@ final class Pan115Client: ObservableObject {
         return (url, ["User-Agent": Self.userAgent])
     }
 
-    func downloadToLocal(file: CloudFileItem, downloadsDirectory: URL) async throws -> URL {
+    func downloadToLocal(
+        file: CloudFileItem, downloadsDirectory: URL,
+        progress: @escaping @Sendable (Double) -> Void = { _ in }
+    ) async throws -> URL {
         let (url, headers) = try await downloadURL(file: file)
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
-        }
-        let (tempURL, response) = try await session.download(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw Pan115Error.server("下载失败：HTTP \(http.statusCode)（直链可能已过期或 UA 不匹配）")
         }
         try FileManager.default.createDirectory(at: downloadsDirectory,
                                                 withIntermediateDirectories: true)
@@ -316,7 +316,9 @@ final class Pan115Client: ObservableObject {
             destination = downloadsDirectory.appendingPathComponent(
                 ext.isEmpty ? "\(base)-115" : "\(base)-115.\(ext)")
         }
-        try FileManager.default.moveItem(at: tempURL, to: destination)
+        try await CloudFileDownloader.download(
+            request: request, to: destination,
+            expectedSize: file.size, progress: progress)
         return destination
     }
 
@@ -350,8 +352,10 @@ final class Pan115Client: ObservableObject {
     }
 
     private func getJSON(_ urlString: String,
-                         authenticated: Bool = true) async throws -> [String: Any] {
+                         authenticated: Bool = true,
+                         timeout: TimeInterval = 30) async throws -> [String: Any] {
         var request = try makeRequest(urlString, authenticated: authenticated)
+        request.timeoutInterval = timeout
         request.httpMethod = "GET"
         return try await send(request)
     }

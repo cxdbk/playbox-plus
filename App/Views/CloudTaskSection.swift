@@ -18,6 +18,11 @@ struct CloudTaskSection: View {
     @State private var playItem: CloudPlayItem?
     @State private var loginProvider: CloudProvider?
     @State private var pendingProvider: CloudProvider?
+    @State private var toast: PBToast?
+    /// In-flight cloud-play URL fetch; cancellable so a stalled
+    /// signed-URL request can never wedge the page (v1.5.2).
+    @State private var playTask: Task<Void, Never>?
+    @State private var downloadProgress: Double?
 
     private var current: DownloadTask {
         store.task(id: task.id) ?? task
@@ -35,6 +40,17 @@ struct CloudTaskSection: View {
             if busy {
                 HStack { ProgressView(); Text("处理中…") }
             }
+            if playTask != nil {
+                Button("取消获取播放地址", role: .cancel) {
+                    playTask?.cancel()
+                }
+                .accessibilityIdentifier("cloud-play-cancel")
+            }
+            if let downloadProgress {
+                ProgressView(value: downloadProgress) {
+                    Text("下载到本地 \(Int(downloadProgress * 100))%")
+                }
+            }
             if let message {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
@@ -44,16 +60,14 @@ struct CloudTaskSection: View {
                 await loadFiles()
             }
         }
-        .sheet(item: $playItem) { item in
-            NavigationStack {
-                PlayerView(url: item.url, headers: item.headers, title: item.title)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("关闭") { playItem = nil }
-                        }
-                    }
-            }
+        // fullScreenCover, not sheet: the player requests
+        // landscape on appear, which fights sheet presentation
+        // geometry and could leave a frozen half-rotated page.
+        .fullScreenCover(item: $playItem) { item in
+            PlayerView(url: item.url, headers: item.headers,
+                       title: item.title)
         }
+        .pbToast($toast)
         .sheet(item: $loginProvider) { provider in
             CloudLoginSheet(provider: provider) {
                 if let pending = pendingProvider {
@@ -126,8 +140,10 @@ struct CloudTaskSection: View {
                         } label: {
                             PBActionLabel(title: "云端播放",
                                           systemImage: "play.circle.fill",
-                                          busyTitle: "准备播放…",
+                                          busyTitle: "正在获取播放地址…",
                                           isBusy: busyAction == "play-\(file.id)")
+                                .accessibilityIdentifier(
+                                    "cloud-play-\(file.id)")
                         }
                         .buttonStyle(.pbBordered())
                                         }
@@ -279,36 +295,80 @@ struct CloudTaskSection: View {
         }
     }
 
+    /// Fetch the signed play URL with a hard 15s deadline and a
+    /// cancel button. Before v1.5.2 this awaited two sequential
+    /// 30s-timeout requests with only a small spinner: on a
+    /// stalled connection the page looked frozen for a minute.
     private func play(_ file: CloudFileItem) {
+        guard playTask == nil else { return }
         busyAction = "play-\(file.id)"
-        message = nil
-        Task {
+        message = "正在获取播放地址…"
+        let task = current
+        playTask = Task {
+            defer {
+                busyAction = nil
+                playTask = nil
+            }
             do {
-                let result = try await store.cloudPlayURL(for: current, file: file)
-                playItem = CloudPlayItem(url: result.url, headers: result.headers,
+                let result = try await withThrowingTaskGroup(
+                    of: (url: URL, headers: [String: String]).self
+                ) { group in
+                    group.addTask {
+                        try await store.cloudPlayURL(for: task,
+                                                     file: file)
+                    }
+                    group.addTask {
+                        try await Task.sleep(
+                            nanoseconds: 15_000_000_000)
+                        throw CloudPlayTimeout()
+                    }
+                    let first = try await group.next()!
+                    group.cancelAll()
+                    return first
+                }
+                guard !Task.isCancelled else { return }
+                message = nil
+                playItem = CloudPlayItem(url: result.url,
+                                         headers: result.headers,
                                          title: file.name)
+            } catch is CancellationError {
+                message = "已取消获取播放地址"
+            } catch is CloudPlayTimeout {
+                message = "获取播放地址超时（15 秒），请检查网络后重试"
+                toast = .warn("获取播放地址超时，请重试")
             } catch {
                 message = error.localizedDescription
+                toast = .warn("云端播放失败：\(error.localizedDescription)")
             }
-            busyAction = nil
         }
     }
 
     private func download(_ file: CloudFileItem) {
         busyAction = "download-\(file.id)"
         message = nil
+        downloadProgress = 0
         Task {
             do {
                 let saved = try await store.downloadCloudFileToLocal(
-                    task: current, file: file)
+                    task: current, file: file
+                ) { fraction in
+                    Task { @MainActor in
+                        downloadProgress = fraction
+                    }
+                }
                 message = "已下载到本地：\(saved.lastPathComponent)"
+                toast = .ok("已下载到本地")
             } catch {
                 message = error.localizedDescription
+                toast = .warn("下载失败：\(error.localizedDescription)")
             }
+            downloadProgress = nil
             busyAction = nil
         }
     }
 }
+
+private struct CloudPlayTimeout: Error {}
 
 struct CloudPlayItem: Identifiable {
     let url: URL

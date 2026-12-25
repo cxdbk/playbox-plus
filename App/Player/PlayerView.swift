@@ -211,6 +211,7 @@ struct PlayerView: View {
                 bottomBar
             }
         }
+        .preferredColorScheme(.dark)
         .navigationBarHidden(true)
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(!controlsVisible)
@@ -554,7 +555,7 @@ struct PlayerView: View {
             .padding(.horizontal, 10)
             .frame(height: 36)
             .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.18)))
+            .overlay(Capsule().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
             .contentShape(Capsule())
         }
         .accessibilityLabel("画面比例 \(controller.aspect.label)")
@@ -569,7 +570,7 @@ struct PlayerView: View {
                 .font(.system(size: 17, weight: .semibold))
                 .frame(width: 44, height: 40)
                 .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(.white.opacity(0.18)))
+                .overlay(Circle().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Circle())
         }
         .accessibilityLabel(effectiveFullscreen ? "退出全屏" : "全屏")
@@ -705,7 +706,7 @@ struct PlayerView: View {
                 .padding(.horizontal, 11)
                 .frame(height: 36)
                 .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.18)))
+                .overlay(Capsule().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
         }
         .accessibilityIdentifier("player-kernel-menu")
     }
@@ -728,7 +729,7 @@ struct PlayerView: View {
                 .font(.subheadline.bold().monospacedDigit())
                 .frame(width: 48, height: 36)
                 .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.18)))
+                .overlay(Capsule().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Capsule())
         }
         .accessibilityLabel("倍速")
@@ -768,7 +769,7 @@ struct PlayerView: View {
                 .foregroundStyle(.white)
                 .frame(width: 40, height: 40)
                 .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(.white.opacity(0.18)))
+                .overlay(Circle().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Circle())
         }
         .accessibilityLabel("更多")
@@ -820,7 +821,7 @@ struct PlayerView: View {
                 .foregroundStyle(.white)
                 .frame(width: size, height: size)
                 .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(.white.opacity(0.18)))
+                .overlay(Circle().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Circle())
         }
     }

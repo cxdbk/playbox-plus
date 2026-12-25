@@ -25,8 +25,9 @@ struct HomeView: View {
                 .pbContentWidth(PBLayout.wide)
             }
             .pbToast($toast)
-            .background(PBTheme.background)
+            .pbGlassBackground()
             .navigationTitle("PlayBox+")
+        .pbGlassBar(.navigationBar)
             .navigationDestination(for: UUID.self) { id in
                 if let task = store.task(id: id) {
                     TaskDetailView(task: task)

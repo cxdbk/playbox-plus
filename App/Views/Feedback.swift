@@ -53,9 +53,9 @@ struct PBFeedbackButtonStyle: ButtonStyle {
                     configuration.label.foregroundStyle(foreground)
                 }
             }
-                .padding(.horizontal, kind == .plain ? 0 : 12)
-                .padding(.vertical, kind == .plain ? 0 : 7)
-                .background(background, in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, kind == .plain ? 0 : 14)
+                .padding(.vertical, kind == .plain ? 0 : 9)
+                .background { buttonBackground }
                 .opacity(opacity)
                 .scaleEffect(configuration.isPressed && isEnabled ? 0.96 : 1)
                 .contentShape(Rectangle())
@@ -74,13 +74,45 @@ struct PBFeedbackButtonStyle: ButtonStyle {
             }
         }
 
-        private var background: Color {
+        /// Glass buttons (v1.8.8): bordered = translucent fill +
+        /// hairline highlight stroke; prominent = accent gradient
+        /// + top highlight + soft shadow. Original theme keeps
+        /// the flat fills. Plain kind has no chrome either way.
+        @ViewBuilder
+        private var buttonBackground: some View {
+            let shape = RoundedRectangle(
+                cornerRadius: PBTheme.isGlass ? 14 : 10,
+                style: .continuous)
             switch kind {
-            case .plain: return .clear
+            case .plain:
+                Color.clear
             case .bordered:
-                return color.opacity(configuration.isPressed ? 0.35 : 0.16)
+                if PBTheme.isGlass {
+                    shape.fill(color.opacity(
+                        configuration.isPressed ? 0.32 : 0.16))
+                        .overlay(shape.stroke(
+                            PBTheme.glassStroke, lineWidth: 1))
+                } else {
+                    shape.fill(color.opacity(
+                        configuration.isPressed ? 0.35 : 0.16))
+                }
             case .prominent:
-                return color.opacity(configuration.isPressed ? 0.65 : 1)
+                if PBTheme.isGlass {
+                    shape.fill(LinearGradient(
+                        colors: [color.opacity(
+                                    configuration.isPressed ? 0.75 : 0.95),
+                                 color.opacity(
+                                    configuration.isPressed ? 0.55 : 0.72)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing))
+                        .overlay(shape.stroke(
+                            Color.white.opacity(0.35), lineWidth: 1))
+                        .shadow(color: color.opacity(0.35),
+                                radius: 10, y: 4)
+                } else {
+                    shape.fill(color.opacity(
+                        configuration.isPressed ? 0.65 : 1))
+                }
             }
         }
 
@@ -146,11 +178,23 @@ private struct PBToastModifier: ViewModifier {
                 if let toast {
                     Label(toast.text, systemImage: toast.systemImage)
                         .font(.subheadline.bold())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(PBTheme.isGlass
+                                         ? Color.primary : .white)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
-                        .background(.black.opacity(0.82),
-                                    in: Capsule())
+                        .background {
+                            if PBTheme.isGlass {
+                                Capsule().fill(.thinMaterial)
+                                    .overlay(Capsule().stroke(
+                                        PBTheme.glassStroke,
+                                        lineWidth: 1))
+                                    .shadow(
+                                        color: PBTheme.glassShadow,
+                                        radius: 12, y: 5)
+                            } else {
+                                Capsule().fill(.black.opacity(0.82))
+                            }
+                        }
                         .padding(.bottom, 24)
                         .padding(.horizontal, 20)
                         .transition(.move(edge: .bottom)

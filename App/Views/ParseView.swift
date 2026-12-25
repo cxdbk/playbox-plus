@@ -86,8 +86,9 @@ struct ParseView: View {
                 }
             }
             .pbToast($toast)
-            .background(PBTheme.background)
+            .pbGlassBackground()
             .navigationTitle("解析")
+        .pbGlassBar(.navigationBar)
             .onAppear { consumePending() }
             .onChange(of: store.pendingParseText) { _ in consumePending() }
             .onChange(of: store.pendingTorrent?.name) { _ in consumePending() }
@@ -168,8 +169,8 @@ struct ParseView: View {
                 .textInputAutocapitalization(.never)
                 .font(.callout.monospaced())
                 .padding(8)
-                .background(PBTheme.card)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .scrollContentBackground(.hidden)
+                .pbGlassRow(cornerRadius: 16)
                 .onChange(of: text) { _ in
                     if !trimmed.isEmpty { torrentPreview = nil }
                     errorMessage = nil

@@ -117,8 +117,9 @@ struct GuangYaDriveView: View {
                 driveContent
             }
         }
-        .background(PBTheme.background)
+        .pbGlassBackground()
         .navigationTitle(path.last?.name ?? "光鸭云盘")
+        .pbGlassBar(.navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
         .pbToast($toast)
@@ -315,10 +316,10 @@ struct GuangYaDriveView: View {
                 ForEach(0..<12, id: \.self) { _ in
                     VStack(spacing: 6) {
                         RoundedRectangle(cornerRadius: 14)
-                            .fill(PBTheme.card)
+                            .fill(PBTheme.rowFill)
                             .aspectRatio(4 / 3, contentMode: .fit)
                         RoundedRectangle(cornerRadius: 4)
-                            .fill(PBTheme.card)
+                            .fill(PBTheme.rowFill)
                             .frame(height: 12)
                             .padding(.horizontal, 10)
                     }
@@ -362,8 +363,16 @@ struct GuangYaDriveView: View {
                 cover(file)
                     .aspectRatio(4 / 3, contentMode: .fit)
                     .frame(maxWidth: .infinity)
-                    .background(PBTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .background(PBTheme.rowFill)
+                    .clipShape(RoundedRectangle(cornerRadius: 16,
+                                                style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16,
+                                         style: .continuous)
+                            .stroke(PBTheme.isLight
+                                    ? Color.black.opacity(0.08)
+                                    : Color.white.opacity(0.14),
+                                    lineWidth: 1))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14)
                             .stroke(dropTargetID == file.fileID
@@ -549,7 +558,7 @@ struct GuangYaDriveView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(.ultraThinMaterial)
+        .pbGlassBottomBar()
     }
 
     // MARK: - Actions
@@ -935,7 +944,11 @@ private struct MovePickerView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .listRowBackground(PBTheme.rowFill)
+            .pbGlassBackground()
             .navigationTitle("移动到「\(stack.last?.name ?? "")」")
+        .pbGlassBar(.navigationBar)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

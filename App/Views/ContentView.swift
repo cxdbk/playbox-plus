@@ -7,6 +7,8 @@ import SwiftUI
 /// Switching is driven purely by horizontalSizeClass.
 struct ContentView: View {
     @EnvironmentObject private var store: TaskStore
+    @ObservedObject private var themeStore = PBThemeStore.shared
+    @Environment(\.colorScheme) private var systemScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selectedTab = 0
     // iPad portrait: NavigationSplitView hides the sidebar by
@@ -36,6 +38,10 @@ struct ContentView: View {
                 tabShell
             }
         }
+        // Theme switch (or system light/dark flip in 跟随系统)
+        // rebuilds the shell so every surface re-reads the style
+        // tokens immediately; selectedTab lives here and survives.
+        .id("\(themeStore.style.rawValue)-\(systemScheme)")
         .tint(PBTheme.accent)
         // v1.5.1: every button/link/menu in the app gets pressed
         // scale/opacity + haptic unless it opts into a variant.
@@ -61,6 +67,7 @@ struct ContentView: View {
                     .tag(section.id)
             }
         }
+        .pbGlassBar(.tabBar)
     }
 
     // MARK: - Regular (iPad)
@@ -73,7 +80,7 @@ struct ContentView: View {
                         Label(section.title, systemImage: section.systemImage)
                             .accessibilityIdentifier("section-\(section.id)")
                             .tag(section.id)
-                            .listRowBackground(PBTheme.background)
+                            .listRowBackground(Color.clear)
                     }
                 } header: {
                     Text("PlayBox+")
@@ -83,7 +90,7 @@ struct ContentView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(PBTheme.background)
+            .pbGlassBackground()
             .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 300)
         } detail: {
             sectionView(selectedTab)

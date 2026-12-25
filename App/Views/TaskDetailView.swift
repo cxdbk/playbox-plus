@@ -295,9 +295,12 @@ struct TaskDetailView: View {
         .onChange(of: diagnosticsExpanded) { _ in PBHaptics.tap() }
         .onChange(of: moreInfoExpanded) { _ in PBHaptics.tap() }
         .scrollContentBackground(.hidden)
+            .listRowBackground(PBTheme.rowFill)
+            .listRowSeparatorTint(Color.white.opacity(0.12))
         .pbContentWidth(sizeClass == .regular ? PBLayout.column : .infinity)
-        .background(PBTheme.background)
+        .pbGlassBackground()
         .navigationTitle(current.title)
+        .pbGlassBar(.navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $streamItem) { item in
             NavigationStack {

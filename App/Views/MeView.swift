@@ -14,6 +14,7 @@ struct MeView: View {
     @State private var networkEnv: NetworkEnvironment = NetworkEnvironment.current()
     @State private var uploadLimit: UploadLimitMode = UploadLimitMode.stored
     @ObservedObject private var networkMonitor = NetworkMonitor.shared
+    @ObservedObject private var themeStore = PBThemeStore.shared
     @State private var toast: PBToast?
     @State private var reannouncing = false
 
@@ -92,9 +93,7 @@ struct MeView: View {
                             }
                         }
                         .padding(4)
-                        .background(PBTheme.card,
-                                    in: RoundedRectangle(
-                                        cornerRadius: 10))
+                        .pbGlassRow(cornerRadius: 12)
                         .accessibilityIdentifier("me-network-mode")
                     }
                     LabeledContent(
@@ -167,9 +166,44 @@ struct MeView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("主题") {
+                    ForEach(PBThemeStyle.allCases) { style in
+                        Button {
+                            // No toast: the shell rebuilds on
+                            // switch (ContentView .id), which
+                            // would drop toast state; the whole
+                            // UI restyling + checkmark moving is
+                            // the feedback.
+                            PBHaptics.tap()
+                            themeStore.style = style
+                        } label: {
+                            HStack {
+                                Label(style.label,
+                                      systemImage: style.systemImage)
+                                Spacer()
+                                if themeStore.style == style {
+                                    Image(systemName: "checkmark")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(PBTheme.accent)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier(
+                            "theme-\(style.rawValue)")
+                        .accessibilityAddTraits(
+                            themeStore.style == style
+                                ? .isSelected : [])
+                    }
+                    Text("清透玻璃和原版深色固定深色；跟随系统按系统外观自动切换浅色/深色玻璃。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("关于") {
                     LabeledContent("应用", value: "PlayBox+ 解析版")
-                    LabeledContent("版本", value: "1.8.6 (20)")
+                    LabeledContent("版本", value: Self.versionText)
                     LabeledContent("最低系统", value: "iOS 16.0")
                     Text("只处理你自己提供的链接和文件，不内置资源站。")
                         .font(.caption)
@@ -178,10 +212,13 @@ struct MeView: View {
             }
             .pbToast($toast)
             .scrollContentBackground(.hidden)
+            .listRowBackground(PBTheme.rowFill)
+            .listRowSeparatorTint(Color.white.opacity(0.12))
             .pbContentWidth(sizeClass == .regular
                             ? PBLayout.column : .infinity)
-            .background(PBTheme.background)
+            .pbGlassBackground()
             .navigationTitle("我的")
+        .pbGlassBar(.navigationBar)
             .onAppear {
                 downloadsBytes = store.downloadsSize()
                 vpnMode = VPNCompatMode.stored
@@ -245,5 +282,16 @@ struct MeView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+
+extension MeView {
+    fileprivate static var versionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String
+            ?? "-"
+        let build = info?["CFBundleVersion"] as? String ?? "-"
+        return "\(version) (\(build))"
     }
 }

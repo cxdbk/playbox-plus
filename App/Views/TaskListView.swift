@@ -29,7 +29,7 @@ struct TaskListView: View {
                                         }
                                         TaskActionButton(task: task) { toast = $0 }
                                     }
-                                    .listRowBackground(PBTheme.card)
+                                    .listRowBackground(PBTheme.rowFill)
                                 }
                                 .onDelete { offsets in
                                     deleteTasks(cloudTasks, at: offsets)
@@ -45,7 +45,7 @@ struct TaskListView: View {
                                         }
                                         TaskActionButton(task: task) { toast = $0 }
                                     }
-                                    .listRowBackground(PBTheme.card)
+                                    .listRowBackground(PBTheme.rowFill)
                                 }
                                 .onDelete { offsets in
                                     deleteTasks(localTasks, at: offsets)
@@ -54,14 +54,17 @@ struct TaskListView: View {
                         }
                     }
                     .scrollContentBackground(.hidden)
+            .listRowBackground(PBTheme.rowFill)
+            .listRowSeparatorTint(Color.white.opacity(0.12))
                     // iPad: readable column, centered, not stretched.
                     .pbContentWidth(sizeClass == .regular
                                     ? PBLayout.column : .infinity)
                 }
             }
             .pbToast($toast)
-            .background(PBTheme.background)
+            .pbGlassBackground()
             .navigationTitle("任务")
+        .pbGlassBar(.navigationBar)
             .navigationDestination(for: UUID.self) { id in
                 if let task = store.task(id: id) {
                     TaskDetailView(task: task)
@@ -111,7 +114,7 @@ struct TaskRow: View {
                     .font(.caption2.bold())
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(live.isCloudTask ? PBTheme.accent : PBTheme.card)
+                    .background(live.isCloudTask ? PBTheme.accent : PBTheme.rowFill)
                     .foregroundStyle(live.isCloudTask ? .black : .secondary)
                     .clipShape(Capsule())
                 Text(live.kind.label)

@@ -54,6 +54,7 @@ struct PlayBoxPlusApp: App {
     @UIApplicationDelegateAdaptor(PlayBoxAppDelegate.self)
     private var appDelegate
     @StateObject private var store = TaskStore()
+    @ObservedObject private var themeStore = PBThemeStore.shared
 
     init() {
         // UI-test determinism/speed on slow simulators: XCUI
@@ -97,7 +98,8 @@ struct PlayBoxPlusApp: App {
                 }
             }
                 .environmentObject(store)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(
+                    themeStore.style == .system ? nil : .dark)
                 .onAppear {
                     if !injectedUITestMagnet,
                        ProcessInfo.processInfo.arguments

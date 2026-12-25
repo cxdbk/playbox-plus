@@ -104,8 +104,11 @@ struct GuangYaLoginView: View {
         }
         .pbToast($toast)
         .scrollContentBackground(.hidden)
-        .background(PBTheme.background)
+            .listRowBackground(PBTheme.rowFill)
+            .listRowSeparatorTint(Color.white.opacity(0.12))
+        .pbGlassBackground()
         .navigationTitle("光鸭云盘")
+        .pbGlassBar(.navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { clientIDInput = client.clientID }
     }
@@ -270,8 +273,11 @@ struct Pan115LoginView: View {
         }
         .pbToast($toast)
         .scrollContentBackground(.hidden)
-        .background(PBTheme.background)
+            .listRowBackground(PBTheme.rowFill)
+            .listRowSeparatorTint(Color.white.opacity(0.12))
+        .pbGlassBackground()
         .navigationTitle("115 网盘")
+        .pbGlassBar(.navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear { qrPollTask?.cancel() }
     }

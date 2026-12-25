@@ -835,4 +835,40 @@ final class SmokeUITests: XCTestCase {
         XCTAssertFalse(rowC.exists, "C should be gone after batch delete")
         screenshot(app, "27-local-files-deleted")
     }
+
+    /// v1.8.8 theme switch: 清透玻璃 / 原版深色 / 跟随系统 in
+    /// 我的, immediate effect + persisted. Screenshots show each
+    /// theme; restores 清透玻璃 at the end so the persisted
+    /// choice cannot leak into other tests.
+    func testThemeSwitch() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-tabs"]
+        app.launch()
+        XCTAssertTrue(sectionExists(app, "首页"),
+                      "home section should appear")
+        screenshot(app, "28-theme-glass-home")
+        XCTAssertTrue(tapSection(app, "我的"), "me section tappable")
+
+        for (identifier, label, shot) in [
+            ("theme-original", "原版深色", "29-theme-original"),
+            ("theme-system", "跟随系统", "30-theme-system"),
+            ("theme-glass", "清透玻璃", "31-theme-glass"),
+        ] {
+            let row = element(app, identifier)
+            XCTAssertTrue(row.waitForExistence(timeout: 10),
+                          "\(label) theme row should exist")
+            scrollUntilHittable(app, row)
+            XCTAssertTrue(row.isHittable,
+                          "\(label) theme row tappable")
+            row.tap()
+            // Shell rebuilds on switch; re-find the row and
+            // assert the selected trait landed on it.
+            let selected = element(app, identifier)
+            XCTAssertTrue(selected.waitForExistence(timeout: 10),
+                          "\(label) row should survive theme rebuild")
+            XCTAssertTrue(selected.isSelected,
+                          "\(label) should be the selected theme")
+            screenshot(app, shot)
+        }
+    }
 }

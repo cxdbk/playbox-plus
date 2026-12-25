@@ -47,9 +47,12 @@ struct LocalFilesView: View {
             }
         }
         .navigationTitle("本地文件")
+        .pbGlassBar(.navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .scrollContentBackground(.hidden)
-        .background(PBTheme.background)
+            .listRowBackground(PBTheme.rowFill)
+            .listRowSeparatorTint(Color.white.opacity(0.12))
+        .pbGlassBackground()
         .toolbar { toolbarContent }
         .safeAreaInset(edge: .bottom) {
             if selecting { selectionBar }
@@ -203,7 +206,7 @@ struct LocalFilesView: View {
             .accessibilityIdentifier("local-swipe-delete")
         }
         .accessibilityIdentifier("local-file-\(url.lastPathComponent)")
-        .listRowBackground(PBTheme.background)
+        .listRowBackground(Color.clear)
     }
 
     @ToolbarContentBuilder
@@ -234,7 +237,7 @@ struct LocalFilesView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(.ultraThinMaterial)
+        .pbGlassBottomBar()
     }
 
     private func performDelete() {

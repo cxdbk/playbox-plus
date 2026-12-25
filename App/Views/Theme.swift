@@ -1,11 +1,138 @@
 import SwiftUI
+import UIKit
 
-/// PlayBox+ dark theme tokens (v1 UI is designed in-house for this build).
+/// v1.8.8 清透玻璃 (glassmorphism) + 原版深色双主题。
+///
+/// One component set, two style parameter sets: every surface in
+/// the app goes through the modifiers in this file (pbCard /
+/// pbGlassBackground / pbGlassBar / button styles in
+/// Feedback.swift), and each modifier branches on the current
+/// PBThemeStyle. Switching in 我的 therefore restyles the whole
+/// app immediately; ContentView observes PBThemeStore and
+/// rebuilds the shell on change so no view keeps stale chrome.
+///
+/// Performance rule: real Material blur only on static surfaces
+/// (cards, bars, toast, player chrome). Scrolling list/grid rows
+/// use a translucent fill + hairline stroke approximation
+/// (pbGlassRow / listRowBackground tokens) — a blur per row is
+/// what makes glass UIs stutter.
+
+enum PBThemeStyle: String, CaseIterable, Identifiable {
+    case glass
+    case original
+    case system
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .glass: return "清透玻璃"
+        case .original: return "原版深色"
+        case .system: return "跟随系统"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .glass: return "sparkles"
+        case .original: return "moon.fill"
+        case .system: return "circle.lefthalf.filled"
+        }
+    }
+}
+
+/// Persisted theme choice. Default 清透玻璃 (v1.8.8 request);
+/// 原版深色 keeps the exact pre-glass look.
+final class PBThemeStore: ObservableObject {
+    static let shared = PBThemeStore()
+    private static let key = "pb-theme-style"
+
+    @Published var style: PBThemeStyle {
+        didSet {
+            UserDefaults.standard.set(style.rawValue, forKey: Self.key)
+        }
+    }
+
+    private init() {
+        style = UserDefaults.standard.string(forKey: Self.key)
+            .flatMap(PBThemeStyle.init(rawValue:)) ?? .glass
+    }
+}
+
 enum PBTheme {
+    static var style: PBThemeStyle { PBThemeStore.shared.style }
+    static var isGlass: Bool { style != .original }
+    /// 跟随系统 + system light appearance. 玻璃/原版 are fixed
+    /// dark regardless of the system setting.
+    static var isLight: Bool {
+        style == .system
+            && UITraitCollection.current.userInterfaceStyle == .light
+    }
+
+    /// Page background base. Glass pages layer PBGlassBackground
+    /// (gradient + glow) over this; original is the flat colour.
     static let background = Color(red: 0.05, green: 0.06, blue: 0.09)
+    /// Solid card colour (原版深色 cards, and the opaque fallback
+    /// wherever a plain Color is required).
     static let card = Color(red: 0.11, green: 0.13, blue: 0.18)
     static let accent = Color(red: 0.20, green: 0.78, blue: 0.95)
     static let accentSecondary = Color(red: 0.55, green: 0.45, blue: 1.0)
+
+    /// Translucent row fill (no blur — scrolling-safe).
+    static var rowFill: Color {
+        if !isGlass { return card }
+        return isLight ? Color.white.opacity(0.55)
+            : Color.white.opacity(0.07)
+    }
+    /// Hairline highlight stroke on glass surfaces.
+    static var glassStroke: LinearGradient {
+        LinearGradient(
+            colors: isLight
+                ? [.white.opacity(0.9), .black.opacity(0.06)]
+                : [.white.opacity(0.38), .white.opacity(0.08)],
+            startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+    static var glassShadow: Color {
+        Color.black.opacity(isLight ? 0.14 : 0.35)
+    }
+    static let cornerRadius: CGFloat = 20
+}
+
+/// Deep gradient + soft colour glows behind glass surfaces, so
+/// the translucency has something to refract instead of flat
+/// black. Original theme: the flat pre-glass background.
+struct PBGlassBackground: View {
+    var body: some View {
+        if PBTheme.isGlass {
+            ZStack {
+                LinearGradient(
+                    colors: PBTheme.isLight
+                        ? [
+                            Color(red: 0.82, green: 0.90, blue: 0.99),
+                            Color(red: 0.90, green: 0.92, blue: 0.98),
+                            Color(red: 0.88, green: 0.84, blue: 0.97),
+                        ]
+                        : [
+                            Color(red: 0.04, green: 0.07, blue: 0.14),
+                            Color(red: 0.05, green: 0.05, blue: 0.10),
+                            Color(red: 0.09, green: 0.05, blue: 0.14),
+                        ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing)
+                RadialGradient(
+                    colors: [PBTheme.accent.opacity(PBTheme.isLight ? 0.38 : 0.28), .clear],
+                    center: .topLeading,
+                    startRadius: 0, endRadius: 420)
+                RadialGradient(
+                    colors: [PBTheme.accentSecondary.opacity(
+                                PBTheme.isLight ? 0.34 : 0.24),
+                             .clear],
+                    center: .bottomTrailing,
+                    startRadius: 0, endRadius: 460)
+            }
+            .ignoresSafeArea()
+        } else {
+            PBTheme.background.ignoresSafeArea()
+        }
+    }
 }
 
 /// iOS 16-compatible empty state (ContentUnavailableView is iOS 17+).
@@ -17,8 +144,10 @@ struct EmptyStateView: View {
     var body: some View {
         VStack(spacing: 12) {
             Image(systemName: systemImage)
-                .font(.system(size: 44))
+                .font(.system(size: 40))
                 .foregroundStyle(PBTheme.accent)
+                .frame(width: 84, height: 84)
+                .pbGlassSurface(cornerRadius: 42)
             Text(title)
                 .font(.headline)
                 .foregroundStyle(.primary)
@@ -29,37 +158,127 @@ struct EmptyStateView: View {
                 .padding(.horizontal, 32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(PBTheme.background)
+        .pbGlassBackground()
     }
 }
 
-/// Adaptive layout tokens (v1.5 iPad canvas): content never stretches
-/// edge-to-edge on a big screen; columns cap at readable widths and
-/// center. All decisions key off horizontalSizeClass, not device model,
-/// so iPad split-screen narrow windows fall back to the phone layout.
+/// Adaptive layout tokens (v1.5 iPad canvas).
 enum PBLayout {
-    /// Settings / task list / detail readable column.
     static let column: CGFloat = 820
-    /// Home / parse wide canvas.
     static let wide: CGFloat = 1120
-    /// Player control bar.
     static let playerBar: CGFloat = 1180
 }
 
 extension View {
-    /// Cap width and center horizontally (no-op effect on phones,
-    /// where the screen is narrower than the cap).
     func pbContentWidth(_ maxWidth: CGFloat) -> some View {
         self
             .frame(maxWidth: maxWidth)
             .frame(maxWidth: .infinity)
     }
 
+    /// Page background for every screen (gradient+glow in glass,
+    /// flat in original).
+    func pbGlassBackground() -> some View {
+        background { PBGlassBackground() }
+    }
+
+    /// Static glass surface: real Material blur + highlight
+    /// stroke + soft shadow. Original: solid card fill.
+    @ViewBuilder
+    func pbGlassSurface(cornerRadius: CGFloat = PBTheme.cornerRadius)
+        -> some View
+    {
+        if PBTheme.isGlass {
+            self
+                .background(.thinMaterial,
+                            in: RoundedRectangle(
+                                cornerRadius: cornerRadius,
+                                style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius,
+                                     style: .continuous)
+                        .stroke(PBTheme.glassStroke, lineWidth: 1))
+                .shadow(color: PBTheme.glassShadow,
+                        radius: 14, y: 6)
+        } else {
+            self
+                .background(PBTheme.card,
+                            in: RoundedRectangle(
+                                cornerRadius: min(cornerRadius, 14),
+                                style: .continuous))
+        }
+    }
+
+    /// Scrolling-row glass approximation: translucent fill +
+    /// hairline stroke, no blur, so long lists/grids stay smooth.
+    @ViewBuilder
+    func pbGlassRow(cornerRadius: CGFloat = 16) -> some View {
+        if PBTheme.isGlass {
+            self
+                .background(PBTheme.rowFill,
+                            in: RoundedRectangle(
+                                cornerRadius: cornerRadius,
+                                style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius,
+                                     style: .continuous)
+                        .stroke(PBTheme.isLight
+                                ? Color.black.opacity(0.08)
+                                : Color.white.opacity(0.14),
+                                lineWidth: 1))
+        } else {
+            self
+                .background(PBTheme.card,
+                            in: RoundedRectangle(
+                                cornerRadius: min(cornerRadius, 14),
+                                style: .continuous))
+        }
+    }
+
+    /// The app-wide card.
     func pbCard() -> some View {
         self
-            .padding(14)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(PBTheme.card)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .pbGlassSurface()
+    }
+
+    /// Translucent bar chrome (tab bar / navigation bar).
+    @ViewBuilder
+    func pbGlassBar(_ placement: ToolbarPlacement) -> some View {
+        if PBTheme.isGlass {
+            self
+                .toolbarBackground(.ultraThinMaterial,
+                                   for: placement)
+                .toolbarBackground(.visible, for: placement)
+        } else {
+            self
+        }
+    }
+
+    /// Bottom action/selection bar surface.
+    @ViewBuilder
+    func pbGlassBottomBar() -> some View {
+        if PBTheme.isGlass {
+            self
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(PBTheme.isLight ? Color.black.opacity(0.10) : Color.white.opacity(0.16))
+                        .frame(height: 0.5)
+                }
+        } else {
+            self.background(.ultraThinMaterial)
+        }
+    }
+}
+
+/// Reusable glass card container (same styling as pbCard).
+struct GlassCard<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) { content() }
+            .pbCard()
     }
 }

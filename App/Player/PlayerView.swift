@@ -59,6 +59,7 @@ struct PlayerView: View {
                     Button {
                         locked = false
                         controlsVisible = true
+                        flashHUD("已解锁")
                     } label: {
                         Image(systemName: "lock.fill")
                             .font(.title2)
@@ -67,6 +68,8 @@ struct PlayerView: View {
                             .foregroundStyle(.white)
                     }
                     .padding(.bottom, 28)
+                    .accessibilityLabel("解锁")
+                    .accessibilityIdentifier("player-unlock")
                 }
             }
         }
@@ -97,7 +100,7 @@ struct PlayerView: View {
     /// Hidden buttons carry the shortcuts; they never render.
     private var keyboardShortcuts: some View {
         Group {
-            Button("") { if !locked { controller.togglePlay() } }
+            Button("") { if !locked { togglePlayWithHUD() } }
                 .keyboardShortcut(.space, modifiers: [])
             Button("") { if !locked { controller.seek(by: -10); flashHUD("-10 秒") } }
                 .keyboardShortcut(.leftArrow, modifiers: [])
@@ -136,7 +139,7 @@ struct PlayerView: View {
                     controller.seek(by: 10)
                     flashHUD("+10 秒")
                 } else {
-                    controller.togglePlay()
+                    togglePlayWithHUD()
                 }
             },
             onDrag: { translation, startX, ended in
@@ -193,7 +196,11 @@ struct PlayerView: View {
                 Button { dismiss() } label: {
                     Image(systemName: "chevron.left")
                         .font(.headline)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("返回")
+                .accessibilityIdentifier("player-back")
                 Text(displayTitle)
                     .font(isRegular ? .title3.bold() : .headline)
                     .lineLimit(1)
@@ -220,6 +227,7 @@ struct PlayerView: View {
                             set: { scrubPreview = $0 }),
                         in: 0...max(controller.duration, 1),
                         onEditingChanged: { editing in
+                            if editing { PBHaptics.tap() }
                             if !editing, let preview = scrubPreview {
                                 controller.seek(to: preview)
                                 scrubPreview = nil
@@ -232,11 +240,15 @@ struct PlayerView: View {
                 HStack(spacing: 26) {
                     Color.clear.frame(width: 48, height: 1)
                     Spacer()
-                    Button { controller.togglePlay() } label: {
+                    Button { togglePlayWithHUD() } label: {
                         Image(systemName: controller.isPlaying
                               ? "pause.fill" : "play.fill")
                             .font(.system(size: isRegular ? 46 : 34))
+                            .frame(width: 64, height: 56)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel(controller.isPlaying ? "暂停" : "播放")
+                    .accessibilityIdentifier("player-play-pause")
                     Spacer()
                     rateMenu
                         .frame(width: 48, alignment: .trailing)
@@ -260,11 +272,13 @@ struct PlayerView: View {
                     preference = kernel
                     PlayerKernel.stored = kernel
                     controller.switchKernel(kernel)
+                    flashHUD("内核：\(kernel.label)")
                 } label: {
                     Label(kernel.label,
                           systemImage: preference == kernel
                           ? "checkmark" : "circle")
                 }
+                .accessibilityIdentifier("player-kernel-\(kernel.rawValue)")
             }
         } label: {
             Text("内核 \(controller.kernel.label)")
@@ -282,6 +296,7 @@ struct PlayerView: View {
                     id: \.self) { rate in
                 Button {
                     controller.setRate(rate)
+                    flashHUD("倍速 \(String(format: "%g", rate))x")
                 } label: {
                     Label("\(rate, specifier: "%g")x",
                           systemImage: controller.rate == rate
@@ -291,7 +306,11 @@ struct PlayerView: View {
         } label: {
             Text("\(controller.rate, specifier: "%g")x")
                 .font(.subheadline.bold())
+                .frame(width: 48, height: 36)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel("倍速")
+        .accessibilityIdentifier("player-rate-menu")
     }
 
     /// Secondary controls (screenshot / PiP / aspect / tracks / lock)
@@ -301,15 +320,18 @@ struct PlayerView: View {
             Button { takeScreenshot() } label: {
                 Label("截图", systemImage: "camera")
             }
+            .accessibilityIdentifier("player-screenshot")
             if controller.kernel == .system {
                 Button { startPiP() } label: {
                     Label("画中画", systemImage: "pip.enter")
                 }
+                .accessibilityIdentifier("player-pip")
             }
             Menu {
                 ForEach(PlayerAspect.allCases) { aspect in
                     Button {
                         controller.setAspect(aspect)
+                        flashHUD("画面比例：\(aspect.label)")
                     } label: {
                         Label(aspect.label,
                               systemImage: controller.aspect == aspect
@@ -327,13 +349,19 @@ struct PlayerView: View {
             Button {
                 locked = true
                 controlsVisible = false
+                flashHUD("已锁屏，点锁图标解锁")
             } label: {
                 Label("锁屏", systemImage: "lock.open")
             }
+            .accessibilityIdentifier("player-lock")
         } label: {
             Image(systemName: "ellipsis.circle")
                 .font(.headline)
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel("更多")
+        .accessibilityIdentifier("player-more-menu")
     }
 
     @ViewBuilder
@@ -349,6 +377,7 @@ struct PlayerView: View {
                     Button(track.name) {
                         controller.backend?
                             .selectAudioTrack(track.id)
+                        flashHUD("音轨：\(track.name)")
                     }
                 }
             }
@@ -357,11 +386,13 @@ struct PlayerView: View {
             Section("字幕") {
                 Button("关闭字幕") {
                     controller.backend?.selectSubtitleTrack(-1)
+                    flashHUD("字幕已关闭")
                 }
                 ForEach(subs) { track in
                     Button(track.name) {
                         controller.backend?
                             .selectSubtitleTrack(track.id)
+                        flashHUD("字幕：\(track.name)")
                     }
                 }
             }
@@ -377,20 +408,25 @@ struct PlayerView: View {
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
             HStack(spacing: 14) {
-                Button("重试") { controller.retry() }
-                    .buttonStyle(.borderedProminent)
+                Button("重试") {
+                    controller.retry()
+                    flashHUD("正在重试…")
+                }
+                .accessibilityIdentifier("player-retry")
+                    .buttonStyle(.pbProminent())
                 Menu("换内核") {
                     ForEach([PlayerKernel.system, .vlc, .mpv]) { kernel in
                         Button(kernel.label) {
                             preference = kernel
                             PlayerKernel.stored = kernel
                             controller.switchKernel(kernel)
+                            flashHUD("内核：\(kernel.label)")
                         }
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.pbBordered())
                 Button("返回") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.pbBordered())
             }
         }
         .padding(24)
@@ -413,7 +449,7 @@ struct PlayerView: View {
 
     private func flashHUD(_ text: String) {
         hudText = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
             if hudText == text { hudText = nil }
         }
     }
@@ -432,7 +468,11 @@ struct PlayerView: View {
     }
 
     private func takeScreenshot() {
-        guard let view = controller.backend?.view else { return }
+        guard let view = controller.backend?.view else {
+            PBHaptics.warning()
+            flashHUD("截图失败：画面还没准备好")
+            return
+        }
         let renderer = UIGraphicsImageRenderer(bounds: view.bounds)
         let image = renderer.image { _ in
             view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
@@ -448,12 +488,27 @@ struct PlayerView: View {
             let name = "shot-\(Int(Date().timeIntervalSince1970)).png"
             try? data.write(to: dir.appendingPathComponent(name))
         }
+        PBHaptics.success()
+        flashHUD("截图已保存")
         showShare = true
     }
 
     private func startPiP() {
-        (controller.backend as? AVBackend)?
-            .pipController?.startPictureInPicture()
+        guard let pip = (controller.backend as? AVBackend)?
+            .pipController, pip.isPictureInPicturePossible else {
+            PBHaptics.warning()
+            flashHUD("画中画暂不可用（仅系统内核且需系统支持）")
+            return
+        }
+        pip.startPictureInPicture()
+        flashHUD("正在进入画中画")
+    }
+
+    private func togglePlayWithHUD() {
+        let wasPlaying = controller.isPlaying
+        controller.togglePlay()
+        flashHUD(wasPlaying ? "已暂停" : "播放中")
+        scheduleHideControls()
     }
 
     private func requestOrientation(_ mask: UIInterfaceOrientationMask) {

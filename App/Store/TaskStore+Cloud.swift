@@ -119,14 +119,18 @@ extension TaskStore {
         }
     }
 
-    func refreshCloudTask(_ task: DownloadTask) async {
+    /// Returns false when nothing could be refreshed (not logged
+    /// in / no cloud id / no snapshot) so manual-refresh callers
+    /// can say so instead of appearing to ignore the tap.
+    @discardableResult
+    func refreshCloudTask(_ task: DownloadTask) async -> Bool {
         guard let provider = task.cloudProvider,
-              let cloudTaskID = task.cloudTaskID else { return }
+              let cloudTaskID = task.cloudTaskID else { return false }
         do {
             let snapshot: CloudTaskSnapshot?
             switch provider {
             case .guangya:
-                guard GuangYaClient.shared.isLoggedIn else { return }
+                guard GuangYaClient.shared.isLoggedIn else { return false }
                 if let info = try await GuangYaClient.shared.offlineTask(taskID: cloudTaskID) {
                     snapshot = CloudTaskSnapshot(
                         cloudTaskID: info.taskID,
@@ -142,10 +146,10 @@ extension TaskStore {
                     snapshot = nil
                 }
             case .pan115:
-                guard Pan115Client.shared.isLoggedIn else { return }
+                guard Pan115Client.shared.isLoggedIn else { return false }
                 snapshot = try await Pan115Client.shared.offlineTask(taskID: cloudTaskID)
             }
-            guard let snapshot else { return }
+            guard let snapshot else { return false }
             update(task.id) {
                 if !snapshot.cloudTaskID.isEmpty {
                     $0.cloudTaskID = snapshot.cloudTaskID
@@ -161,11 +165,13 @@ extension TaskStore {
                 }
                 if snapshot.status != .failed { $0.lastError = nil }
             }
+            return true
         } catch {
             // Keep the task; next poll cycle retries. No tight loop:
             // the poller interval is 6s and submit is never auto-retried
             // (115 may require a captcha on repeated submits).
             update(task.id) { $0.lastError = error.localizedDescription }
+            return false
         }
     }
 

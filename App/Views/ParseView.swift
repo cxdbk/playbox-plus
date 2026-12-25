@@ -18,6 +18,7 @@ struct ParseView: View {
     @State private var submittingProvider: CloudProvider?
     @State private var loginProvider: CloudProvider?
     @State private var pendingProvider: CloudProvider?
+    @State private var toast: PBToast?
 
     private var trimmed: String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -84,6 +85,7 @@ struct ParseView: View {
                     .padding(16)
                 }
             }
+            .pbToast($toast)
             .background(PBTheme.background)
             .navigationTitle("解析")
             .onAppear { consumePending() }
@@ -174,17 +176,21 @@ struct ParseView: View {
                 }
             HStack(spacing: 10) {
                 Button {
-                    if let pasted = UIPasteboard.general.string {
+                    if let pasted = UIPasteboard.general.string,
+                       !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         text = pasted
+                        toast = .ok("已粘贴，正在解析")
                     } else {
+                        PBHaptics.warning()
                         errorMessage = "剪贴板里没有文本。"
+                        toast = .warn("剪贴板里没有文本")
                     }
                 } label: {
                     Label("粘贴", systemImage: "doc.on.clipboard")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(PBTheme.accent)
+                .buttonStyle(.pbProminent())
+                .accessibilityIdentifier("parse-paste")
 
                 Button {
                     showingTorrentImporter = true
@@ -192,7 +198,7 @@ struct ParseView: View {
                     Label("导入 .torrent", systemImage: "doc.badge.plus")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.pbBordered())
 
                 if !text.isEmpty || torrentPreview != nil {
                     Button(role: .destructive) {
@@ -200,10 +206,11 @@ struct ParseView: View {
                         torrentPreview = nil
                         selectedIndexes = []
                         errorMessage = nil
+                        toast = .ok("已清空")
                     } label: {
                         Label("清空", systemImage: "trash")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.pbBordered(.red))
                 }
             }
         }
@@ -278,9 +285,15 @@ struct ParseView: View {
                 Spacer()
                 Button("全选") {
                     selectedIndexes = Set(meta.files.indices)
+                    toast = .ok("已全选 \(meta.files.count) 个文件")
                 }
+                .accessibilityIdentifier("parse-select-all")
                 .font(.subheadline)
-                Button("全不选") { selectedIndexes = [] }
+                Button("全不选") {
+                    selectedIndexes = []
+                    toast = .warn("已全不选，勾选文件后才能本地下载")
+                }
+                .accessibilityIdentifier("parse-select-none")
                     .font(.subheadline)
             }
             ForEach(Array(meta.files.enumerated()), id: \.offset) { index, file in
@@ -301,15 +314,16 @@ struct ParseView: View {
                 Button {
                     submitOrLogin(provider)
                 } label: {
-                    Label(submittingProvider == provider
-                          ? "正在提交到\(provider.label)…"
-                          : "\(provider.label)云下载（推荐）",
-                          systemImage: provider.systemImage)
+                    PBActionLabel(title: "\(provider.label)云下载（推荐）",
+                                  systemImage: provider.systemImage,
+                                  busyTitle: "正在提交到\(provider.label)…",
+                                  isBusy: submittingProvider == provider)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(provider == .guangya ? PBTheme.accent : PBTheme.accentSecondary)
+                .buttonStyle(.pbProminent(provider == .guangya
+                                           ? PBTheme.accent
+                                           : PBTheme.accentSecondary))
                 .disabled(submittingProvider != nil)
                 .accessibilityIdentifier(provider == .guangya
                                          ? "cloud-guangya" : "cloud-pan115")
@@ -325,7 +339,7 @@ struct ParseView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.pbBordered())
                 .disabled(httpLink != nil
                           || (torrentPreview != nil && selectedIndexes.isEmpty))
                 .accessibilityIdentifier("local-download")
@@ -333,15 +347,26 @@ struct ParseView: View {
                 Button {
                     startDownload(stream: true)
                 } label: {
-                    Label(preparingStream ? "准备中…" : "边下边播",
-                          systemImage: "play.circle.fill")
+                    PBActionLabel(title: "边下边播",
+                                  systemImage: "play.circle.fill",
+                                  busyTitle: "准备中…",
+                                  isBusy: preparingStream)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.pbBordered())
                 .disabled(httpLink != nil || preparingStream
                           || (torrentPreview != nil && selectedIndexes.isEmpty))
                 .accessibilityIdentifier("local-stream")
+            }
+            if httpLink != nil {
+                Text("HTTP 链接本地下载不支持，请用上方云下载。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if torrentPreview != nil && selectedIndexes.isEmpty {
+                Text("还没勾选文件，勾选后本地下载可用。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -352,6 +377,7 @@ struct ParseView: View {
         if store.isCloudLoggedIn(provider) {
             submitToCloud(provider)
         } else {
+            toast = .warn("还没登录\(provider.label)，登录后会自动提交")
             pendingProvider = provider
             loginProvider = provider
         }
@@ -406,9 +432,12 @@ struct ParseView: View {
                     provider: provider, link: link, title: title, kind: kind,
                     infoHash: infoHash, totalSize: totalSize,
                     trackers: trackers, files: files)
+                PBHaptics.success()
                 store.requestedTab = 2
             } catch {
+                PBHaptics.warning()
                 errorMessage = error.localizedDescription
+                toast = .warn("提交失败：\(error.localizedDescription)")
             }
             submittingProvider = nil
         }
@@ -456,7 +485,7 @@ struct ParseView: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pbPlain)
     }
 
     private func isMedia(_ path: String) -> Bool {
@@ -522,6 +551,7 @@ struct ParseView: View {
                         let url = try await store.streamURL(for: task, file: file)
                         streamItem = StreamItem(url: url)
                     } catch {
+                        PBHaptics.warning()
                         errorMessage = "边下边播准备失败：\(error.localizedDescription)（任务已开始下载，可到任务页继续）"
                         store.requestedTab = 2
                     }
@@ -530,7 +560,9 @@ struct ParseView: View {
                 store.requestedTab = 2
             }
         } catch {
+            PBHaptics.warning()
             errorMessage = error.localizedDescription
+            toast = .warn(error.localizedDescription)
         }
     }
 

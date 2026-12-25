@@ -11,8 +11,10 @@ struct GuangYaLoginView: View {
     @State private var accessTokenInput = ""
     @State private var refreshTokenInput = ""
     @State private var clientIDInput = ""
-    @State private var busy = false
+    @State private var busyAction: String?
+    private var busy: Bool { busyAction != nil }
     @State private var message: String?
+    @State private var toast: PBToast?
     @State private var codeSent = false
 
     var body: some View {
@@ -27,8 +29,10 @@ struct GuangYaLoginView: View {
                         .foregroundStyle(.secondary)
                     Button("退出登录", role: .destructive) {
                         client.logout()
-                        message = nil
+                        message = "已退出光鸭登录"
+                        toast = .ok("已退出光鸭登录")
                     }
+                    .accessibilityIdentifier("guangya-logout")
                 }
             } else {
                 Section("短信登录") {
@@ -39,11 +43,22 @@ struct GuangYaLoginView: View {
                         TextField("短信验证码", text: $code)
                             .keyboardType(.numberPad)
                             .textContentType(.oneTimeCode)
-                        Button(codeSent ? "重新发送" : "发送验证码") { sendCode() }
-                            .disabled(busy || phone.trimmingCharacters(in: .whitespaces).isEmpty)
+                        Button { sendCode() } label: {
+                            PBActionLabel(title: codeSent ? "重新发送" : "发送验证码",
+                                          systemImage: "message",
+                                          busyTitle: "发送中…",
+                                          isBusy: busyAction == "code")
+                        }
+                        .disabled(busy || phone.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .accessibilityIdentifier("guangya-send-code")
                     }
-                    Button("登录") { login() }
-                        .disabled(busy || code.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button { login() } label: {
+                        PBActionLabel(title: "登录", systemImage: "person.crop.circle.badge.checkmark",
+                                      busyTitle: "登录中…",
+                                      isBusy: busyAction == "login")
+                    }
+                    .disabled(busy || code.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityIdentifier("guangya-login")
                     Text("手机号和验证码只发给光鸭官方账号接口，登录令牌只存在本机钥匙串。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -55,8 +70,15 @@ struct GuangYaLoginView: View {
                     SecureField("refresh_token", text: $refreshTokenInput)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    Button("用 Token 登录") { loginWithTokens() }
-                        .disabled(busy)
+                    Button { loginWithTokens() } label: {
+                        PBActionLabel(title: "用 Token 登录", systemImage: "key",
+                                      busyTitle: "登录中…",
+                                      isBusy: busyAction == "token")
+                    }
+                    .disabled(busy
+                              || accessTokenInput.trimmingCharacters(in: .whitespaces).isEmpty
+                              || refreshTokenInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityIdentifier("guangya-token-login")
                     Text("短信登录被要求人机验证时，可从光鸭网页版登录后复制令牌粘贴到这里。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -69,7 +91,9 @@ struct GuangYaLoginView: View {
                 Button("保存 client_id") {
                     client.clientID = clientIDInput
                     message = "client_id 已保存"
+                    toast = .ok("client_id 已保存")
                 }
+                .accessibilityIdentifier("guangya-save-client-id")
             }
             if busy {
                 Section { HStack { ProgressView(); Text("处理中…") } }
@@ -78,6 +102,7 @@ struct GuangYaLoginView: View {
                 Section { Text(message).font(.callout) }
             }
         }
+        .pbToast($toast)
         .scrollContentBackground(.hidden)
         .background(PBTheme.background)
         .navigationTitle("光鸭云盘")
@@ -85,23 +110,30 @@ struct GuangYaLoginView: View {
         .onAppear { clientIDInput = client.clientID }
     }
 
-    private func run(_ action: @escaping () async throws -> String,
+    private func run(_ name: String,
+                     _ action: @escaping () async throws -> String,
                      loggedIn: Bool = false) {
-        busy = true
+        guard busyAction == nil else { return }
+        busyAction = name
         message = nil
         Task {
             do {
-                message = try await action()
+                let result = try await action()
+                message = result
+                toast = .ok(result)
+                PBHaptics.success()
                 if loggedIn { onLoggedIn?() }
             } catch {
                 message = error.localizedDescription
+                toast = .warn(error.localizedDescription)
+                PBHaptics.warning()
             }
-            busy = false
+            busyAction = nil
         }
     }
 
     private func sendCode() {
-        run {
+        run("code") {
             try await client.sendSMSCode(phone: phone)
             codeSent = true
             return "验证码已发送，请查收短信"
@@ -109,7 +141,7 @@ struct GuangYaLoginView: View {
     }
 
     private func login() {
-        run({
+        run("login", {
             try await client.login(phone: phone, code: code)
             code = ""
             return "登录成功"
@@ -117,7 +149,7 @@ struct GuangYaLoginView: View {
     }
 
     private func loginWithTokens() {
-        run({
+        run("token", {
             try await client.loginWithTokens(accessToken: accessTokenInput,
                                              refreshToken: refreshTokenInput)
             accessTokenInput = ""
@@ -136,8 +168,10 @@ struct Pan115LoginView: View {
     @State private var uidInput = ""
     @State private var cidInput = ""
     @State private var seidInput = ""
-    @State private var busy = false
+    @State private var busyAction: String?
+    private var busy: Bool { busyAction != nil }
     @State private var message: String?
+    @State private var toast: PBToast?
     @State private var qrImage: UIImage?
     @State private var qrStatusText: String?
     @State private var qrPollTask: Task<Void, Never>?
@@ -154,8 +188,10 @@ struct Pan115LoginView: View {
                         .foregroundStyle(.secondary)
                     Button("退出登录", role: .destructive) {
                         client.logout()
-                        message = nil
+                        message = "已退出 115 登录"
+                        toast = .ok("已退出 115 登录")
                     }
+                    .accessibilityIdentifier("pan115-logout")
                 }
             } else {
                 Section("扫码登录（推荐）") {
@@ -171,10 +207,14 @@ struct Pan115LoginView: View {
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity)
                     }
-                    Button(qrImage == nil ? "生成二维码" : "重新生成二维码") {
-                        startQRLogin()
+                    Button { startQRLogin() } label: {
+                        PBActionLabel(title: qrImage == nil ? "生成二维码" : "重新生成二维码",
+                                      systemImage: "qrcode",
+                                      busyTitle: "生成中…",
+                                      isBusy: busyAction == "qr")
                     }
                     .disabled(busy)
+                    .accessibilityIdentifier("pan115-qr")
                     Text("扫码走 115 网页端凭证，与离线下载接口匹配。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -183,8 +223,13 @@ struct Pan115LoginView: View {
                     SecureField("整段 Cookie（自动提取 UID/CID/SEID）", text: $cookieInput)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    Button("用 Cookie 登录") { loginWithCookieText() }
-                        .disabled(busy || cookieInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button { loginWithCookieText() } label: {
+                        PBActionLabel(title: "用 Cookie 登录", systemImage: "key",
+                                      busyTitle: "登录中…",
+                                      isBusy: busyAction == "cookie")
+                    }
+                    .disabled(busy || cookieInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityIdentifier("pan115-cookie-login")
                     Text("在电脑浏览器登录 115 网页版后，从开发者工具或 Cookie 插件复制整段 Cookie 粘贴到这里。Cookie 只存在本机钥匙串，不会显示或上传到别处。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -199,8 +244,16 @@ struct Pan115LoginView: View {
                     SecureField("SEID", text: $seidInput)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    Button("登录") { loginWithFields() }
-                        .disabled(busy)
+                    Button { loginWithFields() } label: {
+                        PBActionLabel(title: "登录", systemImage: "person.crop.circle.badge.checkmark",
+                                      busyTitle: "登录中…",
+                                      isBusy: busyAction == "fields")
+                    }
+                    .disabled(busy
+                              || uidInput.trimmingCharacters(in: .whitespaces).isEmpty
+                              || cidInput.trimmingCharacters(in: .whitespaces).isEmpty
+                              || seidInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityIdentifier("pan115-fields-login")
                 }
                 Section {
                     Text("115 私有接口可能变化；添加离线任务偶尔会触发验证码，遇到时请到 115 官方 App/网页完成验证后再试。")
@@ -215,6 +268,7 @@ struct Pan115LoginView: View {
                 Section { Text(message).font(.callout) }
             }
         }
+        .pbToast($toast)
         .scrollContentBackground(.hidden)
         .background(PBTheme.background)
         .navigationTitle("115 网盘")
@@ -222,23 +276,30 @@ struct Pan115LoginView: View {
         .onDisappear { qrPollTask?.cancel() }
     }
 
-    private func run(_ action: @escaping () async throws -> String) {
-        busy = true
+    private func run(_ name: String,
+                     _ action: @escaping () async throws -> String) {
+        guard busyAction == nil else { return }
+        busyAction = name
         message = nil
         Task {
             do {
-                message = try await action()
+                let result = try await action()
+                message = result
+                toast = .ok(result)
+                PBHaptics.success()
                 onLoggedIn?()
             } catch {
                 message = error.localizedDescription
+                toast = .warn(error.localizedDescription)
+                PBHaptics.warning()
             }
-            busy = false
+            busyAction = nil
         }
     }
 
     private func startQRLogin() {
         qrPollTask?.cancel()
-        busy = true
+        busyAction = "qr"
         message = nil
         qrStatusText = nil
         Task {
@@ -246,7 +307,7 @@ struct Pan115LoginView: View {
                 let qr = try await client.startQRLogin()
                 qrImage = Self.qrImage(content: qr.qrContent)
                 qrStatusText = "用 115 App 扫码并确认"
-                busy = false
+                busyAction = nil
                 qrPollTask = Task {
                     // Poll about every 2.5s; status 2 = confirmed,
                     // negative = cancelled/expired, else keep waiting.
@@ -259,6 +320,8 @@ struct Pan115LoginView: View {
                             do {
                                 try await client.finishQRLogin(qr)
                                 message = "登录成功"
+                                toast = .ok("115 登录成功")
+                                PBHaptics.success()
                                 qrImage = nil
                                 onLoggedIn?()
                             } catch {
@@ -280,7 +343,8 @@ struct Pan115LoginView: View {
                 }
             } catch {
                 message = error.localizedDescription
-                busy = false
+                toast = .warn(error.localizedDescription)
+                busyAction = nil
             }
         }
     }
@@ -297,7 +361,7 @@ struct Pan115LoginView: View {
     }
 
     private func loginWithCookieText() {
-        run {
+        run("cookie") {
             try await client.login(cookieText: cookieInput)
             cookieInput = ""
             return "登录成功"
@@ -305,7 +369,7 @@ struct Pan115LoginView: View {
     }
 
     private func loginWithFields() {
-        run {
+        run("fields") {
             try await client.login(uid: uidInput, cid: cidInput, seid: seidInput)
             uidInput = ""; cidInput = ""; seidInput = ""
             return "登录成功"

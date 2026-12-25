@@ -9,7 +9,11 @@ struct CloudTaskSection: View {
     let task: DownloadTask
     @EnvironmentObject private var store: TaskStore
     @State private var files: [CloudFileItem] = []
-    @State private var busy = false
+    /// Which action is running; drives per-button spinner labels.
+    /// (v1.5.0 bug: refresh/resubmit never set busy at all, so taps
+    /// looked ignored.)
+    @State private var busyAction: String?
+    private var busy: Bool { busyAction != nil }
     @State private var message: String?
     @State private var playItem: CloudPlayItem?
     @State private var loginProvider: CloudProvider?
@@ -74,18 +78,37 @@ struct CloudTaskSection: View {
         }
         if current.status == .failed || current.cloudTaskID == nil {
             Button {
-                Task { await store.resubmitCloud(current) }
+                runBusy("resubmit") {
+                    await store.resubmitCloud(current)
+                    let after = store.task(id: current.id)
+                    message = after?.status == .failed
+                        ? (after?.lastError ?? "重新提交失败")
+                        : "已重新提交到云端"
+                }
             } label: {
-                Label("重新提交到云端", systemImage: "arrow.clockwise.circle.fill")
+                PBActionLabel(title: "重新提交到云端",
+                              systemImage: "arrow.clockwise.circle.fill",
+                              busyTitle: "正在重新提交…",
+                              isBusy: busyAction == "resubmit")
             }
             .disabled(busy)
+            .accessibilityIdentifier("cloud-resubmit")
         } else if current.status != .completed {
             Button {
-                Task { await store.refreshCloudTask(current) }
+                runBusy("refresh") {
+                    let refreshed = await store.refreshCloudTask(current)
+                    message = refreshed
+                        ? "已刷新：\(store.task(id: current.id)?.cloudStatusText ?? "状态无变化")"
+                        : "没刷到状态：可能未登录或云端暂无回复，稍后再试"
+                }
             } label: {
-                Label("刷新云端状态", systemImage: "arrow.clockwise")
+                PBActionLabel(title: "刷新云端状态",
+                              systemImage: "arrow.clockwise",
+                              busyTitle: "正在刷新…",
+                              isBusy: busyAction == "refresh")
             }
             .disabled(busy)
+            .accessibilityIdentifier("cloud-refresh")
             Text("云端任务在服务器上跑，关掉 App 也会继续；回到任务页会自动更新进度。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -101,23 +124,37 @@ struct CloudTaskSection: View {
                         Button {
                             play(file)
                         } label: {
-                            Label("云端播放", systemImage: "play.circle.fill")
+                            PBActionLabel(title: "云端播放",
+                                          systemImage: "play.circle.fill",
+                                          busyTitle: "准备播放…",
+                                          isBusy: busyAction == "play-\(file.id)")
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.pbBordered())
                                         }
                     Button {
                         download(file)
                     } label: {
-                        Label("下载到本地", systemImage: "arrow.down.circle")
+                        PBActionLabel(title: "下载到本地",
+                                      systemImage: "arrow.down.circle",
+                                      busyTitle: "下载中…",
+                                      isBusy: busyAction == "download-\(file.id)")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.pbBordered())
                 }
                 .disabled(busy)
             }
         }
         if current.status == .completed {
-            Button("刷新云端文件") { Task { await loadFiles() } }
-                .disabled(busy)
+            Button {
+                Task { await loadFiles() }
+            } label: {
+                PBActionLabel(title: "刷新云端文件",
+                              systemImage: "arrow.clockwise",
+                              busyTitle: "正在刷新…",
+                              isBusy: busyAction == "files")
+            }
+            .disabled(busy)
+            .accessibilityIdentifier("cloud-refresh-files")
             Text("删除任务只删本地记录，云盘里的文件保留。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -142,9 +179,15 @@ struct CloudTaskSection: View {
             Button {
                 submitOrLogin(provider)
             } label: {
-                Label("改用\(provider.label)云下载", systemImage: provider.systemImage)
+                PBActionLabel(title: "改用\(provider.label)云下载",
+                              systemImage: provider.systemImage,
+                              busyTitle: "正在提交到\(provider.label)…",
+                              isBusy: busyAction == "submit-\(provider.rawValue)")
             }
             .disabled(busy)
+            .accessibilityIdentifier(provider == .guangya
+                                     ? "cloud-switch-guangya"
+                                     : "cloud-switch-pan115")
         }
     }
 
@@ -181,13 +224,25 @@ struct CloudTaskSection: View {
         if store.isCloudLoggedIn(provider) {
             submit(to: provider)
         } else {
+            message = "还没登录\(provider.label)，登录后会自动提交这个任务"
             pendingProvider = provider
             loginProvider = provider
         }
     }
 
+    private func runBusy(_ name: String,
+                         _ action: @escaping () async -> Void) {
+        guard busyAction == nil else { return }
+        busyAction = name
+        message = nil
+        Task {
+            await action()
+            busyAction = nil
+        }
+    }
+
     private func submit(to provider: CloudProvider) {
-        busy = true
+        busyAction = "submit-\(provider.rawValue)"
         message = nil
         Task {
             do {
@@ -205,16 +260,18 @@ struct CloudTaskSection: View {
             } catch {
                 message = error.localizedDescription
             }
-            busy = false
+            busyAction = nil
         }
     }
 
     private func loadFiles() async {
-        busy = true
-        defer { busy = false }
+        busyAction = "files"
+        defer { busyAction = nil }
         do {
             files = try await store.cloudFiles(for: current)
-            if files.isEmpty {
+            if !files.isEmpty {
+                message = "云端文件 \(files.count) 个"
+            } else {
                 message = "云端已完成，但没定位到结果文件，请到\(current.cloudProvider?.label ?? "云盘") App 里查看"
             }
         } catch {
@@ -223,7 +280,7 @@ struct CloudTaskSection: View {
     }
 
     private func play(_ file: CloudFileItem) {
-        busy = true
+        busyAction = "play-\(file.id)"
         message = nil
         Task {
             do {
@@ -233,12 +290,12 @@ struct CloudTaskSection: View {
             } catch {
                 message = error.localizedDescription
             }
-            busy = false
+            busyAction = nil
         }
     }
 
     private func download(_ file: CloudFileItem) {
-        busy = true
+        busyAction = "download-\(file.id)"
         message = nil
         Task {
             do {
@@ -248,7 +305,7 @@ struct CloudTaskSection: View {
             } catch {
                 message = error.localizedDescription
             }
-            busy = false
+            busyAction = nil
         }
     }
 }

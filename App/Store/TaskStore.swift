@@ -248,15 +248,22 @@ final class TaskStore: ObservableObject {
 
     /// Re-announce every downloading local magnet/torrent task
     /// ("立即重新找源" in 我的 after a settings change).
-    func reannounceAllLocal() {
+    /// Returns how many tasks were re-announced so the caller can
+    /// tell the user something actually happened (or that there was
+    /// nothing to re-announce) instead of silently doing nothing.
+    @discardableResult
+    func reannounceAllLocal() -> Int {
         guard let adapter = engines.bitTorrent as? LibtorrentEngineAdapter
-        else { return }
+        else { return 0 }
         _ = adapter.refreshNetworkProfile()
+        var count = 0
         for task in tasks where task.status == .downloading
             && !task.isCloudTask
             && (task.kind == .magnet || task.kind == .torrentFile) {
             _ = adapter.reannounce(taskID: task.id)
+            count += 1
         }
+        return count
     }
 
     /// One-tap fix from the 0-peer hint: force VPN-compatible
@@ -377,14 +384,20 @@ final class TaskStore: ObservableObject {
         return total
     }
 
-    func clearCompletedTasks() {
+    @discardableResult
+    func clearCompletedTasks() -> Int {
+        let before = tasks.count
         tasks.removeAll { $0.status == .completed }
         save()
+        return before - tasks.count
     }
 
     /// Deletes downloaded payload files (keeps task records and .torrent
     /// copies so tasks can be restarted). Callers should pause first.
-    func clearDownloadedFiles() {
+    /// Returns bytes freed, for caller feedback.
+    @discardableResult
+    func clearDownloadedFiles() -> Int64 {
+        let freed = downloadsSize()
         let torrentsDir = downloadsDirectory.appendingPathComponent("Torrents", isDirectory: true)
         let items = (try? fileManager.contentsOfDirectory(
             at: downloadsDirectory, includingPropertiesForKeys: nil)) ?? []
@@ -399,6 +412,7 @@ final class TaskStore: ObservableObject {
             }
         }
         save()
+        return freed
     }
 
     // MARK: - Persistence

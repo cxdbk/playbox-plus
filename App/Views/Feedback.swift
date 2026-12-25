@@ -1,0 +1,174 @@
+import SwiftUI
+import UIKit
+
+/// v1.5.1 button-feedback system.
+///
+/// User report: "有些按钮按了没有反馈". Audit found three causes:
+/// async actions with no busy state, actions whose only effect was
+/// off-screen/hidden text, and plain-styled buttons with no pressed
+/// state. Every tappable control now gets, as applicable:
+///  - pressed-state scale/opacity (PBFeedbackButtonStyle, installed
+///    as the environment default in ContentView so no button is
+///    missed, with bordered/prominent variants where the old style
+///    carried meaning),
+///  - a light haptic tick on press-down,
+///  - busy spinner + disabled state for async actions (PBActionLabel),
+///  - a toast or status-text change when the action finishes
+///    (pbToast modifier / existing message rows).
+
+enum PBHaptics {
+    static func tap() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+    static func success() {
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+    static func warning() {
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+    }
+}
+
+struct PBFeedbackButtonStyle: ButtonStyle {
+    enum Kind { case plain, bordered, prominent }
+    var kind: Kind = .plain
+    var color: Color = PBTheme.accent
+
+    func makeBody(configuration: Configuration) -> some View {
+        PressedLabel(configuration: configuration, kind: kind, color: color)
+    }
+
+    private struct PressedLabel: View {
+        let configuration: Configuration
+        let kind: Kind
+        let color: Color
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            // Plain kind must not override the label's own color
+            // (accent tint, destructive red, player white).
+            Group {
+                if kind == .plain {
+                    configuration.label
+                } else {
+                    configuration.label.foregroundStyle(foreground)
+                }
+            }
+                .padding(.horizontal, kind == .plain ? 0 : 12)
+                .padding(.vertical, kind == .plain ? 0 : 7)
+                .background(background, in: RoundedRectangle(cornerRadius: 10))
+                .opacity(opacity)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.96 : 1)
+                .contentShape(Rectangle())
+                .animation(.easeOut(duration: 0.12),
+                           value: configuration.isPressed)
+                .onChange(of: configuration.isPressed) { pressed in
+                    if pressed && isEnabled { PBHaptics.tap() }
+                }
+        }
+
+        private var foreground: Color {
+            switch kind {
+            case .plain: return .primary
+            case .bordered: return color
+            case .prominent: return .white
+            }
+        }
+
+        private var background: Color {
+            switch kind {
+            case .plain: return .clear
+            case .bordered:
+                return color.opacity(configuration.isPressed ? 0.35 : 0.16)
+            case .prominent:
+                return color.opacity(configuration.isPressed ? 0.65 : 1)
+            }
+        }
+
+        private var opacity: Double {
+            if !isEnabled { return 0.4 }
+            return configuration.isPressed && kind == .plain ? 0.55 : 1
+        }
+    }
+}
+
+extension ButtonStyle where Self == PBFeedbackButtonStyle {
+    /// Pressed scale/opacity + haptic, no chrome. Environment
+    /// default for the whole app (ContentView).
+    static var pbPlain: PBFeedbackButtonStyle { .init(kind: .plain) }
+    static func pbBordered(_ color: Color = PBTheme.accent)
+        -> PBFeedbackButtonStyle { .init(kind: .bordered, color: color) }
+    static func pbProminent(_ color: Color = PBTheme.accent)
+        -> PBFeedbackButtonStyle { .init(kind: .prominent, color: color) }
+}
+
+/// Button label that swaps to a spinner + busy text while its async
+/// action runs, so a tap is acknowledged immediately and the button
+/// (disabled by the caller while busy) cannot be double-fired.
+struct PBActionLabel: View {
+    let title: String
+    let systemImage: String
+    var busyTitle: String? = nil
+    var isBusy: Bool = false
+
+    var body: some View {
+        if isBusy {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(busyTitle ?? "处理中…")
+            }
+        } else {
+            Label(title, systemImage: systemImage)
+        }
+    }
+}
+
+/// Transient confirmation/failure banner. Set `toast` to show;
+/// auto-dismisses. Identifier pb-toast lets UI tests assert that a
+/// tap produced visible feedback.
+struct PBToast: Equatable {
+    let id = UUID()
+    let text: String
+    var systemImage: String = "checkmark.circle.fill"
+
+    static func ok(_ text: String) -> PBToast { PBToast(text: text) }
+    static func warn(_ text: String) -> PBToast {
+        PBToast(text: text, systemImage: "exclamationmark.triangle.fill")
+    }
+}
+
+private struct PBToastModifier: ViewModifier {
+    @Binding var toast: PBToast?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .bottom) {
+                if let toast {
+                    Label(toast.text, systemImage: toast.systemImage)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(.black.opacity(0.82),
+                                    in: Capsule())
+                        .padding(.bottom, 24)
+                        .padding(.horizontal, 20)
+                        .transition(.move(edge: .bottom)
+                            .combined(with: .opacity))
+                        .accessibilityIdentifier("pb-toast")
+                        .task(id: toast.id) {
+                            try? await Task.sleep(
+                                nanoseconds: 2_400_000_000)
+                            withAnimation { self.toast = nil }
+                        }
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: toast)
+    }
+}
+
+extension View {
+    func pbToast(_ toast: Binding<PBToast?>) -> some View {
+        modifier(PBToastModifier(toast: toast))
+    }
+}

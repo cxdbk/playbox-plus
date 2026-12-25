@@ -10,6 +10,7 @@ struct HomeView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showingTorrentImporter = false
     @State private var importError: String?
+    @State private var toast: PBToast?
 
     var body: some View {
         NavigationStack {
@@ -23,6 +24,7 @@ struct HomeView: View {
                 .padding(sizeClass == .regular ? 24 : 16)
                 .pbContentWidth(PBLayout.wide)
             }
+            .pbToast($toast)
             .background(PBTheme.background)
             .navigationTitle("PlayBox+")
             .navigationDestination(for: UUID.self) { id in
@@ -79,15 +81,18 @@ struct HomeView: View {
                 if let pasted = UIPasteboard.general.string,
                    !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     store.pendingParseText = pasted
+                    store.requestedTab = 1
+                } else {
+                    PBHaptics.warning()
+                    toast = .warn("剪贴板里没有链接，先复制 magnet/ed2k 链接再点")
                 }
-                store.requestedTab = 1
             } label: {
                 Label("粘贴链接解析", systemImage: "doc.on.clipboard")
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(PBTheme.accent)
+            .buttonStyle(.pbProminent())
+            .accessibilityIdentifier("home-paste-parse")
 
             Button {
                 showingTorrentImporter = true
@@ -96,7 +101,8 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.pbBordered())
+            .accessibilityIdentifier("home-import-torrent")
         }
     }
 
@@ -107,6 +113,7 @@ struct HomeView: View {
                 Spacer()
                 if !store.tasks.isEmpty {
                     Button("全部") { store.requestedTab = 2 }
+                        .accessibilityIdentifier("home-all-tasks")
                         .font(.subheadline)
                 }
             }
@@ -126,7 +133,7 @@ struct HomeView: View {
                             TaskRow(task: task)
                                 .pbCard()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pbPlain)
                     }
                 }
             } else {
@@ -135,7 +142,7 @@ struct HomeView: View {
                         TaskRow(task: task)
                             .pbCard()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pbPlain)
                 }
             }
         }
@@ -156,6 +163,6 @@ struct HomeView: View {
             }
             .pbCard()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pbPlain)
     }
 }

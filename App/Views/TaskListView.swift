@@ -6,6 +6,7 @@ import SwiftUI
 struct TaskListView: View {
     @EnvironmentObject private var store: TaskStore
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var toast: PBToast?
 
     var body: some View {
         NavigationStack {
@@ -22,8 +23,11 @@ struct TaskListView: View {
                         if !cloudTasks.isEmpty {
                             Section("云下载") {
                                 ForEach(cloudTasks) { task in
-                                    NavigationLink(value: task.id) {
-                                        TaskRow(task: task)
+                                    HStack(spacing: 8) {
+                                        NavigationLink(value: task.id) {
+                                            TaskRow(task: task)
+                                        }
+                                        TaskActionButton(task: task) { toast = $0 }
                                     }
                                     .listRowBackground(PBTheme.card)
                                 }
@@ -35,8 +39,11 @@ struct TaskListView: View {
                         if !localTasks.isEmpty {
                             Section("本地下载") {
                                 ForEach(localTasks) { task in
-                                    NavigationLink(value: task.id) {
-                                        TaskRow(task: task)
+                                    HStack(spacing: 8) {
+                                        NavigationLink(value: task.id) {
+                                            TaskRow(task: task)
+                                        }
+                                        TaskActionButton(task: task) { toast = $0 }
                                     }
                                     .listRowBackground(PBTheme.card)
                                 }
@@ -52,6 +59,7 @@ struct TaskListView: View {
                                     ? PBLayout.column : .infinity)
                 }
             }
+            .pbToast($toast)
             .background(PBTheme.background)
             .navigationTitle("任务")
             .navigationDestination(for: UUID.self) { id in
@@ -66,6 +74,8 @@ struct TaskListView: View {
                     } label: {
                         Image(systemName: "plus")
                     }
+                    .accessibilityLabel("新建解析任务")
+                    .accessibilityIdentifier("task-add")
                 }
             }
         }
@@ -74,6 +84,8 @@ struct TaskListView: View {
 
 extension TaskListView {
     fileprivate func deleteTasks(_ tasks: [DownloadTask], at offsets: IndexSet) {
+        PBHaptics.warning()
+        toast = .ok("已删除任务（文件保留）")
         for index in offsets {
             let task = tasks[index]
             Task { await store.remove(task, deleteFiles: false) }
@@ -114,23 +126,6 @@ struct TaskRow: View {
                         .foregroundStyle(PBTheme.accent)
                 }
                 Spacer()
-                if live.status == .downloading {
-                    Button {
-                        Task { await store.pause(live) }
-                    } label: {
-                        Image(systemName: "pause.circle.fill")
-                    }
-                    .buttonStyle(.plain)
-                } else if live.status == .paused || live.status == .failed
-                            || live.status == .waitingEngine {
-                    Button {
-                        Task { await store.start(live) }
-                    } label: {
-                        Image(systemName: "play.circle.fill")
-                            .foregroundStyle(PBTheme.accent)
-                    }
-                    .buttonStyle(.plain)
-                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -142,7 +137,7 @@ struct TaskRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            if let error = live.lastError, live.status == .failed {
+            if let error = live.lastError, !error.isEmpty {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -151,5 +146,78 @@ struct TaskRow: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
+    }
+}
+
+
+/// Pause/resume button that lives OUTSIDE the row's NavigationLink.
+/// In v1.5.0 it was nested inside the link label, where List row
+/// navigation frequently swallowed the tap entirely.
+struct TaskActionButton: View {
+    @EnvironmentObject private var store: TaskStore
+    let task: DownloadTask
+    var onToast: (PBToast) -> Void = { _ in }
+    @State private var busy = false
+
+    private var live: DownloadTask { store.task(id: task.id) ?? task }
+
+    var body: some View {
+        if live.status == .downloading {
+            Button {
+                run { await store.pause(live) }
+                    done: {
+                        store.task(id: live.id)?.status == .paused
+                            ? .ok("已暂停")
+                            : .warn(store.task(id: live.id)?.lastError
+                                    ?? "暂停失败，请重试")
+                    }
+            } label: {
+                icon("pause.circle.fill")
+            }
+            .disabled(busy)
+            .accessibilityLabel("暂停")
+            .accessibilityIdentifier("task-row-pause")
+        } else if live.status == .paused || live.status == .failed
+                    || live.status == .waitingEngine {
+            Button {
+                run { await store.start(live) }
+                    done: {
+                        let after = store.task(id: live.id)
+                        return after?.status == .downloading
+                            ? .ok("已开始下载")
+                            : .warn(after?.lastError ?? "启动失败，请重试")
+                    }
+            } label: {
+                icon("play.circle.fill")
+                    .foregroundStyle(PBTheme.accent)
+            }
+            .disabled(busy)
+            .accessibilityLabel("开始下载")
+            .accessibilityIdentifier("task-row-start")
+        }
+    }
+
+    @ViewBuilder
+    private func icon(_ name: String) -> some View {
+        if busy {
+            ProgressView().controlSize(.small)
+                .frame(width: 30, height: 30)
+        } else {
+            Image(systemName: name)
+                .font(.title3)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+    }
+
+    private func run(_ action: @escaping () async -> Void,
+                     done: @escaping () -> PBToast) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            await action()
+            busy = false
+            onToast(done())
+        }
     }
 }

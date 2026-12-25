@@ -14,6 +14,8 @@ struct MeView: View {
     @State private var networkEnv: NetworkEnvironment = NetworkEnvironment.current()
     @State private var uploadLimit: UploadLimitMode = UploadLimitMode.stored
     @ObservedObject private var networkMonitor = NetworkMonitor.shared
+    @State private var toast: PBToast?
+    @State private var reannouncing = false
 
     var body: some View {
         NavigationStack {
@@ -53,7 +55,10 @@ struct MeView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .accessibilityIdentifier("me-network-mode")
                     .onChange(of: vpnMode) { newValue in
+                        PBHaptics.tap()
+                        toast = .ok("网络模式：\(newValue.label)，已立即生效")
                         VPNCompatMode.stored = newValue
                         if let adapter = EngineRegistry.shared.bitTorrent
                             as? LibtorrentEngineAdapter {
@@ -75,17 +80,37 @@ struct MeView: View {
                             Text(mode.label).tag(mode)
                         }
                     }
+                    .accessibilityIdentifier("me-upload-limit")
                     .onChange(of: uploadLimit) { newValue in
+                        PBHaptics.tap()
+                        toast = .ok("上传限速：\(newValue.label)，已立即生效")
                         UploadLimitMode.stored = newValue
                         if let adapter = EngineRegistry.shared.bitTorrent
                             as? LibtorrentEngineAdapter {
                             networkEnv = adapter.refreshNetworkProfile()
                         }
                     }
-                    Button("立即重新找源", systemImage: "antenna.radiowaves.left.and.right") {
-                        store.reannounceAllLocal()
+                    Button {
+                        guard !reannouncing else { return }
+                        reannouncing = true
+                        let count = store.reannounceAllLocal()
                         networkEnv = NetworkEnvironment.current()
+                        toast = count > 0
+                            ? .ok("已对 \(count) 个下载中任务重新找源")
+                            : .warn("没有下载中的本地任务，无需重新找源")
+                        Task {
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            reannouncing = false
+                        }
+                    } label: {
+                        PBActionLabel(
+                            title: "立即重新找源",
+                            systemImage: "antenna.radiowaves.left.and.right",
+                            busyTitle: "正在重新找源…",
+                            isBusy: reannouncing)
                     }
+                    .disabled(reannouncing)
+                    .accessibilityIdentifier("me-reannounce")
                     Text("上传限速默认自动，避免上行占满拖慢下载。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -114,13 +139,14 @@ struct MeView: View {
 
                 Section("关于") {
                     LabeledContent("应用", value: "PlayBox+ 解析版")
-                    LabeledContent("版本", value: "1.5.0 (7)")
+                    LabeledContent("版本", value: "1.5.1 (8)")
                     LabeledContent("最低系统", value: "iOS 16.0")
                     Text("只处理你自己提供的链接和文件，不内置资源站。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
+            .pbToast($toast)
             .scrollContentBackground(.hidden)
             .pbContentWidth(sizeClass == .regular
                             ? PBLayout.column : .infinity)
@@ -135,15 +161,23 @@ struct MeView: View {
             .confirmationDialog("清除已完成任务记录？",
                                 isPresented: $confirmingClearCompleted,
                                 titleVisibility: .visible) {
-                Button("清除", role: .destructive) { store.clearCompletedTasks() }
+                Button("清除", role: .destructive) {
+                    let removed = store.clearCompletedTasks()
+                    toast = removed > 0
+                        ? .ok("已清除 \(removed) 条已完成任务记录")
+                        : .warn("没有已完成任务记录")
+                }
                 Button("取消", role: .cancel) {}
             }
             .confirmationDialog("清空已下载文件？",
                                 isPresented: $confirmingClearFiles,
                                 titleVisibility: .visible) {
                 Button("清空", role: .destructive) {
-                    store.clearDownloadedFiles()
+                    let freed = store.clearDownloadedFiles()
                     downloadsBytes = store.downloadsSize()
+                    toast = freed > 0
+                        ? .ok("已清空下载文件，释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))")
+                        : .warn("没有已下载文件可清空")
                 }
                 Button("取消", role: .cancel) {}
             }

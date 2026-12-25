@@ -34,6 +34,28 @@ final class SmokeUITests: XCTestCase {
         app.descendants(matching: .any)[identifier].firstMatch
     }
 
+    /// v1.5.1 feedback assertions: a tap must produce a toast, a
+    /// busy label, or a state change — never silence.
+    private func toast(_ app: XCUIApplication,
+                       containing text: String,
+                       timeout: TimeInterval = 8) -> Bool {
+        app.descendants(matching: .any)
+            .matching(NSPredicate(
+                format: "identifier == 'pb-toast' AND label CONTAINS %@",
+                text))
+            .firstMatch
+            .waitForExistence(timeout: timeout)
+    }
+
+    private func labelExists(_ app: XCUIApplication,
+                             containing text: String,
+                             timeout: TimeInterval = 5) -> Bool {
+        app.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS %@", text))
+            .firstMatch
+            .waitForExistence(timeout: timeout)
+    }
+
     private func scrollUntilHittable(_ app: XCUIApplication,
                                      _ element: XCUIElement,
                                      maxSwipes: Int = 6) {
@@ -103,6 +125,60 @@ final class SmokeUITests: XCTestCase {
             element(app, "player-kernel-menu")
                 .waitForExistence(timeout: 10),
             "player kernel menu should be visible")
+
+        // v1.5.1: player buttons must visibly react.
+        let playPause = element(app, "player-play-pause")
+        XCTAssertTrue(playPause.waitForExistence(timeout: 5),
+                      "play/pause button should exist")
+        playPause.tap()
+        XCTAssertTrue(
+            labelExists(app, containing: "已暂停", timeout: 3)
+                || labelExists(app, containing: "播放中", timeout: 3),
+            "play/pause tap should flash a HUD")
+        playPause.tap()
+
+        element(app, "player-kernel-menu").tap()
+        let vlc = element(app, "player-kernel-vlc")
+        XCTAssertTrue(vlc.waitForExistence(timeout: 5),
+                      "kernel menu should list VLC")
+        vlc.tap()
+        XCTAssertTrue(
+            labelExists(app, containing: "内核：VLC", timeout: 3)
+                || element(app, "player-kernel-menu").label.contains("VLC"),
+            "kernel switch should show feedback")
+        // Back to system kernel for the rest of the flow.
+        element(app, "player-kernel-menu").tap()
+        let system = element(app, "player-kernel-system")
+        if system.waitForExistence(timeout: 5) { system.tap() }
+
+        let rate = element(app, "player-rate-menu")
+        XCTAssertTrue(rate.waitForExistence(timeout: 5),
+                      "rate menu should exist")
+        rate.tap()
+        let rate15 = app.buttons["1.5x"].firstMatch
+        XCTAssertTrue(rate15.waitForExistence(timeout: 5),
+                      "rate menu should list 1.5x")
+        rate15.tap()
+        XCTAssertTrue(labelExists(app, containing: "倍速", timeout: 3)
+                        || rate.label.contains("1.5"),
+                      "rate change should show feedback")
+
+        element(app, "player-more-menu").tap()
+        XCTAssertTrue(element(app, "player-screenshot")
+                        .waitForExistence(timeout: 5),
+                      "more menu should list screenshot")
+        let lock = element(app, "player-lock")
+        XCTAssertTrue(lock.waitForExistence(timeout: 5),
+                      "more menu should list lock")
+        lock.tap()
+        let unlock = element(app, "player-unlock")
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5),
+                      "lock should reveal unlock button")
+        unlock.tap()
+        XCTAssertTrue(element(app, "player-kernel-menu")
+                        .waitForExistence(timeout: 5),
+                      "unlock should restore controls")
+        screenshot(app, "08-player-feedback")
     }
 
     /// Magnet self-test (v1.4.1): paste a known magnet link on the
@@ -195,5 +271,174 @@ final class SmokeUITests: XCTestCase {
                 format: "label CONTAINS '连接诊断'"))
                 .firstMatch.waitForExistence(timeout: 5),
             "diagnostics title should be visible")
+    }
+
+    /// v1.5.1 button-feedback flow: cloud entry points open login
+    /// when logged out, row pause/resume toggles with a toast,
+    /// detail has exactly one 重新找源 with busy+toast feedback,
+    /// pause/start toggle, diagnostics expands, settings actions
+    /// toast. Runs on iPhone and iPad simulators.
+    func testButtonFeedbackFlow() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-magnet"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "解析"), "parse section tappable")
+        XCTAssertTrue(element(app, "preview-name")
+                        .waitForExistence(timeout: 10),
+                      "magnet preview should appear")
+
+        // Cloud buttons while logged out must open the login sheet
+        // (not silently do nothing), and 取消 must dismiss it.
+        for (button, title) in [("cloud-guangya", "光鸭云盘"),
+                                ("cloud-pan115", "115 网盘")] {
+            let cloud = element(app, button)
+            scrollUntilHittable(app, cloud)
+            XCTAssertTrue(cloud.isHittable, "\(button) tappable")
+            cloud.tap()
+            XCTAssertTrue(app.navigationBars[title]
+                            .waitForExistence(timeout: 8),
+                          "\(button) should open \(title) login")
+            screenshot(app, "09-login-\(button)")
+            app.buttons["取消"].firstMatch.tap()
+            XCTAssertTrue(element(app, "preview-name")
+                            .waitForExistence(timeout: 8),
+                          "cancel should return to parse preview")
+        }
+
+        // Local download -> task list row pause/resume with toast.
+        let localDownload = element(app, "local-download")
+        scrollUntilHittable(app, localDownload)
+        localDownload.tap()
+        let rowPause = element(app, "task-row-pause")
+        let rowStart = element(app, "task-row-start")
+        XCTAssertTrue(rowPause.waitForExistence(timeout: 15)
+                        || rowStart.waitForExistence(timeout: 5),
+                      "task row action button should exist")
+        if rowStart.exists && !rowPause.exists { rowStart.tap() }
+        XCTAssertTrue(rowPause.waitForExistence(timeout: 10),
+                      "downloading row should offer pause")
+        rowPause.tap()
+        XCTAssertTrue(toast(app, containing: "已暂停")
+                        || rowStart.waitForExistence(timeout: 8),
+                      "row pause should toast / flip to start")
+        XCTAssertTrue(rowStart.waitForExistence(timeout: 8),
+                      "paused row should offer start")
+        rowStart.tap()
+        XCTAssertTrue(toast(app, containing: "已开始下载")
+                        || rowPause.waitForExistence(timeout: 8),
+                      "row start should toast / flip to pause")
+        screenshot(app, "10-row-feedback")
+
+        // Detail: exactly one 重新找源, busy label then toast.
+        let taskTitle = app.staticTexts["Big Buck Bunny"].firstMatch
+        scrollUntilHittable(app, taskTitle)
+        taskTitle.tap()
+        XCTAssertTrue(app.navigationBars["Big Buck Bunny"]
+                        .waitForExistence(timeout: 10),
+                      "task detail should open")
+        let reannounceButtons = app.descendants(matching: .button)
+            .matching(identifier: "task-reannounce")
+        let reannounce = element(app, "task-reannounce")
+        scrollUntilHittable(app, reannounce)
+        XCTAssertEqual(reannounceButtons.count, 1,
+                       "exactly one 重新找源 button in detail")
+        XCTAssertTrue(reannounce.isHittable, "reannounce tappable")
+        reannounce.tap()
+        XCTAssertTrue(labelExists(app, containing: "正在重新找源", timeout: 3)
+                        || toast(app, containing: "已重新向", timeout: 6),
+                      "reannounce should show busy/toast feedback")
+        XCTAssertTrue(toast(app, containing: "已重新向", timeout: 8),
+                      "reannounce should finish with a toast")
+        screenshot(app, "11-detail-feedback")
+
+        // Detail pause/start toggle.
+        let detailPause = element(app, "task-pause")
+        var swipes = 0
+        while !detailPause.isHittable && swipes < 6 {
+            app.swipeDown()
+            swipes += 1
+        }
+        if detailPause.waitForExistence(timeout: 5) {
+            scrollUntilHittable(app, detailPause)
+            detailPause.tap()
+            XCTAssertTrue(toast(app, containing: "已暂停")
+                            || element(app, "task-start")
+                                .waitForExistence(timeout: 8),
+                          "detail pause should toast / flip to start")
+            let detailStart = element(app, "task-start")
+            XCTAssertTrue(detailStart.waitForExistence(timeout: 8),
+                          "paused detail should offer start")
+            detailStart.tap()
+            XCTAssertTrue(toast(app, containing: "已开始下载")
+                            || element(app, "task-pause")
+                                .waitForExistence(timeout: 8),
+                          "detail start should toast / flip to pause")
+        }
+
+        // Diagnostics disclosure expands to real content.
+        let diagnostics = element(app, "diagnostics-toggle")
+        scrollUntilHittable(app, diagnostics)
+        XCTAssertTrue(diagnostics.exists, "diagnostics toggle exists")
+        diagnostics.tap()
+        XCTAssertTrue(labelExists(app, containing: "DHT 节点", timeout: 5)
+                        || labelExists(app, containing: "Tracker", timeout: 5),
+                      "diagnostics should expand")
+        screenshot(app, "12-diagnostics-expanded")
+
+        // Switch-to-cloud from detail opens login when logged out.
+        let switchCloud = element(app, "cloud-switch-guangya")
+        swipes = 0
+        while !switchCloud.isHittable && swipes < 6 {
+            app.swipeDown()
+            swipes += 1
+        }
+        scrollUntilHittable(app, switchCloud)
+        if switchCloud.isHittable {
+            switchCloud.tap()
+            XCTAssertTrue(app.navigationBars["光鸭云盘"]
+                            .waitForExistence(timeout: 8),
+                          "改用光鸭云下载 should open login when logged out")
+            app.buttons["取消"].firstMatch.tap()
+        }
+
+        // Settings: reannounce-all and pickers toast.
+        XCTAssertTrue(tapSection(app, "我的"), "me section tappable")
+        let meReannounce = element(app, "me-reannounce")
+        scrollUntilHittable(app, meReannounce)
+        XCTAssertTrue(meReannounce.isHittable, "me reannounce tappable")
+        meReannounce.tap()
+        XCTAssertTrue(toast(app, containing: "重新找源", timeout: 8)
+                        || toast(app, containing: "没有下载中", timeout: 8),
+                      "settings reannounce should toast")
+        let vpnSegment = app.buttons["VPN 兼容"].firstMatch
+        if vpnSegment.waitForExistence(timeout: 5) {
+            vpnSegment.tap()
+            XCTAssertTrue(toast(app, containing: "网络模式", timeout: 8),
+                          "network mode picker should toast")
+            let autoSegment = app.buttons["自动"].firstMatch
+            if autoSegment.exists { autoSegment.tap() }
+        }
+        screenshot(app, "13-settings-feedback")
+    }
+
+    /// Parse-page clear button feedback (separate launch so the
+    /// magnet flow above keeps its preview).
+    func testParseClearFeedback() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-magnet"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "解析"), "parse section tappable")
+        XCTAssertTrue(element(app, "preview-name")
+                        .waitForExistence(timeout: 10),
+                      "magnet preview should appear")
+        let clear = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS '清空'")).firstMatch
+        scrollUntilHittable(app, clear)
+        XCTAssertTrue(clear.isHittable, "clear button tappable")
+        clear.tap()
+        XCTAssertTrue(toast(app, containing: "已清空", timeout: 8),
+                      "clear should toast")
+        XCTAssertFalse(element(app, "preview-name").exists,
+                       "preview should disappear after clear")
     }
 }

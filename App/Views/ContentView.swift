@@ -37,6 +37,10 @@ struct ContentView: View {
             }
         }
         .tint(PBTheme.accent)
+        // v1.5.1: every button/link/menu in the app gets pressed
+        // scale/opacity + haptic unless it opts into a variant.
+        .buttonStyle(.pbPlain)
+        .onChange(of: selectedTab) { _ in PBHaptics.tap() }
         .onChange(of: store.requestedTab) { tab in
             if let tab {
                 selectedTab = tab

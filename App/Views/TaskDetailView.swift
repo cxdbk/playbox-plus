@@ -10,6 +10,13 @@ struct TaskDetailView: View {
     @State private var diagnosticsExpanded = false
     @State private var moreInfoExpanded = false
     @State private var confirmingDelete = false
+    /// Which async action is running ("pause"/"start"/"reannounce"/
+    /// "vpn"/"delete"): drives spinner labels + disabled state so a
+    /// tap is acknowledged instantly (v1.5.1 feedback audit).
+    @State private var busyAction: String?
+    @State private var preparingFileIndex: Int?
+    @State private var toast: PBToast?
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject private var networkMonitor = NetworkMonitor.shared
 
     /// Always read the freshest copy from the store so status updates show.
@@ -84,23 +91,27 @@ struct TaskDetailView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 if !env.vpnCompatActive {
-                                    Button("切换 VPN 兼容模式并重新找源",
-                                           systemImage: "shield.lefthalf.filled") {
-                                        Task {
+                                    Button {
+                                        runAction("vpn", busyToast: nil) {
                                             await store.enableVPNCompatAndReannounce(current)
+                                            return .ok("已切 VPN 兼容模式，正在重新找源")
                                         }
+                                    } label: {
+                                        PBActionLabel(
+                                            title: "切换 VPN 兼容模式并重新找源",
+                                            systemImage: "shield.lefthalf.filled",
+                                            busyTitle: "正在切换并重新找源…",
+                                            isBusy: busyAction == "vpn")
                                     }
-                                    .buttonStyle(.borderedProminent)
+                                    .buttonStyle(.pbProminent())
+                                    .disabled(busyAction != nil)
+                                    .accessibilityIdentifier("task-vpn-compat")
                                 }
                             } else {
                                 Text("还没连上 peer，看下方「连接诊断」判断是网络挡找源还是资源没人做种。保持前台、连 Wi-Fi 点「重新找源」，或改用云下载。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            Button("重新找源", systemImage: "antenna.radiowaves.left.and.right") {
-                                Task { await store.reannounce(current) }
-                            }
-                            .buttonStyle(.bordered)
                         }
                     }
                 }
@@ -109,26 +120,65 @@ struct TaskDetailView: View {
                 }
             }
 
-            CloudTaskSection(task: current)
-
             if !current.isCloudTask {
             Section {
                 if current.status == .downloading {
-                    Button("暂停", systemImage: "pause.circle") {
-                        Task { await store.pause(current) }
+                    Button {
+                        runAction("pause") {
+                            await store.pause(current)
+                            return store.task(id: current.id)?.status == .paused
+                                ? .ok("已暂停")
+                                : .warn(store.task(id: current.id)?.lastError
+                                        ?? "暂停失败，请重试")
+                        }
+                    } label: {
+                        PBActionLabel(title: "暂停",
+                                      systemImage: "pause.circle",
+                                      busyTitle: "正在暂停…",
+                                      isBusy: busyAction == "pause")
                     }
+                    .disabled(busyAction != nil)
+                    .accessibilityIdentifier("task-pause")
                 } else {
-                    Button("开始下载", systemImage: "play.circle") {
-                        Task { await store.start(current) }
+                    Button {
+                        runAction("start") {
+                            await store.start(current)
+                            let after = store.task(id: current.id)
+                            return after?.status == .downloading
+                                ? .ok("已开始下载")
+                                : .warn(after?.lastError ?? "启动失败，请重试")
+                        }
+                    } label: {
+                        PBActionLabel(title: "开始下载",
+                                      systemImage: "play.circle",
+                                      busyTitle: "正在启动…",
+                                      isBusy: busyAction == "start")
                     }
+                    .disabled(busyAction != nil)
+                    .accessibilityIdentifier("task-start")
                 }
                 if current.kind == .magnet || current.kind == .torrentFile {
-                    Button("重新找源", systemImage: "antenna.radiowaves.left.and.right") {
-                        Task { await store.reannounce(current) }
+                    Button {
+                        runAction("reannounce", holdSeconds: 3) {
+                            await store.reannounce(current)
+                            return .ok("已重新向 Tracker 和 DHT 询问，等 peer 回复")
+                        }
+                    } label: {
+                        PBActionLabel(
+                            title: "重新找源",
+                            systemImage: "antenna.radiowaves.left.and.right",
+                            busyTitle: "正在重新找源…",
+                            isBusy: busyAction == "reannounce")
                     }
+                    .disabled(busyAction != nil)
+                    .accessibilityIdentifier("task-reannounce")
                 }
             }
+            }
 
+            CloudTaskSection(task: current)
+
+            if !current.isCloudTask {
             diagnosticsSection
             }
 
@@ -146,7 +196,7 @@ struct TaskDetailView: View {
                                             .foregroundStyle(isSelected(file)
                                                              ? PBTheme.accent : .secondary)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.pbPlain)
                                 }
                                 Image(systemName: file.isMedia ? "film" : "doc")
                                     .foregroundStyle(.secondary)
@@ -161,9 +211,14 @@ struct TaskDetailView: View {
                                     Button {
                                         playOnline(file)
                                     } label: {
-                                        Label("在线播放", systemImage: "play.circle.fill")
+                                        PBActionLabel(
+                                            title: "在线播放",
+                                            systemImage: "play.circle.fill",
+                                            busyTitle: "准备中…",
+                                            isBusy: preparingStream
+                                                && preparingFileIndex == file.index)
                                     }
-                                    .buttonStyle(.bordered)
+                                    .buttonStyle(.pbBordered())
                                     .disabled(preparingStream)
                                 }
                             }
@@ -188,6 +243,7 @@ struct TaskDetailView: View {
                 Button("删除任务", role: .destructive) {
                     confirmingDelete = true
                 }
+                .accessibilityIdentifier("task-delete")
             }
 
             Section {
@@ -208,6 +264,7 @@ struct TaskDetailView: View {
                         .textSelection(.enabled)
                 } label: {
                     Text("更多信息")
+                        .accessibilityIdentifier("more-info-toggle")
                 }
             }
         }
@@ -215,13 +272,16 @@ struct TaskDetailView: View {
                             isPresented: $confirmingDelete,
                             titleVisibility: .visible) {
             Button("删除任务（保留文件）", role: .destructive) {
-                Task { await store.remove(current, deleteFiles: false) }
+                deleteTask(deleteFiles: false)
             }
             Button("删除任务和已下载文件", role: .destructive) {
-                Task { await store.remove(current, deleteFiles: true) }
+                deleteTask(deleteFiles: true)
             }
             Button("取消", role: .cancel) {}
         }
+        .pbToast($toast)
+        .onChange(of: diagnosticsExpanded) { _ in PBHaptics.tap() }
+        .onChange(of: moreInfoExpanded) { _ in PBHaptics.tap() }
         .scrollContentBackground(.hidden)
         .pbContentWidth(sizeClass == .regular ? PBLayout.column : .infinity)
         .background(PBTheme.background)
@@ -383,7 +443,11 @@ struct TaskDetailView: View {
         if selected.contains(index) {
             // Keep at least one file selected; selecting none would
             // stall the task at 0% forever.
-            guard selected.count > 1 else { return }
+            guard selected.count > 1 else {
+                PBHaptics.warning()
+                toast = .warn("至少保留一个文件")
+                return
+            }
             selected.remove(index)
         } else { selected.insert(index) }
         store.setSelectedFiles(
@@ -420,13 +484,58 @@ struct TaskDetailView: View {
 
     private func playOnline(_ file: TaskFile) {
         preparingStream = true
+        preparingFileIndex = file.index
         Task {
-            defer { preparingStream = false }
+            defer {
+                preparingStream = false
+                preparingFileIndex = nil
+            }
             do {
                 streamItem = StreamItem(url: try await store.streamURL(for: current, file: file))
             } catch {
                 streamError = error.localizedDescription
             }
+        }
+    }
+}
+
+extension TaskDetailView {
+    /// Runs an async action with immediate busy feedback, optional
+    /// minimum busy hold (reannounce: keep the button disabled a few
+    /// seconds so repeat taps don't spam trackers), then a toast.
+    fileprivate func runAction(_ name: String,
+                               busyToast: PBToast? = nil,
+                               holdSeconds: Double = 0,
+                               _ action: @escaping () async -> PBToast) {
+        guard busyAction == nil else { return }
+        busyAction = name
+        if let busyToast { toast = busyToast }
+        Task {
+            let started = Date()
+            let result = await action()
+            let elapsed = Date().timeIntervalSince(started)
+            if elapsed < holdSeconds {
+                try? await Task.sleep(
+                    nanoseconds: UInt64((holdSeconds - elapsed) * 1e9))
+            }
+            busyAction = nil
+            toast = result
+            if result.systemImage.hasPrefix("checkmark") {
+                PBHaptics.success()
+            } else {
+                PBHaptics.warning()
+            }
+        }
+    }
+
+    fileprivate func deleteTask(deleteFiles: Bool) {
+        guard busyAction == nil else { return }
+        busyAction = "delete"
+        Task {
+            await store.remove(current, deleteFiles: deleteFiles)
+            busyAction = nil
+            PBHaptics.success()
+            dismiss()
         }
     }
 }

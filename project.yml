@@ -89,6 +89,11 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus.tests
         SWIFT_VERSION: "5.9"
+        # XCTestCase subclasses are not Sendable; Xcode 26's default
+        # MainActor isolation + complete strict concurrency turns the
+        # isolated Sendable conformance into a hard error. Tests only.
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+        SWIFT_STRICT_CONCURRENCY: minimal
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/PlayBoxPlus.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/PlayBoxPlus
         BUNDLE_LOADER: $(TEST_HOST)
@@ -105,6 +110,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus.uitests
         SWIFT_VERSION: "5.9"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+        SWIFT_STRICT_CONCURRENCY: minimal
         GENERATE_INFOPLIST_FILE: YES
         TEST_TARGET_NAME: PlayBoxPlus
 

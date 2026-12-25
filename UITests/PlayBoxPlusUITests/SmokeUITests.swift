@@ -821,14 +821,18 @@ final class SmokeUITests: XCTestCase {
         // a slow press-drag trips the row's 0.6s long-press
         // menu instead of the List swipe pan (CI run #38).
         var revealed = false
-        for attempt in 0..<3 where !revealed {
+        for attempt in 0..<4 where !revealed {
             if attempt % 2 == 0 {
                 rowA.swipeLeft()
             } else {
+                // Start mid-row, not at dx 0.9: that lands on
+                // the always-visible trash button, whose own
+                // recognizer eats the drag and the List pan
+                // never starts (CI run #39).
                 let swipeStart = rowA.coordinate(
-                    withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+                    withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5))
                 let swipeEnd = rowA.coordinate(
-                    withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+                    withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5))
                 swipeStart.press(forDuration: 0.05,
                                  thenDragTo: swipeEnd,
                                  withVelocity: .fast,

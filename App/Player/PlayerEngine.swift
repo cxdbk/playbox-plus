@@ -533,6 +533,12 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     /// of re-setting crop/aspect on a live vout each time.
     private var appliedAspect: PlayerAspect?
     private var appliedSize: CGSize = .zero
+    /// activate() calls load() before SwiftUI swaps the new
+    /// backend view into the hierarchy; starting libVLC with a
+    /// drawable that has no window can kill the app when the
+    /// vout opens (CI run #38: died right after kernel switch
+    /// to VLC). Defer play() until the view is in a window.
+    private var pendingPlay = false
 
     override init() {
         super.init()
@@ -548,6 +554,12 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
                 guard let self, self.player.isPlaying else { return }
                 self.applyAspect()
             }
+        }
+        videoView.onWindow = { [weak self] in
+            guard let self, self.pendingPlay else { return }
+            self.pendingPlay = false
+            self.player.play()
+            self.applyAspect()
         }
     }
 
@@ -576,8 +588,13 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         media.addOptions(options)
         player.media = media
         appliedAspect = nil
-        player.play()
-        applyAspect()
+        if videoView.window != nil {
+            pendingPlay = false
+            player.play()
+            applyAspect()
+        } else {
+            pendingPlay = true
+        }
     }
 
     func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
@@ -602,8 +619,20 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         }
     }
 
-    func play() { player.play() }
-    func pause() { player.pause() }
+    func play() {
+        // Same window guard as load(): never start libVLC
+        // against a drawable that is not in a window yet.
+        if videoView.window != nil {
+            pendingPlay = false
+            player.play()
+        } else {
+            pendingPlay = true
+        }
+    }
+    func pause() {
+        pendingPlay = false
+        player.pause()
+    }
     func seek(to seconds: Double) {
         player.time = VLCTime(int: Int32(seconds * 1000))
     }
@@ -673,6 +702,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         }
     }
     func teardown() {
+        pendingPlay = false
         player.stop()
         player.delegate = nil
         player.drawable = nil
@@ -683,7 +713,14 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
 /// ratios track rotation and split-view resizing.
 final class VLCVideoView: UIView {
     var onLayout: (() -> Void)?
+    /// Fired when the view enters a window, so a deferred
+    /// VLC play() (pendingPlay) can start with a live drawable.
+    var onWindow: (() -> Void)?
     private var lastSize: CGSize = .zero
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { onWindow?() }
+    }
     override func layoutSubviews() {
         super.layoutSubviews()
         if bounds.size != lastSize {

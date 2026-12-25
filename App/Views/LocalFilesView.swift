@@ -209,6 +209,11 @@ struct LocalFilesView: View {
             } label: { Label("删除", systemImage: "trash") }
             .accessibilityIdentifier("local-swipe-delete")
         }
+        // .contain: an identified container otherwise merges
+        // the row into one accessibility element, swallowing
+        // the trash button and confusing the List swipe
+        // recognizer's element frame (CI run #39).
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("local-file-\(url.lastPathComponent)")
         .listRowBackground(Color.clear)
     }

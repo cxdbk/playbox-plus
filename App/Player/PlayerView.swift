@@ -245,14 +245,16 @@ struct PlayerView: View {
                 OrientationLock.restorePortrait()
             }
         }
-        .onReceive(NotificationCenter.default.publisher(
-            for: UIDevice.orientationDidChangeNotification)) { _ in
-            // Physical rotation: sync from the scene, the single
-            // source of truth, instead of trusting our toggle.
-            if !rotating {
-                isLandscape = currentInterfaceOrientation.isLandscape
-            }
-        }
+        // No orientation-notification resync: the notification
+        // fires for the rotation we requested, and on a slow
+        // simulator/device it can land after the debounce
+        // released while the scene still reports the old
+        // orientation — syncing then undoes the toggle intent,
+        // so the next tap re-requests the same orientation
+        // and flashes 全屏 again instead of 退出全屏 (CI run
+        // #39 round 1; same shape as the device freeze).
+        // isLandscape is intent state: set on appear and by
+        // the fullscreen button only.
         .onChange(of: controller.stallHint) { hint in
             if let hint { flashHUD(hint) }
         }
@@ -638,7 +640,10 @@ struct PlayerView: View {
                 if error != nil {
                     OrientationLock.release()
                     rotating = false
-                    isLandscape = currentInterfaceOrientation.isLandscape
+                    // Revert to the previous intent, not the
+                    // scene: the scene may lag the request and
+                    // desync the next tap (CI run #39).
+                    isLandscape = !targetLandscape
                     flashHUD("旋转失败，请再试一次")
                 }
                 // Success: keep intended isLandscape; the

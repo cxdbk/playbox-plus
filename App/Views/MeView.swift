@@ -73,8 +73,8 @@ struct MeView: View {
                                             vpnMode == mode
                                                 ? Color.white
                                                 : Color.secondary)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 7)
+                                        .frame(maxWidth: .infinity,
+                                               minHeight: 44)
                                         .background(
                                             vpnMode == mode
                                                 ? PBTheme.accent
@@ -94,7 +94,14 @@ struct MeView: View {
                         }
                         .padding(4)
                         .pbGlassRow(cornerRadius: 12)
-                        .accessibilityIdentifier("me-network-mode")
+                        // No identifier on the container: an
+                        // identified container merges its children
+                        // into one accessibility element, so the
+                        // segment buttons (me-network-*) vanished
+                        // from the tree and neither XCUI nor
+                        // VoiceOver could reach them (CI run #39).
+                        // .contain keeps each segment separate.
+                        .accessibilityElement(children: .contain)
                     }
                     LabeledContent(
                         "当前网络",

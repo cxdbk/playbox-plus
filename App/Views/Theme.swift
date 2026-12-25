@@ -52,8 +52,14 @@ final class PBThemeStore: ObservableObject {
     }
 
     private init() {
-        style = UserDefaults.standard.string(forKey: Self.key)
-            .flatMap(PBThemeStyle.init(rawValue:)) ?? .glass
+        // Assign through the Published wrapper's storage, not
+        // the wrapped property: direct assignment in init goes
+        // through the wrapper setter (and didSet) before the
+        // object is fully initialized.
+        _style = Published(
+            initialValue: UserDefaults.standard
+                .string(forKey: Self.key)
+                .flatMap(PBThemeStyle.init(rawValue:)) ?? .glass)
     }
 }
 

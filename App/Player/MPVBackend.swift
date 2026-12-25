@@ -8,7 +8,8 @@ import UIKit
 /// hardware decode via VideoToolbox. Control goes through the mpv
 /// client API (properties + commands), polled by PlayerController.
 final class MPVBackend: PlayerBackend {
-    let view = MPVMetalView()
+    private let metalView = MPVMetalView()
+    var view: UIView { metalView }
     private var mpv: OpaquePointer?
     private let queue = DispatchQueue(label: "playbox.mpv",
                                       qos: .userInitiated)
@@ -28,7 +29,7 @@ final class MPVBackend: PlayerBackend {
         mpv = handle
         mpv_request_log_messages(handle, "no")
         // Hand mpv the metal layer to render into (wid option).
-        var layerPointer = Unmanaged.passUnretained(view.metalLayer)
+        var layerPointer = Unmanaged.passUnretained(metalView.metalLayer)
             .toOpaque()
         mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &layerPointer)
         setOption("vo", "gpu-next")

@@ -228,7 +228,8 @@ final class PlayerController: ObservableObject {
 // MARK: - AVPlayer backend
 
 final class AVBackend: NSObject, PlayerBackend {
-    let view = PlayerLayerView()
+    private let layerView = PlayerLayerView()
+    var view: UIView { layerView }
     private var player: AVPlayer?
     private var item: AVPlayerItem?
     private(set) var errorText: String?
@@ -255,7 +256,7 @@ final class AVBackend: NSObject, PlayerBackend {
         self.item = item
         let player = AVPlayer(playerItem: item)
         self.player = player
-        view.playerLayer.player = player
+        layerView.playerLayer.player = player
         item.addObserver(self, forKeyPath: "status",
                          options: [.new], context: nil)
         if startAt > 0 {
@@ -265,7 +266,7 @@ final class AVBackend: NSObject, PlayerBackend {
         player.play()
         if AVPictureInPictureController.isPictureInPictureSupported() {
             pipController = AVPictureInPictureController(
-                playerLayer: view.playerLayer)
+                playerLayer: layerView.playerLayer)
         }
     }
 
@@ -291,9 +292,9 @@ final class AVBackend: NSObject, PlayerBackend {
     }
     func setAspect(_ aspect: PlayerAspect) {
         switch aspect {
-        case .fit: view.playerLayer.videoGravity = .resizeAspect
-        case .fill: view.playerLayer.videoGravity = .resizeAspectFill
-        case .stretch: view.playerLayer.videoGravity = .resize
+        case .fit: layerView.playerLayer.videoGravity = .resizeAspect
+        case .fill: layerView.playerLayer.videoGravity = .resizeAspectFill
+        case .stretch: layerView.playerLayer.videoGravity = .resize
         }
     }
     func audioTracks() -> [PlayerTrack] { tracks(.audible) }

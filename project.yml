@@ -1,0 +1,103 @@
+# XcodeGen project definition — https://github.com/yonaskolb/XcodeGen
+# Generate the .xcodeproj with:  xcodegen generate
+# We ship project.yml instead of a hand-written .xcodeproj because it is
+# reviewable in diffs and regenerates deterministically on any Mac / CI.
+name: PlayBoxPlus
+options:
+  bundleIdPrefix: com.blmay
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+# Optional: VLCKit for MKV/AVI playback (LGPL-2.1-or-later; see RESEARCH.md).
+# Stable 3.7.x ships via CocoaPods (MobileVLCKit); official SPM is reported
+# from 4.0.0-a22 (alpha) — verify Package.swift/tag upstream before enabling.
+# Uncomment to link it, then use VLCMediaPlayer in PlayerView.
+# packages:
+#   VLCKit:
+#     url: https://github.com/videolan/vlckit.git
+#     from: 4.0.0-a22
+
+targets:
+  PlayBoxPlus:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: App
+        excludes:
+          - "Info.plist"
+    # NOTE: do not use XcodeGen's `info:` here; it regenerates the plist
+    # from `properties` and would overwrite our hand-written Info.plist
+    # (launch screen, URL schemes, orientations). INFOPLIST_FILE below
+    # points Xcode at the real file instead.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus
+        PRODUCT_NAME: PlayBoxPlus
+        PRODUCT_MODULE_NAME: PlayBoxPlus
+        MARKETING_VERSION: "1.3.0"
+        CURRENT_PROJECT_VERSION: "4"
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: App/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_OBJC_BRIDGING_HEADER: App/Engine/Bridge/PlayBoxPlus-Bridging-Header.h
+        CLANG_ENABLE_MODULES: YES
+        # libtorrent bridge (ObjC++): C++17, Boost headers (libtorrent
+        # headers include <boost/...>), and preprocessor definitions that
+        # MUST match how scripts/build-libtorrent-ios.sh compiled the
+        # library (OpenSSL on, ABI 2, no I2P/WebRTC) — mismatched
+        # TORRENT_* macros are a classic source of link/runtime breakage.
+        CLANG_CXX_LANGUAGE_STANDARD: gnu++17
+        HEADER_SEARCH_PATHS: $(inherited) $(SRCROOT)/Vendor/boost-headers
+        GCC_PREPROCESSOR_DEFINITIONS: >-
+          $(inherited) TORRENT_USE_OPENSSL=1 TORRENT_USE_LIBCRYPTO=1
+          TORRENT_SSL_PEERS=1 TORRENT_ABI_VERSION=2 TORRENT_USE_I2P=0
+          TORRENT_USE_RTC=0 BOOST_ASIO_NO_DEPRECATED=1
+          BOOST_SYSTEM_USE_UTF8=1 OPENSSL_NO_SSL2 OPENSSL_NO_SSL3
+          OPENSSL_NO_TLS1 OPENSSL_NO_TLS1_1 OPENSSL_NO_DTLS1
+        OTHER_LDFLAGS: $(inherited) -lc++
+    dependencies:
+      # Built by scripts/build-libtorrent-ios.sh (device + simulator
+      # slices, libtorrent+OpenSSL merged static library). Run it before
+      # xcodegen generate; CI does this with an actions/cache restore.
+      - framework: Vendor/Libtorrent.xcframework
+        embed: false
+      # libtorrent's ip_notifier uses SCNetworkReachability.
+      - sdk: SystemConfiguration.framework
+      # OpenSSL/libtorrent platform glue.
+      - sdk: Security.framework
+      - sdk: CoreFoundation.framework
+    #   - package: VLCKit
+    #     product: VLCKit
+
+  PlayBoxPlusTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Tests/PlayBoxPlusTests
+    dependencies:
+      - target: PlayBoxPlus
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus.tests
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/PlayBoxPlus.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/PlayBoxPlus
+        BUNDLE_LOADER: $(TEST_HOST)
+
+schemes:
+  PlayBoxPlus:
+    build:
+      targets:
+        PlayBoxPlus: all
+        PlayBoxPlusTests: [test]
+    test:
+      targets:
+        - PlayBoxPlusTests
+    run:
+      config: Debug
+    archive:
+      config: Release

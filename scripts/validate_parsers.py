@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Cross-check the Swift parser logic on a machine without a Swift toolchain.
+
+This script re-implements, line for line in spirit, the algorithms in
+App/Parsing/*.swift (magnet, ed2k, bencode, MD4, torrent infohash) and runs
+the same assertions as Tests/PlayBoxPlusTests. It validates the *logic and
+test vectors*, not the Swift compilation — that happens in CI (macos runner,
+see .github/workflows/build-ipa.yml).
+
+Exit code 0 = all checks passed.
+"""
+
+import base64
+import hashlib
+import plistlib
+import struct
+import sys
+from pathlib import Path
+from urllib.parse import unquote, unquote_plus
+
+FAILURES = []
+
+
+def check(name, condition, detail=""):
+    status = "ok  " if condition else "FAIL"
+    print(f"[{status}] {name}" + (f" — {detail}" if detail and not condition else ""))
+    if not condition:
+        FAILURES.append(name)
+
+
+# ---------------------------------------------------------------- MD4 (RFC 1320)
+def md4(data: bytes) -> bytes:
+    def f(x, y, z): return (x & y) | (~x & z)
+    def g(x, y, z): return (x & y) | (x & z) | (y & z)
+    def h(x, y, z): return x ^ y ^ z
+    def rotl(x, s): return ((x << s) | (x >> (32 - s))) & 0xFFFFFFFF
+
+    msg = bytearray(data)
+    bit_len = (len(data) * 8) & 0xFFFFFFFFFFFFFFFF
+    msg.append(0x80)
+    while len(msg) % 64 != 56:
+        msg.append(0)
+    msg += struct.pack("<Q", bit_len)
+
+    a, b, c, d = 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476
+    for block in range(0, len(msg), 64):
+        x = list(struct.unpack("<16I", msg[block:block + 64]))
+        aa, bb, cc, dd = a, b, c, d
+        s1 = [3, 7, 11, 19]
+        for i in range(16):
+            s = s1[i % 4]
+            if i % 4 == 0: a = rotl((a + f(b, c, d) + x[i]) & 0xFFFFFFFF, s)
+            elif i % 4 == 1: d = rotl((d + f(a, b, c) + x[i]) & 0xFFFFFFFF, s)
+            elif i % 4 == 2: c = rotl((c + f(d, a, b) + x[i]) & 0xFFFFFFFF, s)
+            else: b = rotl((b + f(c, d, a) + x[i]) & 0xFFFFFFFF, s)
+        s2 = [3, 5, 9, 13]
+        for i, k in enumerate([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]):
+            s = s2[i % 4]
+            if i % 4 == 0: a = rotl((a + g(b, c, d) + x[k] + 0x5A827999) & 0xFFFFFFFF, s)
+            elif i % 4 == 1: d = rotl((d + g(a, b, c) + x[k] + 0x5A827999) & 0xFFFFFFFF, s)
+            elif i % 4 == 2: c = rotl((c + g(d, a, b) + x[k] + 0x5A827999) & 0xFFFFFFFF, s)
+            else: b = rotl((b + g(c, d, a) + x[k] + 0x5A827999) & 0xFFFFFFFF, s)
+        s3 = [3, 9, 11, 15]
+        for i, k in enumerate([0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]):
+            s = s3[i % 4]
+            if i % 4 == 0: a = rotl((a + h(b, c, d) + x[k] + 0x6ED9EBA1) & 0xFFFFFFFF, s)
+            elif i % 4 == 1: d = rotl((d + h(a, b, c) + x[k] + 0x6ED9EBA1) & 0xFFFFFFFF, s)
+            elif i % 4 == 2: c = rotl((c + h(d, a, b) + x[k] + 0x6ED9EBA1) & 0xFFFFFFFF, s)
+            else: b = rotl((b + h(c, d, a) + x[k] + 0x6ED9EBA1) & 0xFFFFFFFF, s)
+        a = (a + aa) & 0xFFFFFFFF
+        b = (b + bb) & 0xFFFFFFFF
+        c = (c + cc) & 0xFFFFFFFF
+        d = (d + dd) & 0xFFFFFFFF
+    return struct.pack("<4I", a, b, c, d)
+
+
+def test_md4():
+    vectors = {
+        b"": "31d6cfe0d16ae931b73c59d7e0c089c0",
+        b"a": "bde52cb31de33e46245e05fbdbd6fb24",
+        b"abc": "a448017aaf21d8525fc10ae87aa6729d",
+        b"message digest": "d9130a8164549fe818874806e1c7014b",
+        b"abcdefghijklmnopqrstuvwxyz": "d79e1c308aa5bbcdeea8ed63df412da9",
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789":
+            "043f8582f241db351ce627e153e7f0e4",
+        b"1234567890" * 8: "e33b4ddc9c38f2199c3e7b164fcc0536",
+    }
+    for data, expected in vectors.items():
+        got = md4(data).hex()
+        check(f"MD4({data[:20]!r})", got == expected, f"got {got} want {expected}")
+
+
+# ---------------------------------------------------------------- magnet
+def parse_magnet(raw):
+    assert raw.lower().startswith("magnet:?"), "not magnet"
+    link = {"trackers": [], "web_seeds": [], "extra": {}}
+    for pair in raw[len("magnet:?"):].split("&"):
+        if "=" not in pair:
+            continue
+        key, value = pair.split("=", 1)
+        key = unquote_plus(key).lower()
+        value = unquote_plus(value)
+        if key == "xt":
+            lower = value.lower()
+            if lower.startswith("urn:btih:"):
+                h = value[len("urn:btih:"):]
+                if len(h) == 40 and all(c in "0123456789abcdefABCDEF" for c in h):
+                    link["v1"] = h.lower()
+                elif len(h) == 32:
+                    link["v1"] = base64.b32decode(h.upper()).hex()
+                else:
+                    raise ValueError("bad v1 hash")
+            elif lower.startswith("urn:btmh:"):
+                h = value[len("urn:btmh:"):].lower()
+                if h.startswith("1220"):
+                    h = h[4:]
+                assert len(h) == 64
+                link["v2"] = h
+        elif key == "dn":
+            link["dn"] = value
+        elif key == "tr":
+            if value not in link["trackers"]:
+                link["trackers"].append(value)
+        elif key == "xl":
+            link["xl"] = int(value)
+        elif key in ("as", "xs"):
+            link["web_seeds"].append(value)
+        else:
+            link["extra"].setdefault(key, []).append(value)
+    assert link.get("v1") or link.get("v2"), "missing hash"
+    return link
+
+
+def test_magnet():
+    link = parse_magnet(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        "&dn=Example+File.mp4&xl=123456789"
+        "&tr=udp%3A%2F%2Ftracker.example.com%3A1337%2Fannounce"
+        "&tr=https%3A%2F%2Ftracker2.example.com%2Fannounce")
+    check("magnet v1 hex", link["v1"] == "0123456789abcdef0123456789abcdef01234567")
+    check("magnet dn", link["dn"] == "Example File.mp4")
+    check("magnet xl", link["xl"] == 123456789)
+    check("magnet trackers", link["trackers"] == [
+        "udp://tracker.example.com:1337/announce",
+        "https://tracker2.example.com/announce"])
+    link = parse_magnet("magnet:?xt=urn:btih:" + "A" * 32)
+    check("magnet base32 zero hash", link["v1"] == "00" * 20)
+    v2 = "ab" * 32
+    link = parse_magnet(f"magnet:?xt=urn:btmh:1220{v2}")
+    check("magnet v2 strips 1220", link["v2"] == v2)
+    for bad in ["https://example.com/x.torrent", "magnet:?dn=no-hash",
+                "magnet:?xt=urn:btih:nothex"]:
+        try:
+            parse_magnet(bad)
+            check(f"magnet rejects {bad[:30]}", False)
+        except Exception:
+            check(f"magnet rejects {bad[:30]}", True)
+
+
+# ---------------------------------------------------------------- ed2k
+CHUNK = 9_728_000
+
+
+def parse_ed2k(raw):
+    assert raw.lower().startswith("ed2k://")
+    fields = raw.split("|")
+    if fields[-1] == "/":
+        fields.pop()
+    kind = fields[1].lower()
+    if kind == "file":
+        name = unquote(fields[2])
+        size = int(fields[3])
+        h = fields[4].lower()
+        assert len(h) == 32 and all(c in "0123456789abcdef" for c in h)
+        link = {"kind": "file", "name": name, "size": size, "hash": h,
+                "part_hashes": [], "sources": []}
+        for opt in fields[5:]:
+            if opt.startswith("p="):
+                link["part_hashes"] = [p.lower() for p in opt[2:].split(":")
+                                       if len(p) == 32]
+            elif opt.startswith("h="):
+                link["aich"] = opt[2:]
+            elif opt.startswith("s="):
+                link["sources"].append(unquote(opt[2:]))
+        link["chunks"] = (size + CHUNK - 1) // CHUNK if size > 0 else None
+        return link
+    if kind == "server":
+        return {"kind": "server", "host": fields[2], "port": int(fields[3])}
+    raise ValueError(kind)
+
+
+def test_ed2k():
+    link = parse_ed2k(
+        "ed2k://|file|Example%20Movie.mp4|734003200|"
+        "0123456789abcdef0123456789abcdef|/")
+    check("ed2k name", link["name"] == "Example Movie.mp4")
+    check("ed2k size", link["size"] == 734003200)
+    check("ed2k chunks", link["chunks"] == 76, f"got {link['chunks']}")
+    part = "11" * 16
+    link = parse_ed2k(
+        f"ed2k://|file|a.bin|100|{'22' * 16}|p={part}:{part}"
+        "|h=ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+        "|s=http%3A%2F%2Fexample.com%2Fa.bin|/")
+    check("ed2k part hashes", link["part_hashes"] == [part, part])
+    check("ed2k aich", link["aich"] == "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+    check("ed2k source", link["sources"] == ["http://example.com/a.bin"])
+    link = parse_ed2k("ed2k://|server|192.0.2.1|4661|/")
+    check("ed2k server", link == {"kind": "server", "host": "192.0.2.1", "port": 4661})
+    for bad in ["ed2k://|file|a.bin|100|xyz|/",
+                "ed2k://|file|a.bin|notanumber|0123456789abcdef0123456789abcdef|/"]:
+        try:
+            parse_ed2k(bad)
+            check(f"ed2k rejects {bad[:30]}", False)
+        except Exception:
+            check(f"ed2k rejects {bad[:30]}", True)
+
+
+# ---------------------------------------------------------------- bencode + torrent
+def bdecode(data, i=0):
+    token = data[i:i + 1]
+    if token == b"i":
+        end = data.index(b"e", i)
+        return int(data[i + 1:end]), end + 1
+    if token == b"l":
+        items, i = [], i + 1
+        while data[i:i + 1] != b"e":
+            value, i = bdecode(data, i)
+            items.append(value)
+        return items, i + 1
+    if token == b"d":
+        entries, i = {}, i + 1
+        while data[i:i + 1] != b"e":
+            key, i = bdecode(data, i)
+            value, i = bdecode(data, i)
+            entries[key] = value
+        return entries, i + 1
+    colon = data.index(b":", i)
+    length = int(data[i:colon])
+    start = colon + 1
+    return data[start:start + length], start + length
+
+
+def bencode(value):
+    if isinstance(value, int):
+        return b"i" + str(value).encode() + b"e"
+    if isinstance(value, bytes):
+        return str(len(value)).encode() + b":" + value
+    if isinstance(value, list):
+        return b"l" + b"".join(bencode(v) for v in value) + b"e"
+    if isinstance(value, dict):
+        items = sorted(value.items())
+        return b"d" + b"".join(bencode(k) + bencode(v) for k, v in items) + b"e"
+    raise TypeError(value)
+
+
+def info_range(data):
+    """Mirror of InfoRangeScanner in TorrentFile.swift."""
+    assert data[0:1] == b"d"
+    i = 1
+    while data[i:i + 1] != b"e":
+        key, i = bdecode(data, i)
+        start = i
+        _, i = bdecode(data, i)
+        if key == b"info":
+            return start, i
+    raise KeyError("info")
+
+
+def test_torrent():
+    pieces = b"\x00" * 20 + b"\x11" * 20
+    info = {
+        b"name": b"Example",
+        b"piece length": 262144,
+        b"pieces": pieces,
+        b"files": [
+            {b"length": 1000, b"path": [b"movie.mp4"]},
+            {b"length": 200, b"path": [b"subs", b"movie.srt"]},
+        ],
+    }
+    metainfo = {
+        b"announce": b"udp://tracker.example.com:1337/announce",
+        b"announce-list": [[b"udp://tracker.example.com:1337/announce"],
+                           [b"https://tracker2.example.com/announce"]],
+        b"info": info,
+    }
+    data = bencode(metainfo)
+    root, end = bdecode(data)
+    check("torrent bdecode consumes all", end == len(data))
+    start, stop = info_range(data)
+    infohash = hashlib.sha1(data[start:stop]).hexdigest()
+    expected = hashlib.sha1(bencode(info)).hexdigest()
+    check("torrent infohash via raw range", infohash == expected,
+          f"{infohash} != {expected}")
+    check("torrent name", root[b"info"][b"name"] == b"Example")
+    check("torrent piece count", len(root[b"info"][b"pieces"]) // 20 == 2)
+    total = sum(f[b"length"] for f in root[b"info"][b"files"])
+    check("torrent total size", total == 1200)
+    # Single-file torrent
+    info2 = {b"name": b"solo.mp4", b"piece length": 16384,
+             b"pieces": b"\x22" * 20, b"length": 5000, b"private": 1}
+    data2 = bencode({b"info": info2})
+    root2, _ = bdecode(data2)
+    check("torrent single file", root2[b"info"][b"length"] == 5000)
+    check("torrent private flag", root2[b"info"][b"private"] == 1)
+
+
+# ---------------------------------------------------------------- project files
+def test_project_files():
+    root = Path(__file__).resolve().parent.parent
+    with open(root / "App" / "Info.plist", "rb") as fh:
+        plist = plistlib.load(fh)
+    schemes = plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"]
+    check("Info.plist URL schemes", schemes == ["magnet", "ed2k"])
+    check("Info.plist file sharing", plist["UIFileSharingEnabled"] is True)
+    check("Info.plist background modes",
+          set(plist["UIBackgroundModes"]) == {"audio", "fetch", "processing"})
+    for rel in ["project.yml", ".github/workflows/build-ipa.yml"]:
+        text = (root / rel).read_text()
+        check(f"{rel} non-empty", len(text) > 200)
+    try:
+        import yaml  # type: ignore
+        for rel in ["project.yml", ".github/workflows/build-ipa.yml"]:
+            yaml.safe_load((root / rel).read_text())
+            check(f"{rel} parses as YAML", True)
+    except ImportError:
+        print("[skip] PyYAML not installed; YAML syntax not machine-checked")
+
+
+def main():
+    test_md4()
+    test_magnet()
+    test_ed2k()
+    test_torrent()
+    test_project_files()
+    if FAILURES:
+        print(f"\n{len(FAILURES)} check(s) FAILED: {FAILURES}")
+        return 1
+    print("\nAll checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

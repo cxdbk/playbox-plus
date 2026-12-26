@@ -134,14 +134,14 @@ final class VideoSourceStore: ObservableObject {
                         source.apiBase.contains($0)
                     }
             }
-            // v1.8.40: seed verified collection presets
+            // v1.8.41: seed presets incl. ONE slot
             // once into existing installs (user deletions
             // afterwards are respected via the seed flag).
             var seeded = merged
             if !UserDefaults.standard.bool(
-                forKey: "pb-presets-v1840") {
+                forKey: "pb-presets-v1841") {
                 UserDefaults.standard.set(
-                    true, forKey: "pb-presets-v1840")
+                    true, forKey: "pb-presets-v1841")
                 for preset in Self.presets where !seeded
                     .contains(where: {
                         $0.apiBase == preset.apiBase
@@ -171,6 +171,17 @@ final class VideoSourceStore: ObservableObject {
             name: "采集源2",
             apiBase: "https://360zy.com/api.php/provide/vod/",
             enabled: true, preset: true),
+        // ONE: original app uses a private signed API
+        // (/v1/one/token + AES, keys not in strings);
+        // no public official API docs found 2026-12-26.
+        // Selectable slot: fill the official API base in
+        // source management; until then it errors clearly
+        // instead of pretending to return results.
+        VideoSource(
+            name: "ONE",
+            apiBase: "",
+            enabled: true, preset: true, kind: "one",
+            note: "官方 API 未公开，需填接口域名"),
         VideoSource(
             name: "采集源3",
             apiBase: "http://caiji.dyttzyapi.com/api.php/provide/vod/from/dyttm3u8/",
@@ -263,6 +274,7 @@ final class VideoSourceStore: ObservableObject {
     func categories(for source: VideoSource) async
         -> [SourceCategory] {
         if Self.isMock { return Self.mockCategories }
+        if source.kind == "one" { return [] }
         return (try? await MacCMSClient
             .categories(source: source)) ?? []
     }
@@ -273,6 +285,11 @@ final class VideoSourceStore: ObservableObject {
         if Self.isMock {
             return (Self.mockVideos(categoryID: categoryID),
                     1)
+        }
+        if source.kind == "one" {
+            throw NSError(domain: "ONE", code: -2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "ONE 官方 API 未公开，请在源管理填接口域名后重试"])
         }
         return try await MacCMSClient.list(
             source: source, categoryID: categoryID,
@@ -324,8 +341,16 @@ enum MacCMSClient {
     struct Response: Decodable {
         var code: Int?
         var list: [Item]?
-        var `class`: [CategoryItem]?
+        // JSON key is the Swift keyword `class`; decode it
+        // under a safe name (unescaped `decoded.categories`
+        // member access does not compile).
+        var categories: [CategoryItem]?
         var pagecount: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case code, list, pagecount
+            case categories = "class"
+        }
     }
     struct CategoryItem: Decodable {
         var type_id: FlexibleID?
@@ -395,7 +420,7 @@ enum MacCMSClient {
         -> [SourceCategory] {
         let decoded = try await fetch(source: source,
                                       query: "ac=list")
-        return (decoded.class ?? []).compactMap { item in
+        return (decoded.categories ?? []).compactMap { item in
             guard let id = item.type_id?.value,
                   let name = item.type_name,
                   !name.isEmpty,
@@ -522,7 +547,7 @@ enum SourceClients {
         -> [SourceCategory] {
         let decoded = try await fetch(source: source,
                                       query: "ac=list")
-        return (decoded.class ?? []).compactMap { item in
+        return (decoded.categories ?? []).compactMap { item in
             guard let id = item.type_id?.value,
                   let name = item.type_name,
                   !name.isEmpty,
@@ -555,6 +580,12 @@ enum SourceClients {
         case "html":
             return try await HTMLSourceClient
                 .search(source: source, keyword: keyword)
+        case "one":
+            throw NSError(domain: "ONE", code: -2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    source.apiBase.isEmpty
+                    ? "ONE 官方 API 未公开，请在源管理填接口域名"
+                    : "ONE 接口需签名令牌（/v1/one/token），当前域名未返回可用数据"])
         case "txapi":
             return try await TXSourceClient
                 .search(source: source, keyword: keyword)
@@ -638,7 +669,7 @@ enum HTMLSourceClient {
         -> [SourceCategory] {
         let decoded = try await fetch(source: source,
                                       query: "ac=list")
-        return (decoded.class ?? []).compactMap { item in
+        return (decoded.categories ?? []).compactMap { item in
             guard let id = item.type_id?.value,
                   let name = item.type_name,
                   !name.isEmpty,
@@ -836,7 +867,7 @@ enum TXSourceClient {
         -> [SourceCategory] {
         let decoded = try await fetch(source: source,
                                       query: "ac=list")
-        return (decoded.class ?? []).compactMap { item in
+        return (decoded.categories ?? []).compactMap { item in
             guard let id = item.type_id?.value,
                   let name = item.type_name,
                   !name.isEmpty,

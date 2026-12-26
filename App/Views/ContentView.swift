@@ -71,14 +71,23 @@ struct ContentView: View {
         TabView(selection: $selectedTab) {
             ForEach(sections) { section in
                 sectionView(section.id)
+                    // Reserve room so page content scrolls clear
+                    // of the floating island instead of hiding
+                    // under it. Per-section, not on the TabView:
+                    // TabView resets each tab's safe area, so a
+                    // TabView-level inset never reached the pages
+                    // (run #53: cloud-pan115, gy-retry and the
+                    // local batch-delete bar all sat under the
+                    // capsule and their taps were swallowed).
+                    // Applied outside each section's
+                    // NavigationStack, the inset also lifts
+                    // pushed pages' bottom bars above the island.
+                    .safeAreaInset(edge: .bottom) {
+                        Color.clear.frame(height: 86)
+                    }
                     .toolbar(.hidden, for: .tabBar)
                     .tag(section.id)
             }
-        }
-        // Reserve room so page content scrolls clear of the
-        // floating island instead of hiding under it.
-        .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: 86)
         }
         .overlay(alignment: .bottom) { floatingTabBar }
     }

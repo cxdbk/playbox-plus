@@ -115,8 +115,22 @@ final class SmokeUITests: XCTestCase {
     private func scrollUntilHittable(_ app: XCUIApplication,
                                      _ element: XCUIElement,
                                      maxSwipes: Int = 6) {
+        // isHittable alone is not enough since v1.8.22: the
+        // floating glass tab capsule overlays the bottom
+        // ~106pt and swallows taps, yet XCUI still reports
+        // elements under it as hittable (run #53:
+        // cloud-pan115 tap never opened the 115 login).
+        // On iPhone also require the element's frame to end
+        // above the capsule before tapping.
+        func clearOfTabBar() -> Bool {
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                return true
+            }
+            return element.frame.maxY <= app.frame.maxY - 112
+        }
         var swipes = 0
-        while !element.isHittable && swipes < maxSwipes {
+        while !(element.isHittable && clearOfTabBar())
+                && swipes < maxSwipes {
             app.swipeUp()
             swipes += 1
         }

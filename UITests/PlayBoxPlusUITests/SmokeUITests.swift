@@ -443,40 +443,52 @@ final class SmokeUITests: XCTestCase {
                           "lock button sits on the left side")
         // CI #114: lock.tap() died in AX scroll-to-visible
         // (kAXErrorCannotComplete) even though the button was
-        // on screen at the left edge — the more-menu dismissal
-        // tap just before can also toggle controls off. Wait
-        // for hittable, re-reveal controls with a centre tap
-        // if needed, then tap the button's centre coordinate
-        // (already asserted on screen) instead of element.tap().
-        func waitHittableForLock(_ el: XCUIElement,
-                          _ timeout: TimeInterval) -> Bool {
-            let exp = XCTNSPredicateExpectation(
-                predicate: NSPredicate(
-                    format: "exists == true AND isHittable == true"),
-                object: el)
-            return XCTWaiter.wait(for: [exp],
-                                  timeout: timeout) == .completed
-        }
-        if !waitHittableForLock(lock, 5) {
-            app.coordinate(withNormalizedOffset:
-                CGVector(dx: 0.5, dy: 0.5)).tap()
-            Thread.sleep(forTimeInterval: 0.6)
-        }
-        XCTAssertTrue(waitHittableForLock(lock, 8),
-                      "lock button should be hittable")
-        app.coordinate(withNormalizedOffset: CGVector(
-            dx: lock.frame.midX / app.frame.width,
-            dy: lock.frame.midY / app.frame.height)).tap()
+        // on screen at the left edge. CI #117: isHittable
+        // never turned true either (later full-screen
+        // overlays; fixed in PlayerView ordering), and the
+        // centre re-reveal tap toggled the controls off, so
+        // the hittable wait could never pass. Tap the
+        // button's centre coordinate like a finger would —
+        // re-querying the frame each attempt — and only
+        // centre-tap when the button is actually gone
+        // (controls hidden). A still-open more panel also
+        // resolves itself: the first coordinate tap lands on
+        // its dim layer and closes it, the retry locks.
         let unlock = element(app, "player-unlock")
-        XCTAssertTrue(unlock.waitForExistence(timeout: 5),
+        var lockedOK = false
+        for _ in 0..<4 where !lockedOK {
+            if lock.exists, lock.frame.width > 0,
+               app.frame.contains(lock.frame) {
+                app.coordinate(withNormalizedOffset: CGVector(
+                    dx: lock.frame.midX / app.frame.width,
+                    dy: lock.frame.midY / app.frame.height)).tap()
+            } else {
+                app.coordinate(withNormalizedOffset:
+                    CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
+            lockedOK = unlock.waitForExistence(timeout: 3)
+            if !lockedOK {
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+        }
+        XCTAssertTrue(lockedOK,
                       "lock should reveal unlock button")
-        XCTAssertTrue(waitHittableForLock(unlock, 8),
-                      "unlock button should be hittable")
-        app.coordinate(withNormalizedOffset: CGVector(
-            dx: unlock.frame.midX / app.frame.width,
-            dy: unlock.frame.midY / app.frame.height)).tap()
-        XCTAssertTrue(element(app, "player-kernel-menu")
-                        .waitForExistence(timeout: 5),
+        var unlockedOK = false
+        for _ in 0..<4 where !unlockedOK {
+            if unlock.exists, unlock.frame.width > 0,
+               app.frame.contains(unlock.frame) {
+                app.coordinate(withNormalizedOffset: CGVector(
+                    dx: unlock.frame.midX / app.frame.width,
+                    dy: unlock.frame.midY / app.frame.height)).tap()
+            }
+            unlockedOK = element(app, "player-kernel-menu")
+                .waitForExistence(timeout: 3)
+                && !unlock.exists
+            if !unlockedOK {
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+        }
+        XCTAssertTrue(unlockedOK,
                       "unlock should restore controls")
         screenshot(app, "08-player-feedback")
 
@@ -1482,7 +1494,19 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(tapSection(app, "我的"), "me section tappable")
         let entry = element(app, "me-feedback")
         XCTAssertTrue(reveal(app, entry), "feedback entry should exist")
+        // CI #117: reveal() only checks isHittable, which
+        // stays true for a row parked under the floating tab
+        // capsule — the tap then lands on the capsule and
+        // never navigates (same trap as runs #53/#54).
+        // Scroll until the row also clears the capsule,
+        // and retry once if the editor still does not show.
+        scrollUntilHittable(app, entry)
         entry.tap()
+        if !element(app, "feedback-text")
+            .waitForExistence(timeout: 8), entry.exists {
+            scrollUntilHittable(app, entry)
+            entry.tap()
+        }
         XCTAssertTrue(element(app, "feedback-text")
                         .waitForExistence(timeout: 10),
                       "feedback text editor should appear")

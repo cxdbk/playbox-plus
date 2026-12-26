@@ -345,10 +345,30 @@ struct PlayerView: View {
                 .padding(.top, isRegular ? 76 : 64)
             }
         }
+        .overlay(alignment: .bottom) {
+            if controlsVisible, !locked,
+               resolveError == nil, controller.errorText == nil {
+                bottomBar
+            }
+        }
+        // v1.8.31 external subtitle overlay (all kernels),
+        // sits above the bottom bar when controls show.
+        .overlay(alignment: .bottom) {
+            SubtitleOverlay(currentTime: controller.currentTime)
+                .padding(.bottom, controlsVisible ? 118 : 36)
+        }
+        .overlay {
+            DanmakuOverlay(
+                currentTime: controller.currentTime)
+        }
         // v1.8.57: lock button on the left edge of the video
         // (was buried in the more panel; unlock was bottom
         // centre). Visible with controls, and stays as the
-        // unlock affordance while locked.
+        // unlock affordance while locked. Declared after the
+        // subtitle/danmaku overlays (CI #117: lock existed on
+        // screen but was never hittable under the later
+        // full-screen overlays); only the panel overlay, which
+        // is meant to cover the controls, sits above it.
         .overlay(alignment: .leading) {
             if controlsVisible || locked {
                 glassButton(
@@ -370,22 +390,6 @@ struct PlayerView: View {
                     locked ? "player-unlock" : "player-lock")
                 .padding(.leading, barPadding)
             }
-        }
-        .overlay(alignment: .bottom) {
-            if controlsVisible, !locked,
-               resolveError == nil, controller.errorText == nil {
-                bottomBar
-            }
-        }
-        // v1.8.31 external subtitle overlay (all kernels),
-        // sits above the bottom bar when controls show.
-        .overlay(alignment: .bottom) {
-            SubtitleOverlay(currentTime: controller.currentTime)
-                .padding(.bottom, controlsVisible ? 118 : 36)
-        }
-        .overlay {
-            DanmakuOverlay(
-                currentTime: controller.currentTime)
         }
         .overlay {
             if let openPanel, !locked {

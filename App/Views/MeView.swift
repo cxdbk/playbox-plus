@@ -23,6 +23,7 @@ struct MeView: View {
     /// toast's timer cleared it); persistent inline text is
     /// the reliable signal the tap took effect.
     @State private var networkStatusText: String?
+    @Namespace private var networkLens
 
     var body: some View {
         NavigationStack {
@@ -77,17 +78,26 @@ struct MeView: View {
                                                     ? .bold : .regular))
                                         .foregroundStyle(
                                             vpnMode == mode
-                                                ? Color.white
+                                                ? PBTheme.accent
                                                 : Color.secondary)
+                                        .scaleEffect(vpnMode == mode
+                                                     ? 1.04 : 1.0)
                                         .frame(maxWidth: .infinity,
                                                minHeight: 44)
-                                        .background(
-                                            vpnMode == mode
-                                                ? PBTheme.accent
-                                                    .opacity(0.85)
-                                                : Color.clear,
-                                            in: RoundedRectangle(
-                                                cornerRadius: 8))
+                                        .background {
+                                            // v1.8.23: sliding
+                                            // liquid lens instead
+                                            // of a solid block.
+                                            if vpnMode == mode {
+                                                PBLiquidLens(
+                                                    shape: RoundedRectangle(
+                                                        cornerRadius: 10,
+                                                        style: .continuous))
+                                                    .matchedGeometryEffect(
+                                                        id: "network-lens",
+                                                        in: networkLens)
+                                            }
+                                        }
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
@@ -201,11 +211,24 @@ struct MeView: View {
                             HStack {
                                 Label(style.label,
                                       systemImage: style.systemImage)
+                                    .foregroundStyle(
+                                        themeStore.style == style
+                                            ? PBTheme.accent
+                                            : Color.primary)
                                 Spacer()
                                 if themeStore.style == style {
                                     Image(systemName: "checkmark")
                                         .font(.subheadline.bold())
                                         .foregroundStyle(PBTheme.accent)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background {
+                                if themeStore.style == style {
+                                    PBLiquidLens(
+                                        shape: Capsule(
+                                            style: .continuous))
                                 }
                             }
                             .contentShape(Rectangle())
@@ -274,7 +297,10 @@ struct MeView: View {
 
     private func applyNetworkMode(_ mode: VPNCompatMode) {
         PBHaptics.tap()
-        vpnMode = mode
+        withAnimation(.spring(response: 0.42,
+                              dampingFraction: 0.68)) {
+            vpnMode = mode
+        }
         VPNCompatMode.stored = mode
         networkStatusText = "网络模式：\(mode.label)，已立即生效"
         toast = .ok("网络模式：\(mode.label)，已立即生效")

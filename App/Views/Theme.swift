@@ -88,13 +88,45 @@ enum PBTheme {
         return isLight ? Color.white.opacity(0.36)
             : Color.white.opacity(0.045)
     }
-    /// Hairline highlight stroke on glass surfaces.
+    /// Liquid-glass rim (v1.8.23, Apple-style principles,
+    /// original implementation): light catches the top edge
+    /// hardest, the sides nearly vanish, and a fainter bounce
+    /// returns along the bottom — that asymmetry is what reads
+    /// as a refractive edge instead of a drawn outline. Kept
+    /// neutral white/black, never tinted, so the surface shows
+    /// the background colour through it rather than its own.
     static var glassStroke: LinearGradient {
         LinearGradient(
-            colors: isLight
-                ? [.white.opacity(0.95), .black.opacity(0.05)]
-                : [.white.opacity(0.62), .white.opacity(0.10)],
-            startPoint: .topLeading, endPoint: .bottomTrailing)
+            stops: isLight
+                ? [
+                    .init(color: .white.opacity(0.95), location: 0),
+                    .init(color: .black.opacity(0.06), location: 0.35),
+                    .init(color: .black.opacity(0.04), location: 0.75),
+                    .init(color: .white.opacity(0.55), location: 1),
+                ]
+                : [
+                    .init(color: .white.opacity(0.85), location: 0),
+                    .init(color: .white.opacity(0.18), location: 0.35),
+                    .init(color: .white.opacity(0.08), location: 0.75),
+                    .init(color: .white.opacity(0.38), location: 1),
+                ],
+            startPoint: .top, endPoint: .bottom)
+    }
+    /// Specular sheen across the top of a glass surface:
+    /// a bright mirror band that falls off fast, plus a whisper
+    /// of bounce at the bottom edge.
+    static var glassSheen: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .white.opacity(isLight ? 0.42 : 0.22),
+                      location: 0),
+                .init(color: .white.opacity(isLight ? 0.10 : 0.05),
+                      location: 0.28),
+                .init(color: .clear, location: 0.55),
+                .init(color: .white.opacity(isLight ? 0.06 : 0.04),
+                      location: 1),
+            ],
+            startPoint: .top, endPoint: .bottom)
     }
     static var glassShadow: Color {
         Color.black.opacity(isLight ? 0.10 : 0.26)
@@ -112,24 +144,24 @@ struct PBGlassBackground: View {
                 LinearGradient(
                     colors: PBTheme.isLight
                         ? [
-                            Color(red: 0.82, green: 0.90, blue: 0.99),
-                            Color(red: 0.90, green: 0.92, blue: 0.98),
-                            Color(red: 0.88, green: 0.84, blue: 0.97),
+                            Color(red: 0.88, green: 0.91, blue: 0.95),
+                            Color(red: 0.92, green: 0.93, blue: 0.95),
+                            Color(red: 0.90, green: 0.89, blue: 0.93),
                         ]
                         : [
-                            Color(red: 0.04, green: 0.07, blue: 0.14),
-                            Color(red: 0.05, green: 0.05, blue: 0.10),
-                            Color(red: 0.09, green: 0.05, blue: 0.14),
+                            Color(red: 0.05, green: 0.06, blue: 0.08),
+                            Color(red: 0.04, green: 0.05, blue: 0.07),
+                            Color(red: 0.06, green: 0.05, blue: 0.08),
                         ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing)
                 RadialGradient(
-                    colors: [PBTheme.accent.opacity(PBTheme.isLight ? 0.46 : 0.44), .clear],
+                    colors: [PBTheme.accent.opacity(PBTheme.isLight ? 0.20 : 0.18), .clear],
                     center: .topLeading,
                     startRadius: 0, endRadius: 420)
                 RadialGradient(
                     colors: [PBTheme.accentSecondary.opacity(
-                                PBTheme.isLight ? 0.42 : 0.38),
+                                PBTheme.isLight ? 0.16 : 0.14),
                              .clear],
                     center: .bottomTrailing,
                     startRadius: 0, endRadius: 460)
@@ -207,19 +239,21 @@ extension View {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .fill(LinearGradient(
-                            colors: [
-                                Color.white.opacity(
-                                    PBTheme.isLight ? 0.35 : 0.16),
-                                Color.white.opacity(0.02),
-                                Color.clear,
-                            ],
-                            startPoint: .top,
-                            endPoint: .center)))
+                        .fill(PBTheme.glassSheen))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .stroke(PBTheme.glassStroke, lineWidth: 0.75))
+                        .stroke(PBTheme.glassStroke, lineWidth: 0.6))
+                // Inner refraction line, inset 1pt: the second
+                // edge light bends through, sells the thickness.
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: max(cornerRadius - 1, 0),
+                        style: .continuous)
+                        .stroke(Color.white.opacity(
+                                    PBTheme.isLight ? 0.35 : 0.10),
+                                lineWidth: 0.5)
+                        .padding(1))
                 .shadow(color: PBTheme.glassShadow,
                         radius: 22, y: 10)
         } else {
@@ -244,8 +278,12 @@ extension View {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
+                        .fill(PBTheme.glassSheen))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius,
+                                     style: .continuous)
                         .stroke(PBTheme.glassStroke,
-                                lineWidth: 0.75))
+                                lineWidth: 0.6))
         } else {
             self
                 .background(PBTheme.card,
@@ -301,4 +339,78 @@ struct GlassCard<Content: View>: View {
         VStack(alignment: .leading, spacing: 8) { content() }
             .pbCard()
     }
+}
+
+/// A sliding liquid-glass lens (tab bar selection, segmented
+/// control, theme rows): ultra-thin material so the background
+/// colour shows through, specular sheen on top, refractive rim
+/// with an inner edge line, neutral shadow. Pair with
+/// matchedGeometryEffect + a spring for the elastic travel;
+/// the lens itself carries no tint of its own.
+struct PBLiquidLens<S: Shape>: View {
+    var shape: S
+    /// Original theme: no material, a quiet accent wash instead.
+    var originalFill: Color = PBTheme.accent.opacity(0.20)
+
+    var body: some View {
+        if PBTheme.isGlass {
+            shape
+                .fill(.ultraThinMaterial)
+                .overlay(shape.fill(PBTheme.glassSheen))
+                .overlay(shape.stroke(PBTheme.glassStroke,
+                                      lineWidth: 0.6))
+                .overlay(shape.stroke(
+                    Color.white.opacity(
+                        PBTheme.isLight ? 0.40 : 0.14),
+                    lineWidth: 0.5).padding(1))
+                .shadow(color: PBTheme.glassShadow,
+                        radius: 10, y: 4)
+        } else {
+            shape.fill(originalFill)
+                .overlay(shape.stroke(
+                    Color.white.opacity(0.12), lineWidth: 0.6))
+        }
+    }
+}
+
+/// Glass switch: translucent track, lens thumb that springs
+/// across with a slight overshoot scale while travelling.
+/// No Toggle exists in the app yet; this is the switch chrome
+/// ready for the first one, matching the lens language.
+struct PBGlassToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack {
+            configuration.label
+            Spacer()
+            Capsule(style: .continuous)
+                .fill(configuration.isOn
+                      ? AnyShapeStyle(PBTheme.accent.opacity(0.55))
+                      : AnyShapeStyle(.ultraThinMaterial))
+                .overlay(Capsule(style: .continuous)
+                    .fill(PBTheme.glassSheen))
+                .overlay(Capsule(style: .continuous)
+                    .stroke(PBTheme.glassStroke, lineWidth: 0.6))
+                .frame(width: 52, height: 32)
+                .overlay(alignment: configuration.isOn
+                         ? .trailing : .leading) {
+                    PBLiquidLens(shape: Circle())
+                        .frame(width: 26, height: 26)
+                        .padding(3)
+                }
+                .onTapGesture {
+                    PBHaptics.tap()
+                    withAnimation(.spring(response: 0.38,
+                                          dampingFraction: 0.62)) {
+                        configuration.isOn.toggle()
+                    }
+                }
+                .accessibilityElement()
+                .accessibilityAddTraits(.isButton)
+                .accessibilityValue(configuration.isOn ? "开" : "关")
+        }
+    }
+}
+
+extension ToggleStyle where Self == PBGlassToggleStyle {
+    static var pbGlass: PBGlassToggleStyle { .init() }
 }

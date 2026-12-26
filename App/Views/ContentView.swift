@@ -101,36 +101,12 @@ struct ContentView: View {
         .padding(.bottom, 8)
     }
 
-    @ViewBuilder
     private var tabBarSurface: some View {
-        if PBTheme.isGlass {
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .fill(LinearGradient(
-                            colors: [
-                                Color.white.opacity(
-                                    PBTheme.isLight ? 0.38 : 0.14),
-                                Color.white.opacity(0.02),
-                                Color.clear,
-                            ],
-                            startPoint: .top, endPoint: .center)))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(PBTheme.glassStroke, lineWidth: 0.75))
-                .shadow(color: PBTheme.glassShadow,
-                        radius: 24, y: 10)
-        } else {
-            Capsule(style: .continuous)
-                .fill(PBTheme.card)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(Color.white.opacity(0.10),
-                                lineWidth: 0.75))
-                .shadow(color: .black.opacity(0.35),
-                        radius: 18, y: 8)
-        }
+        // v1.8.23 liquid glass: neutral refractive capsule,
+        // background colour shows through, no tint of its own.
+        PBLiquidLens(shape: Capsule(style: .continuous),
+                     originalFill: PBTheme.card)
+            .shadow(color: PBTheme.glassShadow, radius: 24, y: 10)
     }
 
     private func tabButton(_ section: Section) -> some View {
@@ -144,7 +120,7 @@ struct ContentView: View {
             HStack(spacing: 5) {
                 Image(systemName: section.systemImage)
                     .font(.system(size: 19, weight: .semibold))
-                    .scaleEffect(selected ? 1.16 : 1.0)
+                    .scaleEffect(selected ? 1.20 : 1.0)
                 if selected {
                     Text(section.title)
                         .font(.subheadline.weight(.semibold))
@@ -160,29 +136,7 @@ struct ContentView: View {
             .frame(height: 52)
             .background {
                 if selected {
-                    Capsule(style: .continuous)
-                        .fill(PBTheme.isGlass
-                            ? AnyShapeStyle(.ultraThinMaterial)
-                            : AnyShapeStyle(
-                                PBTheme.accent.opacity(0.20)))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .fill(LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(
-                                            PBTheme.isLight
-                                                ? 0.55 : 0.28),
-                                        Color.white.opacity(0.04),
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom)))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(PBTheme.glassStroke,
-                                        lineWidth: 0.75))
-                        .shadow(color: PBTheme.accent
-                                    .opacity(0.28),
-                                radius: 12, y: 4)
+                    PBLiquidLens(shape: Capsule(style: .continuous))
                         .matchedGeometryEffect(id: "tab-lens",
                                                in: tabLens)
                 }

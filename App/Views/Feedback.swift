@@ -90,12 +90,9 @@ struct PBFeedbackButtonStyle: ButtonStyle {
                 if PBTheme.isGlass {
                     shape.fill(color.opacity(
                         configuration.isPressed ? 0.26 : 0.10))
-                        .overlay(shape.fill(LinearGradient(
-                            colors: [Color.white.opacity(0.14),
-                                     Color.clear],
-                            startPoint: .top, endPoint: .center)))
+                        .overlay(shape.fill(PBTheme.glassSheen))
                         .overlay(shape.stroke(
-                            PBTheme.glassStroke, lineWidth: 0.75))
+                            PBTheme.glassStroke, lineWidth: 0.6))
                 } else {
                     shape.fill(color.opacity(
                         configuration.isPressed ? 0.35 : 0.16))
@@ -109,8 +106,9 @@ struct PBFeedbackButtonStyle: ButtonStyle {
                                     configuration.isPressed ? 0.55 : 0.72)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing))
+                        .overlay(shape.fill(PBTheme.glassSheen))
                         .overlay(shape.stroke(
-                            Color.white.opacity(0.55), lineWidth: 0.75))
+                            PBTheme.glassStroke, lineWidth: 0.6))
                         .shadow(color: color.opacity(0.28),
                                 radius: 16, y: 7)
                 } else {
@@ -189,9 +187,11 @@ private struct PBToastModifier: ViewModifier {
                         .background {
                             if PBTheme.isGlass {
                                 Capsule().fill(.ultraThinMaterial)
+                                    .overlay(Capsule().fill(
+                                        PBTheme.glassSheen))
                                     .overlay(Capsule().stroke(
                                         PBTheme.glassStroke,
-                                        lineWidth: 1))
+                                        lineWidth: 0.6))
                                     .shadow(
                                         color: PBTheme.glassShadow,
                                         radius: 12, y: 5)

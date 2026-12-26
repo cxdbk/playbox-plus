@@ -188,7 +188,7 @@ struct SourceDetailView: View {
                         ) {
                             ForEach(line.episodes) { episode in
                                 Button {
-                                    playing = episode
+                                    play(episode)
                                 } label: {
                                     Label(episode.name,
                                           systemImage: "play.fill")
@@ -241,6 +241,25 @@ struct SourceDetailView: View {
         }
     }
 
+    private func play(_ episode: Episode) {
+        if episode.url.hasPrefix("htmlpage://") {
+            let page = String(episode.url.dropFirst(11))
+            toast = .ok("正在解析播放地址…")
+            Task {
+                do {
+                    let stream = try await HTMLSourceClient
+                        .resolveStream(page: page)
+                    playing = Episode(name: episode.name,
+                                      url: stream.absoluteString)
+                } catch {
+                    toast = .warn(error.localizedDescription)
+                }
+            }
+        } else {
+            playing = episode
+        }
+    }
+
     private func download(_ episode: Episode) {
         guard let url = URL(string: episode.url),
               downloading == nil else { return }
@@ -277,6 +296,8 @@ struct SourceManageView: View {
     @ObservedObject private var store = VideoSourceStore.shared
     @State private var newName = ""
     @State private var newAPI = ""
+    @State private var importURL = ""
+    @State private var importing = false
     @State private var toast: PBToast?
 
     var body: some View {
@@ -303,8 +324,15 @@ struct SourceManageView: View {
                                 .accessibilityIdentifier(
                                     "source-toggle-\(source.name)")
                         }
+                        if !source.note.isEmpty {
+                            Text(source.note)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                         TextField(
-                            "采集接口地址，如 https://example.com/api.php/provide/vod/",
+                            source.kind == "html"
+                                ? "站点地址，如 https://example.com"
+                                : "采集接口地址，如 https://example.com/api.php/provide/vod/",
                             text: $source.apiBase)
                             .font(.caption)
                             .autocorrectionDisabled()
@@ -320,6 +348,24 @@ struct SourceManageView: View {
                 Text("视频源（拖动排序，左滑删除）")
             } footer: {
                 Text("支持 MacCMS（苹果CMS）采集接口格式。原版 PlayBox 的源走私有签名/加密接口，地址会轮换，无法硬编码内置；填入你可用的接口地址后启用即可聚合搜索。")
+            }
+            Section("导入源配置") {
+                TextField("配置 JSON 地址，如 https://example.com/source.json",
+                          text: $importURL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("source-import-url")
+                Button {
+                    importConfig()
+                } label: {
+                    if importing {
+                        HStack { ProgressView(); Text("导入中…") }
+                    } else {
+                        Label("导入", systemImage: "square.and.arrow.down")
+                    }
+                }
+                .disabled(importing || importURL.isEmpty)
+                .accessibilityIdentifier("source-import-button")
             }
             Section("添加自定义源") {
                 TextField("源名称", text: $newName)
@@ -346,6 +392,33 @@ struct SourceManageView: View {
         .pbGlassBackground()
         .navigationTitle("源管理")
         .toolbar { EditButton() }
+    }
+}
+
+extension SourceManageView {
+    func importConfig() {
+        guard let url = URL(string: importURL) else {
+            toast = .warn("配置地址无效"); return
+        }
+        importing = true
+        Task {
+            do {
+                let (data, _) = try await URLSession.shared
+                    .data(from: url)
+                let imported = try SourceConfigImport
+                    .parse(data: data)
+                guard !imported.isEmpty else {
+                    toast = .warn("配置里没有可用源")
+                    importing = false; return
+                }
+                store.sources.append(contentsOf: imported)
+                toast = .ok("已导入 \(imported.count) 个源")
+                importURL = ""
+            } catch {
+                toast = .warn("导入失败：\(error.localizedDescription)")
+            }
+            importing = false
+        }
     }
 }
 
@@ -425,7 +498,7 @@ struct SubtitleSheetView: View {
                                 Text("搜索中…")
                             }
                         } else {
-                            Label("搜索在线字幕（迅雷/OpenSubtitles）",
+                            Label("搜索在线字幕（迅雷/SubtitleCat/OpenSubtitles）",
                                   systemImage: "magnifyingglass")
                         }
                     }
@@ -518,6 +591,12 @@ struct SubtitleSheetView: View {
                     .searchXunlei(name: keyword)
             } catch {
                 notes.append("迅雷：\(error.localizedDescription)")
+            }
+            do {
+                found += try await OnlineSubtitles
+                    .searchSubtitleCat(name: keyword)
+            } catch {
+                notes.append("SubtitleCat：\(error.localizedDescription)")
             }
             do {
                 found += try await OnlineSubtitles

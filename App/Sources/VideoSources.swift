@@ -26,6 +26,37 @@ struct VideoSource: Identifiable, Codable, Equatable {
     var enabled: Bool = true
     /// True for the preset family slots (needs user config).
     var preset: Bool = false
+    /// maccms | html | txapi | private
+    /// Reverse (same 1.5.2/12 IPA): html families expose
+    /// search paths (/?s=, /search?keyword=, /zh/search?q=,
+    /// /index.php?search=) + detail pages with m3u8/mp4;
+    /// txvlog exposes /txapi/* JSON paths; hongguo/one/
+    /// insav need SignV5/AES signing whose keys are not in
+    /// strings, so they stay "private" (honest dead-end
+    /// until a working collection API is filled in).
+    var kind: String = "maccms"
+    var note: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, apiBase, enabled, preset, kind, note
+    }
+    init(id: UUID = UUID(), name: String, apiBase: String,
+         enabled: Bool = true, preset: Bool = false,
+         kind: String = "maccms", note: String = "") {
+        self.id = id; self.name = name; self.apiBase = apiBase
+        self.enabled = enabled; self.preset = preset
+        self.kind = kind; self.note = note
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        apiBase = try c.decodeIfPresent(String.self, forKey: .apiBase) ?? ""
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        preset = try c.decodeIfPresent(Bool.self, forKey: .preset) ?? false
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "maccms"
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+    }
 }
 
 struct SourceVideo: Identifiable, Equatable {
@@ -94,12 +125,34 @@ final class VideoSourceStore: ObservableObject {
     /// an enabled-but-dead source is worse than an honest
     /// "待配置" slot.
     static let presets: [VideoSource] = [
-        "红果短剧", "ONE", "MRDS", "TXVlog", "INSAV",
-        "SupJav", "GetAV", "Perverzija", "HDDJ",
-    ].map {
-        VideoSource(name: $0, apiBase: "", enabled: false,
-                    preset: true)
-    }
+        VideoSource(name: "红果短剧", apiBase: "", enabled: false,
+                    preset: true, kind: "private",
+                    note: "私有签名（SignV5+设备注册），填采集接口可用"),
+        VideoSource(name: "ONE", apiBase: "", enabled: false,
+                    preset: true, kind: "private",
+                    note: "AES 加密+令牌门，填采集接口可用"),
+        VideoSource(name: "MRDS", apiBase: "", enabled: false,
+                    preset: true, kind: "html",
+                    note: "填站点地址，HTML 搜索解析"),
+        VideoSource(name: "TXVlog", apiBase: "", enabled: false,
+                    preset: true, kind: "txapi",
+                    note: "填接口域名，走 /txapi 搜索"),
+        VideoSource(name: "INSAV", apiBase: "", enabled: false,
+                    preset: true, kind: "private",
+                    note: "签名+加密体，填采集接口可用"),
+        VideoSource(name: "SupJav", apiBase: "", enabled: false,
+                    preset: true, kind: "html",
+                    note: "填站点地址，HTML 搜索解析"),
+        VideoSource(name: "GetAV", apiBase: "", enabled: false,
+                    preset: true, kind: "html",
+                    note: "填站点地址，HTML 搜索解析"),
+        VideoSource(name: "Perverzija", apiBase: "", enabled: false,
+                    preset: true, kind: "html",
+                    note: "填站点地址，HTML 搜索解析"),
+        VideoSource(name: "HDDJ", apiBase: "", enabled: false,
+                    preset: true, kind: "html",
+                    note: "填站点地址，HTML 搜索解析"),
+    ]
 
     private func persist() {
         guard !Self.isMock,
@@ -145,7 +198,7 @@ final class VideoSourceStore: ObservableObject {
             for (index, source) in active.enumerated() {
                 group.addTask {
                     do {
-                        let videos = try await MacCMSClient
+                        let videos = try await SourceClients
                             .search(source: source,
                                     keyword: keyword)
                         return (index, videos, nil)
@@ -295,5 +348,294 @@ enum MacCMSClient {
             of: "<[^>]+>", with: "",
             options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+
+enum SourceClients {
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        switch source.kind {
+        case "html":
+            return try await HTMLSourceClient
+                .search(source: source, keyword: keyword)
+        case "txapi":
+            return try await TXSourceClient
+                .search(source: source, keyword: keyword)
+        default:
+            return try await MacCMSClient
+                .search(source: source, keyword: keyword)
+        }
+    }
+
+    static func fetchText(_ url: URL) async throws -> String {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+            forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared
+            .data(for: req)
+        if let http = response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            throw NSError(domain: "Source", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "HTTP \(http.statusCode)"])
+        }
+        return String(data: data, encoding: .utf8)
+            ?? String(decoding: data, as: UTF8.self)
+    }
+
+    static func baseURL(_ raw: String) -> URL? {
+        var text = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !text.hasPrefix("http") { text = "https://" + text }
+        while text.hasSuffix("/") { text.removeLast() }
+        return URL(string: text)
+    }
+}
+
+/// Generic HTML-site source: search-path patterns and
+/// detail-page stream extraction confirmed from the
+/// original app's strings. User supplies the site base.
+enum HTMLSourceClient {
+    static let searchPaths = [
+        "/zh/search?q=", "/?s=", "/search?keyword=",
+        "/index.php?search=", "/search/",
+    ]
+
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        guard let base = SourceClients.baseURL(source.apiBase)
+        else {
+            throw NSError(domain: "Source", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "站点地址无效"])
+        }
+        let encoded = keyword.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        var lastError: Error?
+        for path in searchPaths {
+            guard let url = URL(
+                string: base.absoluteString + path + encoded)
+            else { continue }
+            do {
+                let html = try await SourceClients.fetchText(url)
+                let videos = parseSearch(html: html, base: base,
+                                         source: source)
+                if !videos.isEmpty { return videos }
+            } catch { lastError = error }
+        }
+        if let lastError { throw lastError }
+        return []
+    }
+
+    /// Anchors wrapping a poster/title -> result rows.
+    static func parseSearch(html: String, base: URL,
+                            source: VideoSource)
+        -> [SourceVideo] {
+        var seen = Set<String>()
+        var out: [SourceVideo] = []
+        let pattern =
+            "<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>"
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern,
+            options: [.caseInsensitive, .dotMatchesLineSeparators])
+        else { return [] }
+        let ns = html as NSString
+        for match in regex.matches(
+            in: html, range: NSRange(location: 0, length: ns.length)) {
+            guard match.numberOfRanges > 2 else { continue }
+            let href = ns.substring(with: match.range(at: 1))
+            let inner = ns.substring(with: match.range(at: 2))
+            guard href.contains("/video") || href.contains("/videos")
+                    || href.contains("/detail")
+                    || href.contains("/archives")
+                    || href.contains("/play")
+                    || inner.contains("<img")
+            else { continue }
+            guard let detail = URL(string: href, relativeTo: base)?
+                .absoluteURL, !seen.contains(detail.absoluteString)
+            else { continue }
+            let title = firstMatch(
+                "title=\"([^\"]+)\"", in: inner)
+                ?? firstMatch("alt=\"([^\"]+)\"", in: inner)
+                ?? MacCMSClient.stripHTML(inner)
+            let clean = title.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard clean.count >= 2 else { continue }
+            seen.insert(detail.absoluteString)
+            let poster = firstMatch(
+                "(?:data-src|src)=\"([^\"]+\\.(?:jpg|jpeg|png|webp)[^\"]*)\"",
+                in: inner) ?? ""
+            out.append(SourceVideo(
+                sourceID: source.id, sourceName: source.name,
+                vodID: detail.absoluteString, title: clean,
+                poster: poster, remarks: "", year: "",
+                area: "", typeName: "", intro: "",
+                lines: [PlayLine(name: "在线播放", episodes: [
+                    Episode(name: "播放",
+                            url: "htmlpage://" + detail.absoluteString),
+                ])]))
+            if out.count >= 40 { break }
+        }
+        return out
+    }
+
+    /// Detail page -> direct stream (m3u8 preferred).
+    static func resolveStream(page: String) async throws -> URL {
+        guard let url = URL(string: page) else {
+            throw NSError(domain: "Source", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "详情地址无效"])
+        }
+        let html = try await SourceClients.fetchText(url)
+        if let found = extractStream(html: html, base: url) {
+            return found
+        }
+        throw NSError(domain: "Source", code: -2,
+                      userInfo: [NSLocalizedDescriptionKey:
+                                    "详情页没找到播放地址（可能需登录/加密）"])
+    }
+
+    static func extractStream(html: String, base: URL) -> URL? {
+        let unescaped = html
+            .replacingOccurrences(of: "\\/", with: "/")
+            .replacingOccurrences(of: "&amp;", with: "&")
+        for ext in ["m3u8", "mp4"] {
+            if let raw = firstMatch(
+                "(https?://[^\"' <>]+\\.\(ext)(?:\\?[^\"' <>]*)?)",
+                in: unescaped),
+               let url = URL(string: raw) {
+                return url
+            }
+            if let raw = firstMatch(
+                "(/[^\"]+\\.\(ext)(?:\\?[^\"' <>]*)?)",
+                in: unescaped),
+               let url = URL(string: raw, relativeTo: base) {
+                return url.absoluteURL
+            }
+        }
+        return nil
+    }
+
+    static func firstMatch(_ pattern: String,
+                           in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern, options: [.caseInsensitive])
+        else { return nil }
+        let ns = text as NSString
+        guard let match = regex.firstMatch(
+            in: text, range: NSRange(location: 0, length: ns.length)),
+            match.numberOfRanges > 1 else { return nil }
+        return ns.substring(with: match.range(at: 1))
+    }
+}
+
+/// TX-style JSON API: paths confirmed from strings
+/// (/txapi/search/movie, /txapi/movie/detail …).
+/// Responses may be AES-encrypted on some hosts; that
+/// surfaces as an explicit error, never fake results.
+enum TXSourceClient {
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        guard let base = SourceClients.baseURL(source.apiBase)
+        else {
+            throw NSError(domain: "Source", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "接口地址无效"])
+        }
+        let encoded = keyword.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        let url = URL(string: base.absoluteString
+            + "/txapi/search/movie?keyword=" + encoded)!
+        let text = try await SourceClients.fetchText(url)
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization
+                .jsonObject(with: data) else {
+            throw NSError(domain: "Source", code: -3,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "接口返回非 JSON（可能加密/需令牌）"])
+        }
+        let videos = parse(json: json, source: source)
+        if videos.isEmpty {
+            throw NSError(domain: "Source", code: -4,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "接口无可解析结果（可能加密/需令牌）"])
+        }
+        return videos
+    }
+
+    static func parse(json: Any, source: VideoSource)
+        -> [SourceVideo] {
+        var dicts: [[String: Any]] = []
+        func walk(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                dicts.append(dict)
+                dict.values.forEach(walk)
+            } else if let array = value as? [Any] {
+                array.forEach(walk)
+            }
+        }
+        walk(json)
+        var out: [SourceVideo] = []
+        for dict in dicts {
+            let title = (dict["title"] as? String)
+                ?? (dict["name"] as? String)
+                ?? (dict["vod_name"] as? String) ?? ""
+            let play = (dict["m3u8"] as? String)
+                ?? (dict["play_url"] as? String)
+                ?? (dict["url"] as? String) ?? ""
+            guard title.count >= 2,
+                  play.hasPrefix("http"),
+                  play.contains(".m3u8") || play.contains(".mp4")
+            else { continue }
+            out.append(SourceVideo(
+                sourceID: source.id, sourceName: source.name,
+                vodID: "\(dict["id"] ?? title)", title: title,
+                poster: (dict["pic"] as? String)
+                    ?? (dict["cover"] as? String) ?? "",
+                remarks: "", year: "", area: "",
+                typeName: "", intro: "",
+                lines: [PlayLine(name: "在线播放", episodes: [
+                    Episode(name: "播放", url: play),
+                ])]))
+            if out.count >= 40 { break }
+        }
+        return out
+    }
+}
+
+/// Source-config JSON import (original app supports
+/// adding sources from a config URL, e.g. source.json):
+/// accepts [{name, api|apiBase|url, kind}] or
+/// {sources: [...]}.
+enum SourceConfigImport {
+    static func parse(data: Data) throws -> [VideoSource] {
+        let json = try JSONSerialization.jsonObject(with: data)
+        let list: [[String: Any]]
+        if let array = json as? [[String: Any]] {
+            list = array
+        } else if let dict = json as? [String: Any],
+                  let array = dict["sources"] as? [[String: Any]] {
+            list = array
+        } else {
+            throw NSError(domain: "Source", code: -5,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "配置格式不对（需源数组）"])
+        }
+        return list.compactMap { item in
+            let api = (item["api"] as? String)
+                ?? (item["apiBase"] as? String)
+                ?? (item["url"] as? String) ?? ""
+            guard !api.isEmpty else { return nil }
+            return VideoSource(
+                name: (item["name"] as? String) ?? "导入源",
+                apiBase: api, enabled: true,
+                kind: (item["kind"] as? String) ?? "maccms")
+        }
     }
 }

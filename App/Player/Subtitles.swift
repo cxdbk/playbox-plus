@@ -210,6 +210,50 @@ enum OnlineSubtitles {
         }
     }
 
+    /// SubtitleCat — confirmed in original strings,
+    /// no key, HTML search.
+    static func searchSubtitleCat(name: String) async throws
+        -> [OnlineSubtitle] {
+        let encoded = name.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? name
+        guard let url = URL(string:
+            "https://www.subtitlecat.com/index.php?search=\(encoded)")
+        else { throw failure("地址无效") }
+        let (data, _) = try await URLSession.shared.data(
+            for: request(url))
+        let html = String(data: data, encoding: .utf8) ?? ""
+        return parseSubtitleCat(html: html)
+    }
+
+    static func parseSubtitleCat(html: String)
+        -> [OnlineSubtitle] {
+        var out: [OnlineSubtitle] = []
+        var seen = Set<String>()
+        let pattern =
+            "href=\"(/subs/[^\"]+\.html)\"[^>]*>([^<]+)</a>"
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern, options: [.caseInsensitive])
+        else { return [] }
+        let ns = html as NSString
+        for match in regex.matches(
+            in: html,
+            range: NSRange(location: 0, length: ns.length)) {
+            guard match.numberOfRanges > 2 else { continue }
+            let path = ns.substring(with: match.range(at: 1))
+            let title = ns.substring(with: match.range(at: 2))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard title.count >= 2, !seen.contains(path)
+            else { continue }
+            seen.insert(path)
+            out.append(OnlineSubtitle(
+                name: title, language: "",
+                url: "subtitlecat://\(path)",
+                source: "SubtitleCat"))
+            if out.count >= 20 { break }
+        }
+        return out
+    }
+
     /// OpenSubtitles REST — needs the user's own API key
     /// (Keychain "opensubtitles-api-key").
     static func searchOpenSubtitles(name: String) async throws
@@ -256,6 +300,35 @@ enum OnlineSubtitles {
 
     static func download(_ subtitle: OnlineSubtitle) async
         throws -> Data {
+        if subtitle.url.hasPrefix("subtitlecat://") {
+            let path = String(subtitle.url.dropFirst(14))
+            guard let page = URL(
+                string: "https://www.subtitlecat.com" + path)
+            else { throw failure("字幕地址无效") }
+            let (data, _) = try await URLSession.shared.data(
+                for: request(page))
+            let html = String(data: data, encoding: .utf8) ?? ""
+            let pattern =
+                "href=\"([^\"]+\.(?:srt|ass|vtt)(?:\?[^\"]*)?)\""
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern, options: [.caseInsensitive]),
+                let match = regex.firstMatch(
+                    in: html,
+                    range: NSRange(location: 0,
+                                   length: (html as NSString).length)),
+                match.numberOfRanges > 1 else {
+                throw failure("SubtitleCat 详情页没找到字幕文件")
+            }
+            let href = (html as NSString)
+                .substring(with: match.range(at: 1))
+            guard let fileURL = URL(
+                string: href,
+                relativeTo: URL(
+                    string: "https://www.subtitlecat.com"))
+            else { throw failure("字幕地址无效") }
+            return try await URLSession.shared
+                .data(for: request(fileURL.absoluteURL)).0
+        }
         if subtitle.url.hasPrefix("opensubtitles://") {
             guard let key = KeychainStore.get(
                 "opensubtitles-api-key") else {

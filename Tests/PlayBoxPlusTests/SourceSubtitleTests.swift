@@ -60,3 +60,49 @@ final class SubtitleParserTests: XCTestCase {
         XCTAssertEqual(cues[0].text, "你好\n世界")
     }
 }
+
+final class ReverseSourceTests: XCTestCase {
+    func testHTMLParseSearchAndStream() {
+        let source = VideoSource(name: "HTML源", apiBase: "https://example.com", kind: "html")
+        let html = """
+        <a href="/videos/abc" title="演示影片"><img data-src="https://img.example/p.jpg">演示影片</a>
+        <a href="/about">关于</a>
+        """
+        let videos = HTMLSourceClient.parseSearch(
+            html: html, base: URL(string: "https://example.com")!,
+            source: source)
+        XCTAssertEqual(videos.count, 1)
+        XCTAssertEqual(videos[0].title, "演示影片")
+        XCTAssertTrue(videos[0].lines[0].episodes[0].url
+            .hasPrefix("htmlpage://"))
+        let stream = HTMLSourceClient.extractStream(
+            html: #"{"file":"https:\/\/cdn.example\/v.m3u8?token=1"}"#,
+            base: URL(string: "https://example.com")!)
+        XCTAssertEqual(stream?.absoluteString,
+                       "https://cdn.example/v.m3u8?token=1")
+    }
+
+    func testTXParseAndConfigImport() throws {
+        let source = VideoSource(name: "TX", apiBase: "https://api.example.com", kind: "txapi")
+        let json: [String: Any] = ["data": ["list": [
+            ["id": 7, "title": "演示剧",
+             "m3u8": "https://cdn.example/v.m3u8",
+             "pic": "https://img.example/p.jpg"],
+        ]]]
+        let videos = TXSourceClient.parse(json: json, source: source)
+        XCTAssertEqual(videos.count, 1)
+        XCTAssertEqual(videos[0].title, "演示剧")
+        let config = #"{"sources":[{"name":"源A","api":"https://a.example/api.php/provide/vod/"},{"name":"源B","url":"https://b.example","kind":"html"}]}"#
+        let imported = try SourceConfigImport.parse(
+            data: Data(config.utf8))
+        XCTAssertEqual(imported.count, 2)
+        XCTAssertEqual(imported[1].kind, "html")
+    }
+
+    func testSubtitleCatParse() {
+        let html = #"<a href="/subs/123/Demo.html">Demo 2026</a>"#
+        let items = OnlineSubtitles.parseSubtitleCat(html: html)
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items[0].source, "SubtitleCat")
+    }
+}

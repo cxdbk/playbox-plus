@@ -448,7 +448,7 @@ final class SmokeUITests: XCTestCase {
         // for hittable, re-reveal controls with a centre tap
         // if needed, then tap the button's centre coordinate
         // (already asserted on screen) instead of element.tap().
-        func waitHittable(_ el: XCUIElement,
+        func waitHittableForLock(_ el: XCUIElement,
                           _ timeout: TimeInterval) -> Bool {
             let exp = XCTNSPredicateExpectation(
                 predicate: NSPredicate(
@@ -457,12 +457,12 @@ final class SmokeUITests: XCTestCase {
             return XCTWaiter.wait(for: [exp],
                                   timeout: timeout) == .completed
         }
-        if !waitHittable(lock, 5) {
+        if !waitHittableForLock(lock, 5) {
             app.coordinate(withNormalizedOffset:
                 CGVector(dx: 0.5, dy: 0.5)).tap()
             Thread.sleep(forTimeInterval: 0.6)
         }
-        XCTAssertTrue(waitHittable(lock, 8),
+        XCTAssertTrue(waitHittableForLock(lock, 8),
                       "lock button should be hittable")
         app.coordinate(withNormalizedOffset: CGVector(
             dx: lock.frame.midX / app.frame.width,
@@ -470,7 +470,7 @@ final class SmokeUITests: XCTestCase {
         let unlock = element(app, "player-unlock")
         XCTAssertTrue(unlock.waitForExistence(timeout: 5),
                       "lock should reveal unlock button")
-        XCTAssertTrue(waitHittable(unlock, 8),
+        XCTAssertTrue(waitHittableForLock(unlock, 8),
                       "unlock button should be hittable")
         app.coordinate(withNormalizedOffset: CGVector(
             dx: unlock.frame.midX / app.frame.width,

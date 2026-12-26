@@ -38,6 +38,11 @@ struct PlayerView: View {
     var title: String = ""
     var resolveURL: (() async throws
         -> (url: URL, headers: [String: String]))?
+    /// Episode playlist (选集播放): prev/next buttons,
+    /// auto-advance on finish, vertical swipe in portrait
+    /// short-drama mode. Empty for single videos.
+    var episodes: [Episode] = []
+    var resolveEpisode: ((Episode) async throws -> URL)?
 
     init(url: URL, headers: [String: String] = [:],
          title: String = "") {
@@ -127,6 +132,10 @@ struct PlayerView: View {
     @State private var showShare = false
     @State private var showSubtitles = false
     @State private var dragAnchor: DragAnchor?
+    @State private var episodeIndex = 0
+    @State private var episodeTitle = ""
+    @State private var boostRate: Float?
+    @State private var autoAdvancedFrom = -1
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
 
@@ -143,7 +152,20 @@ struct PlayerView: View {
     private var barPadding: CGFloat { isRegular ? 32 : 16 }
 
     private var displayTitle: String {
-        title.isEmpty ? (url?.lastPathComponent ?? "") : title
+        if !episodeTitle.isEmpty { return episodeTitle }
+        return title.isEmpty
+            ? (url?.lastPathComponent ?? "") : title
+    }
+    private var hasPrevEpisode: Bool {
+        episodeIndex > 0
+    }
+    private var hasNextEpisode: Bool {
+        episodeIndex + 1 < episodes.count
+    }
+    /// Portrait + playlist = short-drama mode: fill screen,
+    /// vertical swipe switches episode.
+    private var shortDramaMode: Bool {
+        episodes.count > 1 && !isLandscape && !isRegular
     }
 
     private var effectiveFullscreen: Bool {
@@ -222,6 +244,17 @@ struct PlayerView: View {
             if let levelHUD {
                 levelIndicator(levelHUD)
             }
+            if boostRate != nil {
+                Text("2x 倍速播放中")
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial,
+                                in: Capsule())
+                    .accessibilityLabel("2x 倍速播放中")
+                    .accessibilityIdentifier("player-boost")
+            }
             if let error = resolveError ?? controller.errorText {
                 errorOverlay(error)
             }
@@ -297,6 +330,15 @@ struct PlayerView: View {
             // froze (user device report). Open in the current
             // orientation; the button enters landscape.
             isLandscape = currentInterfaceOrientation.isLandscape
+            if let url,
+               let index = episodes.firstIndex(where: {
+                   $0.url == url.absoluteString
+               }) {
+                episodeIndex = index
+            }
+            if episodes.count > 1, !isLandscape {
+                controller.setAspect(.fill)
+            }
             if !isRegular { OrientationLock.playerEntered() }
             if let url {
                 controller.start(url: url, headers: headers,
@@ -376,6 +418,15 @@ struct PlayerView: View {
                 OrientationLock.release()
             }
         }
+        .onChange(of: controller.currentTime) { time in
+            guard hasNextEpisode,
+                  controller.duration > 0,
+                  time >= controller.duration - 0.6,
+                  autoAdvancedFrom != episodeIndex
+            else { return }
+            autoAdvancedFrom = episodeIndex
+            switchEpisode(to: episodeIndex + 1)
+        }
         .onChange(of: controller.stallHint) { hint in
             if let hint { flashHUD(hint) }
         }
@@ -452,8 +503,32 @@ struct PlayerView: View {
                     togglePlayWithHUD()
                 }
             },
+            onLongPress: { began in
+                guard !locked else { return }
+                if began {
+                    boostRate = controller.rate
+                    controller.setRate(2)
+                    PBHaptics.tap()
+                } else if let previous = boostRate {
+                    controller.setRate(previous)
+                    boostRate = nil
+                }
+            },
             onDrag: { translation, startX, ended in
                 guard !locked else { return }
+                if ended, shortDramaMode,
+                   abs(translation.height) > 90,
+                   abs(translation.height)
+                       > abs(translation.width) * 1.5 {
+                    dragAnchor = nil
+                    if translation.height < 0, hasNextEpisode {
+                        switchEpisode(to: episodeIndex + 1)
+                    } else if translation.height > 0,
+                              hasPrevEpisode {
+                        switchEpisode(to: episodeIndex - 1)
+                    }
+                    return
+                }
                 if ended {
                     if let preview = scrubPreview {
                         controller.seek(to: preview)
@@ -489,6 +564,9 @@ struct PlayerView: View {
         let dy = translation.height
         if dragAnchor == nil {
             guard max(abs(dx), abs(dy)) > 18 else { return }
+            // Short-drama portrait: vertical drags are
+            // episode swipes, not brightness/volume.
+            if shortDramaMode, abs(dy) > abs(dx) { return }
             let mode: DragAnchor.Mode =
                 abs(dx) > abs(dy) * 1.3 && controller.duration > 0
                 ? .scrub
@@ -635,6 +713,34 @@ struct PlayerView: View {
                     .accessibilityLabel(controller.isPlaying
                                         ? "暂停" : "播放")
                     .accessibilityIdentifier("player-play-pause")
+                    if episodes.count > 1 {
+                        Button {
+                            switchEpisode(to: episodeIndex - 1)
+                        } label: {
+                            Image(systemName:
+                                "backward.end.fill")
+                                .frame(width: 36, height: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(!hasPrevEpisode)
+                        .opacity(hasPrevEpisode ? 1 : 0.35)
+                        .accessibilityLabel("上一集")
+                        .accessibilityIdentifier(
+                            "player-prev-episode")
+                        Button {
+                            switchEpisode(to: episodeIndex + 1)
+                        } label: {
+                            Image(systemName:
+                                "forward.end.fill")
+                                .frame(width: 36, height: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(!hasNextEpisode)
+                        .opacity(hasNextEpisode ? 1 : 0.35)
+                        .accessibilityLabel("下一集")
+                        .accessibilityIdentifier(
+                            "player-next-episode")
+                    }
                     Text("\(timeText(scrubPreview ?? controller.currentTime)) / \(timeText(controller.duration))")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.92))
@@ -1369,6 +1475,34 @@ struct PlayerView: View {
         flashHUD("正在进入画中画")
     }
 
+    private func switchEpisode(to index: Int) {
+        guard episodes.indices.contains(index),
+              index != episodeIndex else { return }
+        let episode = episodes[index]
+        episodeIndex = index
+        episodeTitle = episode.name
+        flashHUD(episode.name)
+        PBHaptics.tap()
+        if let resolveEpisode {
+            Task {
+                do {
+                    let url = try await resolveEpisode(episode)
+                    controller.start(
+                        url: url, headers: headers,
+                        title: episode.name,
+                        preference: preference)
+                } catch {
+                    flashHUD("解析失败：\(error.localizedDescription)")
+                }
+            }
+        } else if let url = URL(string: episode.url) {
+            controller.start(url: url, headers: headers,
+                             title: episode.name,
+                             preference: preference)
+        }
+        scheduleHideControls()
+    }
+
     private func togglePlayWithHUD() {
         let wasPlaying = controller.isPlaying
         controller.togglePlay()
@@ -1514,6 +1648,7 @@ private struct ShareSheet: UIViewControllerRepresentable {
 private struct GestureLayer: UIViewRepresentable {
     var onSingleTap: () -> Void
     var onDoubleTap: (CGFloat) -> Void
+    var onLongPress: (Bool) -> Void = { _ in }
     var onDrag: (CGSize, CGFloat, Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -1532,9 +1667,14 @@ private struct GestureLayer: UIViewRepresentable {
         let pan = UIPanGestureRecognizer(
             target: context.coordinator,
             action: #selector(Coordinator.pan(_:)))
+        let longPress = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.longPress(_:)))
+        longPress.minimumPressDuration = 0.45
         view.addGestureRecognizer(single)
         view.addGestureRecognizer(double)
         view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(longPress)
         return view
     }
 
@@ -1551,6 +1691,15 @@ private struct GestureLayer: UIViewRepresentable {
         @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {
             parent.onDoubleTap(
                 recognizer.location(in: recognizer.view).x)
+        }
+        @objc func longPress(
+            _ recognizer: UILongPressGestureRecognizer) {
+            switch recognizer.state {
+            case .began: parent.onLongPress(true)
+            case .ended, .cancelled, .failed:
+                parent.onLongPress(false)
+            default: break
+            }
         }
         @objc func pan(_ recognizer: UIPanGestureRecognizer) {
             guard let view = recognizer.view else { return }

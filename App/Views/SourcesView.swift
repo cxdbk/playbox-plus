@@ -1,9 +1,11 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// v1.8.31 视频源 tab: aggregate search across enabled
-/// MacCMS sources, detail + episode playback, source
-/// management (enable / reorder / add / configure presets).
+/// 视频源 tab (v1.8.39): left-top source picker,
+/// category row, poster grid (九宫格) with paging,
+/// search, detail + episode playback. Collection APIs
+/// are user-added (MacCMS / TVBox import); no preset
+/// resource stations.
 struct SourcesView: View {
     @ObservedObject private var store = VideoSourceStore.shared
     @State private var keyword = ""
@@ -12,75 +14,197 @@ struct SourcesView: View {
     @State private var searching = false
     @State private var searched = false
     @State private var toast: PBToast?
+    @State private var showPicker = false
+    @State private var categories: [SourceCategory] = []
+    @State private var categoryID = ""
+    @State private var page = 1
+    @State private var pageCount = 1
+    @State private var loadingList = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
                     searchBar
-                    if searching {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("聚合搜索中…")
+                    if store.currentSource == nil {
+                        emptyGuide
+                    } else {
+                        categoryRow
+                        if loadingList && results.isEmpty {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text("加载中…")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .pbCard()
+                            .accessibilityIdentifier(
+                                "sources-loading")
+                        }
+                        ForEach(errors, id: \.self) { error in
+                            Label(error, systemImage:
+                                "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .pbCard()
+                        }
+                        if !loadingList && results.isEmpty {
+                            Text(searched
+                                 ? "没有搜到，换个关键词试试。"
+                                 : "这个分类暂时没有内容，下拉刷新试试。")
                                 .foregroundStyle(.secondary)
+                                .pbCard()
                         }
-                        .pbCard()
-                        .accessibilityIdentifier("sources-searching")
-                    }
-                    ForEach(errors, id: \.self) { error in
-                        Label(error,
-                              systemImage: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .pbCard()
-                    }
-                    if searched && !searching && results.isEmpty
-                        && errors.isEmpty {
-                        Text("没有搜到，换个关键词或检查源是否启用。")
-                            .foregroundStyle(.secondary)
-                            .pbCard()
-                    }
-                    ForEach(results) { video in
-                        NavigationLink {
-                            SourceDetailView(video: video)
-                        } label: {
-                            resultRow(video)
-                        }
-                        .buttonStyle(.pbPlain)
-                        .accessibilityIdentifier(
-                            "source-result-\(video.vodID)")
-                    }
-                    if !searched {
-                        Text("在已启用的源里聚合搜索。红果短剧已内置开源 SDK（匿名免登录）；另预置实测可搜的公开采集源，也可以添加任意 MacCMS 自定义源。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .pbCard()
+                        posterGrid
                     }
                 }
                 .padding(16)
                 .padding(.bottom, PBLayout.tabClearance)
                 .pbContentWidth(PBLayout.wide)
             }
+            .refreshable { await reload() }
             .pbToast($toast)
             .pbGlassBackground()
             .navigationTitle("视频源")
             .pbGlassBar(.navigationBar)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink {
-                        SourceManageView()
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showPicker = true
                     } label: {
-                        Label("源管理", systemImage: "server.rack")
+                        Label(store.currentSource?.name
+                              ?? "选择源",
+                              systemImage: "server.rack")
+                            .lineLimit(1)
                     }
-                    .accessibilityIdentifier("sources-manage")
+                    .accessibilityIdentifier("sources-select")
                 }
             }
+            .sheet(isPresented: $showPicker) {
+                SourcePickerView()
+            }
+            .task(id: store.currentSource?.id) {
+                await reload()
+            }
+        }
+    }
+
+    private var emptyGuide: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("还没有视频源").font(.headline)
+            Text("点左上角「选择源」添加采集接口（苹果CMS 格式，如 https://example.com/api.php/provide/vod/），或导入 TVBox/影视仓配置。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button {
+                showPicker = true
+            } label: {
+                Label("选择源", systemImage: "plus.circle")
+            }
+            .buttonStyle(.pbProminent())
+            .accessibilityIdentifier("sources-add-guide")
+        }
+        .pbCard()
+    }
+
+    private var categoryRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                categoryChip(id: "", name: "全部")
+                ForEach(categories) { category in
+                    categoryChip(id: category.id,
+                                 name: category.name)
+                }
+            }
+        }
+        .accessibilityIdentifier("sources-categories")
+    }
+
+    private func categoryChip(id: String,
+                              name: String) -> some View {
+        Button {
+            guard categoryID != id else { return }
+            categoryID = id
+            searched = false
+            Task { await loadList(reset: true) }
+        } label: {
+            Text(name)
+                .font(.subheadline.bold())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+        }
+        .buttonStyle(.pbBordered())
+        .opacity(categoryID == id ? 1 : 0.55)
+        .accessibilityIdentifier("sources-category-\(id.isEmpty ? "all" : id)")
+        .accessibilityAddTraits(
+            categoryID == id ? [.isSelected] : [])
+    }
+
+    private var posterGrid: some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 104),
+                               spacing: 12)],
+            spacing: 14
+        ) {
+            ForEach(results) { video in
+                NavigationLink {
+                    SourceDetailView(video: video)
+                } label: {
+                    posterCell(video)
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityIdentifier(
+                    "source-result-\(video.vodID)")
+                .onAppear {
+                    if video.id == results.last?.id {
+                        Task { await loadList(reset: false) }
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("sources-grid")
+    }
+
+    private func posterCell(_ video: SourceVideo) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AsyncImage(url: URL(string: video.poster)) { image in
+                image.resizable().scaledToFill()
+            } placeholder: {
+                ZStack {
+                    Color.white.opacity(0.06)
+                    Image(systemName: "film")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .aspectRatio(3 / 4, contentMode: .fill)
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(alignment: .bottomTrailing) {
+                if !video.remarks.isEmpty {
+                    Text(video.remarks)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.55),
+                                    in: Capsule())
+                        .foregroundStyle(.white)
+                        .padding(6)
+                }
+            }
+            Text(video.title)
+                .font(.subheadline)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+            Text([video.typeName, video.year]
+                .filter { !$0.isEmpty }
+                .joined(separator: " · "))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 
     private var searchBar: some View {
         HStack(spacing: 10) {
-            TextField("搜片名，聚合所有已启用源", text: $keyword)
+            TextField("搜片名", text: $keyword)
                 .textFieldStyle(.plain)
                 .submitLabel(.search)
                 .onSubmit { runSearch() }
@@ -103,39 +227,44 @@ struct SourcesView: View {
         .pbCard()
     }
 
-    private func resultRow(_ video: SourceVideo) -> some View {
-        HStack(spacing: 12) {
-            AsyncImage(url: URL(string: video.poster)) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                Image(systemName: "film")
-                    .foregroundStyle(.secondary)
-            }
-            .frame(width: 54, height: 72)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(video.title)
-                    .font(.headline)
-                    .lineLimit(2)
-                Text([video.sourceName, video.typeName,
-                      video.year, video.area, video.remarks]
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " · "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Text(video.sourceKind == HongguoSource.kind
-                     ? "红果短剧 · 点开选集播放"
-                     : "\(video.lines.count) 条线路 · "
-                       + "\(video.lines.first?.episodes.count ?? 0) 集")
-                    .font(.caption2)
-                    .foregroundStyle(PBTheme.accent)
-            }
-            Spacer()
-            Image(systemName: "chevron.right")
-                .foregroundStyle(.secondary)
+    private func reload() async {
+        guard let source = store.currentSource else {
+            categories = []
+            results = []
+            return
         }
-        .pbCard()
+        categories = await store.categories(for: source)
+        if !categories.contains(where: { $0.id == categoryID }) {
+            categoryID = categories.first?.id ?? ""
+        }
+        searched = false
+        await loadList(reset: true)
+    }
+
+    private func loadList(reset: Bool) async {
+        guard let source = store.currentSource,
+              !loadingList, !searched else { return }
+        if reset {
+            page = 1
+            pageCount = 1
+        } else {
+            guard page < pageCount else { return }
+            page += 1
+        }
+        loadingList = true
+        do {
+            let outcome = try await store.list(
+                source: source, categoryID: categoryID,
+                page: page)
+            results = reset ? outcome.videos
+                : results + outcome.videos
+            pageCount = outcome.pageCount
+            errors = []
+        } catch {
+            errors = ["\(source.name)：\(error.localizedDescription)"]
+            if reset { results = [] }
+        }
+        loadingList = false
     }
 
     private func runSearch() {
@@ -151,6 +280,159 @@ struct SourcesView: View {
             if outcome.results.isEmpty && outcome.errors.isEmpty {
                 toast = .warn("没有搜到结果")
             }
+        }
+    }
+}
+
+/// Left-top source picker: switch / add / import / manage.
+struct SourcePickerView: View {
+    @ObservedObject private var store = VideoSourceStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var newName = ""
+    @State private var newAPI = ""
+    @State private var importURL = ""
+    @State private var importing = false
+    @State private var toast: PBToast?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("选择源") {
+                    if store.sources.isEmpty {
+                        Text("暂无源，在下面添加采集接口或导入配置。")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(store.sources) { source in
+                        Button {
+                            store.selectedID = source.id
+                            if !source.enabled {
+                                if let index = store.sources
+                                    .firstIndex(where: {
+                                        $0.id == source.id
+                                    }) {
+                                    store.sources[index]
+                                        .enabled = true
+                                }
+                            }
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading,
+                                       spacing: 2) {
+                                    Text(source.name)
+                                    Text(source.apiBase.isEmpty
+                                         ? "待配置"
+                                         : source.apiBase)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if store.currentSource?.id
+                                    == source.id {
+                                    Image(systemName:
+                                        "checkmark.circle.fill")
+                                        .foregroundStyle(
+                                            PBTheme.accent)
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier(
+                            "source-pick-\(source.name)")
+                    }
+                }
+                Section("添加采集接口") {
+                    TextField("源名称", text: $newName)
+                        .accessibilityIdentifier("source-new-name")
+                    TextField("采集接口地址，如 https://example.com/api.php/provide/vod/",
+                              text: $newAPI)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("source-new-api")
+                    Button {
+                        store.add(name: newName, apiBase: newAPI)
+                        store.selectedID = store.sources.last?.id
+                        newName = ""
+                        newAPI = ""
+                        dismiss()
+                    } label: {
+                        Label("添加并使用", systemImage: "plus.circle")
+                    }
+                    .disabled(newAPI.trimmingCharacters(
+                        in: .whitespaces).isEmpty)
+                    .accessibilityIdentifier("source-add-button")
+                }
+                Section("导入配置") {
+                    TextField("TVBox/影视仓配置 JSON 地址",
+                              text: $importURL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("source-import-url")
+                    Button {
+                        importConfig()
+                    } label: {
+                        if importing {
+                            HStack {
+                                ProgressView()
+                                Text("导入中…")
+                            }
+                        } else {
+                            Label("导入", systemImage:
+                                "square.and.arrow.down")
+                        }
+                    }
+                    .disabled(importing || importURL.isEmpty)
+                    .accessibilityIdentifier("source-import-button")
+                }
+                Section {
+                    NavigationLink {
+                        SourceManageView()
+                    } label: {
+                        Label("源管理（排序/删除/开关）",
+                              systemImage: "slider.horizontal.3")
+                    }
+                    .accessibilityIdentifier("sources-manage")
+                }
+            }
+            .pbToast($toast)
+            .scrollContentBackground(.hidden)
+            .pbGlassBackground()
+            .navigationTitle("选择源")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .accessibilityIdentifier("sources-picker-done")
+                }
+            }
+        }
+    }
+
+    private func importConfig() {
+        guard let url = URL(string: importURL) else {
+            toast = .warn("配置地址无效"); return
+        }
+        importing = true
+        Task {
+            do {
+                let (data, _) = try await URLSession.shared
+                    .data(from: url)
+                let imported = try SourceConfigImport
+                    .parse(data: data)
+                guard !imported.isEmpty else {
+                    toast = .warn("配置里没有可用采集源")
+                    importing = false; return
+                }
+                store.sources.append(contentsOf: imported)
+                store.selectedID = imported.first?.id
+                toast = .ok("已导入 \(imported.count) 个源")
+                importURL = ""
+                dismiss()
+            } catch {
+                toast = .warn(
+                    "导入失败：\(error.localizedDescription)")
+            }
+            importing = false
         }
     }
 }
@@ -243,7 +525,7 @@ struct SourceDetailView: View {
                 if let resolving {
                     HStack(spacing: 10) {
                         ProgressView()
-                        Text("解析播放地址中：\(resolving)（加密集需先解密）")
+                        Text("解析播放地址中：\(resolving)")
                             .font(.caption)
                     }
                     .pbCard()
@@ -260,49 +542,35 @@ struct SourceDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(item: $playing) { episode in
             if let url = URL(string: episode.url) {
-                PlayerView(url: url,
-                           title: "\(video.title) \(episode.name)")
+                let line = video.lines.first {
+                    $0.episodes.contains(episode)
+                }
+                var player = PlayerView(
+                    url: url,
+                    title: "\(video.title) \(episode.name)")
+                player.episodes = line?.episodes ?? []
+                player.resolveEpisode = { next in
+                    if next.url.hasPrefix("htmlpage://") {
+                        return try await HTMLSourceClient
+                            .resolveStream(page: String(
+                                next.url.dropFirst(11)))
+                    }
+                    guard let nextURL = URL(string: next.url)
+                    else {
+                        throw NSError(
+                            domain: "Source", code: -1,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                          "播放地址无效"])
+                    }
+                    return nextURL
+                }
+                player
             }
-        }
-        .task {
-            // Hongguo rows arrive without episodes; load
-            // series detail + episode list on open.
-            guard video.sourceKind == HongguoSource.kind,
-                  video.lines.isEmpty, !loadingDetail
-            else { return }
-            loadingDetail = true
-            do {
-                video = try await HongguoSource
-                    .loadDetail(video)
-            } catch {
-                toast = .warn(error.localizedDescription)
-            }
-            loadingDetail = false
         }
     }
 
     private func play(_ episode: Episode) {
-        if episode.url.hasPrefix(HongguoSource.episodeScheme) {
-            let episodeID = String(
-                episode.url.dropFirst(
-                    HongguoSource.episodeScheme.count))
-            resolving = episode.name
-            Task {
-                do {
-                    let url = try await HongguoSource
-                        .resolvePlayableURL(
-                            episodeID: episodeID,
-                            title: video.title,
-                            episodeName: episode.name)
-                    playing = Episode(
-                        name: episode.name,
-                        url: url.absoluteString)
-                } catch {
-                    toast = .warn(error.localizedDescription)
-                }
-                resolving = nil
-            }
-        } else if episode.url.hasPrefix("htmlpage://") {
+        if episode.url.hasPrefix("htmlpage://") {
             let page = String(episode.url.dropFirst(11))
             toast = .ok("正在解析播放地址…")
             Task {
@@ -321,29 +589,6 @@ struct SourceDetailView: View {
     }
 
     private func download(_ episode: Episode) {
-        if episode.url.hasPrefix(HongguoSource.episodeScheme) {
-            guard downloading == nil else { return }
-            let episodeID = String(
-                episode.url.dropFirst(
-                    HongguoSource.episodeScheme.count))
-            downloading = episode.name
-            Task {
-                do {
-                    let dest = try await HongguoSource
-                        .downloadEpisode(
-                            episodeID: episodeID,
-                            title: video.title,
-                            episodeName: episode.name)
-                    toast = .ok(
-                        "已下载到本地：\(dest.lastPathComponent)")
-                } catch {
-                    toast = .warn(
-                        "下载失败：\(error.localizedDescription)")
-                }
-                downloading = nil
-            }
-            return
-        }
         guard let url = URL(string: episode.url),
               downloading == nil else { return }
         downloading = episode.name
@@ -412,14 +657,7 @@ struct SourceManageView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        if source.kind == HongguoSource.kind {
-                            Text("内置 SDK，无需填地址；首次搜索自动注册匿名设备")
-                                .font(.caption2)
-                                .foregroundStyle(PBTheme.accent)
-                                .accessibilityIdentifier(
-                                    "source-api-\(source.name)")
-                        } else {
-                            TextField(
+                        TextField(
                                 source.kind == "html"
                                     ? "站点地址，如 https://example.com"
                                     : "采集接口地址，如 https://example.com/api.php/provide/vod/",
@@ -427,9 +665,8 @@ struct SourceManageView: View {
                                 .font(.caption)
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
-                                .accessibilityIdentifier(
-                                    "source-api-\(source.name)")
-                        }
+                            .accessibilityIdentifier(
+                                "source-api-\(source.name)")
                     }
                     .padding(.vertical, 4)
                 }
@@ -438,7 +675,7 @@ struct SourceManageView: View {
             } header: {
                 Text("视频源（拖动排序，左滑删除）")
             } footer: {
-                Text("红果短剧已内置 openhongguo 开源 SDK（默认启用，匿名免登录）。另预置 8 个实测可搜的公开采集源（默认启用 4 个），支持 MacCMS 采集接口与 TVBox 配置导入；ONE/INSAV 仍是私有签名槽位。")
+                Text("支持苹果CMS采集接口与 TVBox/影视仓配置导入，不预置资源站。")
             }
             Section("导入源配置") {
                 TextField("配置 JSON 地址，如 https://example.com/source.json",

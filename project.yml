@@ -19,14 +19,6 @@ packages:
   MPVKit:
     url: https://github.com/mpvkit/MPVKit.git
     exactVersion: 1.1.1
-  # Hongguo source (v1.8.34): openhongguo open-source SDK
-  # (Apache-2.0, user approved integration 2026-12-26).
-  # Swift wrapper + prebuilt Go core xcframework from the
-  # project's GitHub release; license in
-  # LICENSE-openhongguo.txt.
-  Openhongguo:
-    url: https://github.com/beilunyang/openhongguo.git
-    exactVersion: 0.4.2
 
 targets:
   PlayBoxPlus:
@@ -46,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.8.38"
-        CURRENT_PROJECT_VERSION: "52"
+        MARKETING_VERSION: "1.8.39"
+        CURRENT_PROJECT_VERSION: "53"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -112,8 +104,6 @@ targets:
         product: MPVKit
       - package: VLCKit
         product: VLCKit
-      - package: Openhongguo
-        product: Openhongguo
 
   PlayBoxPlusTests:
     type: bundle.unit-test

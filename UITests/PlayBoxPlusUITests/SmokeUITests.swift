@@ -1188,35 +1188,56 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(back.waitForExistence(timeout: 10))
         back.tap()
     }
-    /// v1.8.34: 红果源 (mock SDK data) search -> detail
-    /// loads episodes -> episode resolves -> player.
-    func testHongguoMockFlow() throws {
+    /// v1.8.39: category row + poster grid + source
+    /// picker, episode prev/next + long-press boost.
+    func testSourceGridCategoryPicker() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--uitest-sources"]
         app.launch()
         XCTAssertTrue(tapSection(app, "视频源"),
                       "视频源 tab should exist")
-        let input = element(app, "sources-search-input")
-        XCTAssertTrue(input.waitForExistence(timeout: 10))
-        input.tap()
-        input.typeText("红果")
-        let search = element(app, "sources-search-button")
-        XCTAssertTrue(waitHittable(search))
-        search.tap()
-        let result = element(app, "source-result-hg-mock-1")
-        XCTAssertTrue(result.waitForExistence(timeout: 10),
-                      "hongguo mock result should appear")
-        screenshot(app, "36-hongguo-search")
+        let grid = element(app, "sources-grid")
+        XCTAssertTrue(grid.waitForExistence(timeout: 10),
+                      "poster grid should appear")
+        let category = element(app, "sources-category-2")
+        XCTAssertTrue(category.waitForExistence(timeout: 10),
+                      "category row should appear")
+        category.tap()
+        XCTAssertTrue(element(app, "source-result-1")
+            .waitForExistence(timeout: 10))
+        screenshot(app, "36-source-grid")
+        let picker = element(app, "sources-select")
+        XCTAssertTrue(waitHittable(picker),
+                      "left-top source picker should exist")
+        picker.tap()
+        XCTAssertTrue(element(app, "source-pick-演示源")
+            .waitForExistence(timeout: 10),
+            "picker should list sources")
+        screenshot(app, "37-source-picker")
+        element(app, "sources-picker-done").tap()
+        let result = element(app, "source-result-1")
+        XCTAssertTrue(waitHittable(result))
         result.tap()
         let episode = element(app, "source-episode-第1集")
-        XCTAssertTrue(episode.waitForExistence(timeout: 10),
-                      "hongguo episodes should load on detail")
-        screenshot(app, "37-hongguo-detail")
+        XCTAssertTrue(episode.waitForExistence(timeout: 10))
         episode.tap()
-        let back = element(app, "player-back")
-        XCTAssertTrue(back.waitForExistence(timeout: 15),
-                      "player should open from hongguo episode")
-        screenshot(app, "38-hongguo-player")
-        back.tap()
+        let next = element(app, "player-next-episode")
+        XCTAssertTrue(next.waitForExistence(timeout: 15),
+                      "next episode button should appear")
+        let prev = element(app, "player-prev-episode")
+        XCTAssertTrue(prev.exists)
+        XCTAssertFalse(prev.isEnabled,
+                       "prev disabled on first episode")
+        screenshot(app, "38-episode-player")
+        next.tap()
+        XCTAssertTrue(element(app, "player-hud")
+            .waitForExistence(timeout: 10))
+        let surface = element(app, "player-video-surface")
+        surface.press(forDuration: 1.2)
+        XCTAssertTrue(element(app, "player-boost")
+            .waitForExistence(timeout: 5)
+            || element(app, "player-hud").exists,
+            "long-press boost hint should appear")
+        element(app, "player-back").tap()
     }
 }

@@ -1,22 +1,18 @@
 import Foundation
 
-/// v1.8.31 视频源聚合.
+/// 视频源：通用采集客户端（v1.8.39 大改）。
 ///
-/// Reverse-engineering notes (~/workspace/playbox-reverse):
-/// the original PlayBox ships ~9 source adapters (hongguo,
-/// one, mrds, txvlog, insav, supjav, getav, perverzija, hddj),
-/// each with its own crypto/signing/host-pool layer — their
-/// endpoints are NOT confirmable from strings alone and most
-/// rotate. Faking those endpoints would ship dead buttons, so
-/// this build instead provides:
-///  - preset source slots for those families, disabled until
-///    the user fills in a working collection API address;
-///  - full MacCMS （苹果CMS) collection-API compatibility
-///    (`api.php/provide/vod/?ac=detail&wd=…`), the format the
-///    vast majority of Chinese video-source APIs speak;
-///  - aggregate search across enabled sources, detail with
-///    episode lists, playback through the existing kernels,
-///    and download-to-local for direct MP4/HLS links.
+/// 采集方式学自开源影视 App / TVBox 生态的通用形态：
+/// 苹果CMS（MacCMS）采集接口是事实标准——
+///   分类: ?ac=list            -> class[{type_id,type_name}]
+///   列表: ?ac=detail&t=<分类>&pg=<页> -> list + pagecount
+///   搜索: ?ac=detail&wd=<关键词>
+///   详情: ?ac=detail&ids=<vod_id>
+/// 播放地址在 vod_play_from/vod_play_url（$$$ 分线路、
+/// # 分集、$ 分集名与地址）。TVBox/影视仓配置 JSON 的
+/// sites[] 里 type 0/1/4 就是这类采集站，可直接导入。
+/// 不再预置任何资源站：用户在左上角选源里添加自己的
+/// 采集接口或导入配置。
 struct VideoSource: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var name: String
@@ -73,8 +69,6 @@ struct SourceVideo: Identifiable, Equatable {
     var intro: String
     /// Play lines: line name -> episodes.
     var lines: [PlayLine]
-    /// Source kind that produced this row (hongguo rows
-    /// load episodes lazily on the detail page).
     var sourceKind: String = ""
 }
 
@@ -88,6 +82,11 @@ struct Episode: Identifiable, Equatable {
     var id: String { url }
     var name: String
     var url: String
+}
+
+struct SourceCategory: Identifiable, Equatable {
+    var id: String
+    var name: String
 }
 
 @MainActor
@@ -105,9 +104,12 @@ final class VideoSourceStore: ObservableObject {
     }
 
     private init() {
+        _selectedID = Published(initialValue:
+            UserDefaults.standard.string(
+                forKey: "pb-source-selected")
+                .flatMap(UUID.init(uuidString:)))
         if Self.isMock {
             _sources = Published(initialValue: [
-                HongguoSource.builtin,
                 VideoSource(name: "演示源",
                             apiBase: "mock://demo",
                             enabled: true),
@@ -118,32 +120,19 @@ final class VideoSourceStore: ObservableObject {
            let decoded = try? JSONDecoder()
                .decode([VideoSource].self, from: data),
            !decoded.isEmpty {
-            // Merge in newly verified built-in sources for
-            // existing installs (match by API address so a
-            // user-disabled/deleted-by-address source that is
-            // still present is never duplicated or re-enabled).
-            var merged = decoded
-            // v1.8.34: the old hongguo slot was a disabled
-            // private-signing placeholder; replace it with
-            // the working openhongguo SDK source (enabled)
-            // instead of leaving a duplicate dead slot.
-            if let index = merged.firstIndex(where: {
-                $0.name == "红果短剧" && $0.kind == "private"
-                    && $0.apiBase.isEmpty
-            }) {
-                var upgraded = HongguoSource.builtin
-                upgraded.id = merged[index].id
-                merged[index] = upgraded
-            }
-            let known = Set(decoded.map { $0.apiBase })
-            for builtin in Self.verifiedBuiltins
-            where !known.contains(builtin.apiBase) {
-                merged.insert(builtin, at: 0)
-            }
-            if !merged.contains(where: {
-                $0.kind == HongguoSource.kind
-            }) {
-                merged.insert(HongguoSource.builtin, at: 0)
+            // v1.8.39: drop the removed preset resource
+            // stations and the hongguo SDK source from
+            // existing installs; keep user-added sources.
+            let removedHosts = ["lziapi.com", "ffzyapi.com",
+                "bfzyapi.com", "jszyapi.com",
+                "guangsuapi.com", "hongniuzy2.com",
+                "apibdzy.com", "moduapi.cc"]
+            let merged = decoded.filter { source in
+                source.kind != "hongguo"
+                    && source.name != "红果短剧"
+                    && !removedHosts.contains {
+                        source.apiBase.contains($0)
+                    }
             }
             _sources = Published(initialValue: merged)
         } else {
@@ -151,80 +140,10 @@ final class VideoSourceStore: ObservableObject {
         }
     }
 
-    /// Preset slots mirroring the original app's source
-    /// families. Disabled with empty API until configured —
-    /// an enabled-but-dead source is worse than an honest
-    /// "待配置" slot.
-    /// Public MacCMS collection APIs verified live on
-    /// 2026-12-26 (search returned real titles with m3u8
-    /// play URLs). Only verified endpoints are preset;
-    /// two candidates that failed verification that day
-    /// (non-JSON response / search ignored) were dropped.
-    /// First four enabled by default, rest one tap away —
-    /// aggregate search hits every enabled source, so
-    /// enabling all eight by default would slow search.
-    static let verifiedBuiltins: [VideoSource] = [
-        VideoSource(name: "量子资源",
-                    apiBase: "http://cj.lziapi.com/api.php/provide/vod/from/lzm3u8/",
-                    enabled: true, preset: true,
-                    note: "综合影视·短剧较多，已验证可搜"),
-        VideoSource(name: "非凡资源",
-                    apiBase: "http://cj.ffzyapi.com/api.php/provide/vod/from/ffm3u8/",
-                    enabled: true, preset: true,
-                    note: "综合影视，已验证可搜"),
-        VideoSource(name: "暴风资源",
-                    apiBase: "https://bfzyapi.com/api.php/provide/vod/from/bfzym3u8/",
-                    enabled: true, preset: true,
-                    note: "综合影视，已验证可搜"),
-        VideoSource(name: "极速资源",
-                    apiBase: "https://jszyapi.com/api.php/provide/vod/from/jsm3u8/",
-                    enabled: true, preset: true,
-                    note: "动漫·短剧较多，已验证可搜"),
-        VideoSource(name: "光速资源",
-                    apiBase: "https://api.guangsuapi.com/api.php/provide/vod/from/gsm3u8/",
-                    enabled: false, preset: true,
-                    note: "综合影视，已验证可搜，启用后参与聚合"),
-        VideoSource(name: "红牛资源",
-                    apiBase: "https://www.hongniuzy2.com/api.php/provide/vod/from/hnm3u8/",
-                    enabled: false, preset: true,
-                    note: "综合影视，已验证可搜，启用后参与聚合"),
-        VideoSource(name: "百度资源",
-                    apiBase: "https://api.apibdzy.com/api.php/provide/vod/from/dbm3u8/",
-                    enabled: false, preset: true,
-                    note: "综艺较多，已验证可搜，启用后参与聚合"),
-        VideoSource(name: "魔都资源",
-                    apiBase: "https://caiji.moduapi.cc/api.php/provide/vod/",
-                    enabled: false, preset: true,
-                    note: "综合影视，已验证可搜，启用后参与聚合"),
-    ]
-
-    static let presets: [VideoSource] =
-        [HongguoSource.builtin] + verifiedBuiltins + [
-        VideoSource(name: "ONE", apiBase: "", enabled: false,
-                    preset: true, kind: "private",
-                    note: "AES 加密+令牌门，填采集接口可用"),
-        VideoSource(name: "MRDS", apiBase: "", enabled: false,
-                    preset: true, kind: "html",
-                    note: "填站点地址，HTML 搜索解析"),
-        VideoSource(name: "TXVlog", apiBase: "", enabled: false,
-                    preset: true, kind: "txapi",
-                    note: "填接口域名，走 /txapi 搜索"),
-        VideoSource(name: "INSAV", apiBase: "", enabled: false,
-                    preset: true, kind: "private",
-                    note: "签名+加密体，填采集接口可用"),
-        VideoSource(name: "SupJav", apiBase: "", enabled: false,
-                    preset: true, kind: "html",
-                    note: "填站点地址，HTML 搜索解析"),
-        VideoSource(name: "GetAV", apiBase: "", enabled: false,
-                    preset: true, kind: "html",
-                    note: "填站点地址，HTML 搜索解析"),
-        VideoSource(name: "Perverzija", apiBase: "", enabled: false,
-                    preset: true, kind: "html",
-                    note: "填站点地址，HTML 搜索解析"),
-        VideoSource(name: "HDDJ", apiBase: "", enabled: false,
-                    preset: true, kind: "html",
-                    note: "填站点地址，HTML 搜索解析"),
-    ]
+    /// No preset resource stations (v1.8.39): fresh
+    /// installs start empty and guide the user to add a
+    /// collection API or import a TVBox config.
+    static let presets: [VideoSource] = []
 
     private func persist() {
         guard !Self.isMock,
@@ -258,15 +177,11 @@ final class VideoSourceStore: ObservableObject {
     func search(_ keyword: String) async
         -> (results: [SourceVideo], errors: [String]) {
         if Self.isMock {
-            let hongguo = sources.first {
-                $0.kind == HongguoSource.kind
-            } ?? HongguoSource.builtin
-            return ([HongguoSource.mockVideo(source: hongguo),
-                     Self.mockVideo], [])
+            return ([Self.mockVideo], [])
         }
         let active = activeSources
         guard !active.isEmpty else {
-            return ([], ["没有已启用的视频源，先在源管理里填接口地址并启用"])
+            return ([], ["没有已启用的视频源，点左上角选源添加采集接口"])
         }
         return await withTaskGroup(
             of: (Int, [SourceVideo], String?).self
@@ -296,6 +211,61 @@ final class VideoSourceStore: ObservableObject {
         }
     }
 
+    /// Currently browsed source (left-top picker).
+    @Published var selectedID: UUID? {
+        didSet {
+            UserDefaults.standard.set(
+                selectedID?.uuidString,
+                forKey: "pb-source-selected")
+        }
+    }
+    var currentSource: VideoSource? {
+        if let selectedID,
+           let found = sources.first(where: {
+               $0.id == selectedID && $0.enabled
+                   && !$0.apiBase.isEmpty
+           }) { return found }
+        return activeSources.first
+    }
+
+    func categories(for source: VideoSource) async
+        -> [SourceCategory] {
+        if Self.isMock { return Self.mockCategories }
+        return (try? await MacCMSClient
+            .categories(source: source)) ?? []
+    }
+
+    func list(source: VideoSource, categoryID: String,
+              page: Int) async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        if Self.isMock {
+            return (Self.mockVideos(categoryID: categoryID),
+                    1)
+        }
+        return try await MacCMSClient.list(
+            source: source, categoryID: categoryID,
+            page: page)
+    }
+
+    static let mockCategories = [
+        SourceCategory(id: "1", name: "电影"),
+        SourceCategory(id: "2", name: "电视剧"),
+        SourceCategory(id: "3", name: "动漫"),
+    ]
+
+    static func mockVideos(categoryID: String)
+        -> [SourceVideo] {
+        (1...9).map { index in
+            var video = mockVideo
+            video.vodID = "\(index)"
+            video.title = "演示影片\(index)"
+            video.typeName = mockCategories.first {
+                $0.id == categoryID
+            }?.name ?? "电影"
+            return video
+        }
+    }
+
     static var mockVideo: SourceVideo {
         let sample = Bundle.main.url(
             forResource: "uitest-sample", withExtension: "mp4")
@@ -308,6 +278,12 @@ final class VideoSourceStore: ObservableObject {
             lines: [PlayLine(name: "演示线路", episodes: [
                 Episode(name: "第1集",
                         url: sample?.absoluteString ?? ""),
+                Episode(name: "第2集",
+                        url: (sample?.absoluteString ?? "")
+                            + "#ep2"),
+                Episode(name: "第3集",
+                        url: (sample?.absoluteString ?? "")
+                            + "#ep3"),
             ])])
     }
 }
@@ -316,6 +292,13 @@ enum MacCMSClient {
     struct Response: Decodable {
         var code: Int?
         var list: [Item]?
+        var `class`: [CategoryItem]?
+        var pagecount: Int?
+    }
+    struct CategoryItem: Decodable {
+        var type_id: FlexibleID?
+        var type_name: String?
+        var type_pid: FlexibleID?
     }
     struct Item: Decodable {
         var vod_id: FlexibleID?
@@ -342,18 +325,16 @@ enum MacCMSClient {
         }
     }
 
-    static func search(source: VideoSource,
-                       keyword: String) async throws
-        -> [SourceVideo] {
+    private static func fetch(
+        source: VideoSource, query: String) async throws
+        -> Response {
         var base = source.apiBase
         if !base.hasSuffix("/") && !base.contains("?") {
             base += "/"
         }
         let separator = base.contains("?") ? "&" : "?"
-        let encoded = keyword.addingPercentEncoding(
-            withAllowedCharacters: .urlQueryAllowed) ?? keyword
         guard let url = URL(
-            string: "\(base)\(separator)ac=detail&wd=\(encoded)")
+            string: "\(base)\(separator)\(query)")
         else {
             throw NSError(domain: "MacCMS", code: -1,
                           userInfo: [NSLocalizedDescriptionKey:
@@ -368,12 +349,54 @@ enum MacCMSClient {
             .data(for: request)
         if let http = response as? HTTPURLResponse,
            http.statusCode != 200 {
-            throw NSError(domain: "MacCMS", code: http.statusCode,
+            throw NSError(domain: "MacCMS",
+                          code: http.statusCode,
                           userInfo: [NSLocalizedDescriptionKey:
                                         "HTTP \(http.statusCode)"])
         }
-        let decoded = try JSONDecoder().decode(
+        return try JSONDecoder().decode(
             Response.self, from: data)
+    }
+
+    /// ?ac=list -> top-level categories.
+    static func categories(source: VideoSource) async throws
+        -> [SourceCategory] {
+        let decoded = try await fetch(source: source,
+                                      query: "ac=list")
+        return (decoded.class ?? []).compactMap { item in
+            guard let id = item.type_id?.value,
+                  let name = item.type_name,
+                  !name.isEmpty,
+                  (item.type_pid?.value ?? "0") == "0"
+            else { return nil }
+            return SourceCategory(id: id, name: name)
+        }
+    }
+
+    /// ?ac=detail&t=<分类>&pg=<页> -> poster list page.
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        var query = "ac=detail&pg=\(page)"
+        if !categoryID.isEmpty {
+            query += "&t=\(categoryID)"
+        }
+        let decoded = try await fetch(source: source,
+                                      query: query)
+        return ((decoded.list ?? []).map {
+            video(from: $0, source: source)
+        }, decoded.pagecount ?? page)
+    }
+
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        let encoded = keyword.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        let decoded = try await fetch(
+            source: source,
+            query: "ac=detail&wd=\(encoded)")
         return (decoded.list ?? []).map {
             video(from: $0, source: source)
         }
@@ -429,13 +452,74 @@ enum MacCMSClient {
 
 
 enum SourceClients {
+    private static func fetch(
+        source: VideoSource, query: String) async throws
+        -> Response {
+        var base = source.apiBase
+        if !base.hasSuffix("/") && !base.contains("?") {
+            base += "/"
+        }
+        let separator = base.contains("?") ? "&" : "?"
+        guard let url = URL(
+            string: "\(base)\(separator)\(query)")
+        else {
+            throw NSError(domain: "MacCMS", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "接口地址无效"])
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+            forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared
+            .data(for: request)
+        if let http = response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            throw NSError(domain: "MacCMS",
+                          code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "HTTP \(http.statusCode)"])
+        }
+        return try JSONDecoder().decode(
+            Response.self, from: data)
+    }
+
+    /// ?ac=list -> top-level categories.
+    static func categories(source: VideoSource) async throws
+        -> [SourceCategory] {
+        let decoded = try await fetch(source: source,
+                                      query: "ac=list")
+        return (decoded.class ?? []).compactMap { item in
+            guard let id = item.type_id?.value,
+                  let name = item.type_name,
+                  !name.isEmpty,
+                  (item.type_pid?.value ?? "0") == "0"
+            else { return nil }
+            return SourceCategory(id: id, name: name)
+        }
+    }
+
+    /// ?ac=detail&t=<分类>&pg=<页> -> poster list page.
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        var query = "ac=detail&pg=\(page)"
+        if !categoryID.isEmpty {
+            query += "&t=\(categoryID)"
+        }
+        let decoded = try await fetch(source: source,
+                                      query: query)
+        return ((decoded.list ?? []).map {
+            video(from: $0, source: source)
+        }, decoded.pagecount ?? page)
+    }
+
     static func search(source: VideoSource,
                        keyword: String) async throws
         -> [SourceVideo] {
         switch source.kind {
-        case HongguoSource.kind:
-            return try await HongguoSource
-                .search(source: source, keyword: keyword)
         case "html":
             return try await HTMLSourceClient
                 .search(source: source, keyword: keyword)
@@ -483,6 +567,70 @@ enum HTMLSourceClient {
         "/zh/search?q=", "/?s=", "/search?keyword=",
         "/index.php?search=", "/search/",
     ]
+
+    private static func fetch(
+        source: VideoSource, query: String) async throws
+        -> Response {
+        var base = source.apiBase
+        if !base.hasSuffix("/") && !base.contains("?") {
+            base += "/"
+        }
+        let separator = base.contains("?") ? "&" : "?"
+        guard let url = URL(
+            string: "\(base)\(separator)\(query)")
+        else {
+            throw NSError(domain: "MacCMS", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "接口地址无效"])
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+            forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared
+            .data(for: request)
+        if let http = response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            throw NSError(domain: "MacCMS",
+                          code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "HTTP \(http.statusCode)"])
+        }
+        return try JSONDecoder().decode(
+            Response.self, from: data)
+    }
+
+    /// ?ac=list -> top-level categories.
+    static func categories(source: VideoSource) async throws
+        -> [SourceCategory] {
+        let decoded = try await fetch(source: source,
+                                      query: "ac=list")
+        return (decoded.class ?? []).compactMap { item in
+            guard let id = item.type_id?.value,
+                  let name = item.type_name,
+                  !name.isEmpty,
+                  (item.type_pid?.value ?? "0") == "0"
+            else { return nil }
+            return SourceCategory(id: id, name: name)
+        }
+    }
+
+    /// ?ac=detail&t=<分类>&pg=<页> -> poster list page.
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        var query = "ac=detail&pg=\(page)"
+        if !categoryID.isEmpty {
+            query += "&t=\(categoryID)"
+        }
+        let decoded = try await fetch(source: source,
+                                      query: query)
+        return ((decoded.list ?? []).map {
+            video(from: $0, source: source)
+        }, decoded.pagecount ?? page)
+    }
 
     static func search(source: VideoSource,
                        keyword: String) async throws
@@ -618,6 +766,70 @@ enum HTMLSourceClient {
 /// Responses may be AES-encrypted on some hosts; that
 /// surfaces as an explicit error, never fake results.
 enum TXSourceClient {
+    private static func fetch(
+        source: VideoSource, query: String) async throws
+        -> Response {
+        var base = source.apiBase
+        if !base.hasSuffix("/") && !base.contains("?") {
+            base += "/"
+        }
+        let separator = base.contains("?") ? "&" : "?"
+        guard let url = URL(
+            string: "\(base)\(separator)\(query)")
+        else {
+            throw NSError(domain: "MacCMS", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "接口地址无效"])
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+            forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared
+            .data(for: request)
+        if let http = response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            throw NSError(domain: "MacCMS",
+                          code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "HTTP \(http.statusCode)"])
+        }
+        return try JSONDecoder().decode(
+            Response.self, from: data)
+    }
+
+    /// ?ac=list -> top-level categories.
+    static func categories(source: VideoSource) async throws
+        -> [SourceCategory] {
+        let decoded = try await fetch(source: source,
+                                      query: "ac=list")
+        return (decoded.class ?? []).compactMap { item in
+            guard let id = item.type_id?.value,
+                  let name = item.type_name,
+                  !name.isEmpty,
+                  (item.type_pid?.value ?? "0") == "0"
+            else { return nil }
+            return SourceCategory(id: id, name: name)
+        }
+    }
+
+    /// ?ac=detail&t=<分类>&pg=<页> -> poster list page.
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        var query = "ac=detail&pg=\(page)"
+        if !categoryID.isEmpty {
+            query += "&t=\(categoryID)"
+        }
+        let decoded = try await fetch(source: source,
+                                      query: query)
+        return ((decoded.list ?? []).map {
+            video(from: $0, source: source)
+        }, decoded.pagecount ?? page)
+    }
+
     static func search(source: VideoSource,
                        keyword: String) async throws
         -> [SourceVideo] {

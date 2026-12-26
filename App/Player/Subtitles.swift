@@ -428,6 +428,16 @@ enum AutoSubtitle {
     static func normalize(_ raw: String) -> String {
         var text = (raw as NSString).deletingPathExtension
             .lowercased()
+        // Episode markers are checked separately in score();
+        // strip them here so 第3集 vs E03 does not count as a
+        // mismatched title token and halve the score.
+        for pattern in [#"第\s*\d+\s*[集话]"#,
+                        #"(?<![a-z0-9])s\d{1,2}e\d{1,3}(?![0-9])"#,
+                        #"(?<![a-z0-9])(?:ep|e)\s*\d{1,3}(?![0-9])"#] {
+            text = text.replacingOccurrences(
+                of: pattern, with: " ",
+                options: .regularExpression)
+        }
         for junk in ["1080p", "720p", "2160p", "4k", "bluray",
                      "web-dl", "webrip", "hdtv", "x264", "x265",
                      "hevc", "aac", "chs", "cht", "简体", "繁体",
@@ -444,9 +454,12 @@ enum AutoSubtitle {
     }
 
     static func episodeNumber(_ raw: String) -> Int? {
+        // (?<![a-z0-9]) instead of \b so a marker glued to a
+        // Chinese title (庆余年E04) is still recognised and
+        // rejected as the wrong episode.
         let patterns = [#"第\s*(\d+)\s*[集话]"#,
-                        #"(?i)\b(?:e|ep)\s*(\d{1,3})\b"#,
-                        #"(?i)s\d{1,2}e(\d{1,3})"#]
+                        #"(?i)(?<![a-z0-9])s\d{1,2}e(\d{1,3})(?![0-9])"#,
+                        #"(?i)(?<![a-z0-9])(?:ep|e)\s*(\d{1,3})(?![0-9])"#]
         for pattern in patterns {
             if let regex = try? NSRegularExpression(
                 pattern: pattern),
@@ -510,8 +523,8 @@ enum AutoSubtitle {
     static func keyword(for title: String) -> String {
         var text = (title as NSString).deletingPathExtension
         for pattern in [#"第\s*\d+\s*[集话]"#,
-                        #"(?i)\b(?:e|ep)\s*\d{1,3}\b"#,
-                        #"(?i)s\d{1,2}e\d{1,3}"#] {
+                        #"(?i)(?<![a-z0-9])s\d{1,2}e\d{1,3}(?![0-9])"#,
+                        #"(?i)(?<![a-z0-9])(?:ep|e)\s*\d{1,3}(?![0-9])"#] {
             text = text.replacingOccurrences(
                 of: pattern, with: " ",
                 options: .regularExpression)

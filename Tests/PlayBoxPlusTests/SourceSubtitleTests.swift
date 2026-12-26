@@ -235,10 +235,13 @@ final class AutoSubtitleTests: XCTestCase {
             AutoSubtitle.score(video: "庆余年 第3集",
                                candidate: "庆余年.E03.1080p.srt"),
             0.5)
-        // Wrong episode never mounts.
+        // Wrong episode never mounts, even glued to the title.
         XCTAssertEqual(
             AutoSubtitle.score(video: "庆余年 第3集",
                                candidate: "庆余年.E04.srt"), 0)
+        XCTAssertEqual(
+            AutoSubtitle.score(video: "庆余年 第3集",
+                               candidate: "庆余年E04.srt"), 0)
         XCTAssertLessThan(
             AutoSubtitle.score(video: "庆余年",
                                candidate: "完全无关的电影.srt"),

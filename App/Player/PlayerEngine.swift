@@ -719,23 +719,26 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         let w = max(UInt32(size.width.rounded()), 1)
         let h = max(UInt32(size.height.rounded()), 1)
         player.scaleFactor = 0
+        // VLCKit 4.0.0-b1 header (VLCMediaPlayer.h) has no
+        // videoCropGeometry; the real API is videoFitMode
+        // (VLCVideoFitSmaller=1 / VLCVideoFitLarger=2, via
+        // libvlc_video_set_display_fit) plus
+        // setCropRatioWithNumerator (denominator 0 unsets).
+        // Crop ratio alone never cropped on device (v1.8.18)
+        // because display fit stayed Smaller, letterboxing
+        // the cropped frame; Larger makes it fill and crop.
         switch aspect {
         case .fit:
             player.videoAspectRatio = nil
-            player.videoCropGeometry = nil
-            player.setCropRatioWithNumerator(0, denominator: 0)
+            player.setCropRatioWithNumerator(1, denominator: 0)
+            player.videoFitMode = VLCMediaPlayer.VideoFitMode(rawValue: 1)!
         case .fill:
-            // Clear aspect first: a leftover stretch ratio plus
-            // crop cancel each other out. videoCropGeometry is
-            // what the iOS vout honours; the crop-ratio call
-            // alone never cropped on device (v1.8.18: 拉伸
-            // worked, 填充裁剪 did nothing).
             player.videoAspectRatio = nil
-            player.videoCropGeometry = "\(w):\(h)"
             player.setCropRatioWithNumerator(w, denominator: h)
+            player.videoFitMode = VLCMediaPlayer.VideoFitMode(rawValue: 2)!
         case .stretch:
-            player.videoCropGeometry = nil
-            player.setCropRatioWithNumerator(0, denominator: 0)
+            player.setCropRatioWithNumerator(1, denominator: 0)
+            player.videoFitMode = VLCMediaPlayer.VideoFitMode(rawValue: 1)!
             player.videoAspectRatio = "\(w):\(h)"
         }
     }

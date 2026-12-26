@@ -441,6 +441,10 @@ final class SmokeUITests: XCTestCase {
                       "left-edge lock button should exist")
         XCTAssertLessThan(lock.frame.midX, app.frame.width / 2,
                           "lock button sits on the left side")
+        XCTAssertTrue(app.frame.contains(lock.frame),
+                      "lock frame inside app: \(lock.frame) "
+                      + "app \(app.frame)")
+        screenshot(app, "07b-player-lock")
         // CI #114: lock.tap() died in AX scroll-to-visible
         // (kAXErrorCannotComplete) even though the button was
         // on screen at the left edge. CI #117: isHittable
@@ -1442,11 +1446,22 @@ final class SmokeUITests: XCTestCase {
         next.tap()
         XCTAssertTrue(element(app, "player-hud")
             .waitForExistence(timeout: 10))
-        let surface = element(app, "player-video-surface")
-        surface.press(forDuration: 1.2)
-        XCTAssertTrue(element(app, "player-boost")
-            .waitForExistence(timeout: 5)
-            || element(app, "player-hud").exists,
+        // CI #118: element.press on the video surface left
+        // no boost capsule (it vanishes on release) and the
+        // next-episode HUD had already expired. Press the
+        // screen centre by coordinate (no AX scroll-to-
+        // visible), retry once, and accept the restore HUD
+        // the player now flashes on release.
+        var boostOK = false
+        for _ in 0..<2 where !boostOK {
+            app.coordinate(withNormalizedOffset:
+                CGVector(dx: 0.5, dy: 0.5))
+                .press(forDuration: 1.2)
+            boostOK = element(app, "player-boost")
+                .waitForExistence(timeout: 3)
+                || hudExists(app, containing: "倍速", timeout: 3)
+        }
+        XCTAssertTrue(boostOK,
             "long-press boost hint should appear")
         element(app, "player-back").tap()
     }

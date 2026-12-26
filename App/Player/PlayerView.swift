@@ -361,14 +361,22 @@ struct PlayerView: View {
             DanmakuOverlay(
                 currentTime: controller.currentTime)
         }
+        .overlay {
+            if let openPanel, !locked {
+                panelOverlay(openPanel)
+            }
+        }
         // v1.8.57: lock button on the left edge of the video
         // (was buried in the more panel; unlock was bottom
         // centre). Visible with controls, and stays as the
         // unlock affordance while locked. Declared after the
-        // subtitle/danmaku overlays (CI #117: lock existed on
-        // screen but was never hittable under the later
-        // full-screen overlays); only the panel overlay, which
-        // is meant to cover the controls, sits above it.
+        // every other overlay, panel included (CI #117 lock
+        // never hittable; CI #118 coordinate taps on it only
+        // toggled controls via the gesture layer, i.e. the
+        // button never received the touch). Topmost + the
+        // gesture layer rejecting touches in the lock zone
+        // (see GestureLayer.lockZoneActive) makes the tap
+        // land on the button itself.
         .overlay(alignment: .leading) {
             if controlsVisible || locked {
                 glassButton(
@@ -389,11 +397,7 @@ struct PlayerView: View {
                 .accessibilityIdentifier(
                     locked ? "player-unlock" : "player-lock")
                 .padding(.leading, barPadding)
-            }
-        }
-        .overlay {
-            if let openPanel, !locked {
-                panelOverlay(openPanel)
+                .allowsHitTesting(true)
             }
         }
         .preferredColorScheme(.dark)
@@ -607,6 +611,7 @@ struct PlayerView: View {
 
     private var gestureLayer: some View {
         GestureLayer(
+            lockZoneActive: controlsVisible || locked,
             onSingleTap: {
                 guard !locked, vrPinchAnchorZoom == nil
                 else { return }
@@ -639,6 +644,13 @@ struct PlayerView: View {
                 } else if let previous = boostRate {
                     controller.setRate(previous)
                     boostRate = nil
+                    // Confirm the restore: the boost capsule
+                    // vanishes on release, so without this the
+                    // user (and CI #118's XCUI press, which can
+                    // only assert after release) sees no trace
+                    // that the long-press ever boosted.
+                    flashHUD(
+                        "倍速 \(String(format: "%g", previous))x")
                 }
             },
             onPinch: { scale, viewSize, ended in
@@ -2289,6 +2301,12 @@ private struct ShareSheet: UIViewControllerRepresentable {
 /// upper-half viewpoint pan; pinch for VR zoom). Avoids
 /// iOS 17-only SwiftUI tap-location APIs.
 private struct GestureLayer: UIViewRepresentable {
+    /// True while the left-edge lock/unlock button is on
+    /// screen: touches starting in its zone must not be
+    /// claimed by these recognizers (CI #118: the single-tap
+    /// recognizer toggled the controls instead of the lock
+    /// button ever receiving the tap).
+    var lockZoneActive: Bool = false
     var onSingleTap: () -> Void
     var onDoubleTap: (CGFloat) -> Void
     var onLongPress: (Bool) -> Void = { _ in }
@@ -2325,7 +2343,10 @@ private struct GestureLayer: UIViewRepresentable {
         // dragging); every other pair keeps the default
         // exclusive behaviour.
         coordinator.pinchRecognizer = pinch
+        single.delegate = coordinator
+        double.delegate = coordinator
         pan.delegate = coordinator
+        longPress.delegate = coordinator
         pinch.delegate = coordinator
         view.addGestureRecognizer(single)
         view.addGestureRecognizer(double)
@@ -2345,6 +2366,22 @@ private struct GestureLayer: UIViewRepresentable {
         weak var pinchRecognizer: UIPinchGestureRecognizer?
         private var panStart: CGPoint = .zero
         init(_ parent: GestureLayer) { self.parent = parent }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldReceive touch: UITouch
+        ) -> Bool {
+            guard parent.lockZoneActive,
+                  let view = gestureRecognizer.view
+            else { return true }
+            let point = touch.location(in: view)
+            // Lock button: 48pt at leading barPadding (16/32),
+            // vertically centred. Reject a slightly larger
+            // zone so edge taps still reach the button.
+            let inLockZone = point.x < 96
+                && abs(point.y - view.bounds.height / 2) < 48
+            return !inLockZone
+        }
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,

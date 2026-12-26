@@ -13,7 +13,7 @@ import Foundation
 /// sites[] 里 type 0/1/4 就是这类采集站，可直接导入。
 /// 不再预置任何资源站：用户在左上角选源里添加自己的
 /// 采集接口或导入配置。
-struct VideoSource: Identifiable, Codable, Equatable {
+struct VideoSource: Identifiable, Codable, Equatable, Sendable {
     var id: UUID = UUID()
     var name: String
     /// MacCMS collection API base, e.g.
@@ -55,7 +55,7 @@ struct VideoSource: Identifiable, Codable, Equatable {
     }
 }
 
-struct SourceVideo: Identifiable, Equatable {
+struct SourceVideo: Identifiable, Equatable, Sendable {
     var id: String { "\(sourceID)-\(vodID)" }
     var sourceID: UUID
     var sourceName: String
@@ -72,19 +72,19 @@ struct SourceVideo: Identifiable, Equatable {
     var sourceKind: String = ""
 }
 
-struct PlayLine: Identifiable, Equatable {
+struct PlayLine: Identifiable, Equatable, Sendable {
     var id: String { name }
     var name: String
     var episodes: [Episode]
 }
 
-struct Episode: Identifiable, Equatable {
+struct Episode: Identifiable, Equatable, Sendable {
     var id: String { url }
     var name: String
     var url: String
 }
 
-struct SourceCategory: Identifiable, Equatable {
+struct SourceCategory: Identifiable, Equatable, Sendable {
     var id: String
     var name: String
 }
@@ -164,7 +164,7 @@ final class VideoSourceStore: ObservableObject {
     /// the removed resource-station batch stays removed.
     /// Candidates that failed verification (dead host,
     /// non-JSON, search unsupported/ignored) are excluded.
-    static let presets: [VideoSource] = [
+    nonisolated static let presets: [VideoSource] = [
         VideoSource(
             name: "采集源1",
             apiBase: "https://hhzyapi.com/api.php/provide/vod/from/hhm3u8/",
@@ -347,13 +347,13 @@ final class VideoSourceStore: ObservableObject {
             page: page)
     }
 
-    static let mockCategories = [
+    nonisolated static let mockCategories = [
         SourceCategory(id: "1", name: "电影"),
         SourceCategory(id: "2", name: "电视剧"),
         SourceCategory(id: "3", name: "动漫"),
     ]
 
-    static func mockVideos(categoryID: String)
+    nonisolated static func mockVideos(categoryID: String)
         -> [SourceVideo] {
         (1...9).map { index in
             var video = mockVideo
@@ -366,7 +366,7 @@ final class VideoSourceStore: ObservableObject {
         }
     }
 
-    static var mockVideo: SourceVideo {
+    nonisolated static var mockVideo: SourceVideo {
         let sample = Bundle.main.url(
             forResource: "uitest-sample", withExtension: "mp4")
         return SourceVideo(

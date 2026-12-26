@@ -202,7 +202,7 @@ final class VideoSourceStore: ObservableObject {
             name: "ONE",
             apiBase: "",
             enabled: true, preset: true, kind: "one",
-            note: "云下发 token，签名校验中"),
+            note: "手动填 token 与接口域名（源管理）"),
         VideoSource(
             name: "采集源3",
             apiBase: "http://caiji.dyttzyapi.com/api.php/provide/vod/from/dyttm3u8/",
@@ -238,7 +238,7 @@ final class VideoSourceStore: ObservableObject {
         VideoSource(
             name: "TXVlog", apiBase: "",
             enabled: false, preset: true, kind: "txapi",
-            note: "云下发 token，签名校验中"),
+            note: "手动填 token 与接口域名（源管理）"),
         VideoSource(
             name: "INSAV", apiBase: "",
             enabled: false, preset: true, kind: "private",
@@ -262,6 +262,44 @@ final class VideoSourceStore: ObservableObject {
 
     var activeSources: [VideoSource] {
         sources.filter { $0.enabled && !$0.apiBase.isEmpty }
+    }
+
+    /// ONE/TXVlog manual token (v1.8.48): user pastes
+    /// their own token + interface domain in source
+    /// management; token lives only in Keychain.
+    nonisolated static func isTokenKind(_ kind: String) -> Bool {
+        kind == "one" || kind == "txapi"
+    }
+    nonisolated static func tokenKey(kind: String) -> String {
+        "pb-source-token-\(kind)"
+    }
+    nonisolated static func manualToken(kind: String) -> String? {
+        let value = KeychainStore.get(tokenKey(kind: kind))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (value?.isEmpty == false) ? value : nil
+    }
+    func setManualToken(_ raw: String, for source: VideoSource) {
+        let token = TokenAPIClient.extractPastedToken(
+            raw, kind: source.kind)
+        KeychainStore.set(token.isEmpty ? nil : token,
+                          forKey: Self.tokenKey(kind: source.kind))
+        if !token.isEmpty,
+           let index = sources.firstIndex(where: { $0.id == source.id }),
+           !sources[index].apiBase.isEmpty {
+            sources[index].enabled = true
+        }
+        objectWillChange.send()
+    }
+    func clearManualToken(for source: VideoSource) {
+        KeychainStore.set(nil, forKey: Self.tokenKey(kind: source.kind))
+        objectWillChange.send()
+    }
+    nonisolated static func isConfigured(_ source: VideoSource) -> Bool {
+        if isTokenKind(source.kind) {
+            return !source.apiBase.isEmpty
+                && manualToken(kind: source.kind) != nil
+        }
+        return !source.apiBase.isEmpty
     }
 
     func add(name: String, apiBase: String) {
@@ -339,7 +377,9 @@ final class VideoSourceStore: ObservableObject {
     func categories(for source: VideoSource) async
         -> [SourceCategory] {
         if Self.isMock { return Self.mockCategories }
-        if source.kind == "one" { return [] }
+        if Self.isTokenKind(source.kind) {
+            return await TokenAPIClient.categories(source: source)
+        }
         if source.kind == "html" {
             return await HTMLSourceClient
                 .categories(source: source)
@@ -355,8 +395,8 @@ final class VideoSourceStore: ObservableObject {
             return (Self.mockVideos(categoryID: categoryID),
                     1)
         }
-        if source.kind == "one" {
-            return try await OneCloudClient.list(
+        if Self.isTokenKind(source.kind) {
+            return try await TokenAPIClient.list(
                 source: source, categoryID: categoryID,
                 page: page)
         }
@@ -368,6 +408,16 @@ final class VideoSourceStore: ObservableObject {
         return try await MacCMSClient.list(
             source: source, categoryID: categoryID,
             page: page)
+    }
+
+    func detail(for video: SourceVideo) async throws -> SourceVideo {
+        guard let source = sources.first(where: { $0.id == video.sourceID })
+        else { return video }
+        if Self.isTokenKind(source.kind) {
+            return try await TokenAPIClient.detail(
+                source: source, video: video)
+        }
+        return video
     }
 
     nonisolated static let mockCategories = [
@@ -654,12 +704,9 @@ enum SourceClients {
         case "html":
             return try await HTMLSourceClient
                 .search(source: source, keyword: keyword)
-        case "one":
-            return try await OneCloudClient.search(
+        case "one", "txapi":
+            return try await TokenAPIClient.search(
                 source: source, keyword: keyword)
-        case "txapi":
-            return try await TXSourceClient
-                .search(source: source, keyword: keyword)
         default:
             return try await MacCMSClient
                 .search(source: source, keyword: keyword)
@@ -1209,6 +1256,335 @@ enum TXSourceClient {
             if out.count >= 40 { break }
         }
         return out
+    }
+}
+
+
+/// Manual-token client for ONE / TXVlog (v1.8.48).
+/// The user obtains the token themselves and pastes it
+/// (plus the interface domain) in source management;
+/// the token is read from Keychain and sent only to
+/// that user-configured domain. Unconfigured slots
+/// fail with an explicit prompt, never fake results.
+enum TokenAPIClient {
+    /// Accept a bare token or a pasted JSON blob carrying
+    /// token_one / token_txvlog / token.
+    static func extractPastedToken(_ raw: String,
+                                   kind: String) -> String {
+        let text = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if text.hasPrefix("{"),
+           let data = text.data(using: .utf8),
+           let obj = try? JSONSerialization
+               .jsonObject(with: data) as? [String: Any] {
+            let key = kind == "one" ? "token_one" : "token_txvlog"
+            for candidate in [key, "token"] {
+                if let value = obj[candidate] as? String,
+                   !value.isEmpty { return value }
+            }
+            if let nested = obj["data"] as? [String: Any] {
+                for candidate in [key, "token"] {
+                    if let value = nested[candidate] as? String,
+                       !value.isEmpty { return value }
+                }
+            }
+        }
+        return text.trimmingCharacters(
+            in: CharacterSet(charactersIn: "\"' "))
+    }
+
+    private static func config(source: VideoSource) throws
+        -> (base: URL, token: String) {
+        guard !source.apiBase.trimmingCharacters(
+            in: .whitespaces).isEmpty,
+              let base = SourceClients.baseURL(source.apiBase)
+        else {
+            throw NSError(domain: "Source", code: -10,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "\(source.name) 未填接口域名：到源管理填域名并粘贴 token"])
+        }
+        guard let token = VideoSourceStore
+            .manualToken(kind: source.kind) else {
+            throw NSError(domain: "Source", code: -11,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "\(source.name) 未填 token：到源管理粘贴 token（存钥匙串）"])
+        }
+        return (base, token)
+    }
+
+    private static func fetch(source: VideoSource,
+                              paths: [String]) async throws -> Any {
+        let (base, token) = try config(source: source)
+        var lastError: Error?
+        for path in paths {
+            guard let url = URL(
+                string: base.absoluteString + path)
+            else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 15
+            req.setValue(token, forHTTPHeaderField: "token")
+            req.setValue("Bearer \(token)",
+                         forHTTPHeaderField: "Authorization")
+            let ms = Int(Date().timeIntervalSince1970 * 1000)
+            req.setValue("\(ms)", forHTTPHeaderField: "time")
+            req.setValue(UUID().uuidString,
+                         forHTTPHeaderField: "uuid")
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+                         forHTTPHeaderField: "User-Agent")
+            do {
+                let (data, response) = try await URLSession
+                    .shared.data(for: req)
+                if let http = response as? HTTPURLResponse,
+                   http.statusCode != 200 {
+                    throw NSError(domain: "Source",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "HTTP \(http.statusCode)（token 可能失效）"])
+                }
+                guard let json = try? JSONSerialization
+                    .jsonObject(with: data) else {
+                    throw NSError(domain: "Source", code: -12,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "接口返回非 JSON（域名或 token 不对）"])
+                }
+                if let dict = json as? [String: Any],
+                   let msg = dict["msg"] as? String,
+                   !msg.isEmpty,
+                   parse(json: json, source: source).isEmpty,
+                   (dict["code"] as? Int).map({ $0 != 0 && $0 != 200 }) == true {
+                    throw NSError(domain: "Source", code: -13,
+                        userInfo: [NSLocalizedDescriptionKey: msg])
+                }
+                return json
+            } catch { lastError = error }
+        }
+        throw lastError ?? NSError(domain: "Source", code: -14,
+            userInfo: [NSLocalizedDescriptionKey: "接口无响应"])
+    }
+
+    private static func paths(source: VideoSource,
+                              action: String,
+                              query: String) -> [String] {
+        if source.kind == "txapi" {
+            switch action {
+            case "search":
+                return ["/txapi/search/movie?\(query)",
+                        "/txapi/search?\(query)"]
+            case "detail":
+                return ["/txapi/movie/detail?\(query)",
+                        "/txapi/detail?\(query)"]
+            case "categories":
+                return ["/txapi/category/list",
+                        "/txapi/movie/category"]
+            default:
+                return ["/txapi/movie/list?\(query)",
+                        "/txapi/list?\(query)"]
+            }
+        }
+        switch action {
+        case "search":
+            return ["/v1/one/search?\(query)",
+                    "/v1/one/movie/search?\(query)",
+                    "/api/search?\(query)"]
+        case "detail":
+            return ["/v1/one/detail?\(query)",
+                    "/v1/one/movie/detail?\(query)",
+                    "/api/detail?\(query)"]
+        case "categories":
+            return ["/v1/one/category/list",
+                    "/v1/one/categories",
+                    "/api/category/list"]
+        default:
+            return ["/v1/one/list?\(query)",
+                    "/v1/one/movie/list?\(query)",
+                    "/api/list?\(query)"]
+        }
+    }
+
+    static func categories(source: VideoSource) async
+        -> [SourceCategory] {
+        guard let json = try? await fetch(
+            source: source,
+            paths: paths(source: source,
+                         action: "categories", query: ""))
+        else { return [] }
+        var out: [SourceCategory] = []
+        func walk(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                let name = (dict["type_name"] as? String)
+                    ?? (dict["category_name"] as? String)
+                    ?? (dict["name"] as? String) ?? ""
+                let id = "\(dict["type_id"] ?? dict["category_id"] ?? dict["id"] ?? "")"
+                if !name.isEmpty, !id.isEmpty,
+                   !out.contains(where: { $0.id == id }) {
+                    out.append(SourceCategory(id: id, name: name))
+                }
+                dict.values.forEach(walk)
+            } else if let array = value as? [Any] {
+                array.forEach(walk)
+            }
+        }
+        walk(json)
+        return Array(out.prefix(30))
+    }
+
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        var query = "page=\(page)&pg=\(page)"
+        if !categoryID.isEmpty {
+            query += "&type=\(categoryID)&t=\(categoryID)&category_id=\(categoryID)"
+        }
+        let json = try await fetch(
+            source: source,
+            paths: paths(source: source, action: "list",
+                         query: query))
+        let videos = parse(json: json, source: source)
+        if videos.isEmpty {
+            throw NSError(domain: "Source", code: -15,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "\(source.name) 列表无可解析结果（域名/token/接口路径不对）"])
+        }
+        return (videos, videos.count >= 20 ? page + 1 : page)
+    }
+
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        let encoded = keyword.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        let json = try await fetch(
+            source: source,
+            paths: paths(source: source, action: "search",
+                         query: "keyword=\(encoded)&wd=\(encoded)"))
+        let videos = parse(json: json, source: source)
+        if videos.isEmpty {
+            throw NSError(domain: "Source", code: -16,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "\(source.name) 搜索无可解析结果（域名/token/接口路径不对）"])
+        }
+        return videos
+    }
+
+    /// Detail: fetch episodes/play URL for a list item
+    /// that carried no direct stream.
+    static func detail(source: VideoSource,
+                       video: SourceVideo) async throws
+        -> SourceVideo {
+        let hasStream = video.lines.contains {
+            $0.episodes.contains { $0.url.hasPrefix("http") }
+        }
+        if hasStream { return video }
+        let encoded = video.vodID.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? video.vodID
+        let json = try await fetch(
+            source: source,
+            paths: paths(source: source, action: "detail",
+                         query: "id=\(encoded)&ids=\(encoded)&movie_id=\(encoded)"))
+        let parsed = parse(json: json, source: source)
+        if let match = parsed.first(where: {
+            $0.lines.contains {
+                $0.episodes.contains { $0.url.hasPrefix("http") }
+            }
+        }) {
+            var merged = video
+            merged.lines = match.lines
+            if merged.intro.isEmpty { merged.intro = match.intro }
+            return merged
+        }
+        throw NSError(domain: "Source", code: -17,
+            userInfo: [NSLocalizedDescriptionKey:
+                "\(source.name) 详情没拿到播放地址（token 可能失效）"])
+    }
+
+    /// Flexible JSON -> videos: title/poster/id plus a
+    /// direct stream or episode list when present;
+    /// otherwise a tokendetail:// placeholder resolved
+    /// through detail() on tap.
+    static func parse(json: Any,
+                      source: VideoSource) -> [SourceVideo] {
+        var dicts: [[String: Any]] = []
+        func walk(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                dicts.append(dict)
+                dict.values.forEach(walk)
+            } else if let array = value as? [Any] {
+                array.forEach(walk)
+            }
+        }
+        walk(json)
+        var out: [SourceVideo] = []
+        var seen = Set<String>()
+        for dict in dicts {
+            let title = (dict["title"] as? String)
+                ?? (dict["name"] as? String)
+                ?? (dict["vod_name"] as? String)
+                ?? (dict["movie_name"] as? String) ?? ""
+            guard title.count >= 2 else { continue }
+            let id = "\(dict["id"] ?? dict["vod_id"] ?? dict["movie_id"] ?? title)"
+            guard !seen.contains(id) else { continue }
+            var episodes: [Episode] = []
+            for key in ["episodes", "play_list", "urls", "sources"] {
+                if let items = dict[key] as? [[String: Any]] {
+                    for (index, item) in items.enumerated() {
+                        let url = streamURL(in: item)
+                        if !url.isEmpty {
+                            episodes.append(Episode(
+                                name: (item["name"] as? String)
+                                    ?? (item["title"] as? String)
+                                    ?? "第\(index + 1)集",
+                                url: url))
+                        }
+                    }
+                }
+            }
+            if episodes.isEmpty {
+                let url = streamURL(in: dict)
+                if !url.isEmpty {
+                    episodes = [Episode(name: "播放", url: url)]
+                } else {
+                    episodes = [Episode(
+                        name: "播放",
+                        url: "tokendetail://\(source.kind)/\(id)")]
+                }
+            }
+            seen.insert(id)
+            out.append(SourceVideo(
+                sourceID: source.id, sourceName: source.name,
+                vodID: id, title: title,
+                poster: (dict["pic"] as? String)
+                    ?? (dict["cover"] as? String)
+                    ?? (dict["poster"] as? String)
+                    ?? (dict["vod_pic"] as? String)
+                    ?? (dict["image"] as? String) ?? "",
+                remarks: (dict["remarks"] as? String)
+                    ?? (dict["vod_remarks"] as? String) ?? "",
+                year: "\(dict["year"] ?? dict["vod_year"] ?? "")",
+                area: (dict["area"] as? String) ?? "",
+                typeName: (dict["type_name"] as? String) ?? "",
+                intro: MacCMSClient.stripHTML(
+                    (dict["intro"] as? String)
+                    ?? (dict["content"] as? String)
+                    ?? (dict["vod_content"] as? String) ?? ""),
+                lines: [PlayLine(name: "在线播放",
+                                 episodes: episodes)],
+                sourceKind: source.kind))
+            if out.count >= 60 { break }
+        }
+        return out
+    }
+
+    private static func streamURL(in dict: [String: Any]) -> String {
+        for key in ["m3u8", "play_url", "video_url",
+                    "url", "vod_play_url", "src"] {
+            if let value = dict[key] as? String,
+               value.hasPrefix("http"),
+               value.contains(".m3u8") || value.contains(".mp4") {
+                return value
+            }
+        }
+        return ""
     }
 }
 

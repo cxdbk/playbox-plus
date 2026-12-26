@@ -320,7 +320,10 @@ struct SourcePickerView: View {
                                 VStack(alignment: .leading,
                                        spacing: 2) {
                                     Text(source.name)
-                                    Text(source.apiBase.isEmpty
+                                    Text(VideoSourceStore.isTokenKind(source.kind)
+                                         && !VideoSourceStore.isConfigured(source)
+                                         ? "待填 token 与接口域名（源管理）"
+                                         : source.apiBase.isEmpty
                                          ? "待配置"
                                          : source.apiBase)
                                         .font(.caption2)
@@ -538,6 +541,7 @@ struct SourceDetailView: View {
         }
         .pbToast($toast)
         .pbGlassBackground()
+        .task { await loadTokenDetail() }
         .navigationTitle(video.title)
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(item: $playing) { episode in
@@ -550,6 +554,24 @@ struct SourceDetailView: View {
                     title: "\(video.title) \(episode.name)")
                 player.episodes = line?.episodes ?? []
                 player.resolveEpisode = { next in
+                    if next.url.hasPrefix("tokendetail://") {
+                        let detailed = try await VideoSourceStore
+                            .shared.detail(for: video)
+                        guard let stream = detailed.lines
+                            .flatMap({ $0.episodes })
+                            .first(where: {
+                                $0.url.hasPrefix("http")
+                            }),
+                              let streamURL = URL(
+                                string: stream.url)
+                        else {
+                            throw NSError(
+                                domain: "Source", code: -1,
+                                userInfo: [NSLocalizedDescriptionKey:
+                                              "没拿到播放地址"])
+                        }
+                        return streamURL
+                    }
                     if next.url.hasPrefix("htmlpage://") {
                         return try await HTMLSourceClient
                             .resolveStream(page: String(
@@ -569,8 +591,45 @@ struct SourceDetailView: View {
         }
     }
 
+    private func loadTokenDetail() async {
+        guard VideoSourceStore.isTokenKind(video.sourceKind),
+              !video.lines.contains(where: {
+                  $0.episodes.contains {
+                      $0.url.hasPrefix("http")
+                  }
+              }) else { return }
+        loadingDetail = true
+        do {
+            video = try await VideoSourceStore.shared
+                .detail(for: video)
+        } catch {
+            toast = .warn(error.localizedDescription)
+        }
+        loadingDetail = false
+    }
+
     private func play(_ episode: Episode) {
-        if episode.url.hasPrefix("htmlpage://") {
+        if episode.url.hasPrefix("tokendetail://") {
+            toast = .ok("正在用 token 解析播放地址…")
+            Task {
+                do {
+                    let detailed = try await VideoSourceStore
+                        .shared.detail(for: video)
+                    video = detailed
+                    guard let stream = detailed.lines
+                        .flatMap({ $0.episodes })
+                        .first(where: {
+                            $0.url.hasPrefix("http")
+                        }) else {
+                        toast = .warn("没拿到播放地址")
+                        return
+                    }
+                    playing = stream
+                } catch {
+                    toast = .warn(error.localizedDescription)
+                }
+            }
+        } else if episode.url.hasPrefix("htmlpage://") {
             let page = String(episode.url.dropFirst(11))
             toast = .ok("正在解析播放地址…")
             Task {
@@ -627,6 +686,7 @@ struct SourceManageView: View {
     @State private var importURL = ""
     @State private var importing = false
     @State private var toast: PBToast?
+    @State private var tokenInputs: [UUID: String] = [:]
 
     var body: some View {
         List {
@@ -648,7 +708,7 @@ struct SourceManageView: View {
                             Spacer()
                             Toggle("", isOn: $source.enabled)
                                 .labelsHidden()
-                                .disabled(source.apiBase.isEmpty)
+                                .disabled(!VideoSourceStore.isConfigured(source))
                                 .accessibilityIdentifier(
                                     "source-toggle-\(source.name)")
                         }
@@ -658,7 +718,9 @@ struct SourceManageView: View {
                                 .foregroundStyle(.secondary)
                         }
                         TextField(
-                                source.kind == "html"
+                                VideoSourceStore.isTokenKind(source.kind)
+                                    ? "接口域名，如 https://example.com"
+                                    : source.kind == "html"
                                     ? "站点地址，如 https://example.com"
                                     : "采集接口地址，如 https://example.com/api.php/provide/vod/",
                                 text: $source.apiBase)
@@ -667,6 +729,56 @@ struct SourceManageView: View {
                                 .textInputAutocapitalization(.never)
                             .accessibilityIdentifier(
                                 "source-api-\(source.name)")
+                        if VideoSourceStore.isTokenKind(source.kind) {
+                            let saved = VideoSourceStore
+                                .manualToken(kind: source.kind) != nil
+                            HStack(spacing: 8) {
+                                SecureField(
+                                    saved ? "token 已保存（粘贴新 token 可替换）"
+                                          : "粘贴 token（存钥匙串）",
+                                    text: Binding(
+                                        get: { tokenInputs[source.id] ?? "" },
+                                        set: { tokenInputs[source.id] = $0 }))
+                                    .font(.caption)
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                                    .accessibilityIdentifier(
+                                        "source-token-\(source.name)")
+                                Button("保存") {
+                                    let raw = tokenInputs[source.id] ?? ""
+                                    guard !raw.trimmingCharacters(
+                                        in: .whitespaces).isEmpty
+                                    else {
+                                        toast = .warn("先粘贴 token")
+                                        return
+                                    }
+                                    store.setManualToken(raw, for: source)
+                                    tokenInputs[source.id] = ""
+                                    toast = .ok(source.apiBase.isEmpty
+                                        ? "token 已存钥匙串，再填接口域名即可启用"
+                                        : "\(source.name) 已配置并启用")
+                                }
+                                .accessibilityIdentifier(
+                                    "source-token-save-\(source.name)")
+                                if saved {
+                                    Button("清除") {
+                                        store.clearManualToken(for: source)
+                                        toast = .ok("token 已清除")
+                                    }
+                                    .accessibilityIdentifier(
+                                        "source-token-clear-\(source.name)")
+                                }
+                            }
+                            Text(VideoSourceStore.isConfigured(source)
+                                 ? "已配置：列表/搜索/详情/播放走该 token"
+                                 : "未配置：填接口域名并粘贴 token 后启用")
+                                .font(.caption2)
+                                .foregroundStyle(
+                                    VideoSourceStore.isConfigured(source)
+                                    ? .green : .orange)
+                                .accessibilityIdentifier(
+                                    "source-token-status-\(source.name)")
+                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -675,7 +787,7 @@ struct SourceManageView: View {
             } header: {
                 Text("视频源（拖动排序，左滑删除）")
             } footer: {
-                Text("支持苹果CMS采集接口与 TVBox/影视仓配置导入，不预置资源站。")
+                Text("支持苹果CMS采集接口与 TVBox/影视仓配置导入，不预置资源站。ONE/TXVlog 在此填接口域名并粘贴 token（只存钥匙串）。")
             }
             Section("导入源配置") {
                 TextField("配置 JSON 地址，如 https://example.com/source.json",

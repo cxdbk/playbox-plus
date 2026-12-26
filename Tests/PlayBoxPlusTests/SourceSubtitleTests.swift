@@ -131,6 +131,31 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(imported.map { $0.name }, ["源A", "源C"])
     }
 
+    func testManualTokenExtractAndParse() {
+        XCTAssertEqual(TokenAPIClient.extractPastedToken(
+            " abc123 ", kind: "one"), "abc123")
+        XCTAssertEqual(TokenAPIClient.extractPastedToken(
+            #"{"token_one":"tok-one","token_txvlog":"tok-tx"}"#,
+            kind: "one"), "tok-one")
+        XCTAssertEqual(TokenAPIClient.extractPastedToken(
+            #"{"data":{"token_txvlog":"tok-tx"}}"#,
+            kind: "txapi"), "tok-tx")
+        let source = VideoSource(name: "ONE", apiBase: "https://api.example.com", kind: "one")
+        let json: [String: Any] = ["data": ["list": [
+            ["id": 9, "title": "演示短剧",
+             "cover": "https://img.example/p.jpg"],
+            ["id": 10, "title": "有直链的剧",
+             "m3u8": "https://cdn.example/v.m3u8"],
+        ]]]
+        let videos = TokenAPIClient.parse(json: json, source: source)
+        XCTAssertEqual(videos.count, 2)
+        XCTAssertTrue(videos[0].lines[0].episodes[0].url
+            .hasPrefix("tokendetail://one/"))
+        XCTAssertEqual(videos[1].lines[0].episodes[0].url,
+                       "https://cdn.example/v.m3u8")
+        XCTAssertEqual(videos[0].sourceKind, "one")
+    }
+
     func testSubtitleCatParse() {
         let html = #"<a href="/subs/123/Demo.html">Demo 2026</a>"#
         let items = OnlineSubtitles.parseSubtitleCat(html: html)

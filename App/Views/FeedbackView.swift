@@ -304,7 +304,7 @@ struct FeedbackView: View {
 
     @ViewBuilder
     private var credentialsSection: some View {
-            Section("Telegram 机器人(自己填)") {
+            Section {
                 SecureField(
                     KeychainStore.get(TelegramFeedback.tokenKey) != nil
                         ? "Bot Token(已保存,不显示)"
@@ -338,6 +338,8 @@ struct FeedbackView: View {
                     }
                     .accessibilityIdentifier("feedback-clear-credentials")
                 }
+            } header: {
+                Text("Telegram 机器人(自己填)")
             } footer: {
                 Text("Token 和 Chat ID 只存在本机钥匙串,"
                      + "不进安装包、不上传到别处。先在 Telegram "

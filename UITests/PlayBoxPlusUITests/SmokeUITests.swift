@@ -168,7 +168,9 @@ final class SmokeUITests: XCTestCase {
             row.tap()
             return true
         }
-        let tab = app.tabBars.buttons[name]
+        // v1.8.22 floating glass tab bar: custom buttons carry
+        // tab-<id> identifiers (no system tab bar anymore).
+        let tab = element(app, "tab-\(sectionID(name))")
         guard tab.waitForExistence(timeout: 10) else { return false }
         tab.tap()
         return true
@@ -180,7 +182,8 @@ final class SmokeUITests: XCTestCase {
             return element(app, "section-\(sectionID(name))")
                 .waitForExistence(timeout: 15)
         }
-        return app.tabBars.buttons[name].waitForExistence(timeout: 15)
+        return element(app, "tab-\(sectionID(name))")
+            .waitForExistence(timeout: 15)
     }
 
     func testTabsAndPlayer() throws {
@@ -199,8 +202,16 @@ final class SmokeUITests: XCTestCase {
         for (index, tab) in ["解析", "任务", "我的"].enumerated() {
             XCTAssertTrue(tapSection(app, tab), "\(tab) section tappable")
             Thread.sleep(forTimeInterval: 1)
+            if UIDevice.current.userInterfaceIdiom != .pad {
+                // Floating lens bar: tapped tab carries the
+                // selected trait (lens + label state).
+                XCTAssertTrue(
+                    element(app, "tab-\(sectionID(tab))").isSelected,
+                    "\(tab) tab should be selected after tap")
+            }
             screenshot(app, "0\(index + 2)-\(tab)")
         }
+        screenshot(app, "32-floating-tabbar")
 
         // Player page on the bundled sample video.
         // CI run #28: terminate+relaunch crashed once with no

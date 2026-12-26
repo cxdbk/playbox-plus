@@ -17,6 +17,7 @@ struct ContentView: View {
     // sections are not visible/tappable on launch. Force both
     // columns visible; also what the iPad canvas wants.
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @Namespace private var tabLens
 
     private struct Section: Identifiable {
         let id: Int
@@ -70,13 +71,130 @@ struct ContentView: View {
         TabView(selection: $selectedTab) {
             ForEach(sections) { section in
                 sectionView(section.id)
-                    .tabItem {
-                        Label(section.title, systemImage: section.systemImage)
-                    }
+                    .toolbar(.hidden, for: .tabBar)
                     .tag(section.id)
             }
         }
-        .pbGlassBar(.tabBar)
+        // Reserve room so page content scrolls clear of the
+        // floating island instead of hiding under it.
+        .safeAreaInset(edge: .bottom) {
+            Color.clear.frame(height: 86)
+        }
+        .overlay(alignment: .bottom) { floatingTabBar }
+    }
+
+    /// v1.8.22 磨砂透镜+浮岛底栏 (original implementation):
+    /// a floating glass capsule; the selected tab sits under a
+    /// magnified elliptical lens that springs between tabs via
+    /// matchedGeometryEffect, icon enlarged with its label
+    /// shown, unselected tabs icon-only and dimmed.
+    private var floatingTabBar: some View {
+        HStack(spacing: 2) {
+            ForEach(sections) { section in
+                tabButton(section)
+            }
+        }
+        .padding(6)
+        .frame(maxWidth: 520)
+        .background { tabBarSurface }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private var tabBarSurface: some View {
+        if PBTheme.isGlass {
+            Capsule(style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    Capsule(style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [
+                                Color.white.opacity(
+                                    PBTheme.isLight ? 0.38 : 0.14),
+                                Color.white.opacity(0.02),
+                                Color.clear,
+                            ],
+                            startPoint: .top, endPoint: .center)))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(PBTheme.glassStroke, lineWidth: 0.75))
+                .shadow(color: PBTheme.glassShadow,
+                        radius: 24, y: 10)
+        } else {
+            Capsule(style: .continuous)
+                .fill(PBTheme.card)
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(Color.white.opacity(0.10),
+                                lineWidth: 0.75))
+                .shadow(color: .black.opacity(0.35),
+                        radius: 18, y: 8)
+        }
+    }
+
+    private func tabButton(_ section: Section) -> some View {
+        let selected = selectedTab == section.id
+        return Button {
+            withAnimation(.spring(response: 0.42,
+                                  dampingFraction: 0.72)) {
+                selectedTab = section.id
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: section.systemImage)
+                    .font(.system(size: 19, weight: .semibold))
+                    .scaleEffect(selected ? 1.16 : 1.0)
+                if selected {
+                    Text(section.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .transition(.opacity.combined(
+                            with: .move(edge: .leading)))
+                }
+            }
+            .foregroundStyle(selected
+                ? AnyShapeStyle(PBTheme.accent)
+                : AnyShapeStyle(.secondary))
+            .frame(maxWidth: .infinity)
+            .frame(height: 52)
+            .background {
+                if selected {
+                    Capsule(style: .continuous)
+                        .fill(PBTheme.isGlass
+                            ? AnyShapeStyle(.ultraThinMaterial)
+                            : AnyShapeStyle(
+                                PBTheme.accent.opacity(0.20)))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .fill(LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(
+                                            PBTheme.isLight
+                                                ? 0.55 : 0.28),
+                                        Color.white.opacity(0.04),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom)))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(PBTheme.glassStroke,
+                                        lineWidth: 0.75))
+                        .shadow(color: PBTheme.accent
+                                    .opacity(0.28),
+                                radius: 12, y: 4)
+                        .matchedGeometryEffect(id: "tab-lens",
+                                               in: tabLens)
+                }
+            }
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("tab-\(section.id)")
+        .accessibilityLabel(section.title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .animation(.spring(response: 0.38, dampingFraction: 0.55),
+                   value: selectedTab)
     }
 
     // MARK: - Regular (iPad)

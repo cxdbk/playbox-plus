@@ -545,6 +545,14 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     // (run #37 compile error); expose it computed, like AV/MPV.
     private let videoView = VLCVideoView()
     var view: UIView { videoView }
+    /// Inner drawable libVLC renders into. 填充裁剪 is done
+    /// by sizing THIS view to the video's aspect scaled to
+    /// cover the container and letting the container clip
+    /// the overflow (v1.8.28): videoFitMode Larger +
+    /// setCropRatio never took effect on device (v1.8.27
+    /// report — 拉伸 worked, 填充裁剪 did not), while plain
+    /// view geometry cannot be ignored by the vout.
+    private let drawableView = UIView()
     private let player = VLCMediaPlayer()
     private(set) var errorText: String?
     private var pendingStart: Double = 0
@@ -558,6 +566,11 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     /// of re-setting crop/aspect on a live vout each time.
     private var appliedAspect: PlayerAspect?
     private var appliedSize: CGSize = .zero
+    private var appliedVideoSize: CGSize = .zero
+    /// Fill needs the decoded video size; if it is still
+    /// zero when the user taps 填充裁剪, retry briefly
+    /// instead of silently staying letterboxed.
+    private var fillRetryCount = 0
     /// activate() calls load() before SwiftUI swaps the new
     /// backend view into the hierarchy; starting libVLC with a
     /// drawable that has no window can kill the app when the
@@ -568,7 +581,10 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     override init() {
         super.init()
         videoView.backgroundColor = .black
-        player.drawable = videoView
+        videoView.clipsToBounds = true
+        drawableView.backgroundColor = .black
+        videoView.addSubview(drawableView)
+        player.drawable = drawableView
         player.delegate = self
         videoView.onLayout = { [weak self] in
             // Defer out of layoutSubviews: pushing crop/aspect
@@ -576,7 +592,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
             // the drawable mid-layout (CI run #38: app died right
             // after switching to the VLC kernel).
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.player.isPlaying else { return }
+                guard let self else { return }
                 self.applyAspect()
             }
         }
@@ -691,6 +707,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     func setRate(_ rate: Float) { player.rate = rate }
     func setAspect(_ aspect: PlayerAspect) {
         self.aspect = aspect
+        fillRetryCount = 0
         applyAspect()
     }
 
@@ -699,46 +716,65 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         // runs in activate() before load()); the stored aspect
         // is applied in load() and again on .playing.
         guard player.media != nil else { return }
-        // View bounds (orientation-correct), not screen bounds:
-        // in landscape UIScreen.main.bounds still reported the
-        // portrait size on the user's iOS, so crop/stretch used
-        // a transposed ratio and looked unchanged.
-        let size = videoView.bounds.size.width > 0
-            ? videoView.bounds.size : UIScreen.main.bounds.size
-        if appliedAspect == aspect && appliedSize == size { return }
-        // .fit is libVLC's default: only push the clear calls
-        // when a fill/stretch ratio was applied before, not on
-        // every load/layout of a plain fit playback.
-        if aspect == .fit && appliedAspect == nil {
-            appliedAspect = .fit
-            appliedSize = size
+        // Container bounds (orientation-correct), not screen
+        // bounds: in landscape UIScreen.main.bounds still
+        // reported the portrait size on the user's iOS, so
+        // crop/stretch used a transposed ratio.
+        let size = videoView.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        let videoSize = player.videoSize
+        if appliedAspect == aspect, appliedSize == size,
+           aspect != .fill || appliedVideoSize == videoSize {
             return
         }
         appliedAspect = aspect
         appliedSize = size
+        appliedVideoSize = videoSize
         let w = max(UInt32(size.width.rounded()), 1)
         let h = max(UInt32(size.height.rounded()), 1)
         player.scaleFactor = 0
-        // VLCKit 4.0.0-b1 header (VLCMediaPlayer.h) has no
-        // videoCropGeometry; the real API is videoFitMode
-        // (VLCVideoFitSmaller=1 / VLCVideoFitLarger=2, via
-        // libvlc_video_set_display_fit) plus
-        // setCropRatioWithNumerator (denominator 0 unsets).
-        // Crop ratio alone never cropped on device (v1.8.18)
-        // because display fit stayed Smaller, letterboxing
-        // the cropped frame; Larger makes it fill and crop.
+        // Always clear libVLC's own crop/fit state first:
+        // videoFitMode Larger + setCropRatio never cropped on
+        // device (v1.8.18 and again v1.8.27, while 拉伸 via
+        // videoAspectRatio worked), so 填充裁剪 is pure view
+        // geometry now and must not fight leftover vout state.
+        player.setCropRatioWithNumerator(1, denominator: 0)
+        player.videoFitMode = VLCMediaPlayer.VideoFitMode(rawValue: 1)!
         switch aspect {
         case .fit:
             player.videoAspectRatio = nil
-            player.setCropRatioWithNumerator(1, denominator: 0)
-            player.videoFitMode = VLCMediaPlayer.VideoFitMode(rawValue: 1)!
+            drawableView.frame = CGRect(origin: .zero, size: size)
         case .fill:
             player.videoAspectRatio = nil
-            player.setCropRatioWithNumerator(w, denominator: h)
-            player.videoFitMode = VLCMediaPlayer.VideoFitMode(rawValue: 2)!
+            if videoSize.width > 0, videoSize.height > 0 {
+                // Drawable at the video's aspect, scaled to
+                // COVER the container, centred; libVLC fits
+                // the frame exactly into the drawable and the
+                // container clips the overflow — visible crop,
+                // no distortion, effective immediately.
+                let scale = max(size.width / videoSize.width,
+                                size.height / videoSize.height)
+                let dw = videoSize.width * scale
+                let dh = videoSize.height * scale
+                drawableView.frame = CGRect(
+                    x: (size.width - dw) / 2,
+                    y: (size.height - dh) / 2,
+                    width: dw, height: dh)
+            } else {
+                drawableView.frame = CGRect(origin: .zero, size: size)
+                // Decoded size not known yet: retry until it
+                // is (bounded), instead of staying letterboxed.
+                if fillRetryCount < 10 {
+                    fillRetryCount += 1
+                    appliedAspect = nil
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.6) { [weak self] in
+                        self?.applyAspect()
+                    }
+                }
+            }
         case .stretch:
-            player.setCropRatioWithNumerator(1, denominator: 0)
-            player.videoFitMode = VLCMediaPlayer.VideoFitMode(rawValue: 1)!
+            drawableView.frame = CGRect(origin: .zero, size: size)
             player.videoAspectRatio = "\(w):\(h)"
         }
     }

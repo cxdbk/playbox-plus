@@ -140,36 +140,67 @@ enum PBTheme {
 struct PBGlassBackground: View {
     var body: some View {
         if PBTheme.isGlass {
-            ZStack {
-                LinearGradient(
-                    colors: PBTheme.isLight
-                        ? [
-                            Color(red: 0.88, green: 0.91, blue: 0.95),
-                            Color(red: 0.92, green: 0.93, blue: 0.95),
-                            Color(red: 0.90, green: 0.89, blue: 0.93),
-                        ]
-                        : [
-                            Color(red: 0.05, green: 0.06, blue: 0.08),
-                            Color(red: 0.04, green: 0.05, blue: 0.07),
-                            Color(red: 0.06, green: 0.05, blue: 0.08),
-                        ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing)
-                RadialGradient(
-                    colors: [PBTheme.accent.opacity(PBTheme.isLight ? 0.20 : 0.18), .clear],
-                    center: .topLeading,
-                    startRadius: 0, endRadius: 420)
-                RadialGradient(
-                    colors: [PBTheme.accentSecondary.opacity(
-                                PBTheme.isLight ? 0.16 : 0.14),
-                             .clear],
-                    center: .bottomTrailing,
-                    startRadius: 0, endRadius: 460)
+            // v1.8.28: glows spread over the WHOLE screen
+            // (top / middle / bottom, radii relative to the
+            // screen size). Before, one 420pt glow sat in the
+            // top-leading corner and the rest was flat
+            // blue-black, so the top looked blurred/transparent
+            // and the lower two thirds a different, darker
+            // surface with a visible seam (device screenshot).
+            // The nav bar no longer paints its own material
+            // either (pbGlassBar hides it), so this background
+            // runs unbroken under the bar to the bottom edge.
+            GeometryReader { geo in
+                let w = geo.size.width
+                let h = geo.size.height
+                let r = max(w, h)
+                ZStack {
+                    LinearGradient(
+                        colors: PBTheme.isLight
+                            ? [
+                                Color(red: 0.86, green: 0.90, blue: 0.95),
+                                Color(red: 0.90, green: 0.92, blue: 0.96),
+                                Color(red: 0.88, green: 0.88, blue: 0.94),
+                            ]
+                            : [
+                                Color(red: 0.07, green: 0.10, blue: 0.14),
+                                Color(red: 0.06, green: 0.08, blue: 0.12),
+                                Color(red: 0.08, green: 0.07, blue: 0.13),
+                            ],
+                        startPoint: .top,
+                        endPoint: .bottom)
+                    glow(PBTheme.accent,
+                         opacity: PBTheme.isLight ? 0.22 : 0.20,
+                         center: CGPoint(x: w * 0.15, y: h * 0.08),
+                         radius: r * 0.75)
+                    glow(PBTheme.accentSecondary,
+                         opacity: PBTheme.isLight ? 0.18 : 0.16,
+                         center: CGPoint(x: w * 0.92, y: h * 0.38),
+                         radius: r * 0.70)
+                    glow(PBTheme.accent,
+                         opacity: PBTheme.isLight ? 0.16 : 0.15,
+                         center: CGPoint(x: w * 0.10, y: h * 0.72),
+                         radius: r * 0.70)
+                    glow(PBTheme.accentSecondary,
+                         opacity: PBTheme.isLight ? 0.20 : 0.17,
+                         center: CGPoint(x: w * 0.85, y: h * 0.98),
+                         radius: r * 0.75)
+                }
             }
             .ignoresSafeArea()
         } else {
             PBTheme.background.ignoresSafeArea()
         }
+    }
+
+    private func glow(_ color: Color, opacity: Double,
+                      center: CGPoint, radius: CGFloat) -> some View {
+        RadialGradient(
+            colors: [color.opacity(opacity), .clear],
+            center: UnitPoint(x: 0.5, y: 0.5),
+            startRadius: 0, endRadius: radius)
+            .frame(width: radius * 2, height: radius * 2)
+            .position(center)
     }
 }
 
@@ -327,17 +358,17 @@ extension View {
             .pbGlassSurface()
     }
 
-    /// Translucent bar chrome (tab bar / navigation bar).
-    @ViewBuilder
+    /// Bar chrome (tab bar / navigation bar): NO bar material
+    /// at all. A visible ultraThinMaterial nav bar painted a
+    /// lighter blurred band across the top of every page with
+    /// a hard seam where it ended and the page background
+    /// began (v1.8.27 device screenshot: top blurred/
+    /// transparent, lower two thirds blue-black). Hiding the
+    /// bar background lets PBGlassBackground run unbroken
+    /// from the status bar to the bottom edge — one uniform
+    /// clear-glass page, bar and content the same surface.
     func pbGlassBar(_ placement: ToolbarPlacement) -> some View {
-        if PBTheme.isGlass {
-            self
-                .toolbarBackground(.ultraThinMaterial,
-                                   for: placement)
-                .toolbarBackground(.visible, for: placement)
-        } else {
-            self
-        }
+        self.toolbarBackground(.hidden, for: placement)
     }
 
     /// Bottom action/selection bar surface.

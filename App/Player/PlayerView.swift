@@ -96,6 +96,16 @@ struct PlayerView: View {
     /// completion (or the debounce fallback) from an earlier tap
     /// must not clear a newer tap's state.
     @State private var rotationGeneration = 0
+    /// Manual fullscreen pin (v1.8.28): after a fullscreen tap
+    /// the orientation mask stays pinned to the target until
+    /// the *device* is physically rotated to that family.
+    /// Before, the pin released 1.2s after the tap back to
+    /// allButUpsideDown auto-rotate, so tapping 退出全屏 while
+    /// still holding the phone landscape rotated to portrait
+    /// and immediately snapped back to landscape following
+    /// the device — "退出全屏失败" on device. Once the device
+    /// aligns with the pin, auto-rotate resumes.
+    @State private var manualPinLandscape: Bool?
     @State private var immersive = false
     @State private var resolving = false
     @State private var resolveError: String?
@@ -299,11 +309,24 @@ struct PlayerView: View {
         // (the run #39 resync bug).
         .onReceive(NotificationCenter.default.publisher(
             for: UIDevice.orientationDidChangeNotification)) { _ in
-            guard !isRegular, !locked, !rotating,
+            guard !isRegular, !locked else { return }
+            // Manual pin active: only release it once the
+            // device itself has been rotated to the pinned
+            // family; rotations away from the pin are ignored
+            // (the mask holds the interface anyway).
+            if let pin = manualPinLandscape {
+                let device = UIDevice.current.orientation
+                guard device.isValidInterfaceOrientation,
+                      device.isLandscape == pin else { return }
+                manualPinLandscape = nil
+                OrientationLock.release()
+                return
+            }
+            guard !rotating,
                   Date().timeIntervalSince(lastFullscreenTap) > 1.5
             else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                guard !rotating,
+                guard manualPinLandscape == nil, !rotating,
                       Date().timeIntervalSince(lastFullscreenTap) > 1.5
                 else { return }
                 isLandscape =
@@ -312,11 +335,14 @@ struct PlayerView: View {
         }
         .onChange(of: locked) { isLocked in
             // Controls lock also locks orientation; unlock
-            // returns to device auto-rotate.
+            // returns to the manual pin if one is active,
+            // otherwise device auto-rotate.
             guard !isRegular else { return }
             if isLocked {
                 OrientationLock.pin(
                     isLandscape ? .landscape : .portrait)
+            } else if let pin = manualPinLandscape {
+                OrientationLock.pin(pin ? .landscape : .portrait)
             } else {
                 OrientationLock.release()
             }
@@ -737,6 +763,10 @@ struct PlayerView: View {
         rotating = true
         rotationGeneration += 1
         let generation = rotationGeneration
+        // Pin and KEEP pinned (see manualPinLandscape): the
+        // old 1.2s release back to auto-rotate is what made
+        // 退出全屏 snap back to landscape in the user's hand.
+        manualPinLandscape = targetLandscape
         OrientationLock.pin(targetLandscape ? .landscape : .portrait)
         flashHUD(targetLandscape ? "全屏" : "退出全屏")
         controlsVisible = true
@@ -744,31 +774,21 @@ struct PlayerView: View {
         // is not guaranteed to fire promptly (or at all when
         // the requested orientation is already in effect), and
         // a stuck `rotating` leaves the button disabled — the
-        // "second tap does nothing" freeze. Release after
-        // 1.2s regardless; the completion below only handles
-        // the error revert.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+        // "second tap does nothing" freeze. Re-enable the
+        // button after 0.8s regardless; the pin stays.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
             guard rotationGeneration == generation, rotating
             else { return }
-            OrientationLock.release()
             rotating = false
             scheduleHideControls()
         }
         requestOrientation(targetLandscape ? .landscape : .portrait) { error in
             DispatchQueue.main.async {
                 guard rotationGeneration == generation else { return }
-                guard error != nil else { return }
-                // Run #41 evidence: exit request + retry both
-                // errored while the scene was still landscape,
-                // the handler reverted isLandscape, and the
-                // button label never flipped (hierarchy:
-                // landscape, HUD 旋转失败, label 退出全屏).
-                // The label follows intent only: never revert
-                // it on failure — the next tap toggles back.
-                // Retry twice with the mask re-pinned (the 1.2s
-                // debounce fallback may have released it).
-                if currentInterfaceOrientation.isLandscape
-                    == targetLandscape {
+                if error == nil
+                    || currentInterfaceOrientation.isLandscape
+                        == targetLandscape {
+                    rotating = false
                     return
                 }
                 retryOrientation(targetLandscape: targetLandscape,
@@ -784,6 +804,7 @@ struct PlayerView: View {
             guard rotationGeneration == generation else { return }
             if currentInterfaceOrientation.isLandscape
                 == targetLandscape {
+                rotating = false
                 return
             }
             OrientationLock.pin(
@@ -794,19 +815,28 @@ struct PlayerView: View {
                 DispatchQueue.main.async {
                     guard rotationGeneration == generation
                     else { return }
-                    guard retryError != nil,
-                          currentInterfaceOrientation.isLandscape
-                            != targetLandscape else { return }
-                    if attempt < 2 {
+                    if retryError == nil
+                        || currentInterfaceOrientation.isLandscape
+                            == targetLandscape {
+                        rotating = false
+                        return
+                    }
+                    if attempt < 3 {
                         retryOrientation(
                             targetLandscape: targetLandscape,
                             generation: generation,
                             attempt: attempt + 1)
                     } else {
+                        // All retries failed and the scene never
+                        // reached the target: roll the state
+                        // back to reality so the button label
+                        // and HUD tell the truth, and drop the
+                        // pin back to auto-rotate.
+                        manualPinLandscape = nil
                         OrientationLock.release()
+                        isLandscape =
+                            currentInterfaceOrientation.isLandscape
                         rotating = false
-                        // Keep intended isLandscape (label stays
-                        // flipped); HUD explains the failure.
                         flashHUD("旋转失败，请再试一次")
                     }
                 }
@@ -1306,6 +1336,12 @@ struct PlayerView: View {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first
         else { completion(nil); return }
+        // Make UIKit re-read the app-delegate mask we just
+        // pinned before asking for the geometry change;
+        // without this the request can be judged against the
+        // stale mask and dropped (exit-fullscreen failure).
+        scene.keyWindow?.rootViewController?
+            .setNeedsUpdateOfSupportedInterfaceOrientations()
         scene.requestGeometryUpdate(
             .iOS(interfaceOrientations: mask)) { error in
             completion(error)

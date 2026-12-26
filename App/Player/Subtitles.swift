@@ -230,7 +230,7 @@ enum OnlineSubtitles {
         var out: [OnlineSubtitle] = []
         var seen = Set<String>()
         let pattern =
-            "href=\"(/subs/[^\"]+\.html)\"[^>]*>([^<]+)</a>"
+            #"href="(/subs/[^"]+\.html)"[^>]*>([^<]+)</a>"#
         guard let regex = try? NSRegularExpression(
             pattern: pattern, options: [.caseInsensitive])
         else { return [] }
@@ -309,7 +309,7 @@ enum OnlineSubtitles {
                 for: request(page))
             let html = String(data: data, encoding: .utf8) ?? ""
             let pattern =
-                "href=\"([^\"]+\.(?:srt|ass|vtt)(?:\?[^\"]*)?)\""
+                #"href="([^"]+\.(?:srt|ass|vtt)(?:\?[^"]*)?)""#
             guard let regex = try? NSRegularExpression(
                 pattern: pattern, options: [.caseInsensitive]),
                 let match = regex.firstMatch(

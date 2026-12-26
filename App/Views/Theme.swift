@@ -255,11 +255,13 @@ extension View {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .fill(PBTheme.glassSheen))
+                        .fill(PBTheme.glassSheen)
+                        .allowsHitTesting(false))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .stroke(PBTheme.glassStroke, lineWidth: 0.6))
+                        .stroke(PBTheme.glassStroke, lineWidth: 0.6)
+                        .allowsHitTesting(false))
                 // Inner refraction line, inset 1pt: the second
                 // edge light bends through, sells the thickness.
                 .overlay(
@@ -269,7 +271,8 @@ extension View {
                         .stroke(Color.white.opacity(
                                     PBTheme.isLight ? 0.35 : 0.10),
                                 lineWidth: 0.5)
-                        .padding(1))
+                        .padding(1)
+                        .allowsHitTesting(false))
                 .shadow(color: PBTheme.glassShadow,
                         radius: 22, y: 10)
         } else {
@@ -283,6 +286,11 @@ extension View {
 
     /// Scrolling-row glass approximation: translucent fill +
     /// hairline stroke, no blur, so long lists/grids stay smooth.
+    /// Decorative overlays here and in pbGlassSurface must not
+    /// hit-test: a filled sheen shape over a container swallows
+    /// taps meant for controls inside (run #56: network-mode
+    /// segments inside pbGlassRow were dead, mode stayed 自动;
+    /// same trap in pbCard file rows / parse TextEditor).
     @ViewBuilder
     func pbGlassRow(cornerRadius: CGFloat = 20) -> some View {
         if PBTheme.isGlass {
@@ -294,12 +302,14 @@ extension View {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .fill(PBTheme.glassSheen))
+                        .fill(PBTheme.glassSheen)
+                        .allowsHitTesting(false))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
                         .stroke(PBTheme.glassStroke,
-                                lineWidth: 0.6))
+                                lineWidth: 0.6)
+                        .allowsHitTesting(false))
         } else {
             self
                 .background(PBTheme.card,
@@ -369,6 +379,9 @@ struct PBLiquidLens<S: Shape>: View {
     var originalFill: Color = PBTheme.accent.opacity(0.20)
 
     var body: some View {
+        // Pure decoration (selection lens / toggle thumb):
+        // never intercept taps meant for the control under it.
+        Group {
         if PBTheme.isGlass {
             shape
                 .fill(.ultraThinMaterial)
@@ -386,6 +399,8 @@ struct PBLiquidLens<S: Shape>: View {
                 .overlay(shape.stroke(
                     Color.white.opacity(0.12), lineWidth: 0.6))
         }
+        }
+        .allowsHitTesting(false)
     }
 }
 

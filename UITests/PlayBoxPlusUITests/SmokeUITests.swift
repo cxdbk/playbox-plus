@@ -172,18 +172,42 @@ final class SmokeUITests: XCTestCase {
     private func reveal(_ app: XCUIApplication,
                         _ element: XCUIElement,
                         preferDown: Bool = false) -> Bool {
-        if element.exists && element.isHittable { return true }
-        let first: () -> Void = preferDown
-            ? { app.swipeDown() } : { app.swipeUp() }
-        let second: () -> Void = preferDown
-            ? { app.swipeUp() } : { app.swipeDown() }
-        for _ in 0..<8 {
-            first()
+        // CI #114 testThemeSwitch: full-screen swipeUp()s
+        // overshot the theme rows and the instantaneous
+        // isHittable check ran while the list was still
+        // scrolling (row exists, not yet hittable), so 16
+        // swipes passed the row without ever seeing it
+        // hittable. Use short drags and wait for hittable
+        // after each one so momentum settles first.
+        func waitHittable(_ timeout: TimeInterval) -> Bool {
             if element.exists && element.isHittable { return true }
+            let exp = XCTNSPredicateExpectation(
+                predicate: NSPredicate(
+                    format: "exists == true AND isHittable == true"),
+                object: element)
+            return XCTWaiter.wait(for: [exp],
+                                  timeout: timeout) == .completed
         }
-        for _ in 0..<8 {
-            second()
-            if element.exists && element.isHittable { return true }
+        func drag(up: Bool) {
+            let x: CGFloat =
+                UIDevice.current.userInterfaceIdiom == .pad
+                ? 0.65 : 0.5
+            let start = app.coordinate(
+                withNormalizedOffset:
+                    CGVector(dx: x, dy: up ? 0.72 : 0.38))
+            let end = app.coordinate(
+                withNormalizedOffset:
+                    CGVector(dx: x, dy: up ? 0.38 : 0.72))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+        if waitHittable(2) { return true }
+        for _ in 0..<10 {
+            drag(up: !preferDown)
+            if waitHittable(1.2) { return true }
+        }
+        for _ in 0..<10 {
+            drag(up: preferDown)
+            if waitHittable(1.2) { return true }
         }
         return element.exists && element.isHittable
     }
@@ -417,11 +441,40 @@ final class SmokeUITests: XCTestCase {
                       "left-edge lock button should exist")
         XCTAssertLessThan(lock.frame.midX, app.frame.width / 2,
                           "lock button sits on the left side")
-        lock.tap()
+        // CI #114: lock.tap() died in AX scroll-to-visible
+        // (kAXErrorCannotComplete) even though the button was
+        // on screen at the left edge — the more-menu dismissal
+        // tap just before can also toggle controls off. Wait
+        // for hittable, re-reveal controls with a centre tap
+        // if needed, then tap the button's centre coordinate
+        // (already asserted on screen) instead of element.tap().
+        func waitHittable(_ el: XCUIElement,
+                          _ timeout: TimeInterval) -> Bool {
+            let exp = XCTNSPredicateExpectation(
+                predicate: NSPredicate(
+                    format: "exists == true AND isHittable == true"),
+                object: el)
+            return XCTWaiter.wait(for: [exp],
+                                  timeout: timeout) == .completed
+        }
+        if !waitHittable(lock, 5) {
+            app.coordinate(withNormalizedOffset:
+                CGVector(dx: 0.5, dy: 0.5)).tap()
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+        XCTAssertTrue(waitHittable(lock, 8),
+                      "lock button should be hittable")
+        app.coordinate(withNormalizedOffset: CGVector(
+            dx: lock.frame.midX / app.frame.width,
+            dy: lock.frame.midY / app.frame.height)).tap()
         let unlock = element(app, "player-unlock")
         XCTAssertTrue(unlock.waitForExistence(timeout: 5),
                       "lock should reveal unlock button")
-        unlock.tap()
+        XCTAssertTrue(waitHittable(unlock, 8),
+                      "unlock button should be hittable")
+        app.coordinate(withNormalizedOffset: CGVector(
+            dx: unlock.frame.midX / app.frame.width,
+            dy: unlock.frame.midY / app.frame.height)).tap()
         XCTAssertTrue(element(app, "player-kernel-menu")
                         .waitForExistence(timeout: 5),
                       "unlock should restore controls")

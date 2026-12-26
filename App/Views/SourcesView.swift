@@ -546,63 +546,73 @@ struct SourceDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(item: $playing) { episode in
             if let url = URL(string: episode.url) {
-                let line = video.lines.first {
-                    $0.episodes.contains(episode)
-                } ?? video.lines.first
-                var player = PlayerView(
-                    url: url,
-                    title: "\(video.title) \(episode.name)")
-                player.episodes = line?.episodes ?? []
-                player.resolveEpisode = { next in
-                    if next.url.hasPrefix("tokendetail://") {
-                        let detailed = try await VideoSourceStore
-                            .shared.detail(for: video)
-                        guard let stream = detailed.lines
-                            .flatMap({ $0.episodes })
-                            .first(where: {
-                                $0.url.hasPrefix("http")
-                            }),
-                              let streamURL = URL(
-                                string: stream.url)
-                        else {
-                            throw NSError(
-                                domain: "Source", code: -1,
-                                userInfo: [NSLocalizedDescriptionKey:
-                                              "没拿到播放地址"])
-                        }
-                        return streamURL
-                    }
-                    if next.url.hasPrefix("huangguo://") {
-                        guard let source = VideoSourceStore
-                            .shared.sources.first(where: {
-                                $0.id == video.sourceID
-                            }) else {
-                            throw NSError(
-                                domain: "Source", code: -1,
-                                userInfo: [NSLocalizedDescriptionKey:
-                                              "黄果源不存在"])
-                        }
-                        return try await HuangguoClient
-                            .resolve(source: source,
-                                     placeholder: next.url)
-                    }
-                    if next.url.hasPrefix("htmlpage://") {
-                        return try await HTMLSourceClient
-                            .resolveStream(page: String(
-                                next.url.dropFirst(11)))
-                    }
-                    guard let nextURL = URL(string: next.url)
-                    else {
-                        throw NSError(
-                            domain: "Source", code: -1,
-                            userInfo: [NSLocalizedDescriptionKey:
-                                          "播放地址无效"])
-                    }
-                    return nextURL
-                }
-                player
+                makePlayer(episode: episode, url: url)
             }
         }
+    }
+
+    /// Build the player outside the ViewBuilder: assignments to
+    /// `player.episodes` / `player.resolveEpisode` are not valid
+    /// ViewBuilder expressions (CI run #86: 'buildExpression' is
+    /// unavailable at those lines).
+    private func makePlayer(episode: Episode,
+                            url: URL) -> PlayerView {
+        let video = self.video
+        let line = video.lines.first {
+            $0.episodes.contains(episode)
+        } ?? video.lines.first
+        var player = PlayerView(
+            url: url,
+            title: "\(video.title) \(episode.name)")
+        player.episodes = line?.episodes ?? []
+        player.resolveEpisode = { next in
+            if next.url.hasPrefix("tokendetail://") {
+                let detailed = try await VideoSourceStore
+                    .shared.detail(for: video)
+                guard let stream = detailed.lines
+                    .flatMap({ $0.episodes })
+                    .first(where: {
+                        $0.url.hasPrefix("http")
+                    }),
+                      let streamURL = URL(
+                        string: stream.url)
+                else {
+                    throw NSError(
+                        domain: "Source", code: -1,
+                        userInfo: [NSLocalizedDescriptionKey:
+                                      "没拿到播放地址"])
+                }
+                return streamURL
+            }
+            if next.url.hasPrefix("huangguo://") {
+                guard let source = VideoSourceStore
+                    .shared.sources.first(where: {
+                        $0.id == video.sourceID
+                    }) else {
+                    throw NSError(
+                        domain: "Source", code: -1,
+                        userInfo: [NSLocalizedDescriptionKey:
+                                      "黄果源不存在"])
+                }
+                return try await HuangguoClient
+                    .resolve(source: source,
+                             placeholder: next.url)
+            }
+            if next.url.hasPrefix("htmlpage://") {
+                return try await HTMLSourceClient
+                    .resolveStream(page: String(
+                        next.url.dropFirst(11)))
+            }
+            guard let nextURL = URL(string: next.url)
+            else {
+                throw NSError(
+                    domain: "Source", code: -1,
+                    userInfo: [NSLocalizedDescriptionKey:
+                                  "播放地址无效"])
+            }
+            return nextURL
+        }
+        return player
     }
 
     private func loadTokenDetail() async {

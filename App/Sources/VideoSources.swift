@@ -181,6 +181,22 @@ final class VideoSourceStore: ObservableObject {
                     }
                 }
             }
+            // v1.8.52: seed Jable preset once. Its
+            // config is embedded locally (categories /
+            // search / play rules in JableClient), so it
+            // does not depend on the remote config repo.
+            if !UserDefaults.standard.bool(
+                forKey: "pb-jable-v1852") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-jable-v1852")
+                if !seeded.contains(where: {
+                    $0.name == "Jable" }) {
+                    if let preset = Self.presets.first(
+                        where: { $0.name == "Jable" }) {
+                        seeded.append(preset)
+                    }
+                }
+            }
             _sources = Published(initialValue: seeded)
         } else {
             _sources = Published(initialValue: Self.presets)
@@ -256,6 +272,17 @@ final class VideoSourceStore: ObservableObject {
             apiBase: "https://supjav.blog",
             enabled: true, preset: true, kind: "html",
             note: "已验证搜索与详情，播放待真机"),
+        // Jable (v1.8.52): user-supplied XPath config
+        // embedded locally in JableClient (no remote
+        // config fetch). Config itself parses cleanly;
+        // the site 403s / drops connections from the
+        // build network (bot wall, checked 2026-12-26),
+        // so list/search/play need device verification.
+        VideoSource(
+            name: "Jable",
+            apiBase: "https://jable.tv",
+            enabled: true, preset: true, kind: "jable",
+            note: "配置已内嵌本地，站点防护待真机验证"),
         VideoSource(
             name: "GetAV", apiBase: "",
             enabled: false, preset: true, kind: "html",
@@ -408,6 +435,9 @@ final class VideoSourceStore: ObservableObject {
         if source.kind == "huangguo" {
             return HuangguoClient.categories
         }
+        if source.kind == "jable" {
+            return JableClient.categories
+        }
         if source.kind == "html" {
             return await HTMLSourceClient
                 .categories(source: source)
@@ -430,6 +460,11 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "huangguo" {
             return try await HuangguoClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
+        if source.kind == "jable" {
+            return try await JableClient.list(
                 source: source, categoryID: categoryID,
                 page: page)
         }
@@ -740,6 +775,9 @@ enum SourceClients {
         switch source.kind {
         case "huangguo":
             return try await HuangguoClient
+                .search(source: source, keyword: keyword)
+        case "jable":
+            return try await JableClient
                 .search(source: source, keyword: keyword)
         case "html":
             return try await HTMLSourceClient
@@ -1065,6 +1103,167 @@ enum HuangguoClient {
         throw NSError(domain: "Huangguo", code: -4,
             userInfo: [NSLocalizedDescriptionKey:
                 "黄果播放走加密通道，明文接口未返回播放地址"])
+    }
+}
+
+/// Jable client (v1.8.52): the user-supplied XPath
+/// config embedded locally — categories, list/search
+/// URL templates, card fields and the play regex are
+/// compiled in, so nothing is fetched from the remote
+/// config repo at runtime and deleting that repo does
+/// not break the source.
+/// Config semantics: categories 最近更新/全新上市 with
+/// {pg} pagination; search via the async block URL;
+/// cards are .video-img-box (h6/a title+link,
+/// img data-src poster, span.label remarks); detail
+/// pages carry hlsUrl = '<m3u8>' (play_regex), which
+/// HTMLSourceClient.resolveStream already extracts.
+/// Live check 2026-12-26 from the build network: the
+/// site answers 403 / drops connections (bot wall),
+/// so on-device verification is still pending.
+enum JableClient {
+    static let categories = [
+        SourceCategory(id: "latest-updates",
+                       name: "最近更新"),
+        SourceCategory(id: "new-release",
+                       name: "全新上市"),
+    ]
+
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        guard let base = SourceClients.baseURL(
+            source.apiBase) else {
+            throw NSError(domain: "Jable", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "Jable 站点地址无效"])
+        }
+        let slug = categories.contains {
+            $0.id == categoryID
+        } ? categoryID : "latest-updates"
+        guard let url = URL(
+            string: base.absoluteString
+                + "/\(slug)/\(max(page, 1))/")
+        else {
+            throw NSError(domain: "Jable", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "Jable 列表地址无效"])
+        }
+        let html = try await SourceClients.fetchText(url)
+        let videos = parseCards(html: html, base: base,
+                                source: source)
+        return (videos, videos.isEmpty ? page : page + 1)
+    }
+
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        guard let base = SourceClients.baseURL(
+            source.apiBase) else {
+            throw NSError(domain: "Jable", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "Jable 站点地址无效"])
+        }
+        let wd = keyword.addingPercentEncoding(
+            withAllowedCharacters: .urlPathAllowed)
+            ?? keyword
+        let path = "/search/\(wd)/?mode=async"
+            + "&function=get_block"
+            + "&block_id=list_videos_videos_list_search_result"
+            + "&q=\(wd)&sort_by=&from_videos=01"
+            + "&from_albums=01"
+        guard let url = URL(
+            string: base.absoluteString + path)
+        else {
+            throw NSError(domain: "Jable", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "Jable 搜索地址无效"])
+        }
+        let html = try await SourceClients.fetchText(
+            url, referer: base.absoluteString + "/")
+        return parseCards(html: html, base: base,
+                          source: source)
+    }
+
+    /// .video-img-box cards: h6/a title+link, the
+    /// nearest preceding img data-src is the poster,
+    /// span.label is the remarks badge.
+    static func parseCards(html: String, base: URL,
+                           source: VideoSource)
+        -> [SourceVideo] {
+        let pattern = "<h6[^>]*>\\s*<a[^>]+href=[\"']"
+            + "([^\"']+)[\"'][^>]*>(.*?)</a>"
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern,
+            options: [.caseInsensitive,
+                      .dotMatchesLineSeparators])
+        else { return [] }
+        let ns = html as NSString
+        var seen = Set<String>()
+        var out: [SourceVideo] = []
+        for match in regex.matches(
+            in: html,
+            range: NSRange(location: 0, length: ns.length)) {
+            guard match.numberOfRanges > 2 else { continue }
+            let href = ns.substring(
+                with: match.range(at: 1))
+            let title = MacCMSClient.stripHTML(
+                ns.substring(with: match.range(at: 2)))
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            guard title.count >= 2,
+                  let detail = URL(string: href,
+                                     relativeTo: base)?
+                      .absoluteURL,
+                  !seen.contains(detail.absoluteString)
+            else { continue }
+            seen.insert(detail.absoluteString)
+            // Poster/label live in the same card, just
+            // before the h6 title.
+            let start = max(0, match.range.location - 3000)
+            let window = ns.substring(with: NSRange(
+                location: start,
+                length: match.range.location - start))
+            let poster = lastMatch(
+                "data-src=[\"']([^\"']+)[\"']",
+                in: window) ?? ""
+            let remarks = lastMatch(
+                "<span[^>]*class=[\"'][^\"']*label[^\"']*"
+                    + "[\"'][^>]*>([^<]+)</span>",
+                in: window) ?? ""
+            out.append(SourceVideo(
+                sourceID: source.id,
+                sourceName: source.name,
+                vodID: detail.absoluteString,
+                title: title, poster: poster,
+                remarks: remarks.trimmingCharacters(
+                    in: .whitespacesAndNewlines),
+                year: "", area: "", typeName: "Jable",
+                intro: "",
+                lines: [PlayLine(name: "在线播放",
+                                 episodes: [
+                    Episode(name: "播放",
+                            url: "htmlpage://"
+                                + detail.absoluteString),
+                ])],
+                sourceKind: "jable"))
+            if out.count >= 60 { break }
+        }
+        return out
+    }
+    static func lastMatch(_ pattern: String,
+                          in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern, options: [.caseInsensitive])
+        else { return nil }
+        let ns = text as NSString
+        guard let match = regex.matches(
+            in: text,
+            range: NSRange(location: 0, length: ns.length))
+            .last, match.numberOfRanges > 1
+        else { return nil }
+        return ns.substring(with: match.range(at: 1))
     }
 }
 

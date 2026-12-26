@@ -113,7 +113,7 @@ final class ReverseSourceTests: XCTestCase {
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
             ["黄果", "采集源1", "采集源2", "采集源3",
-             "Perverzija", "SupJav"])
+             "Perverzija", "SupJav", "Jable"])
         // Unverified original families stay disabled slots.
         XCTAssertTrue(VideoSourceStore.presets
             .filter { ["GetAV", "TXVlog",
@@ -189,5 +189,42 @@ final class ReverseSourceTests: XCTestCase {
         let items = OnlineSubtitles.parseSubtitleCat(html: html)
         XCTAssertEqual(items.count, 1)
         XCTAssertEqual(items[0].source, "SubtitleCat")
+    }
+
+    func testJableEmbeddedConfigParse() {
+        let source = VideoSource(
+            name: "Jable", apiBase: "https://jable.tv",
+            kind: "jable")
+        XCTAssertEqual(JableClient.categories
+            .map { $0.name }, ["最近更新", "全新上市"])
+        let html = """
+        <div class="video-img-box">
+          <img data-src="https://img.example/a.jpg">
+          <span class="label">HD</span>
+          <h6><a href="/videos/demo-1/">演示标题一</a></h6>
+        </div>
+        <div class="video-img-box">
+          <img data-src="https://img.example/b.jpg">
+          <h6><a href="https://jable.tv/videos/demo-2/">演示标题二</a></h6>
+        </div>
+        """
+        let videos = JableClient.parseCards(
+            html: html,
+            base: URL(string: "https://jable.tv")!,
+            source: source)
+        XCTAssertEqual(videos.count, 2)
+        XCTAssertEqual(videos[0].poster,
+                       "https://img.example/a.jpg")
+        XCTAssertEqual(videos[0].remarks, "HD")
+        XCTAssertEqual(videos[1].poster,
+                       "https://img.example/b.jpg")
+        XCTAssertTrue(videos[0].lines[0].episodes[0].url
+            .hasPrefix("htmlpage://"))
+        // Embedded play rule: hlsUrl in detail page.
+        let stream = HTMLSourceClient.extractStream(
+            html: "hlsUrl = 'https://cdn.example/v.m3u8'",
+            base: URL(string: "https://jable.tv")!)
+        XCTAssertEqual(stream?.absoluteString,
+                       "https://cdn.example/v.m3u8")
     }
 }

@@ -99,8 +99,12 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(imported[1].kind, "html")
     }
 
-    func testNoPresetStationsAndTVBoxImport() throws {
-        XCTAssertTrue(VideoSourceStore.presets.isEmpty)
+    func testPresetStationsAndTVBoxImport() throws {
+        XCTAssertEqual(VideoSourceStore.presets
+            .map { $0.name },
+            ["采集源1", "采集源2", "采集源3"])
+        XCTAssertTrue(VideoSourceStore.presets
+            .allSatisfy { $0.enabled && !$0.apiBase.isEmpty })
         XCTAssertEqual(VideoSourceStore.mockCategories
             .map { $0.name }, ["电影", "电视剧", "动漫"])
         XCTAssertEqual(VideoSourceStore

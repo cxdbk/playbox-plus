@@ -134,16 +134,48 @@ final class VideoSourceStore: ObservableObject {
                         source.apiBase.contains($0)
                     }
             }
-            _sources = Published(initialValue: merged)
+            // v1.8.40: seed verified collection presets
+            // once into existing installs (user deletions
+            // afterwards are respected via the seed flag).
+            var seeded = merged
+            if !UserDefaults.standard.bool(
+                forKey: "pb-presets-v1840") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-presets-v1840")
+                for preset in Self.presets where !seeded
+                    .contains(where: {
+                        $0.apiBase == preset.apiBase
+                    }) {
+                    seeded.append(preset)
+                }
+            }
+            _sources = Published(initialValue: seeded)
         } else {
             _sources = Published(initialValue: Self.presets)
         }
     }
 
-    /// No preset resource stations (v1.8.39): fresh
-    /// installs start empty and guide the user to add a
-    /// collection API or import a TVBox config.
-    static let presets: [VideoSource] = []
+    /// Verified collection presets (v1.8.40): each was
+    /// curl-checked 2026-12-26 for ac=list categories,
+    /// ac=detail list and wd search returning real titles
+    /// with m3u8 play URLs and posters. Neutral names;
+    /// the removed resource-station batch stays removed.
+    /// Candidates that failed verification (dead host,
+    /// non-JSON, search unsupported/ignored) are excluded.
+    static let presets: [VideoSource] = [
+        VideoSource(
+            name: "采集源1",
+            apiBase: "https://hhzyapi.com/api.php/provide/vod/from/hhm3u8/",
+            enabled: true, preset: true),
+        VideoSource(
+            name: "采集源2",
+            apiBase: "https://360zy.com/api.php/provide/vod/",
+            enabled: true, preset: true),
+        VideoSource(
+            name: "采集源3",
+            apiBase: "http://caiji.dyttzyapi.com/api.php/provide/vod/from/dyttm3u8/",
+            enabled: true, preset: true),
+    ]
 
     private func persist() {
         guard !Self.isMock,

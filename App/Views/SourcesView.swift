@@ -1349,7 +1349,7 @@ struct PosterImage: View {
                     CCOptions(kCCOptionPKCS7Padding),
                     key, key.count, iv,
                     inBuf.baseAddress, data.count,
-                    outBuf.baseAddress, out.count, &moved)
+                    outBuf.baseAddress, outBuf.count, &moved)
             }
         }
         guard status == kCCSuccess, moved > 0 else {

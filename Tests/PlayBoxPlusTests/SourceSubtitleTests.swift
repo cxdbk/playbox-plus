@@ -101,10 +101,15 @@ final class ReverseSourceTests: XCTestCase {
 
     func testPresetStationsAndTVBoxImport() throws {
         XCTAssertEqual(VideoSourceStore.presets
+            .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["采集源1", "采集源2", "采集源3"])
+            ["采集源1", "采集源2", "采集源3", "Perverzija"])
+        // Unverified original families stay disabled slots.
         XCTAssertTrue(VideoSourceStore.presets
-            .allSatisfy { $0.enabled && !$0.apiBase.isEmpty })
+            .filter { ["SupJav", "GetAV", "TXVlog",
+                       "INSAV", "MRDS", "HDDJ"]
+                .contains($0.name) }
+            .allSatisfy { !$0.enabled })
         XCTAssertEqual(VideoSourceStore.mockCategories
             .map { $0.name }, ["电影", "电视剧", "动漫"])
         XCTAssertEqual(VideoSourceStore

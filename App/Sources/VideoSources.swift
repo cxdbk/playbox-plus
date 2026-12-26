@@ -139,12 +139,14 @@ final class VideoSourceStore: ObservableObject {
             // afterwards are respected via the seed flag).
             var seeded = merged
             if !UserDefaults.standard.bool(
-                forKey: "pb-presets-v1841") {
+                forKey: "pb-presets-v1844") {
                 UserDefaults.standard.set(
-                    true, forKey: "pb-presets-v1841")
+                    true, forKey: "pb-presets-v1844")
                 for preset in Self.presets where !seeded
                     .contains(where: {
-                        $0.apiBase == preset.apiBase
+                        $0.name == preset.name
+                            || (!$0.apiBase.isEmpty
+                                && $0.apiBase == preset.apiBase)
                     }) {
                     seeded.append(preset)
                 }
@@ -188,6 +190,44 @@ final class VideoSourceStore: ObservableObject {
             name: "采集源3",
             apiBase: "http://caiji.dyttzyapi.com/api.php/provide/vod/from/dyttm3u8/",
             enabled: true, preset: true),
+        // Original-app families (v1.8.44): each candidate
+        // was live-checked 2026-12-26. Only Perverzija
+        // verified end to end (WP REST search + player
+        // iframe m3u8 loader, playlist 200 with referer),
+        // so only it ships enabled. The rest stay honest
+        // slots: SupJav/GetAV behind bot-wall 403 from
+        // this network, HDDJ detail pages carry only
+        // netdisk links (no stream), TXVlog/INSAV/MRDS
+        // need signed/private APIs not recovered.
+        VideoSource(
+            name: "Perverzija",
+            apiBase: "https://tube.perverzija.com",
+            enabled: true, preset: true, kind: "html",
+            note: "已验证搜索与播放"),
+        VideoSource(
+            name: "SupJav", apiBase: "",
+            enabled: false, preset: true, kind: "html",
+            note: "站点防护拦截，待可用地址"),
+        VideoSource(
+            name: "GetAV", apiBase: "",
+            enabled: false, preset: true, kind: "html",
+            note: "站点防护拦截，待可用地址"),
+        VideoSource(
+            name: "TXVlog", apiBase: "",
+            enabled: false, preset: true, kind: "txapi",
+            note: "私有签名接口，待可用地址"),
+        VideoSource(
+            name: "INSAV", apiBase: "",
+            enabled: false, preset: true, kind: "private",
+            note: "私有签名接口，待可用地址"),
+        VideoSource(
+            name: "MRDS", apiBase: "",
+            enabled: false, preset: true, kind: "private",
+            note: "未确认可用站点"),
+        VideoSource(
+            name: "HDDJ", apiBase: "",
+            enabled: false, preset: true, kind: "html",
+            note: "详情只有网盘链接，无直链播放"),
     ]
 
     private func persist() {
@@ -277,6 +317,10 @@ final class VideoSourceStore: ObservableObject {
         -> [SourceCategory] {
         if Self.isMock { return Self.mockCategories }
         if source.kind == "one" { return [] }
+        if source.kind == "html" {
+            return await HTMLSourceClient
+                .categories(source: source)
+        }
         return (try? await MacCMSClient
             .categories(source: source)) ?? []
     }
@@ -290,6 +334,11 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "one" {
             return try await OneCloudClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
+        if source.kind == "html" {
+            return try await HTMLSourceClient.list(
                 source: source, categoryID: categoryID,
                 page: page)
         }
@@ -729,68 +778,79 @@ enum HTMLSourceClient {
         "/index.php?search=", "/search/",
     ]
 
-    private static func fetch(
-        source: VideoSource, query: String) async throws
-        -> MacCMSClient.Response {
-        var base = source.apiBase
-        if !base.hasSuffix("/") && !base.contains("?") {
-            base += "/"
-        }
-        let separator = base.contains("?") ? "&" : "?"
-        guard let url = URL(
-            string: "\(base)\(separator)\(query)")
-        else {
-            throw NSError(domain: "MacCMS", code: -1,
-                          userInfo: [NSLocalizedDescriptionKey:
-                                        "接口地址无效"])
-        }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 15
-        request.setValue(
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
-            forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared
-            .data(for: request)
-        if let http = response as? HTTPURLResponse,
-           http.statusCode != 200 {
-            throw NSError(domain: "MacCMS",
-                          code: http.statusCode,
-                          userInfo: [NSLocalizedDescriptionKey:
-                                        "HTTP \(http.statusCode)"])
-        }
-        return try JSONDecoder().decode(
-            MacCMSClient.Response.self, from: data)
-    }
-
-    /// ?ac=list -> top-level categories.
-    static func categories(source: VideoSource) async throws
+    /// WordPress REST categories (Perverzija verified
+    /// 2026-12-26); non-WP html sites get no categories.
+    static func categories(source: VideoSource) async
         -> [SourceCategory] {
-        let decoded = try await fetch(source: source,
-                                      query: "ac=list")
-        return (decoded.categories ?? []).compactMap { item in
-            guard let id = item.type_id?.value,
-                  let name = item.type_name,
+        guard let base = SourceClients.baseURL(source.apiBase),
+              let url = URL(string: base.absoluteString
+                + "/wp-json/wp/v2/categories?per_page=50&orderby=count&order=desc"),
+              let text = try? await SourceClients.fetchText(url),
+              let data = text.data(using: .utf8),
+              let items = try? JSONSerialization
+                .jsonObject(with: data) as? [[String: Any]]
+        else { return [] }
+        return items.compactMap { item in
+            guard let id = item["id"] as? Int,
+                  let name = item["name"] as? String,
                   !name.isEmpty,
-                  (item.type_pid?.value ?? "0") == "0"
+                  ((item["count"] as? Int) ?? 0) > 0
             else { return nil }
-            return SourceCategory(id: id, name: name)
+            return SourceCategory(
+                id: String(id),
+                name: MacCMSClient.stripHTML(name))
         }
     }
 
-    /// ?ac=detail&t=<分类>&pg=<页> -> poster list page.
+    /// WP REST post list -> poster grid page; falls back
+    /// to homepage anchor parsing for non-WP sites.
     static func list(source: VideoSource,
                      categoryID: String, page: Int)
         async throws
         -> (videos: [SourceVideo], pageCount: Int) {
-        var query = "ac=detail&pg=\(page)"
-        if !categoryID.isEmpty {
-            query += "&t=\(categoryID)"
+        guard let base = SourceClients.baseURL(source.apiBase)
+        else {
+            throw NSError(domain: "Source", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "站点地址无效"])
         }
-        let decoded = try await fetch(source: source,
-                                      query: query)
-        return ((decoded.list ?? []).map {
-            video(from: $0, source: source)
-        }, decoded.pagecount ?? page)
+        var path = "/wp-json/wp/v2/posts?per_page=24&page=\(page)&_fields=link,title"
+        if !categoryID.isEmpty {
+            path += "&categories=\(categoryID)"
+        }
+        if let url = URL(string: base.absoluteString + path),
+           let text = try? await SourceClients.fetchText(url),
+           let data = text.data(using: .utf8),
+           let items = try? JSONSerialization
+               .jsonObject(with: data) as? [[String: Any]],
+           !items.isEmpty {
+            return (items.compactMap {
+                wpVideo(from: $0, source: source)
+            }, page + 1)
+        }
+        let html = try await SourceClients.fetchText(base)
+        return (parseSearch(html: html, base: base,
+                            source: source), 1)
+    }
+
+    static func wpVideo(from item: [String: Any],
+                        source: VideoSource) -> SourceVideo? {
+        let link = (item["link"] as? String)
+            ?? (item["url"] as? String) ?? ""
+        let title = ((item["title"] as? [String: Any])?["rendered"]
+            as? String) ?? (item["title"] as? String) ?? ""
+        let clean = MacCMSClient.stripHTML(title)
+        guard link.hasPrefix("http"), clean.count >= 2
+        else { return nil }
+        return SourceVideo(
+            sourceID: source.id, sourceName: source.name,
+            vodID: link, title: clean, poster: "",
+            remarks: "", year: "", area: "",
+            typeName: "", intro: "",
+            lines: [PlayLine(name: "在线播放", episodes: [
+                Episode(name: "播放",
+                        url: "htmlpage://" + link),
+            ])])
     }
 
     static func search(source: VideoSource,
@@ -804,6 +864,18 @@ enum HTMLSourceClient {
         }
         let encoded = keyword.addingPercentEncoding(
             withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        if let url = URL(string: base.absoluteString
+            + "/wp-json/wp/v2/search?search=" + encoded
+            + "&per_page=24"),
+           let text = try? await SourceClients.fetchText(url),
+           let data = text.data(using: .utf8),
+           let items = try? JSONSerialization
+               .jsonObject(with: data) as? [[String: Any]] {
+            let videos = items.compactMap {
+                wpVideo(from: $0, source: source)
+            }
+            if !videos.isEmpty { return videos }
+        }
         var lastError: Error?
         for path in searchPaths {
             guard let url = URL(
@@ -880,6 +952,25 @@ enum HTMLSourceClient {
                                         "详情地址无效"])
         }
         let html = try await SourceClients.fetchText(url)
+        // Player-iframe sites (Perverzija verified): the
+        // detail page embeds a player whose script holds
+        // video_id + m3u8_loader_url; stream is their
+        // concatenation. Preview mp4s in the page are
+        // ignored on purpose.
+        if let iframe = firstMatch(
+            "<iframe[^>]*src=\"([^\"]+player[^\"]+)\"",
+            in: html),
+           let iframeURL = URL(string: iframe),
+           let playerHTML = try? await SourceClients
+               .fetchText(iframeURL),
+           let videoID = firstMatch(
+               "var video_id = `([^`]+)`", in: playerHTML),
+           let loader = firstMatch(
+               "var m3u8_loader_url = `([^`]+)`",
+               in: playerHTML),
+           let stream = URL(string: loader + videoID) {
+            return stream
+        }
         if let found = extractStream(html: html, base: url) {
             return found
         }

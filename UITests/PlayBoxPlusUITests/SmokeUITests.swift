@@ -541,25 +541,10 @@ final class SmokeUITests: XCTestCase {
             "left drag should show brightness HUD")
         screenshot(app, "18-player-gesture-hud")
 
-        // v1.8.57: manual volume button bar on the right edge;
-        // tapping + shows the realtime percent tip at the top.
-        let volumeUp = element(app, "player-volume-up")
-        XCTAssertTrue(volumeUp.waitForExistence(timeout: 5),
-                      "volume button bar should exist")
-        XCTAssertGreaterThan(volumeUp.frame.midX,
-                             app.frame.width / 2,
-                             "volume bar sits on the right side")
-        volumeUp.tap()
-        XCTAssertTrue(
-            element(app, "player-volume-hud")
-                .waitForExistence(timeout: 3),
-            "volume + tap should show percent tip")
-        XCTAssertLessThan(
-            element(app, "player-volume-hud").frame.midY,
-            app.frame.height / 2,
-            "percent tip sits at the top of the player")
-        element(app, "player-volume-down").tap()
-        screenshot(app, "18b-player-volume-bar")
+        // v1.8.64: no right-edge volume bar (gesture only).
+        XCTAssertFalse(element(app, "player-volume-bar").exists,
+                       "right volume bar should not show")
+        XCTAssertFalse(element(app, "player-volume-up").exists)
 
         // Right-half vertical drag = volume HUD.
         let rightStart = app.coordinate(
@@ -581,6 +566,11 @@ final class SmokeUITests: XCTestCase {
             volumeHUD.waitForExistence(timeout: 3)
                 || labelExists(app, containing: "音量", timeout: 2),
             "right drag should show volume HUD")
+        if volumeHUD.exists {
+            XCTAssertLessThan(volumeHUD.frame.midY,
+                              app.frame.height / 2,
+                              "volume tip sits at the top")
+        }
     }
 
     /// Magnet self-test (v1.4.1): paste a known magnet link on the

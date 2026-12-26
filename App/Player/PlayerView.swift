@@ -89,6 +89,7 @@ struct PlayerView: View {
     /// after the volume drag ended and removed the volume HUD
     /// before XCUI's first snapshot landed).
     @State private var levelHUDGeneration = 0
+    @State private var lastObservedVolume: Float?
     @State private var seekFlash: SeekFlash?
     @State private var isLandscape = false
     /// Fullscreen state machine (v1.8 freeze fix): `isLandscape`
@@ -242,9 +243,6 @@ struct PlayerView: View {
             } else if let hudText {
                 hud(hudText)
             }
-            if let levelHUD {
-                levelIndicator(levelHUD)
-            }
             if boostRate != nil {
                 Text("2x 倍速播放中")
                     .font(.headline.monospacedDigit())
@@ -281,6 +279,15 @@ struct PlayerView: View {
                 topBar
             }
         }
+        // Realtime level tip pinned to the top as an overlay
+        // (v1.8.64): inside the ZStack it could sit behind the
+        // bars / centred, so volume-key changes showed nothing
+        // at the top on device.
+        .overlay(alignment: .top) {
+            if let levelHUD {
+                levelIndicator(levelHUD)
+            }
+        }
         .overlay(alignment: .topLeading) {
             if !locked {
                 netSpeedCapsule
@@ -314,15 +321,6 @@ struct PlayerView: View {
                 .padding(.leading, barPadding)
             }
         }
-        // v1.8.57: manual volume button bar on the right edge
-        // (+ / - step buttons) instead of relying on the
-        // right-half swipe alone.
-        .overlay(alignment: .trailing) {
-            if controlsVisible, !locked {
-                volumeButtonBar
-                    .padding(.trailing, barPadding)
-            }
-        }
         .overlay(alignment: .bottom) {
             if controlsVisible, !locked,
                resolveError == nil, controller.errorText == nil {
@@ -344,6 +342,16 @@ struct PlayerView: View {
         .navigationBarHidden(true)
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(!controlsVisible)
+        // Physical volume keys: MPVolumeView suppresses the
+        // system HUD, so observe outputVolume and show our
+        // top tip instead (v1.8.64; previously nothing showed).
+        .onReceive(AVAudioSession.sharedInstance()
+            .publisher(for: \.outputVolume)) { volume in
+            defer { lastObservedVolume = volume }
+            guard let last = lastObservedVolume,
+                  abs(volume - last) > 0.001 else { return }
+            showLevelHUD(kind: .volume, value: CGFloat(volume))
+        }
         .onAppear {
             // v1.8: do NOT force landscape on open. The old code
             // rotated to landscape and set isLandscape=true
@@ -624,14 +632,12 @@ struct PlayerView: View {
             let level = min(max(
                 anchor.startBrightness - dy / height, 0.01), 1)
             UIScreen.main.brightness = level
-            levelHUDGeneration += 1
-            levelHUD = LevelHUD(kind: .brightness, value: level)
+            showLevelHUD(kind: .brightness, value: level)
         case .volume:
             let level = min(max(
                 anchor.startVolume - Float(dy / height), 0), 1)
             setSystemVolume(level)
-            levelHUDGeneration += 1
-            levelHUD = LevelHUD(kind: .volume, value: CGFloat(level))
+            showLevelHUD(kind: .volume, value: CGFloat(level))
         }
     }
 
@@ -639,61 +645,23 @@ struct PlayerView: View {
         let level = min(max(
             AVAudioSession.sharedInstance().outputVolume + delta, 0), 1)
         setSystemVolume(level)
+        showLevelHUD(kind: .volume, value: CGFloat(level))
+    }
+
+    /// Show the top realtime level tip and schedule its clear;
+    /// generation-guarded so rapid changes keep it up.
+    private func showLevelHUD(kind: LevelHUD.Kind, value: CGFloat) {
         levelHUDGeneration += 1
-        levelHUD = LevelHUD(kind: .volume, value: CGFloat(level))
+        levelHUD = LevelHUD(kind: kind, value: value)
         let generation = levelHUDGeneration
-        let hold: TimeInterval = TaskStore.isUITest ? 8 : 0.9
+        let hold: TimeInterval = TaskStore.isUITest ? 8 : 1.2
         DispatchQueue.main.asyncAfter(deadline: .now() + hold) {
-            if levelHUD?.kind == .volume,
-               levelHUDGeneration == generation {
-                withAnimation { levelHUD = nil }
+            if levelHUDGeneration == generation, dragAnchor == nil {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    levelHUD = nil
+                }
             }
         }
-    }
-
-    /// Right-edge manual volume bar: + raises, - lowers by
-    /// 1/16 per tap; the realtime percent tip shows at the
-    /// top of the player (levelIndicator).
-    private var volumeButtonBar: some View {
-        VStack(spacing: 2) {
-            volumeStepButton(icon: "plus", label: "音量加",
-                             identifier: "player-volume-up") {
-                adjustVolume(by: 1.0 / 16)
-            }
-            Image(systemName: "speaker.wave.2.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.85))
-                .frame(width: 44, height: 30)
-            volumeStepButton(icon: "minus", label: "音量减",
-                             identifier: "player-volume-down") {
-                adjustVolume(by: -1.0 / 16)
-            }
-        }
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(
-            .white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("player-volume-bar")
-    }
-
-    private func volumeStepButton(
-        icon: String, label: String, identifier: String,
-        action: @escaping () -> Void) -> some View {
-        Button {
-            PBHaptics.tap()
-            action()
-            scheduleHideControls()
-        } label: {
-            Image(systemName: icon)
-                .font(.system(size: 17, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-        .accessibilityIdentifier(identifier)
     }
 
     private func setSystemVolume(_ level: Float) {
@@ -1398,7 +1366,6 @@ struct PlayerView: View {
     /// (v1.8.57, was side vertical bars): icon + horizontal
     /// bar + percent for brightness / volume.
     private func levelIndicator(_ hud: LevelHUD) -> some View {
-        VStack {
             HStack(spacing: 10) {
                 Image(systemName: hud.kind == .brightness
                       ? "sun.max.fill"
@@ -1423,8 +1390,6 @@ struct PlayerView: View {
             .padding(.horizontal, 16)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.15)))
-            Spacer()
-        }
         .padding(.top, isRegular ? 84 : 72)
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)

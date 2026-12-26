@@ -23,9 +23,9 @@ final class FavoritesTests: XCTestCase {
         FavoritesStore(defaults: defaults, key: "favorites-test")
     }
 
-    private let hash = "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c"
+    private let torrentHash = "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c"
     private var magnet: String {
-        "magnet:?xt=urn:btih:\(hash)&dn=Big+Buck+Bunny"
+        "magnet:?xt=urn:btih:\(torrentHash)&dn=Big+Buck+Bunny"
     }
     private let date = Date(timeIntervalSince1970: 1_700_000_000)
 
@@ -55,7 +55,7 @@ final class FavoritesTests: XCTestCase {
         let store = makeStore()
         let item = FavoriteItem.link(magnet, createdAt: date)
         XCTAssertEqual(item.title, "Big Buck Bunny")
-        XCTAssertEqual(item.infoHash, hash)
+        XCTAssertEqual(item.infoHash, torrentHash)
         XCTAssertTrue(store.add(item), "first add is new")
         XCTAssertTrue(store.contains(item))
         XCTAssertEqual(store.items.count, 1)
@@ -67,7 +67,7 @@ final class FavoritesTests: XCTestCase {
         // Same torrent, different name/trackers/casing:
         // one favorite, latest snapshot wins, moved front.
         let again = FavoriteItem.link(
-            "magnet:?xt=urn:btih:\(hash.uppercased())"
+            "magnet:?xt=urn:btih:\(torrentHash.uppercased())"
                 + "&dn=BBB&tr=udp://tracker.example:80",
             createdAt: date)
         XCTAssertFalse(store.add(again), "re-add is not new")

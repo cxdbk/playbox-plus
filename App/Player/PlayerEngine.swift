@@ -179,6 +179,8 @@ final class PlayerController: ObservableObject {
         triedKernels = []
         let resolved = autoMode
             ? PlayerKernel.resolved(url: url, title: title) : preference
+        PlayHistory.record(url: url, title: title,
+                           position: savedPosition(for: url))
         activate(resolved, startAt: savedPosition(for: url))
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5,
@@ -363,6 +365,10 @@ final class PlayerController: ObservableObject {
     }
 
     func stop() {
+        if let url {
+            PlayHistory.record(url: url, title: title,
+                               position: currentTime)
+        }
         if let url, duration > 0, currentTime > 5,
            currentTime < duration - 10 {
             UserDefaults.standard.set(

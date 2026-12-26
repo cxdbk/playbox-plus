@@ -418,9 +418,26 @@ final class TaskStore: ObservableObject {
 
     // MARK: - Local files
 
-    /// Media files already on disk under Documents/Downloads (downloaded by
-    /// an engine, or copied in through the Files app thanks to file sharing).
+    /// Downloaded media files only (v1.8.20): payloads of
+    /// local tasks that have not finished are excluded — the
+    /// engine pre-creates them in Downloads, so scanning the
+    /// folder listed half-downloaded / streamed files as if
+    /// they were downloaded videos (user: 本地页实际是播放
+    /// 记录). Cloud-downloaded and Files-app imports are not
+    /// task payloads and stay listed.
     func localMediaFiles() -> [URL] {
+        let unfinished = Set(tasks.filter {
+            !$0.isCloudTask && $0.status != .completed
+        }.flatMap { task in
+            task.files.flatMap { file -> [String] in
+                [file.localRelativePath.map {
+                    documentsDirectory.appendingPathComponent($0)
+                        .standardizedFileURL.path
+                },
+                 downloadsDirectory.appendingPathComponent(file.path)
+                    .standardizedFileURL.path].compactMap { $0 }
+            }
+        })
         guard let enumerator = fileManager.enumerator(
             at: downloadsDirectory,
             includingPropertiesForKeys: [.fileSizeKey],
@@ -431,7 +448,8 @@ final class TaskStore: ObservableObject {
         ]
         return enumerator.compactMap { item in
             guard let url = item as? URL,
-                  mediaExtensions.contains(url.pathExtension.lowercased())
+                  mediaExtensions.contains(url.pathExtension.lowercased()),
+                  !unfinished.contains(url.standardizedFileURL.path)
             else { return nil }
             return url
         }.sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -455,6 +473,7 @@ final class TaskStore: ObservableObject {
             UserDefaults.standard.removeObject(
                 forKey: "playbox.resume." + url.absoluteString)
         }
+        PlayHistory.remove(urls: urls)
         var changed = false
         for index in tasks.indices where !tasks[index].isCloudTask {
             var taskTouched = false

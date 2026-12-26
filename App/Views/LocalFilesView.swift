@@ -11,6 +11,7 @@ import SwiftUI
 struct LocalFilesView: View {
     @EnvironmentObject private var store: TaskStore
     @State private var files: [URL] = []
+    @State private var history: [PlayHistoryEntry] = []
     @State private var selecting = false
     @State private var selected: Set<URL> = []
     @State private var deleteTargets: [URL] = []
@@ -40,27 +41,56 @@ struct LocalFilesView: View {
     }
 
     var body: some View {
-        Group {
-            if files.isEmpty {
-                EmptyStateView(
-                    title: "本地暂无媒体文件",
-                    systemImage: "folder",
-                    message: "下载完成的文件会出现在这里；也可以通过「文件」App 把视频拷进本应用的 Downloads 文件夹。")
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(files, id: \.self) { url in
-                            row(url)
-                            Divider()
-                                .overlay(Color.white.opacity(0.12))
-                                .padding(.leading, 20)
-                        }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                sectionHeader("已下载文件", id: "local-downloaded-section")
+                if files.isEmpty {
+                    Text("还没有下载完成的文件。本地或云端下载到本地完成后会出现在这里；也可以通过「文件」App 把视频拷进 Downloads 文件夹。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                } else {
+                    ForEach(files, id: \.self) { url in
+                        row(url)
+                        Divider()
+                            .overlay(Color.white.opacity(0.12))
+                            .padding(.leading, 20)
                     }
-                    .padding(.vertical, 6)
+                }
+                HStack {
+                    sectionHeader("播放记录", id: "play-history-section")
+                    Spacer()
+                    if !history.isEmpty {
+                        Button("清除记录") {
+                            PlayHistory.clear()
+                            history = []
+                            PBHaptics.tap()
+                            toast = .ok("播放记录已清除，文件不受影响")
+                        }
+                        .font(.subheadline)
+                        .accessibilityIdentifier("history-clear")
+                        .padding(.trailing, 20)
+                    }
+                }
+                if history.isEmpty {
+                    Text("暂无播放记录，播过的视频会出现在这里（只是记录，不占文件空间）。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                } else {
+                    ForEach(history) { entry in
+                        historyRow(entry)
+                        Divider()
+                            .overlay(Color.white.opacity(0.12))
+                            .padding(.leading, 20)
+                    }
                 }
             }
+            .padding(.vertical, 6)
         }
-        .navigationTitle("本地文件")
+        .navigationTitle("已下载文件")
         .pbGlassBar(.navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .scrollContentBackground(.hidden)
@@ -267,6 +297,68 @@ struct LocalFilesView: View {
         .accessibilityIdentifier("local-file-\(url.lastPathComponent)")
     }
 
+    private func sectionHeader(_ title: String, id: String) -> some View {
+        Text(title)
+            .font(.headline)
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 6)
+            .accessibilityIdentifier(id)
+    }
+
+    private func historyRow(_ entry: PlayHistoryEntry) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                PBHaptics.tap()
+                if let url = entry.url { playURL = url }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: entry.isLocal
+                          ? "film" : "cloud")
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.title).lineLimit(2)
+                        Text(historySubtitle(entry))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "play.circle")
+                        .foregroundStyle(PBTheme.accent)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button {
+                PBHaptics.tap()
+                PlayHistory.remove(urlString: entry.urlString)
+                history = PlayHistory.all()
+                toast = .ok("记录已删除，文件不受影响")
+            } label: {
+                Image(systemName: "trash")
+                    .foregroundStyle(.red.opacity(0.85))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("删除记录")
+            .accessibilityIdentifier("history-delete-\(entry.title)")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 11)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("history-entry-\(entry.title)")
+    }
+
+    private func historySubtitle(_ entry: PlayHistoryEntry) -> String {
+        let date = entry.lastPlayed.formatted(
+            date: .abbreviated, time: .shortened)
+        let pos = entry.position > 5
+            ? " · 看到 \(Int(entry.position) / 60):\(String(format: "%02d", Int(entry.position) % 60))"
+            : ""
+        return (entry.isLocal ? "本地文件" : "云端/在线") + " · " + date + pos
+    }
+
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .navigationBarTrailing) {
@@ -312,6 +404,7 @@ struct LocalFilesView: View {
 
     private func reload() {
         files = store.localMediaFiles()
+        history = PlayHistory.all()
         selected.formIntersection(files)
     }
 
@@ -337,5 +430,8 @@ struct LocalFilesView: View {
                 try? Data(repeating: 0, count: 1024).write(to: url)
             }
         }
+        PlayHistory.seedMock(
+            url: dir.appendingPathComponent("uitest-history.mp4"),
+            title: "uitest-history.mp4")
     }
 }

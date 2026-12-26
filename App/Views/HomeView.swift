@@ -179,7 +179,12 @@ struct HomeView: View {
             HStack {
                 Image(systemName: "film.stack")
                     .foregroundStyle(PBTheme.accent)
-                Text("本地视频")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已下载文件")
+                    Text("本地下载完成的文件 · 播放记录单独分区")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.caption)

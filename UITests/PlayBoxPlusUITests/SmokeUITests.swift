@@ -895,6 +895,26 @@ final class SmokeUITests: XCTestCase {
                       "mock local file A should render")
         XCTAssertTrue(rowB.exists && rowC.exists,
                       "mock local files B/C should render")
+        // v1.8.20: downloaded files and play history are
+        // separate sections; deleting a record must not
+        // delete a file.
+        XCTAssertTrue(element(app, "local-downloaded-section").exists,
+                      "downloaded section should render")
+        let historyEntry = element(
+            app, "history-entry-uitest-history.mp4")
+        scrollUntilHittable(app, historyEntry)
+        XCTAssertTrue(historyEntry.exists,
+                      "history entry should render in its section")
+        XCTAssertTrue(element(app, "play-history-section").exists,
+                      "history section should render")
+        element(app, "history-delete-uitest-history.mp4").tap()
+        XCTAssertTrue(toast(app, containing: "记录已删除", timeout: 8),
+                      "history delete should toast")
+        XCTAssertFalse(historyEntry.exists,
+                       "history entry gone after record delete")
+        scrollUntilHittable(app, rowA)
+        XCTAssertTrue(rowA.exists,
+                      "deleting a record must not delete files")
         screenshot(app, "26-local-files")
 
         func confirmDelete() {

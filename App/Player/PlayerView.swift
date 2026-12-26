@@ -780,13 +780,20 @@ struct PlayerView: View {
     private var bottomBar: some View {
             VStack(spacing: 10) {
                 progressBar
-                HStack(spacing: isRegular ? 22 : 14) {
+                // Compact episode mode adds prev/next buttons;
+                // without tighter spacing the time label was
+                // squeezed into a vertical one-char-per-line
+                // column (run #95 screenshot 38-episode-player,
+                // also present in delivered 1.8.54).
+                HStack(spacing: isRegular ? 22
+                       : (episodes.count > 1 ? 8 : 10)) {
                     Button { togglePlayWithHUD() } label: {
                         Image(systemName: controller.isPlaying
                               ? "pause.fill" : "play.fill")
                             .font(.system(size: isRegular ? 30 : 24,
                                           weight: .semibold))
-                            .frame(width: 44, height: 40)
+                            .frame(width: isRegular ? 44 : 40,
+                                   height: 40)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel(controller.isPlaying
@@ -798,7 +805,7 @@ struct PlayerView: View {
                         } label: {
                             Image(systemName:
                                 "backward.end.fill")
-                                .frame(width: 36, height: 40)
+                                .frame(width: 30, height: 40)
                                 .contentShape(Rectangle())
                         }
                         .disabled(!hasPrevEpisode)
@@ -811,7 +818,7 @@ struct PlayerView: View {
                         } label: {
                             Image(systemName:
                                 "forward.end.fill")
-                                .frame(width: 36, height: 40)
+                                .frame(width: 30, height: 40)
                                 .contentShape(Rectangle())
                         }
                         .disabled(!hasNextEpisode)
@@ -821,8 +828,15 @@ struct PlayerView: View {
                             "player-next-episode")
                     }
                     Text("\(timeText(scrubPreview ?? controller.currentTime)) / \(timeText(controller.duration))")
-                        .font(.subheadline.monospacedDigit())
+                        .font((!isRegular && episodes.count > 1
+                               ? Font.caption : Font.subheadline)
+                            .monospacedDigit())
                         .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .fixedSize(horizontal: true,
+                                   vertical: false)
+                        .accessibilityIdentifier("player-time")
                     Spacer(minLength: 4)
                     rateMenu
                     aspectButton
@@ -904,10 +918,20 @@ struct PlayerView: View {
             HStack(spacing: 4) {
                 Image(systemName: "aspectratio")
                     .font(.system(size: 15, weight: .semibold))
-                Text(controller.aspect.label)
-                    .font(.caption.bold())
+                // Icon-only in compact episode mode: the
+                // 4-char label plus prev/next buttons left
+                // no room for the time label (run #95).
+                // Tap still flashes the label in the HUD.
+                if isRegular || episodes.count <= 1 {
+                    Text(controller.aspect.label)
+                        .font(.caption.bold())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true,
+                                   vertical: false)
+                }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal,
+                     !isRegular && episodes.count > 1 ? 8 : 10)
             .frame(height: 36)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
@@ -923,7 +947,7 @@ struct PlayerView: View {
                   ? "arrow.down.right.and.arrow.up.left"
                   : "arrow.up.left.and.arrow.down.right")
                 .font(.system(size: 17, weight: .semibold))
-                .frame(width: 44, height: 40)
+                .frame(width: isRegular ? 44 : 40, height: 40)
                 .background(.ultraThinMaterial, in: Circle())
                 .overlay(Circle().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Circle())

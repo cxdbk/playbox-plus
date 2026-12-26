@@ -1298,6 +1298,15 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(prev.exists)
         XCTAssertFalse(prev.isEnabled,
                        "prev disabled on first episode")
+        // Time label must stay on one line in episode mode
+        // (run #95: squeezed into a vertical column).
+        let time = element(app, "player-time")
+        XCTAssertTrue(time.waitForExistence(timeout: 5),
+                      "player time label should exist")
+        XCTAssertGreaterThan(time.frame.width, 60,
+            "time label one line, got \(time.frame)")
+        XCTAssertLessThan(time.frame.height, 30,
+            "time label not wrapped, got \(time.frame)")
         screenshot(app, "38-episode-player")
         next.tap()
         XCTAssertTrue(element(app, "player-hud")

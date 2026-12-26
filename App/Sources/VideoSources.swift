@@ -2306,41 +2306,43 @@ enum SourceConfigImport {
     /// Java original lowercases the whole decoded string,
     /// so the key is effectively lowercase — replicate.
     private static func cbcShell(_ hex: String) -> Data? {
-        guard let raw = hexDecode(hex),
-              let decoded = String(data: raw, encoding: .utf8)
+        // Parse raw bytes, not a UTF-8 string: the cipher
+        // between "#$" and the trailing iv is binary and
+        // is not valid UTF-8, so decoding the whole shell
+        // as text always fails.
+        guard let raw = hexDecode(hex) else { return nil }
+        let bytes = [UInt8](raw)
+        let prefix: [UInt8] = [0x24, 0x23] // "$#"
+        let separator: [UInt8] = [0x23, 0x24] // "#$"
+        guard bytes.count > 16, bytes.starts(with: prefix),
+              let sepIndex = (2..<(bytes.count - 1)).first(
+                  where: {
+                      Array(bytes[$0...($0 + 1)]) == separator
+                  })
         else { return nil }
-        let lowered = decoded.lowercased()
-        guard lowered.hasPrefix("$#"),
-              let separator = lowered.range(of: "#$")
-        else { return nil }
+        // Java original lowercases the whole decoded
+        // string, so the key/iv are effectively lowercase.
         let key = String(
-            lowered[lowered.index(lowered.startIndex,
-                                  offsetBy: 2)
-                    ..< separator.lowerBound])
-        guard key.count <= 16, lowered.count > 13
-        else { return nil }
-        let iv = String(lowered.suffix(13))
-        // Cipher hex sits between first 2324 and last 26
-        // hex chars (the 13-char iv).
-        guard let marker = hex.range(of: "2324"),
-              hex.count > 26 else { return nil }
-        let cipherHex = String(
-            hex[marker.upperBound...].dropLast(26))
-        guard let cipher = hexDecode(cipherHex) else {
-            return nil
-        }
-        if let plain = aesDecrypt(
-            cipher, key: padEnd16(key), iv: padEnd16(iv)),
-           isJSON(plain) {
-            return plain
-        }
-        // 16-byte iv variant some tools emit.
-        let iv16 = String(lowered.suffix(16))
-        let cipherHex16 = String(
-            hex[marker.upperBound...].dropLast(32))
-        if let cipher16 = hexDecode(cipherHex16) {
-            return aesDecrypt(cipher16, key: padEnd16(key),
-                              iv: padEnd16(iv16))
+            bytes: bytes[2..<sepIndex], encoding: .utf8)?
+            .lowercased()
+        guard let key, key.count <= 16 else { return nil }
+        let bodyStart = sepIndex + 2
+        // 13-char iv, plus the 16-byte iv variant some
+        // tools emit.
+        for ivLength in [13, 16] {
+            guard bytes.count > bodyStart + ivLength
+            else { continue }
+            let iv = String(
+                bytes: bytes.suffix(ivLength),
+                encoding: .utf8)?.lowercased()
+            guard let iv else { continue }
+            let cipher = Data(
+                bytes[bodyStart..<(bytes.count - ivLength)])
+            if let plain = aesDecrypt(
+                cipher, key: padEnd16(key),
+                iv: padEnd16(iv)), isJSON(plain) {
+                return plain
+            }
         }
         return nil
     }

@@ -34,12 +34,17 @@ jobs:
             echo "No iPhone simulator available on this runner; skipping simulator tests."
             exit 0
           fi
+          mkdir -p build
+          set -o pipefail
           xcodebuild test \
             -project PlayBoxPlus.xcodeproj \
             -scheme PlayBoxPlus \
             -destination "platform=iOS Simulator,id=$UDID" \
             -resultBundlePath build/TestResults.xcresult \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/test-iphone.log || {
+              grep -E 'error:|XCTAssert|Test Case.*failed|\*\* TEST FAILED' build/test-iphone.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+              exit 65
+            }
       # v1.5 iPad canvas: same UI tests (tabs/sidebar, magnet flow,
       # player) on an iPad simulator; screenshots are prefixed
       # ipad- by the test itself.
@@ -51,13 +56,18 @@ jobs:
             echo "No iPad simulator available on this runner; skipping iPad tests."
             exit 0
           fi
+          mkdir -p build
+          set -o pipefail
           xcodebuild test \
             -project PlayBoxPlus.xcodeproj \
             -scheme PlayBoxPlus \
             -destination "platform=iOS Simulator,id=$UDID" \
             -only-testing:PlayBoxPlusUITests \
             -resultBundlePath build/TestResults-iPad.xcresult \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/test-ipad.log || {
+              grep -E 'error:|XCTAssert|Test Case.*failed|\*\* TEST FAILED' build/test-ipad.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+              exit 65
+            }
       - name: Build (no signing)
         run: |
           xcodebuild build \

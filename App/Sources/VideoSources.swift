@@ -566,7 +566,7 @@ enum MacCMSClient {
         let decoded = try await fetch(source: source,
                                       query: query)
         return ((decoded.list ?? []).map {
-            video(from: $0, source: source)
+            MacCMSClient.video(from: $0, source: source)
         }, decoded.pagecount ?? page)
     }
 
@@ -579,7 +579,7 @@ enum MacCMSClient {
             source: source,
             query: "ac=detail&wd=\(encoded)")
         return (decoded.list ?? []).map {
-            video(from: $0, source: source)
+            MacCMSClient.video(from: $0, source: source)
         }
     }
 
@@ -693,7 +693,7 @@ enum SourceClients {
         let decoded = try await fetch(source: source,
                                       query: query)
         return ((decoded.list ?? []).map {
-            video(from: $0, source: source)
+            MacCMSClient.video(from: $0, source: source)
         }, decoded.pagecount ?? page)
     }
 
@@ -756,6 +756,7 @@ enum SourceClients {
 /// We fetch + cache the cloud token, then call the
 /// ONE play API with it when a base is configured;
 /// gate rejections surface verbatim, never fake data.
+@MainActor
 enum OneCloudClient {
     private static var cachedToken: String?
     private static var cachedAt: Date?
@@ -1174,7 +1175,7 @@ enum TXSourceClient {
         let decoded = try await fetch(source: source,
                                       query: query)
         return ((decoded.list ?? []).map {
-            video(from: $0, source: source)
+            MacCMSClient.video(from: $0, source: source)
         }, decoded.pagecount ?? page)
     }
 

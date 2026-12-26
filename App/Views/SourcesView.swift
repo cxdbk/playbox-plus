@@ -347,7 +347,7 @@ struct SourceManageView: View {
             } header: {
                 Text("视频源（拖动排序，左滑删除）")
             } footer: {
-                Text("支持 MacCMS（苹果CMS）采集接口格式。原版 PlayBox 的源走私有签名/加密接口，地址会轮换，无法硬编码内置；填入你可用的接口地址后启用即可聚合搜索。")
+                Text("已预置 8 个实测可搜的公开采集源（默认启用 4 个）。支持 MacCMS 采集接口与 TVBox 配置导入；原版红果/ONE/INSAV 走私有签名，槽位在下方。")
             }
             Section("导入源配置") {
                 TextField("配置 JSON 地址，如 https://example.com/source.json",

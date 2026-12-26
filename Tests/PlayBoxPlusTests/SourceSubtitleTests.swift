@@ -99,6 +99,21 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(imported[1].kind, "html")
     }
 
+    func testVerifiedBuiltinsAndTVBoxImport() throws {
+        let builtins = VideoSourceStore.verifiedBuiltins
+        XCTAssertEqual(builtins.count, 8)
+        XCTAssertTrue(builtins.allSatisfy {
+            $0.apiBase.hasPrefix("http")
+                && $0.apiBase.contains("api.php/provide/vod")
+        })
+        XCTAssertEqual(builtins.filter { $0.enabled }.count, 4)
+        // TVBox config: collection sites kept, spider dropped.
+        let tvbox = #"{"sites":[{"key":"a","name":"源A","type":1,"api":"https://a.example/api.php/provide/vod/"},{"key":"b","name":"爬虫","type":3,"api":"csp_X"},{"key":"c","name":"源C","type":0,"api":"https://c.example/api.php/provide/vod/"}]}"#
+        let imported = try SourceConfigImport.parse(
+            data: Data(tvbox.utf8))
+        XCTAssertEqual(imported.map { $0.name }, ["源A", "源C"])
+    }
+
     func testSubtitleCatParse() {
         let html = #"<a href="/subs/123/Demo.html">Demo 2026</a>"#
         let items = OnlineSubtitles.parseSubtitleCat(html: html)

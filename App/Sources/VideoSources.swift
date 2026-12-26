@@ -114,7 +114,17 @@ final class VideoSourceStore: ObservableObject {
            let decoded = try? JSONDecoder()
                .decode([VideoSource].self, from: data),
            !decoded.isEmpty {
-            _sources = Published(initialValue: decoded)
+            // Merge in newly verified built-in sources for
+            // existing installs (match by API address so a
+            // user-disabled/deleted-by-address source that is
+            // still present is never duplicated or re-enabled).
+            var merged = decoded
+            let known = Set(decoded.map { $0.apiBase })
+            for builtin in Self.verifiedBuiltins
+            where !known.contains(builtin.apiBase) {
+                merged.insert(builtin, at: 0)
+            }
+            _sources = Published(initialValue: merged)
         } else {
             _sources = Published(initialValue: Self.presets)
         }
@@ -124,10 +134,54 @@ final class VideoSourceStore: ObservableObject {
     /// families. Disabled with empty API until configured —
     /// an enabled-but-dead source is worse than an honest
     /// "待配置" slot.
-    static let presets: [VideoSource] = [
+    /// Public MacCMS collection APIs verified live on
+    /// 2026-12-26 (search returned real titles with m3u8
+    /// play URLs). Only verified endpoints are preset;
+    /// two candidates that failed verification that day
+    /// (non-JSON response / search ignored) were dropped.
+    /// First four enabled by default, rest one tap away —
+    /// aggregate search hits every enabled source, so
+    /// enabling all eight by default would slow search.
+    static let verifiedBuiltins: [VideoSource] = [
+        VideoSource(name: "量子资源",
+                    apiBase: "http://cj.lziapi.com/api.php/provide/vod/from/lzm3u8/",
+                    enabled: true, preset: true,
+                    note: "综合影视·短剧较多，已验证可搜"),
+        VideoSource(name: "非凡资源",
+                    apiBase: "http://cj.ffzyapi.com/api.php/provide/vod/from/ffm3u8/",
+                    enabled: true, preset: true,
+                    note: "综合影视，已验证可搜"),
+        VideoSource(name: "暴风资源",
+                    apiBase: "https://bfzyapi.com/api.php/provide/vod/from/bfzym3u8/",
+                    enabled: true, preset: true,
+                    note: "综合影视，已验证可搜"),
+        VideoSource(name: "极速资源",
+                    apiBase: "https://jszyapi.com/api.php/provide/vod/from/jsm3u8/",
+                    enabled: true, preset: true,
+                    note: "动漫·短剧较多，已验证可搜"),
+        VideoSource(name: "光速资源",
+                    apiBase: "https://api.guangsuapi.com/api.php/provide/vod/from/gsm3u8/",
+                    enabled: false, preset: true,
+                    note: "综合影视，已验证可搜，启用后参与聚合"),
+        VideoSource(name: "红牛资源",
+                    apiBase: "https://www.hongniuzy2.com/api.php/provide/vod/from/hnm3u8/",
+                    enabled: false, preset: true,
+                    note: "综合影视，已验证可搜，启用后参与聚合"),
+        VideoSource(name: "百度资源",
+                    apiBase: "https://api.apibdzy.com/api.php/provide/vod/from/dbm3u8/",
+                    enabled: false, preset: true,
+                    note: "综艺较多，已验证可搜，启用后参与聚合"),
+        VideoSource(name: "魔都资源",
+                    apiBase: "https://caiji.moduapi.cc/api.php/provide/vod/",
+                    enabled: false, preset: true,
+                    note: "综合影视，已验证可搜，启用后参与聚合"),
+    ]
+
+    static let presets: [VideoSource] =
+        verifiedBuiltins + [
         VideoSource(name: "红果短剧", apiBase: "", enabled: false,
                     preset: true, kind: "private",
-                    note: "私有签名（SignV5+设备注册），填采集接口可用"),
+                    note: "私有签名；已确认有开源 iOS SDK 可接，待集成。填采集接口也可先用"),
         VideoSource(name: "ONE", apiBase: "", enabled: false,
                     preset: true, kind: "private",
                     note: "AES 加密+令牌门，填采集接口可用"),
@@ -622,6 +676,18 @@ enum SourceConfigImport {
         } else if let dict = json as? [String: Any],
                   let array = dict["sources"] as? [[String: Any]] {
             list = array
+        } else if let dict = json as? [String: Any],
+                  let sites = dict["sites"] as? [[String: Any]] {
+            // TVBox / 影视仓 config: keep collection sites
+            // (type 0 XML / 1 JSON / 4 JSON+filter) whose api
+            // is a real http(s) endpoint; spider sites
+            // (type 3, api = class name) cannot run here.
+            list = sites.filter { site in
+                let type = (site["type"] as? Int) ?? 1
+                let api = (site["api"] as? String) ?? ""
+                return [0, 1, 4].contains(type)
+                    && api.hasPrefix("http")
+            }
         } else {
             throw NSError(domain: "Source", code: -5,
                           userInfo: [NSLocalizedDescriptionKey:

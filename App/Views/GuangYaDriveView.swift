@@ -246,10 +246,12 @@ struct GuangYaDriveView: View {
                 Spacer()
                 EmptyStateView(title: "加载失败",
                                systemImage: "exclamationmark.icloud",
-                               message: loadError)
+                               message: loadError,
+                               fills: false)
                 Button("重试") { Task { await reload() } }
                     .buttonStyle(.pbProminent())
                     .accessibilityIdentifier("gy-retry")
+                    .padding(.top, 16)
                     .padding(.bottom, 24)
                 Spacer()
             } else if visibleFiles.isEmpty {
@@ -273,6 +275,9 @@ struct GuangYaDriveView: View {
             }
             if selecting { selectionBar }
         }
+        // Lift grid bottom / selection bar above the floating
+        // tab capsule on iPhone (pushed page: no inherited inset).
+        .padding(.bottom, PBLayout.tabClearance)
         .searchable(text: $search, prompt: "搜索当前文件夹")
     }
 

@@ -199,7 +199,7 @@ private struct PBToastModifier: ViewModifier {
                                 Capsule().fill(.black.opacity(0.82))
                             }
                         }
-                        .padding(.bottom, 24)
+                        .padding(.bottom, 24 + PBLayout.tabClearance)
                         .padding(.horizontal, 20)
                         .transition(.move(edge: .bottom)
                             .combined(with: .opacity))

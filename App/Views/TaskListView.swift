@@ -54,6 +54,9 @@ struct TaskListView: View {
                         }
                     }
                     .scrollContentBackground(.hidden)
+                    .safeAreaInset(edge: .bottom) {
+                        Color.clear.frame(height: PBLayout.tabClearance)
+                    }
             .listRowBackground(PBTheme.rowFill)
             .listRowSeparatorTint(Color.white.opacity(0.12))
                     // iPad: readable column, centered, not stretched.

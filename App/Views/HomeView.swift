@@ -21,7 +21,10 @@ struct HomeView: View {
                     recentSection
                     localSection
                 }
-                .padding(sizeClass == .regular ? 24 : 16)
+                .padding(.horizontal, sizeClass == .regular ? 24 : 16)
+                .padding(.top, sizeClass == .regular ? 24 : 16)
+                .padding(.bottom, (sizeClass == .regular ? 24 : 16)
+                         + PBLayout.tabClearance)
                 .pbContentWidth(PBLayout.wide)
             }
             .pbToast($toast)

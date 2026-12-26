@@ -82,7 +82,12 @@ struct ParseView: View {
                         inputSection
                         previewColumn
                     }
-                    .padding(16)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 16)
+                    // Last action row must scroll clear of the
+                    // floating tab capsule (run #54: 本地下载
+                    // tap landed on tab-0 under the capsule).
+                    .padding(.bottom, 16 + PBLayout.tabClearance)
                 }
             }
             .pbToast($toast)

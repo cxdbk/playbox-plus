@@ -88,7 +88,8 @@ struct LocalFilesView: View {
                     }
                 }
             }
-            .padding(.vertical, 6)
+            .padding(.top, 6)
+            .padding(.bottom, 6 + PBLayout.tabClearance)
         }
         .navigationTitle("已下载文件")
         .pbGlassBar(.navigationBar)
@@ -388,6 +389,9 @@ struct LocalFilesView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .pbGlassBottomBar()
+        // Above the floating tab capsule (run #54: batch-delete
+        // at y807-828 under the capsule, tap swallowed).
+        .padding(.bottom, PBLayout.tabClearance)
     }
 
     private func performDelete() {

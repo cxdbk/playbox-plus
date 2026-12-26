@@ -178,6 +178,12 @@ struct EmptyStateView: View {
     let title: String
     let systemImage: String
     let message: String
+    /// False when a button follows the empty state in a VStack:
+    /// maxHeight .infinity otherwise expands to fill the stack
+    /// and pins the following button to the very bottom, under
+    /// the floating tab capsule (run #54: gy-retry at y769-808,
+    /// capsule y768-834, tap swallowed / button invisible).
+    var fills: Bool = true
 
     var body: some View {
         VStack(spacing: 12) {
@@ -195,13 +201,23 @@ struct EmptyStateView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity,
+               maxHeight: fills ? .infinity : nil)
         .pbGlassBackground()
     }
 }
 
 /// Adaptive layout tokens (v1.5 iPad canvas).
 enum PBLayout {
+    /// Bottom clearance for the iPhone floating glass tab
+    /// capsule (52pt buttons + padding, ~86pt tall incl. bottom
+    /// margin). Pushed pages do NOT inherit ContentView's
+    /// per-section safeAreaInset (run #54: local selection bar
+    /// and gy-retry still sat under the capsule), so every
+    /// page reserves this itself. iPad uses the sidebar: 0.
+    static var tabClearance: CGFloat {
+        UIDevice.current.userInterfaceIdiom == .pad ? 0 : 96
+    }
     static let column: CGFloat = 820
     static let wide: CGFloat = 1120
     static let playerBar: CGFloat = 1180

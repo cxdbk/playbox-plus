@@ -114,7 +114,7 @@ final class SmokeUITests: XCTestCase {
 
     private func scrollUntilHittable(_ app: XCUIApplication,
                                      _ element: XCUIElement,
-                                     maxSwipes: Int = 6) {
+                                     maxSwipes: Int = 10) {
         // isHittable alone is not enough since v1.8.22: the
         // floating glass tab capsule overlays the bottom
         // ~106pt and swallows taps, yet XCUI still reports
@@ -131,7 +131,19 @@ final class SmokeUITests: XCTestCase {
         var swipes = 0
         while !(element.isHittable && clearOfTabBar())
                 && swipes < maxSwipes {
-            app.swipeUp()
+            // Swipe the scroll view itself when there is one:
+            // an application swipe can start over the tab
+            // capsule / text editor and never scroll (run #54:
+            // 本地下载 stayed under the capsule and its tap
+            // landed on tab-0). Settle before re-reading the
+            // frame so a bounce-back is not read mid-animation.
+            let scroll = app.scrollViews.firstMatch
+            if scroll.exists {
+                scroll.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+            Thread.sleep(forTimeInterval: 0.5)
             swipes += 1
         }
     }

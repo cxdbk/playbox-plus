@@ -555,7 +555,8 @@ final class PlayerController: ObservableObject {
 
 // MARK: - AVPlayer backend
 
-final class AVBackend: NSObject, PlayerBackend {
+final class AVBackend: NSObject, PlayerBackend,
+    AVPictureInPictureControllerDelegate {
     private let layerView = PlayerLayerView()
     var view: UIView { layerView }
     private var player: AVPlayer?
@@ -642,10 +643,21 @@ final class AVBackend: NSObject, PlayerBackend {
             player.seek(to: CMTime(seconds: startAt,
                                    preferredTimescale: 600))
         }
+        // Playback category: PiP/background audio need an
+        // active playback session, not the default solo
+        // ambient one (v1.8.72 画中画）.
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
         player.play()
         if AVPictureInPictureController.isPictureInPictureSupported() {
             pipController = AVPictureInPictureController(
                 playerLayer: layerView.playerLayer)
+            pipController?.delegate = self
+            // Swipe home while playing -> PiP automatically.
+            pipController?
+                .canStartPictureInPictureAutomaticallyFromInline
+                = true
         }
     }
 
@@ -670,6 +682,17 @@ final class AVBackend: NSObject, PlayerBackend {
            !player.automaticallyWaitsToMinimizeStalling {
             player.automaticallyWaitsToMinimizeStalling = true
         }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController:
+            AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
+            completionHandler: @escaping (Bool) -> Void
+    ) {
+        // The player page is still presented underneath;
+        // nothing to rebuild.
+        completionHandler(true)
     }
 
     func play() { player?.play() }

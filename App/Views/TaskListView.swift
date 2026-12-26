@@ -26,6 +26,14 @@ struct TaskListView: View {
                                         .listRowBackground(
                                             PBTheme.rowFill)
                                 }
+                                .onDelete { offsets in
+                                    for index in offsets {
+                                        queue.delete(
+                                            queue.items[index].id)
+                                    }
+                                    PBHaptics.warning()
+                                    toast = .ok("已删除下载")
+                                }
                                 if queue.items.contains(where: {
                                     $0.status == .completed
                                         || $0.status == .failed
@@ -160,6 +168,43 @@ extension TaskListView {
                     .foregroundStyle(.red)
                     .lineLimit(2)
             }
+            // Pause/resume/delete (v1.8.72): row buttons,
+            // not only swipe, so they are discoverable.
+            HStack(spacing: 16) {
+                if item.status == .downloading
+                    || item.status == .waiting {
+                    Button {
+                        queue.pause(item.id)
+                        PBHaptics.tap()
+                    } label: {
+                        Label("暂停", systemImage: "pause.circle")
+                    }
+                    .accessibilityIdentifier(
+                        "queue-pause-\(item.title)")
+                }
+                if item.status == .paused {
+                    Button {
+                        queue.resume(item.id)
+                        PBHaptics.tap()
+                    } label: {
+                        Label("继续", systemImage: "play.circle")
+                    }
+                    .accessibilityIdentifier(
+                        "queue-resume-\(item.title)")
+                }
+                Button(role: .destructive) {
+                    queue.delete(item.id)
+                    PBHaptics.warning()
+                    toast = .ok("已删除下载")
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                .accessibilityIdentifier(
+                    "queue-delete-\(item.title)")
+                Spacer()
+            }
+            .font(.subheadline)
+            .buttonStyle(.borderless)
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)

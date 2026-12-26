@@ -86,6 +86,27 @@ enum OrientationLock {
 final class PlayBoxAppDelegate: NSObject, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions:
+            [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Downloads that outlived the app (background
+        // URLSession): reconnect so finished files land.
+        CloudFileDownloader.reconnectPending()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        CloudFileDownloader.handleBackgroundEvents(
+            identifier: identifier,
+            completion: completionHandler)
+    }
+
+    func application(
+        _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
         if UIDevice.current.userInterfaceIdiom == .pad {

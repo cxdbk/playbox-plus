@@ -852,13 +852,15 @@ struct SourceDetailView: View {
                 // its turn, 任务 tab shows speed/size/ETA.
                 try await DownloadQueue.shared.perform(
                     title: dest.lastPathComponent, totalBytes: 0
-                ) { report in
+                ) { report, control in
                     try await CloudFileDownloader.download(
                         request: URLRequest(url: url),
                         to: dest, expectedSize: 0,
-                        progress: report)
+                        control: control, progress: report)
                 }
                 toast = .ok("已下载到本地：\(dest.lastPathComponent)")
+            } catch is CancellationError {
+                // Deleted from the queue: already toasted.
             } catch {
                 toast = .warn("下载失败：\(error.localizedDescription)")
             }
@@ -1115,6 +1117,77 @@ struct SubtitleSheetView: View {
                             .accessibilityIdentifier(
                                 "subtitle-delay")
                     }
+                    Picker("字体", selection: $store.fontStyle) {
+                        ForEach(SubtitleFontStyle.allCases) {
+                            Text($0.label).tag($0)
+                        }
+                    }
+                    .accessibilityIdentifier("subtitle-font")
+                    Picker("背景",
+                           selection: $store.backgroundStyle) {
+                        ForEach(
+                            SubtitleBackgroundStyle.allCases) {
+                            Text($0.label).tag($0)
+                        }
+                    }
+                    .accessibilityIdentifier("subtitle-bg")
+                    if store.backgroundStyle != .none {
+                        HStack {
+                            Text("背景不透明度")
+                            Slider(
+                                value: $store.backgroundOpacity,
+                                in: 0.1...0.9, step: 0.05)
+                                .accessibilityIdentifier(
+                                    "subtitle-bg-opacity")
+                        }
+                    }
+                    HStack {
+                        Text(String(
+                            format: "描边 %.1f",
+                            store.outlineWidth))
+                        Slider(value: $store.outlineWidth,
+                               in: 0...4, step: 0.5)
+                            .accessibilityIdentifier(
+                                "subtitle-outline")
+                    }
+                    HStack {
+                        Text(String(
+                            format: "阴影 %.0f",
+                            store.shadowRadius))
+                        Slider(value: $store.shadowRadius,
+                               in: 0...8, step: 1)
+                            .accessibilityIdentifier(
+                                "subtitle-shadow")
+                    }
+                    // Live preview in the chosen style.
+                    ZStack {
+                        Color.black.opacity(0.85)
+                        Text("字幕预览 Preview")
+                            .font(store.fontStyle.font(
+                                size: store.fontSize))
+                            .foregroundStyle(.white)
+                            .shadow(
+                                color: store.outlineWidth > 0
+                                    ? .black : .clear,
+                                radius: 0,
+                                x: store.outlineWidth, y: 0)
+                            .shadow(
+                                color: store.shadowRadius > 0
+                                    ? .black : .clear,
+                                radius: store.shadowRadius, y: 1)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                store.backgroundStyle == .none
+                                    ? Color.clear
+                                    : Color.black.opacity(
+                                        store.backgroundOpacity),
+                                in: RoundedRectangle(
+                                    cornerRadius: 8))
+                    }
+                    .frame(height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .accessibilityIdentifier("subtitle-preview")
                 }
                 Section("在线字幕") {
                     TextField("片名关键词", text: $keyword)

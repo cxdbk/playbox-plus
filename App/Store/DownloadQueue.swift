@@ -12,11 +12,12 @@ final class DownloadQueue: ObservableObject {
     static let shared = DownloadQueue()
 
     enum Status: String {
-        case waiting, downloading, completed, failed
+        case waiting, downloading, paused, completed, failed
         var label: String {
             switch self {
             case .waiting: return "排队中"
             case .downloading: return "下载中"
+            case .paused: return "已暂停"
             case .completed: return "已完成"
             case .failed: return "失败"
             }
@@ -76,8 +77,10 @@ final class DownloadQueue: ObservableObject {
     }
 
     @Published private(set) var items: [Item] = []
-    private var running = false
+    private var runningID: UUID?
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var controls: [UUID: DownloadControl] = [:]
+    private var deletedIDs: Set<UUID> = []
 
     private init() {
         // UI-test seed: one live queue row so speed/size/ETA
@@ -96,31 +99,83 @@ final class DownloadQueue: ObservableObject {
     var hasActive: Bool {
         items.contains {
             $0.status == .waiting || $0.status == .downloading
+                || $0.status == .paused
         }
     }
 
+    /// Pause a waiting or downloading item (v1.8.72 user
+    /// request). Downloading pauses through the control,
+    /// which cancels the URLSession task keeping resume
+    /// data; the queue slot is held so resume continues
+    /// in place instead of re-queueing behind others.
+    func pause(_ id: UUID) {
+        guard let item = items.first(where: { $0.id == id }),
+              item.status == .waiting
+                || item.status == .downloading else { return }
+        update(id) {
+            $0.status = .paused
+            $0.speedBytesPerSecond = 0
+        }
+        controls[id]?.pause()
+        wakeWaiters()
+    }
+
+    func resume(_ id: UUID) {
+        guard let item = items.first(where: { $0.id == id }),
+              item.status == .paused else { return }
+        let isRunning = runningID == id
+        update(id) {
+            $0.status = isRunning ? .downloading : .waiting
+            $0.lastReportAt = Date()
+            $0.lastReportBytes = $0.downloadedBytes
+        }
+        if isRunning { controls[id]?.resume() }
+        wakeWaiters()
+    }
+
+    /// Delete: waiting items never start, downloading /
+    /// paused items cancel their transfer; the row is
+    /// removed (not marked failed) and the caller sees
+    /// CancellationError.
+    func delete(_ id: UUID) {
+        guard items.contains(where: { $0.id == id }) else { return }
+        deletedIDs.insert(id)
+        items.removeAll { $0.id == id }
+        controls[id]?.cancel()
+        wakeWaiters()
+    }
+
     /// Enqueue and run `operation` when its turn comes. The
-    /// operation reports byte progress through the closure;
-    /// speed/ETA are derived here from report deltas.
+    /// operation reports byte progress through the first
+    /// closure and hands the control to the downloader so
+    /// pause/resume/delete reach the live transfer.
     func perform<T>(
         title: String, totalBytes: Int64,
         operation: @escaping (
-            @escaping @Sendable (DownloadProgressInfo) -> Void
+            @escaping @Sendable (DownloadProgressInfo) -> Void,
+            DownloadControl
         ) async throws -> T
     ) async throws -> T {
         let item = Item(title: title, totalBytes: totalBytes)
+        let control = DownloadControl()
         items.append(item)
-        await acquire()
+        controls[item.id] = control
+        defer { controls[item.id] = nil }
+        try await acquire(item.id)
         update(item.id) {
-            $0.status = .downloading
+            if $0.status != .paused { $0.status = .downloading }
             $0.lastReportAt = Date()
         }
-        defer { release() }
+        defer { release(item.id) }
         do {
-            let result = try await operation { [weak self] info in
+            let result = try await operation({ [weak self] info in
                 Task { @MainActor in
                     self?.report(item.id, info: info)
                 }
+            }, control)
+            if deletedIDs.contains(item.id) {
+                deletedIDs.remove(item.id)
+                throw CancellationError()
             }
             update(item.id) {
                 $0.status = .completed
@@ -131,6 +186,12 @@ final class DownloadQueue: ObservableObject {
             }
             return result
         } catch {
+            if deletedIDs.contains(item.id)
+                || error is CancellationError {
+                deletedIDs.remove(item.id)
+                items.removeAll { $0.id == item.id }
+                throw CancellationError()
+            }
             update(item.id) {
                 $0.status = .failed
                 $0.errorText = error.localizedDescription
@@ -147,6 +208,8 @@ final class DownloadQueue: ObservableObject {
     }
 
     private func report(_ id: UUID, info: DownloadProgressInfo) {
+        guard items.first(where: { $0.id == id })?.status
+            == .downloading else { return }
         update(id) { item in
             if info.totalBytes > 0 {
                 item.totalBytes = info.totalBytes
@@ -176,20 +239,34 @@ final class DownloadQueue: ObservableObject {
         mutate(&items[index])
     }
 
-    private func acquire() async {
-        if !running {
-            running = true
-            return
+    /// Wait for the single slot, honouring pause (a paused
+    /// waiting item does not take the slot) and delete.
+    private func acquire(_ id: UUID) async throws {
+        while true {
+            if deletedIDs.contains(id) {
+                deletedIDs.remove(id)
+                throw CancellationError()
+            }
+            let status = items.first(where: { $0.id == id })?
+                .status
+            if runningID == nil, status == .waiting {
+                runningID = id
+                return
+            }
+            await withCheckedContinuation {
+                waiters.append($0)
+            }
         }
-        await withCheckedContinuation { waiters.append($0) }
     }
 
-    private func release() {
-        if waiters.isEmpty {
-            running = false
-        } else {
-            // Hand the slot straight to the next in line.
-            waiters.removeFirst().resume()
-        }
+    private func release(_ id: UUID) {
+        if runningID == id { runningID = nil }
+        wakeWaiters()
+    }
+
+    private func wakeWaiters() {
+        let pending = waiters
+        waiters = []
+        pending.forEach { $0.resume() }
     }
 }

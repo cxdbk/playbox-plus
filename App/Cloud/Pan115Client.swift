@@ -298,6 +298,7 @@ final class Pan115Client: ObservableObject {
 
     func downloadToLocal(
         file: CloudFileItem, downloadsDirectory: URL,
+        control: DownloadControl? = nil,
         progress: @escaping @Sendable (DownloadProgressInfo) -> Void = { _ in }
     ) async throws -> URL {
         let (url, headers) = try await downloadURL(file: file)
@@ -318,7 +319,8 @@ final class Pan115Client: ObservableObject {
         }
         try await CloudFileDownloader.download(
             request: request, to: destination,
-            expectedSize: file.size, progress: progress)
+            expectedSize: file.size, control: control,
+            progress: progress)
         return destination
     }
 

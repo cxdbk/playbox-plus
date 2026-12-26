@@ -791,11 +791,12 @@ struct GuangYaDriveView: View {
                         _ = try await DownloadQueue.shared.perform(
                             title: file.name,
                             totalBytes: file.size
-                        ) { report in
+                        ) { report, control in
                             try await client.downloadToLocal(
                                 file: file,
                                 downloadsDirectory:
-                                    store.downloadsDirectory
+                                    store.downloadsDirectory,
+                                control: control
                             ) { info in
                                 report(info)
                                 Task { @MainActor in
@@ -805,6 +806,8 @@ struct GuangYaDriveView: View {
                         }
                     }
                     done += 1
+                } catch is CancellationError {
+                    // Deleted from the queue: skip silently.
                 } catch {
                     failures.append("\(file.name)：\(error.localizedDescription)")
                 }

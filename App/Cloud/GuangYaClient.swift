@@ -366,6 +366,7 @@ final class GuangYaClient: ObservableObject {
     /// Download a cloud file into Documents/Downloads via its direct URL.
     func downloadToLocal(
         file: CloudFile, downloadsDirectory: URL,
+        control: DownloadControl? = nil,
         progress: @escaping @Sendable (DownloadProgressInfo) -> Void = { _ in }
     ) async throws -> URL {
         let url = try await downloadURL(fileID: file.fileID)
@@ -383,7 +384,8 @@ final class GuangYaClient: ObservableObject {
         request.timeoutInterval = 60
         try await CloudFileDownloader.download(
             request: request, to: destination,
-            expectedSize: file.size, progress: progress)
+            expectedSize: file.size, control: control,
+            progress: progress)
         return destination
     }
 

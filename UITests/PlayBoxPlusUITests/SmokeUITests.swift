@@ -1341,6 +1341,18 @@ final class SmokeUITests: XCTestCase {
                       "realtime speed should show")
         XCTAssertTrue(labelExists(app, containing: "剩余"),
                       "ETA should show")
+        XCTAssertTrue(element(
+            app, "queue-pause-uitest-queue.mp4")
+            .waitForExistence(timeout: 5),
+                      "pause button should show")
+        XCTAssertTrue(element(
+            app, "queue-delete-uitest-queue.mp4").exists,
+                      "delete button should show")
+        element(app, "queue-pause-uitest-queue.mp4").tap()
+        XCTAssertTrue(element(
+            app, "queue-resume-uitest-queue.mp4")
+            .waitForExistence(timeout: 5),
+                      "resume button after pause")
         screenshot(app, "39-download-queue")
     }
 }

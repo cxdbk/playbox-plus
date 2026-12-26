@@ -82,6 +82,7 @@ struct PlayerView: View {
     @State private var scrubPreview: Double?
     @State private var hudText: String?
     @State private var hudGeneration = 0
+    @State private var hideGeneration = 0
     @State private var levelHUD: LevelHUD?
     /// Bumped every time the level HUD is (re)set, so a clear
     /// timer scheduled by an earlier drag cannot wipe a newer
@@ -374,6 +375,9 @@ struct PlayerView: View {
             showLevelHUD(kind: .volume, value: CGFloat(volume))
         }
         .onAppear {
+            // Keep the screen awake while on the player page
+            // (v1.8.72: 进入播放页自己熄屏了); restored on exit.
+            UIApplication.shared.isIdleTimerDisabled = true
             // v1.8: do NOT force landscape on open. The old code
             // rotated to landscape and set isLandscape=true
             // unconditionally, so the first fullscreen tap
@@ -418,6 +422,7 @@ struct PlayerView: View {
             autoMountDanmaku()
         }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             resolveTask?.cancel()
             resolveTask = nil
             subtitleTask?.cancel()
@@ -1607,14 +1612,21 @@ struct PlayerView: View {
     private func scheduleHideControls() {
         // Simulator self-test (--uitest-player): keep controls up
         // so assertions are deterministic instead of racing the
-        // 4s auto-hide (CI run #18 failure).
+        // auto-hide (CI run #18 failure).
         guard !TaskStore.isUITest else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+        // 3s without interaction hides controls (v1.8.72).
+        // Generation: every interaction reschedules, and a
+        // timer from an earlier interaction must not hide
+        // controls 3s after the FIRST tap instead of the last.
+        hideGeneration += 1
+        let generation = hideGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            guard hideGeneration == generation else { return }
             // Never auto-hide while resolving a cloud URL or
             // showing an error: the back button must stay
             // reachable (CI runs #28/#29, user freeze reports).
             if controller.isPlaying, !locked, !resolving,
-               openPanel == nil,
+               openPanel == nil, !showSubtitles, !showDanmaku,
                resolveError == nil, controller.errorText == nil {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     controlsVisible = false
@@ -1649,14 +1661,42 @@ struct PlayerView: View {
     }
 
     private func startPiP() {
-        guard let pip = (controller.backend as? AVBackend)?
-            .pipController, pip.isPictureInPicturePossible else {
-            PBHaptics.warning()
-            flashHUD("画中画暂不可用（仅系统内核且需系统支持）")
+        if let pip = (controller.backend as? AVBackend)?
+            .pipController, pip.isPictureInPicturePossible {
+            pip.startPictureInPicture()
+            flashHUD("正在进入画中画")
             return
         }
-        pip.startPictureInPicture()
-        flashHUD("正在进入画中画")
+        // VLC/mpv have no AVPlayerLayer for PiP (v1.8.72:
+        // 画中画做上）: switch to the system kernel at the
+        // same position, then start PiP once it is ready.
+        // If the system kernel cannot play the format, the
+        // existing switch rollback restores the old kernel.
+        guard controller.backend != nil,
+              !controller.isSwitchingKernel else {
+            PBHaptics.warning()
+            flashHUD("画中画暂不可用（画面还没准备好）")
+            return
+        }
+        flashHUD("切换系统内核进入画中画…")
+        controller.switchKernel(.system)
+        for delay in [1.0, 2.0, 3.5, 5.5, 8.0, 11.0] {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay) {
+                guard let pip = (controller.backend
+                    as? AVBackend)?.pipController,
+                      pip.isPictureInPicturePossible,
+                      !pip.isPictureInPictureActive else {
+                    if delay == 11.0,
+                       !controller.isSwitchingKernel {
+                        flashHUD("画中画暂不可用（该格式系统内核不支持）")
+                    }
+                    return
+                }
+                pip.startPictureInPicture()
+                flashHUD("正在进入画中画")
+            }
+        }
     }
 
     /// v1.8.59: auto-mount the matching subtitle (local

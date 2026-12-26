@@ -105,6 +105,46 @@ enum SubtitleParser {
     }
 }
 
+enum SubtitleFontStyle: String, CaseIterable, Identifiable {
+    case system, rounded, serif, monospaced
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .system: return "系统"
+        case .rounded: return "圆体"
+        case .serif: return "衬线"
+        case .monospaced: return "等宽"
+        }
+    }
+    func font(size: Double) -> Font {
+        switch self {
+        case .system:
+            return .system(size: size, weight: .semibold)
+        case .rounded:
+            return .system(size: size, weight: .semibold,
+                           design: .rounded)
+        case .serif:
+            return .system(size: size, weight: .semibold,
+                           design: .serif)
+        case .monospaced:
+            return .system(size: size, weight: .semibold,
+                           design: .monospaced)
+        }
+    }
+}
+
+enum SubtitleBackgroundStyle: String, CaseIterable, Identifiable {
+    case none, dark, glass
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .none: return "无背景"
+        case .dark: return "半透明黑"
+        case .glass: return "玻璃"
+        }
+    }
+}
+
 @MainActor
 final class SubtitleStore: ObservableObject {
     static let shared = SubtitleStore()
@@ -131,6 +171,30 @@ final class SubtitleStore: ObservableObject {
         didSet { UserDefaults.standard.set(
             delay, forKey: "pb-subtitle-delay") }
     }
+    // Style (v1.8.72): font, background (incl. none),
+    // outline and shadow, all persisted.
+    @Published var fontStyle: SubtitleFontStyle {
+        didSet { UserDefaults.standard.set(
+            fontStyle.rawValue, forKey: "pb-subtitle-font") }
+    }
+    @Published var backgroundStyle: SubtitleBackgroundStyle {
+        didSet { UserDefaults.standard.set(
+            backgroundStyle.rawValue, forKey: "pb-subtitle-bg") }
+    }
+    @Published var backgroundOpacity: Double {
+        didSet { UserDefaults.standard.set(
+            backgroundOpacity, forKey: "pb-subtitle-bg-opacity") }
+    }
+    /// Outline width 0...4 (0 = off).
+    @Published var outlineWidth: Double {
+        didSet { UserDefaults.standard.set(
+            outlineWidth, forKey: "pb-subtitle-outline") }
+    }
+    /// Shadow radius 0...8 (0 = off).
+    @Published var shadowRadius: Double {
+        didSet { UserDefaults.standard.set(
+            shadowRadius, forKey: "pb-subtitle-shadow") }
+    }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -141,6 +205,22 @@ final class SubtitleStore: ObservableObject {
         _fontSize = Published(initialValue: size > 0 ? size : 18)
         _delay = Published(initialValue:
             defaults.double(forKey: "pb-subtitle-delay"))
+        _fontStyle = Published(initialValue:
+            SubtitleFontStyle(rawValue: defaults.string(
+                forKey: "pb-subtitle-font") ?? "") ?? .system)
+        _backgroundStyle = Published(initialValue:
+            SubtitleBackgroundStyle(rawValue: defaults.string(
+                forKey: "pb-subtitle-bg") ?? "") ?? .dark)
+        let bgOpacity = defaults.double(
+            forKey: "pb-subtitle-bg-opacity")
+        _backgroundOpacity = Published(
+            initialValue: bgOpacity > 0 ? bgOpacity : 0.45)
+        _outlineWidth = Published(initialValue:
+            defaults.object(forKey: "pb-subtitle-outline")
+                as? Double ?? 1)
+        _shadowRadius = Published(initialValue:
+            defaults.object(forKey: "pb-subtitle-shadow")
+                as? Double ?? 2)
     }
 
     func load(data: Data, filename: String,
@@ -591,25 +671,57 @@ enum AutoSubtitle {
 }
 
 /// Bottom-centre subtitle overlay, all kernels.
+/// Style from SubtitleStore: font, background （无背景 /
+/// 半透明黑 / 玻璃 + opacity), outline width, shadow.
 struct SubtitleOverlay: View {
     @ObservedObject private var store = SubtitleStore.shared
     var currentTime: Double
 
     var body: some View {
         if let text = store.cue(at: currentTime) {
-            Text(text)
-                .font(.system(size: store.fontSize,
-                              weight: .semibold))
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.white)
-                .shadow(color: .black, radius: 2, y: 1)
+            styledText(text)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(.black.opacity(0.45),
-                            in: RoundedRectangle(cornerRadius: 8))
+                .background(background)
                 .padding(.horizontal, 24)
                 .accessibilityIdentifier("player-subtitle-text")
                 .allowsHitTesting(false)
         }
+    }
+
+    @ViewBuilder
+    private var background: some View {
+        switch store.backgroundStyle {
+        case .none:
+            Color.clear
+        case .dark:
+            RoundedRectangle(cornerRadius: 8)
+                .fill(.black.opacity(store.backgroundOpacity))
+        case .glass:
+            RoundedRectangle(cornerRadius: 8)
+                .fill(.ultraThinMaterial)
+                .opacity(store.backgroundOpacity + 0.35)
+        }
+    }
+
+    private func styledText(_ text: String) -> some View {
+        let outline = store.outlineWidth
+        return Text(text)
+            .font(store.fontStyle.font(size: store.fontSize))
+            .multilineTextAlignment(.center)
+            .foregroundStyle(.white)
+            // Outline: dark copies offset in 4 directions
+            // (SwiftUI Text has no stroke); width 0 = off.
+            .shadow(color: outline > 0 ? .black : .clear,
+                    radius: 0, x: outline, y: 0)
+            .shadow(color: outline > 0 ? .black : .clear,
+                    radius: 0, x: -outline, y: 0)
+            .shadow(color: outline > 0 ? .black : .clear,
+                    radius: 0, x: 0, y: outline)
+            .shadow(color: outline > 0 ? .black : .clear,
+                    radius: 0, x: 0, y: -outline)
+            .shadow(color: store.shadowRadius > 0
+                        ? .black.opacity(0.8) : .clear,
+                    radius: store.shadowRadius, y: 1)
     }
 }

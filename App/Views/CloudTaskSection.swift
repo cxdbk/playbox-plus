@@ -328,9 +328,10 @@ struct CloudTaskSection: View {
             do {
                 let saved = try await DownloadQueue.shared.perform(
                     title: file.name, totalBytes: file.size
-                ) { report in
+                ) { report, control in
                     try await store.downloadCloudFileToLocal(
-                        task: current, file: file
+                        task: current, file: file,
+                        control: control
                     ) { info in
                         report(info)
                         Task { @MainActor in
@@ -340,6 +341,8 @@ struct CloudTaskSection: View {
                 }
                 message = "已下载到本地：\(saved.lastPathComponent)"
                 toast = .ok("已下载到本地")
+            } catch is CancellationError {
+                // Deleted from the queue: already toasted.
             } catch {
                 message = error.localizedDescription
                 toast = .warn("下载失败：\(error.localizedDescription)")

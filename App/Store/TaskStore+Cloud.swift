@@ -235,6 +235,7 @@ extension TaskStore {
     @discardableResult
     func downloadCloudFileToLocal(
         task: DownloadTask, file: CloudFileItem,
+        control: DownloadControl? = nil,
         progress: @escaping @Sendable (DownloadProgressInfo) -> Void = { _ in }
     ) async throws -> URL {
         switch task.cloudProvider {
@@ -243,11 +244,11 @@ extension TaskStore {
                 file: GuangYaClient.CloudFile(
                     fileID: file.fileID, name: file.name, size: file.size, isDir: false),
                 downloadsDirectory: downloadsDirectory,
-                progress: progress)
+                control: control, progress: progress)
         case .pan115:
             return try await Pan115Client.shared.downloadToLocal(
                 file: file, downloadsDirectory: downloadsDirectory,
-                progress: progress)
+                control: control, progress: progress)
         case nil:
             throw CloudStoreError.unknownTask
         }

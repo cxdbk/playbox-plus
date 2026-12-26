@@ -58,6 +58,64 @@ final class DownloadQueueTests: XCTestCase {
         XCTAssertTrue(item.sizeText.contains("/"))
     }
 
+    /// Pause a waiting item: it must not take the slot
+    /// until resumed; delete while paused cancels it.
+    func testPauseWaitingThenDelete() async {
+        let queue = DownloadQueue.shared
+        // Occupy the slot with a gated first download.
+        var releaseFirst: CheckedContinuation<Void, Never>?
+        let first = Task { @MainActor in
+            try? await queue.perform(
+                title: "first.mp4", totalBytes: 1
+            ) { _, _ in
+                await withCheckedContinuation {
+                    releaseFirst = $0
+                }
+                return 1
+            }
+        }
+        // Let first acquire.
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        var secondRan = false
+        let second = Task { @MainActor in
+            do {
+                _ = try await queue.perform(
+                    title: "second.mp4", totalBytes: 1
+                ) { _, _ in
+                    secondRan = true
+                    return 2
+                }
+                return "done"
+            } catch is CancellationError {
+                return "cancelled"
+            } catch {
+                return "error"
+            }
+        }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        guard let secondItem = queue.items.first(
+            where: { $0.title == "second.mp4" }) else {
+            XCTFail("second item missing")
+            releaseFirst?.resume()
+            _ = await first.value
+            return
+        }
+        queue.pause(secondItem.id)
+        XCTAssertEqual(queue.items.first(
+            where: { $0.id == secondItem.id })?.status, .paused)
+        releaseFirst?.resume()
+        _ = await first.value
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(secondRan,
+                       "paused waiting item took the slot")
+        queue.delete(secondItem.id)
+        let outcome = await second.value
+        XCTAssertEqual(outcome, "cancelled")
+        XCTAssertFalse(queue.items.contains(
+            where: { $0.id == secondItem.id }))
+        queue.clearFinished()
+    }
+
     func testDurationText() {
         XCTAssertEqual(DownloadQueue.Item.durationText(45),
                        "约 45 秒")

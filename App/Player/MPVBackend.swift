@@ -9,6 +9,14 @@ import UIKit
 /// client API (properties + commands), polled by PlayerController.
 final class MPVBackend: PlayerBackend {
     private let metalView = MPVMetalView()
+    /// Captured on main in init(): setup() runs on the
+    /// lifecycle queue and must never touch metalView —
+    /// UIView.layer is main-thread-only and the checker
+    /// aborts the process (CI run #70: SIGABRT in
+    /// MPVMetalView.metalLayer.getter on
+    /// playbox.mpv.lifecycle, both failing UI tests).
+    /// The CAMetalLayer itself is what mpv/MoltenVK reads.
+    private let metalLayer: CAMetalLayer
     var view: UIView { metalView }
     private var mpv: OpaquePointer?
     private let queue = DispatchQueue(label: "playbox.mpv",
@@ -37,6 +45,7 @@ final class MPVBackend: PlayerBackend {
     private var tornDown = false
 
     init() {
+        metalLayer = metalView.metalLayer
         metalView.frame = UIScreen.main.bounds
         metalView.syncDrawableSize()
         metalView.onWindow = { [weak self] in
@@ -82,7 +91,7 @@ final class MPVBackend: PlayerBackend {
         // Hand mpv the metal layer to render into (wid option).
         // The view was framed + drawable-sized on main in
         // init(): a 0x0 drawable made VO init fail on device.
-        var layerPointer = Unmanaged.passUnretained(metalView.metalLayer)
+        var layerPointer = Unmanaged.passUnretained(metalLayer)
             .toOpaque()
         mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &layerPointer)
         setOption(handle, "vo", "gpu-next")

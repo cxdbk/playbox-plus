@@ -16,6 +16,7 @@ struct SourcesView: View {
     @State private var searched = false
     @State private var toast: PBToast?
     @State private var showPicker = false
+    @State private var showManage = false
     @State private var categories: [SourceCategory] = []
     @State private var categoryID = ""
     @State private var page = 1
@@ -69,19 +70,51 @@ struct SourcesView: View {
             .pbGlassBar(.navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showPicker = true
-                    } label: {
-                        Label(store.currentSource?.name
-                              ?? "选择源",
-                              systemImage: "server.rack")
-                            .lineLimit(1)
-                    }
-                    .accessibilityIdentifier("sources-select")
+                    // Tap: quick source list. Long-press:
+                    // straight into source management
+                    // (v1.8.56 device request).
+                    Label(store.currentSource?.name
+                          ?? "选择源",
+                          systemImage: "server.rack")
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            LongPressGesture(
+                                minimumDuration: 0.45)
+                                .onEnded { _ in
+                                    showManage = true
+                                }
+                                .exclusively(before:
+                                    TapGesture()
+                                        .onEnded {
+                                            showPicker = true
+                                        }))
+                        .accessibilityIdentifier(
+                            "sources-select")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityHint(
+                            "点按快捷选源，长按进入源管理")
                 }
             }
             .sheet(isPresented: $showPicker) {
                 SourcePickerView()
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: $showManage) {
+                NavigationStack {
+                    SourceManageView()
+                        .toolbar {
+                            ToolbarItem(
+                                placement: .topBarTrailing) {
+                                Button("完成") {
+                                    showManage = false
+                                }
+                                .accessibilityIdentifier(
+                                    "sources-manage-done")
+                            }
+                        }
+                }
             }
             .task(id: store.currentSource?.id) {
                 await reload()
@@ -306,10 +339,12 @@ struct SourcePickerView: View {
     @State private var importURL = ""
     @State private var importing = false
     @State private var toast: PBToast?
+    @State private var showCustomAdd = false
 
     var body: some View {
         NavigationStack {
             List {
+                customAddSection
                 Section("选择源") {
                     if store.sources.isEmpty {
                         Text("暂无源，在下面添加采集接口或导入配置。")
@@ -357,49 +392,6 @@ struct SourcePickerView: View {
                             "source-pick-\(source.name)")
                     }
                 }
-                Section("添加采集接口") {
-                    TextField("源名称", text: $newName)
-                        .accessibilityIdentifier("source-new-name")
-                    TextField("采集接口地址，如 https://example.com/api.php/provide/vod/",
-                              text: $newAPI)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .accessibilityIdentifier("source-new-api")
-                    Button {
-                        store.add(name: newName, apiBase: newAPI)
-                        store.selectedID = store.sources.last?.id
-                        newName = ""
-                        newAPI = ""
-                        dismiss()
-                    } label: {
-                        Label("添加并使用", systemImage: "plus.circle")
-                    }
-                    .disabled(newAPI.trimmingCharacters(
-                        in: .whitespaces).isEmpty)
-                    .accessibilityIdentifier("source-add-button")
-                }
-                Section("导入配置") {
-                    TextField("TVBox/影视仓配置 JSON 地址",
-                              text: $importURL)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .accessibilityIdentifier("source-import-url")
-                    Button {
-                        importConfig()
-                    } label: {
-                        if importing {
-                            HStack {
-                                ProgressView()
-                                Text("导入中…")
-                            }
-                        } else {
-                            Label("导入", systemImage:
-                                "square.and.arrow.down")
-                        }
-                    }
-                    .disabled(importing || importURL.isEmpty)
-                    .accessibilityIdentifier("source-import-button")
-                }
                 Section {
                     NavigationLink {
                         SourceManageView()
@@ -420,6 +412,70 @@ struct SourcePickerView: View {
                     Button("完成") { dismiss() }
                         .accessibilityIdentifier("sources-picker-done")
                 }
+            }
+        }
+    }
+
+    /// 自定义添加模块置顶 (v1.8.56): collapsed row so
+    /// the quick source list stays one-thumb scrollable;
+    /// expands to add-by-address + config import.
+    @ViewBuilder
+    private var customAddSection: some View {
+        Section {
+            Button {
+                withAnimation { showCustomAdd.toggle() }
+            } label: {
+                HStack {
+                    Label("自定义添加",
+                          systemImage: "plus.circle.fill")
+                    Spacer()
+                    Image(systemName: showCustomAdd
+                          ? "chevron.up" : "chevron.down")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("source-custom-add")
+            if showCustomAdd {
+                TextField("源名称", text: $newName)
+                    .accessibilityIdentifier("source-new-name")
+                TextField("采集接口地址，如 https://example.com/api.php/provide/vod/",
+                          text: $newAPI)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("source-new-api")
+                Button {
+                    store.add(name: newName, apiBase: newAPI)
+                    store.selectedID = store.sources.last?.id
+                    newName = ""
+                    newAPI = ""
+                    dismiss()
+                } label: {
+                    Label("添加并使用", systemImage: "plus.circle")
+                }
+                .disabled(newAPI.trimmingCharacters(
+                    in: .whitespaces).isEmpty)
+                .accessibilityIdentifier("source-add-button")
+                TextField("TVBox/影视仓配置 JSON 地址",
+                          text: $importURL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("source-import-url")
+                Button {
+                    importConfig()
+                } label: {
+                    if importing {
+                        HStack {
+                            ProgressView()
+                            Text("导入中…")
+                        }
+                    } else {
+                        Label("导入配置", systemImage:
+                            "square.and.arrow.down")
+                    }
+                }
+                .disabled(importing || importURL.isEmpty)
+                .accessibilityIdentifier("source-import-button")
             }
         }
     }
@@ -767,6 +823,43 @@ struct SourceManageView: View {
 
     var body: some View {
         List {
+            Section("自定义添加") {
+                TextField("源名称", text: $newName)
+                    .accessibilityIdentifier("source-new-name")
+                TextField("采集接口地址", text: $newAPI)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("source-new-api")
+                Button {
+                    store.add(name: newName, apiBase: newAPI)
+                    newName = ""
+                    newAPI = ""
+                    toast = .ok("已添加并启用")
+                } label: {
+                    Label("添加源", systemImage: "plus.circle")
+                }
+                .disabled(newAPI.trimmingCharacters(
+                    in: .whitespaces).isEmpty)
+                .accessibilityIdentifier("source-add-button")
+            }
+            Section("导入源配置") {
+                TextField("配置 JSON 地址，如 https://example.com/source.json",
+                          text: $importURL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("source-import-url")
+                Button {
+                    importConfig()
+                } label: {
+                    if importing {
+                        HStack { ProgressView(); Text("导入中…") }
+                    } else {
+                        Label("导入", systemImage: "square.and.arrow.down")
+                    }
+                }
+                .disabled(importing || importURL.isEmpty)
+                .accessibilityIdentifier("source-import-button")
+            }
             Section {
                 ForEach($store.sources) { $source in
                     VStack(alignment: .leading, spacing: 6) {
@@ -865,43 +958,6 @@ struct SourceManageView: View {
                 Text("视频源（拖动排序，左滑删除）")
             } footer: {
                 Text("支持苹果CMS采集接口与 TVBox/影视仓配置导入，不预置资源站。ONE/TXVlog 在此填接口域名并粘贴 token（只存钥匙串）。")
-            }
-            Section("导入源配置") {
-                TextField("配置 JSON 地址，如 https://example.com/source.json",
-                          text: $importURL)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .accessibilityIdentifier("source-import-url")
-                Button {
-                    importConfig()
-                } label: {
-                    if importing {
-                        HStack { ProgressView(); Text("导入中…") }
-                    } else {
-                        Label("导入", systemImage: "square.and.arrow.down")
-                    }
-                }
-                .disabled(importing || importURL.isEmpty)
-                .accessibilityIdentifier("source-import-button")
-            }
-            Section("添加自定义源") {
-                TextField("源名称", text: $newName)
-                    .accessibilityIdentifier("source-new-name")
-                TextField("采集接口地址", text: $newAPI)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .accessibilityIdentifier("source-new-api")
-                Button {
-                    store.add(name: newName, apiBase: newAPI)
-                    newName = ""
-                    newAPI = ""
-                    toast = .ok("已添加并启用")
-                } label: {
-                    Label("添加源", systemImage: "plus.circle")
-                }
-                .disabled(newAPI.trimmingCharacters(
-                    in: .whitespaces).isEmpty)
-                .accessibilityIdentifier("source-add-button")
             }
         }
         .pbToast($toast)

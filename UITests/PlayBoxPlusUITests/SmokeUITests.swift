@@ -1224,9 +1224,26 @@ final class SmokeUITests: XCTestCase {
         picker.tap()
         XCTAssertTrue(element(app, "source-pick-演示源")
             .waitForExistence(timeout: 10),
-            "picker should list sources")
+            "quick picker should list sources")
+        // 自定义添加模块置顶 (v1.8.56).
+        let customAdd = element(app, "source-custom-add")
+        XCTAssertTrue(customAdd.exists,
+                      "custom add should be on top")
+        XCTAssertLessThan(customAdd.frame.minY,
+                          element(app, "source-pick-演示源")
+                              .frame.minY,
+                          "custom add above source list")
         screenshot(app, "37-source-picker")
         element(app, "sources-picker-done").tap()
+        // Long-press left-top goes straight to management.
+        XCTAssertTrue(waitHittable(picker))
+        picker.press(forDuration: 1.0)
+        XCTAssertTrue(element(app, "source-new-name")
+            .waitForExistence(timeout: 10),
+            "long-press should open source management "
+            + "with custom add on top")
+        screenshot(app, "37b-source-manage")
+        element(app, "sources-manage-done").tap()
         let result = element(app, "source-result-1")
         XCTAssertTrue(waitHittable(result))
         result.tap()

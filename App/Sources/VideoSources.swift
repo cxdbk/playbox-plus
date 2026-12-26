@@ -168,6 +168,19 @@ final class VideoSourceStore: ObservableObject {
                     seeded[idx].note = preset.note
                 }
             }
+            // v1.8.51: seed Huangguo preset once.
+            if !UserDefaults.standard.bool(
+                forKey: "pb-huangguo-v1851") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-huangguo-v1851")
+                if !seeded.contains(where: {
+                    $0.name == "黄果" }) {
+                    if let preset = Self.presets.first(
+                        where: { $0.name == "黄果" }) {
+                        seeded.insert(preset, at: 0)
+                    }
+                }
+            }
             _sources = Published(initialValue: seeded)
         } else {
             _sources = Published(initialValue: Self.presets)
@@ -182,6 +195,18 @@ final class VideoSourceStore: ObservableObject {
     /// Candidates that failed verification (dead host,
     /// non-JSON, search unsupported/ignored) are excluded.
     nonisolated static let presets: [VideoSource] = [
+        // Huangguo (v1.8.51, not Hongguo): official
+        // site JSON API live-checked 2026-12-26 —
+        // category list, search and detail episodes
+        // return real data; plaintext play endpoint
+        // returns empty video_url (playback moved to
+        // an encrypted channel), so resolve surfaces
+        // that honestly instead of faking a stream.
+        VideoSource(
+            name: "黄果",
+            apiBase: "https://huangguoai.io",
+            enabled: true, preset: true, kind: "huangguo",
+            note: "已验证分类/列表/搜索/选集，播放待真机"),
         VideoSource(
             name: "采集源1",
             apiBase: "https://hhzyapi.com/api.php/provide/vod/from/hhm3u8/",
@@ -380,6 +405,9 @@ final class VideoSourceStore: ObservableObject {
         if Self.isTokenKind(source.kind) {
             return await TokenAPIClient.categories(source: source)
         }
+        if source.kind == "huangguo" {
+            return HuangguoClient.categories
+        }
         if source.kind == "html" {
             return await HTMLSourceClient
                 .categories(source: source)
@@ -400,6 +428,11 @@ final class VideoSourceStore: ObservableObject {
                 source: source, categoryID: categoryID,
                 page: page)
         }
+        if source.kind == "huangguo" {
+            return try await HuangguoClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
         if source.kind == "html" {
             return try await HTMLSourceClient.list(
                 source: source, categoryID: categoryID,
@@ -415,6 +448,10 @@ final class VideoSourceStore: ObservableObject {
         else { return video }
         if Self.isTokenKind(source.kind) {
             return try await TokenAPIClient.detail(
+                source: source, video: video)
+        }
+        if source.kind == "huangguo" {
+            return try await HuangguoClient.detail(
                 source: source, video: video)
         }
         return video
@@ -701,6 +738,9 @@ enum SourceClients {
                        keyword: String) async throws
         -> [SourceVideo] {
         switch source.kind {
+        case "huangguo":
+            return try await HuangguoClient
+                .search(source: source, keyword: keyword)
         case "html":
             return try await HTMLSourceClient
                 .search(source: source, keyword: keyword)
@@ -843,6 +883,188 @@ enum OneCloudClient {
         throw NSError(domain: "ONE", code: -4,
             userInfo: [NSLocalizedDescriptionKey:
                 "ONE token 已下发，搜索接口待域名配置"])
+    }
+}
+
+
+/// Huangguo official-site JSON client (v1.8.51).
+/// Verified live 2026-12-26 against huangguoai.io:
+///   GET /api/videos/category/{slug}?page&size
+///   GET /api/search?q=&page=
+///   GET /api/videos/{id}        (episodes[])
+///   GET /api/videos/{id}/play?ep=N (video_url may
+///   be empty since playback moved to an encrypted
+///   channel; empty surfaces as an honest error).
+enum HuangguoClient {
+    static let categories = [
+        SourceCategory(id: "ai-duanju", name: "AI短剧"),
+        SourceCategory(id: "ai-manju", name: "AI漫剧"),
+    ]
+
+    private static func fetchJSON(
+        source: VideoSource, path: String) async throws
+        -> [String: Any] {
+        guard let base = SourceClients.baseURL(
+            source.apiBase),
+              let url = URL(string: path,
+                            relativeTo: base)
+        else {
+            throw NSError(domain: "Huangguo", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "黄果接口地址无效"])
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("application/json",
+                     forHTTPHeaderField: "Accept")
+        req.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+            forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared
+            .data(for: req)
+        if let http = response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            throw NSError(domain: "Huangguo",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "黄果接口 HTTP \(http.statusCode)"])
+        }
+        guard let obj = try JSONSerialization
+            .jsonObject(with: data) as? [String: Any]
+        else {
+            throw NSError(domain: "Huangguo", code: -2,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "黄果接口返回无法解析"])
+        }
+        return obj
+    }
+
+    static func parseItems(json: [String: Any],
+                           source: VideoSource)
+        -> [SourceVideo] {
+        let data = json["data"] as? [String: Any] ?? [:]
+        let items = data["items"] as? [[String: Any]] ?? []
+        return items.compactMap { item in
+            let id = (item["id"] as? NSNumber)?.stringValue
+                ?? (item["video_id"] as? NSNumber)?
+                    .stringValue
+                ?? item["id"] as? String ?? ""
+            let title = item["title"] as? String ?? ""
+            guard !id.isEmpty, !title.isEmpty
+            else { return nil }
+            let count = (item["episode_count"]
+                as? NSNumber)?.intValue
+                ?? (item["total_episodes"]
+                    as? NSNumber)?.intValue ?? 0
+            let score = (item["score"] as? NSNumber)?
+                .doubleValue ?? 0
+            return SourceVideo(
+                sourceID: source.id,
+                sourceName: source.name, vodID: id,
+                title: title,
+                poster: item["cover"] as? String ?? "",
+                remarks: count > 0 ? "全\(count)集" : "",
+                year: score > 0
+                    ? String(format: "%.1f分", score) : "",
+                area: "", typeName: "黄果",
+                intro: item["description"] as? String
+                    ?? "",
+                lines: [], sourceKind: "huangguo")
+        }
+    }
+
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        let slug = categoryID.isEmpty
+            ? "ai-duanju" : categoryID
+        let json = try await fetchJSON(
+            source: source,
+            path: "/api/videos/category/\(slug)?page=\(page)&size=30")
+        let videos = parseItems(json: json, source: source)
+        let pagination = (json["data"] as? [String: Any])?[
+            "pagination"] as? [String: Any]
+        let pages = (pagination?["page_count"]
+            as? NSNumber)?.intValue
+            ?? (pagination?["pages"] as? NSNumber)?
+                .intValue
+            ?? (videos.count >= 30 ? page + 1 : page)
+        return (videos, max(pages, page))
+    }
+
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        let q = keyword.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed)
+            ?? keyword
+        let json = try await fetchJSON(
+            source: source,
+            path: "/api/search?q=\(q)&page=1")
+        return parseItems(json: json, source: source)
+    }
+
+    static func detail(source: VideoSource,
+                       video: SourceVideo) async throws
+        -> SourceVideo {
+        let json = try await fetchJSON(
+            source: source,
+            path: "/api/videos/\(video.vodID)")
+        return applyDetail(json: json, to: video)
+    }
+
+    static func applyDetail(json: [String: Any],
+                            to video: SourceVideo)
+        -> SourceVideo {
+        var result = video
+        let data = json["data"] as? [String: Any] ?? [:]
+        if let intro = data["description"] as? String,
+           !intro.isEmpty { result.intro = intro }
+        let episodes = (data["episodes"]
+            as? [[String: Any]] ?? []).compactMap {
+            item -> Episode? in
+            guard let ep = (item["ep_num"] as? NSNumber)?
+                .intValue else { return nil }
+            return Episode(
+                name: "第\(ep)集",
+                url: "huangguo://\(video.vodID)/\(ep)")
+        }
+        if !episodes.isEmpty {
+            result.lines = [PlayLine(
+                name: "黄果", episodes: episodes)]
+        }
+        return result
+    }
+
+    /// huangguo://<vodID>/<ep> -> stream URL via the
+    /// plaintext play endpoint; empty video_url (the
+    /// encrypted-channel move) is an honest error.
+    static func resolve(source: VideoSource,
+                        placeholder: String) async throws
+        -> URL {
+        let parts = placeholder
+            .dropFirst("huangguo://".count)
+            .split(separator: "/")
+        guard parts.count == 2 else {
+            throw NSError(domain: "Huangguo", code: -3,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "黄果选集地址无效"])
+        }
+        let json = try await fetchJSON(
+            source: source,
+            path: "/api/videos/\(parts[0])/play?ep=\(parts[1])")
+        let data = json["data"] as? [String: Any] ?? [:]
+        for key in ["video_url", "video_url_hevc"] {
+            if let raw = data[key] as? String,
+               raw.hasPrefix("http"),
+               let url = URL(string: raw) {
+                return url
+            }
+        }
+        throw NSError(domain: "Huangguo", code: -4,
+            userInfo: [NSLocalizedDescriptionKey:
+                "黄果播放走加密通道，明文接口未返回播放地址"])
     }
 }
 

@@ -548,7 +548,7 @@ struct SourceDetailView: View {
             if let url = URL(string: episode.url) {
                 let line = video.lines.first {
                     $0.episodes.contains(episode)
-                }
+                } ?? video.lines.first
                 var player = PlayerView(
                     url: url,
                     title: "\(video.title) \(episode.name)")
@@ -572,6 +572,20 @@ struct SourceDetailView: View {
                         }
                         return streamURL
                     }
+                    if next.url.hasPrefix("huangguo://") {
+                        guard let source = VideoSourceStore
+                            .shared.sources.first(where: {
+                                $0.id == video.sourceID
+                            }) else {
+                            throw NSError(
+                                domain: "Source", code: -1,
+                                userInfo: [NSLocalizedDescriptionKey:
+                                              "黄果源不存在"])
+                        }
+                        return try await HuangguoClient
+                            .resolve(source: source,
+                                     placeholder: next.url)
+                    }
                     if next.url.hasPrefix("htmlpage://") {
                         return try await HTMLSourceClient
                             .resolveStream(page: String(
@@ -592,7 +606,8 @@ struct SourceDetailView: View {
     }
 
     private func loadTokenDetail() async {
-        guard VideoSourceStore.isTokenKind(video.sourceKind),
+        guard VideoSourceStore.isTokenKind(video.sourceKind)
+                || video.sourceKind == "huangguo",
               !video.lines.contains(where: {
                   $0.episodes.contains {
                       $0.url.hasPrefix("http")
@@ -627,6 +642,28 @@ struct SourceDetailView: View {
                     playing = stream
                 } catch {
                     toast = .warn(error.localizedDescription)
+                }
+            }
+        } else if episode.url.hasPrefix("huangguo://") {
+            guard let source = VideoSourceStore.shared
+                .sources.first(where: {
+                    $0.id == video.sourceID
+                }) else {
+                toast = .warn("黄果源不存在")
+                return
+            }
+            toast = .ok("正在解析黄果播放地址…")
+            Task {
+                do {
+                    let stream = try await HuangguoClient
+                        .resolve(source: source,
+                                 placeholder: episode.url)
+                    playing = Episode(
+                        name: episode.name,
+                        url: stream.absoluteString)
+                } catch {
+                    toast = .warn(
+                        error.localizedDescription)
                 }
             }
         } else if episode.url.hasPrefix("htmlpage://") {

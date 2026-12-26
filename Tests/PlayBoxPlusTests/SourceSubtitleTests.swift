@@ -112,7 +112,7 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(VideoSourceStore.presets
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["采集源1", "采集源2", "采集源3",
+            ["黄果", "采集源1", "采集源2", "采集源3",
              "Perverzija", "SupJav"])
         // Unverified original families stay disabled slots.
         XCTAssertTrue(VideoSourceStore.presets
@@ -129,6 +129,34 @@ final class ReverseSourceTests: XCTestCase {
         let imported = try SourceConfigImport.parse(
             data: Data(tvbox.utf8))
         XCTAssertEqual(imported.map { $0.name }, ["源A", "源C"])
+    }
+
+    func testHuangguoParseAndDetail() {
+        let source = VideoSource(
+            name: "黄果", apiBase: "https://huangguoai.io",
+            kind: "huangguo")
+        let json: [String: Any] = ["data": ["items": [
+            ["id": 12, "title": "演示黄果剧",
+             "cover": "https://img.example/p.jpg",
+             "episode_count": 21, "score": 9.5,
+             "description": "简介"],
+        ]]]
+        let videos = HuangguoClient.parseItems(
+            json: json, source: source)
+        XCTAssertEqual(videos.count, 1)
+        XCTAssertEqual(videos[0].remarks, "全21集")
+        XCTAssertEqual(videos[0].sourceKind, "huangguo")
+        let detail: [String: Any] = ["data": [
+            "description": "详情简介",
+            "episodes": [["ep_num": 1], ["ep_num": 2]],
+        ]]
+        let detailed = HuangguoClient.applyDetail(
+            json: detail, to: videos[0])
+        XCTAssertEqual(
+            detailed.lines[0].episodes.map { $0.url },
+            ["huangguo://12/1", "huangguo://12/2"])
+        XCTAssertEqual(HuangguoClient.categories
+            .map { $0.id }, ["ai-duanju", "ai-manju"])
     }
 
     func testManualTokenExtractAndParse() {

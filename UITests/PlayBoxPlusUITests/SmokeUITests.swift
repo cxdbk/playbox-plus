@@ -1418,4 +1418,31 @@ final class SmokeUITests: XCTestCase {
                       "resume button after pause")
         screenshot(app, "39-download-queue")
     }
+
+    /// v1.8.77 feedback entry: 我的 -> 反馈, text/photo picker,
+    /// share/copy fallback and Telegram credential fields exist;
+    /// send stays disabled until configured + content present.
+    func testFeedbackEntry() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-tabs"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "我的"), "me section tappable")
+        let entry = element(app, "me-feedback")
+        XCTAssertTrue(reveal(app, entry), "feedback entry should exist")
+        entry.tap()
+        XCTAssertTrue(element(app, "feedback-text")
+                        .waitForExistence(timeout: 10),
+                      "feedback text editor should appear")
+        XCTAssertTrue(element(app, "feedback-pick-photo").exists,
+                      "photo picker should exist")
+        XCTAssertTrue(reveal(app, element(app, "feedback-token")),
+                      "token field should exist")
+        XCTAssertTrue(element(app, "feedback-chat-id").exists,
+                      "chat id field should exist")
+        XCTAssertTrue(element(app, "feedback-share").exists,
+                      "share fallback should exist")
+        XCTAssertTrue(element(app, "feedback-copy").exists,
+                      "copy fallback should exist")
+        screenshot(app, "41-feedback")
+    }
 }

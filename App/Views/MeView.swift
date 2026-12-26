@@ -272,6 +272,13 @@ struct MeView: View {
 
                 Section("关于") {
                     NavigationLink {
+                        FeedbackView()
+                    } label: {
+                        Label("反馈(文字+图片)",
+                              systemImage: "paperplane")
+                    }
+                    .accessibilityIdentifier("me-feedback")
+                    NavigationLink {
                         LogExportView()
                     } label: {
                         Label("导出日志（查修 bug）",

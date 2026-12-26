@@ -620,9 +620,18 @@ struct PlayerView: View {
         PBHaptics.tap()
         if isRegular {
             immersive.toggle()
-            controlsVisible = !immersive
+            // Keep the bars up after entering immersive so the
+            // button visibly flips to 退出全屏 (and stays
+            // tappable to exit); scheduleHideControls fades
+            // them out while playing. Hiding them instantly
+            // (run #46 iPad) removed the button from the
+            // hierarchy the moment it was tapped, so neither
+            // the user nor the UI test could see the flip —
+            // exiting then depended on knowing to tap centre
+            // first.
+            controlsVisible = true
             flashHUD(immersive ? "全屏" : "退出全屏")
-            if !immersive { scheduleHideControls() }
+            scheduleHideControls()
             return
         }
         guard !rotating else { return }

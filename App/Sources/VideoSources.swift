@@ -215,15 +215,15 @@ final class VideoSourceStore: ObservableObject {
         VideoSource(
             name: "TXVlog", apiBase: "",
             enabled: false, preset: true, kind: "txapi",
-            note: "私有签名接口，待可用地址"),
+            note: "云下发 token，签名校验中"),
         VideoSource(
             name: "INSAV", apiBase: "",
             enabled: false, preset: true, kind: "private",
-            note: "私有签名接口，待可用地址"),
+            note: "自有签名加密，无云下发 token"),
         VideoSource(
             name: "MRDS", apiBase: "",
             enabled: false, preset: true, kind: "private",
-            note: "未确认可用站点"),
+            note: "工作量证明校验，无云下发 token"),
         VideoSource(
             name: "HDDJ", apiBase: "",
             enabled: false, preset: true, kind: "html",
@@ -690,7 +690,7 @@ enum OneCloudClient {
         "38.46.10.2",
     ]
 
-    static func cloudToken() async throws -> String {
+    static func cloudToken(key: String = "token_one") async throws -> String {
         if let cachedToken, let cachedAt,
            Date().timeIntervalSince(cachedAt) < 600 {
             return cachedToken
@@ -722,7 +722,7 @@ enum OneCloudClient {
                    !msg.isEmpty {
                     lastMessage = msg
                 }
-                if let token = extractToken(obj) {
+                if let token = extractToken(obj, key: key) {
                     cachedToken = token
                     cachedAt = Date()
                     return token
@@ -731,20 +731,20 @@ enum OneCloudClient {
         }
         throw NSError(domain: "ONE", code: -3,
             userInfo: [NSLocalizedDescriptionKey:
-                "ONE 云下发 token 失败：\(lastMessage)（签名算法未还原）"])
+                "云下发 token 失败：\(lastMessage)（签名算法未还原）"])
     }
 
     private static func extractToken(
-        _ obj: [String: Any]) -> String? {
-        for key in ["token_one", "token", "one"] {
+        _ obj: [String: Any], key: String) -> String? {
+        for key in [key, "token"] {
             if let value = obj[key] as? String,
                !value.isEmpty { return value }
         }
         if let data = obj["data"] as? [String: Any] {
-            return extractToken(data)
+            return extractToken(data, key: key)
         }
         if let tokens = obj["tokens"] as? [String: Any] {
-            return extractToken(tokens)
+            return extractToken(tokens, key: key)
         }
         return nil
     }
@@ -1085,6 +1085,17 @@ enum TXSourceClient {
     static func search(source: VideoSource,
                        keyword: String) async throws
         -> [SourceVideo] {
+        // No base configured: TXVlog token is cloud-issued
+        // by the same gate pool as ONE (token_txvlog key,
+        // txvlog_token.dart in the original). Fetch it so
+        // the gate message surfaces honestly.
+        if source.apiBase.isEmpty {
+            _ = try await OneCloudClient
+                .cloudToken(key: "token_txvlog")
+            throw NSError(domain: "Source", code: -5,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "TXVlog token 已下发，接口域名待配置"])
+        }
         guard let base = SourceClients.baseURL(source.apiBase)
         else {
             throw NSError(domain: "Source", code: -1,

@@ -186,6 +186,42 @@ struct FeedbackView: View {
 
     var body: some View {
         List {
+            contentSection
+            sendSection
+            credentialsSection
+        }
+        .navigationTitle("反馈")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: pickerItem) { item in
+            guard let item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(
+                    type: Data.self),
+                   let picked = UIImage(data: data) {
+                    image = Self.downscaled(picked)
+                } else {
+                    setStatus("图片读取失败,换一张试试", isError: true)
+                }
+            }
+        }
+        .sheet(isPresented: $showShare) {
+            FeedbackShareSheet(items: shareItems)
+        }
+        .confirmationDialog("清除机器人凭据?",
+                            isPresented: $showClearConfirm,
+                            titleVisibility: .visible) {
+            Button("清除", role: .destructive) {
+                KeychainStore.set(nil, forKey: TelegramFeedback.tokenKey)
+                KeychainStore.set(nil, forKey: TelegramFeedback.chatIDKey)
+                configured = false
+                setStatus("已清除", isError: false)
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder
+    private var contentSection: some View {
             Section("反馈内容") {
                 TextEditor(text: $text)
                     .frame(minHeight: 120)
@@ -212,7 +248,10 @@ struct FeedbackView: View {
                     .accessibilityIdentifier("feedback-remove-photo")
                 }
             }
+    }
 
+    @ViewBuilder
+    private var sendSection: some View {
             Section {
                 Button {
                     send()
@@ -261,7 +300,10 @@ struct FeedbackView: View {
                      : "还没配置机器人:填好下面两项就能直发;"
                        + "不填也能分享或复制发给我。")
             }
+    }
 
+    @ViewBuilder
+    private var credentialsSection: some View {
             Section("Telegram 机器人(自己填)") {
                 SecureField(
                     KeychainStore.get(TelegramFeedback.tokenKey) != nil
@@ -301,36 +343,8 @@ struct FeedbackView: View {
                      + "不进安装包、不上传到别处。先在 Telegram "
                      + "里给机器人发一句话,它才能给你发消息。")
             }
-        }
-        .navigationTitle("反馈")
-        .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: pickerItem) { item in
-            guard let item else { return }
-            Task {
-                if let data = try? await item.loadTransferable(
-                    type: Data.self),
-                   let picked = UIImage(data: data) {
-                    image = Self.downscaled(picked)
-                } else {
-                    setStatus("图片读取失败,换一张试试", isError: true)
-                }
-            }
-        }
-        .sheet(isPresented: $showShare) {
-            FeedbackShareSheet(items: shareItems)
-        }
-        .confirmationDialog("清除机器人凭据?",
-                            isPresented: $showClearConfirm,
-                            titleVisibility: .visible) {
-            Button("清除", role: .destructive) {
-                KeychainStore.set(nil, forKey: TelegramFeedback.tokenKey)
-                KeychainStore.set(nil, forKey: TelegramFeedback.chatIDKey)
-                configured = false
-                setStatus("已清除", isError: false)
-            }
-            Button("取消", role: .cancel) {}
-        }
     }
+
 
     private var shareItems: [Any] {
         var items: [Any] = [composedText]

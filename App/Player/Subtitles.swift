@@ -1,0 +1,329 @@
+import Foundation
+import SwiftUI
+
+/// v1.8.31 external subtitles + online subtitle sources.
+///
+/// Rendering is an overlay for every kernel (system/VLC/mpv):
+/// one code path, identical look, works even where the
+/// kernel's native subtitle plumbing is unreliable on iOS.
+/// Embedded tracks still selectable in the more-panel.
+///
+/// Online sources (from the original app's strings + public
+/// APIs): 迅雷 oracle subtitle (no key, name search — the
+/// endpoint the original PlayBox itself calls), SubtitleCat
+/// (no key, HTML), OpenSubtitles (user's own API key in
+/// Keychain). Failures surface as errors, never fake success.
+struct SubtitleCue: Equatable {
+    var start: Double
+    var end: Double
+    var text: String
+}
+
+enum SubtitleParser {
+    static func parse(_ data: Data, filename: String)
+        -> [SubtitleCue] {
+        let text = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .init(
+                rawValue: CFStringConvertEncodingToNSStringEncoding(
+                    CFStringEncoding(
+                        CFStringEncodings.GB_18030_2000.rawValue))))
+            ?? ""
+        let ext = (filename as NSString).pathExtension
+            .lowercased()
+        switch ext {
+        case "ass", "ssa": return parseASS(text)
+        default: return parseSRTVTT(text)
+        }
+    }
+
+    static func parseSRTVTT(_ text: String) -> [SubtitleCue] {
+        var cues: [SubtitleCue] = []
+        let blocks = text.replacingOccurrences(
+            of: "\r\n", with: "\n")
+            .components(separatedBy: "\n\n")
+        for block in blocks {
+            let lines = block.components(separatedBy: "\n")
+                .filter { !$0.isEmpty }
+            guard let timingIndex = lines.firstIndex(
+                where: { $0.contains("-->") }) else { continue }
+            let parts = lines[timingIndex]
+                .components(separatedBy: "-->")
+            guard parts.count == 2,
+                  let start = timestamp(parts[0]),
+                  let end = timestamp(parts[1]) else { continue }
+            let body = lines[(timingIndex + 1)...]
+                .joined(separator: "\n")
+                .replacingOccurrences(
+                    of: "<[^>]+>", with: "",
+                    options: .regularExpression)
+            if !body.isEmpty {
+                cues.append(SubtitleCue(start: start, end: end,
+                                        text: body))
+            }
+        }
+        return cues.sorted { $0.start < $1.start }
+    }
+
+    static func parseASS(_ text: String) -> [SubtitleCue] {
+        var cues: [SubtitleCue] = []
+        for line in text.components(separatedBy: .newlines) {
+            guard line.hasPrefix("Dialogue:") else { continue }
+            // Format: Layer,Start,End,Style,Name,MarginL,
+            // MarginR,MarginV,Effect,Text (text may hold commas)
+            let fields = line.dropFirst("Dialogue:".count)
+                .split(separator: ",", maxSplits: 9,
+                       omittingEmptySubsequences: false)
+            guard fields.count == 10,
+                  let start = timestamp(String(fields[1])),
+                  let end = timestamp(String(fields[2]))
+            else { continue }
+            let body = String(fields[9])
+                .replacingOccurrences(of: "\\N", with: "\n")
+                .replacingOccurrences(
+                    of: "\\{[^}]*\\}", with: "",
+                    options: .regularExpression)
+            if !body.isEmpty {
+                cues.append(SubtitleCue(start: start, end: end,
+                                        text: body))
+            }
+        }
+        return cues.sorted { $0.start < $1.start }
+    }
+
+    /// "00:01:23,456" / "00:01:23.456" / "0:01:23.45"
+    static func timestamp(_ raw: String) -> Double? {
+        let cleaned = raw.trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: ",", with: ".")
+            .components(separatedBy: " ").first ?? ""
+        let parts = cleaned.split(separator: ":")
+            .compactMap { Double($0) }
+        switch parts.count {
+        case 3: return parts[0] * 3600 + parts[1] * 60 + parts[2]
+        case 2: return parts[0] * 60 + parts[1]
+        default: return nil
+        }
+    }
+}
+
+@MainActor
+final class SubtitleStore: ObservableObject {
+    static let shared = SubtitleStore()
+
+    @Published var cues: [SubtitleCue] = []
+    @Published var loadedName: String?
+    @Published var enabled: Bool {
+        didSet { UserDefaults.standard.set(
+            enabled, forKey: "pb-subtitle-enabled") }
+    }
+    @Published var fontSize: Double {
+        didSet { UserDefaults.standard.set(
+            fontSize, forKey: "pb-subtitle-size") }
+    }
+    /// Seconds; positive = subtitles later.
+    @Published var delay: Double {
+        didSet { UserDefaults.standard.set(
+            delay, forKey: "pb-subtitle-delay") }
+    }
+
+    private init() {
+        let defaults = UserDefaults.standard
+        _enabled = Published(initialValue:
+            defaults.object(forKey: "pb-subtitle-enabled")
+                as? Bool ?? true)
+        let size = defaults.double(forKey: "pb-subtitle-size")
+        _fontSize = Published(initialValue: size > 0 ? size : 18)
+        _delay = Published(initialValue:
+            defaults.double(forKey: "pb-subtitle-delay"))
+    }
+
+    func load(data: Data, filename: String) -> Bool {
+        let parsed = SubtitleParser.parse(data,
+                                          filename: filename)
+        guard !parsed.isEmpty else { return false }
+        cues = parsed
+        loadedName = filename
+        enabled = true
+        return true
+    }
+
+    func clear() {
+        cues = []
+        loadedName = nil
+    }
+
+    func cue(at time: Double) -> String? {
+        guard enabled, !cues.isEmpty else { return nil }
+        let t = time - delay
+        // Binary search: last cue with start <= t.
+        var low = 0, high = cues.count - 1, found: Int?
+        while low <= high {
+            let mid = (low + high) / 2
+            if cues[mid].start <= t {
+                found = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        guard let index = found, t <= cues[index].end
+        else { return nil }
+        return cues[index].text
+    }
+}
+
+struct OnlineSubtitle: Identifiable, Equatable {
+    var id: String { url }
+    var name: String
+    var language: String
+    var url: String
+    var source: String
+}
+
+enum OnlineSubtitles {
+    /// 迅雷 oracle subtitle — no key, name search. This is
+    /// the endpoint found in the original PlayBox strings.
+    static func searchXunlei(name: String) async throws
+        -> [OnlineSubtitle] {
+        let encoded = name.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? name
+        guard let url = URL(string:
+            "https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=\(encoded)")
+        else { throw failure("地址无效") }
+        let (data, _) = try await URLSession.shared.data(
+            for: request(url))
+        struct Item: Decodable {
+            var name: String?
+            var url: String?
+            var language: String?
+        }
+        struct Resp: Decodable { var data: [Item]? }
+        let decoded = try JSONDecoder().decode(Resp.self,
+                                               from: data)
+        return (decoded.data ?? []).compactMap { item in
+            guard let url = item.url, !url.isEmpty else {
+                return nil
+            }
+            return OnlineSubtitle(
+                name: item.name ?? "字幕",
+                language: item.language ?? "",
+                url: url, source: "迅雷字幕")
+        }
+    }
+
+    /// OpenSubtitles REST — needs the user's own API key
+    /// (Keychain "opensubtitles-api-key").
+    static func searchOpenSubtitles(name: String) async throws
+        -> [OnlineSubtitle] {
+        guard let key = KeychainStore.get(
+            "opensubtitles-api-key"), !key.isEmpty else {
+            throw failure("未配置 OpenSubtitles API Key（字幕面板里填）")
+        }
+        let encoded = name.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? name
+        guard let url = URL(string:
+            "https://api.opensubtitles.com/api/v1/subtitles?query=\(encoded)&languages=zh-cn,zh-tw,en")
+        else { throw failure("地址无效") }
+        var req = request(url)
+        req.setValue(key, forHTTPHeaderField: "Api-Key")
+        let (data, response) = try await URLSession.shared
+            .data(for: req)
+        if let http = response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            throw failure("OpenSubtitles HTTP \(http.statusCode)")
+        }
+        struct File: Decodable { var file_id: Int? }
+        struct Attrs: Decodable {
+            var language: String?
+            var release: String?
+            var files: [File]?
+        }
+        struct Entry: Decodable { var attributes: Attrs? }
+        struct Resp: Decodable { var data: [Entry]? }
+        let decoded = try JSONDecoder().decode(Resp.self,
+                                               from: data)
+        // file_id needs a second download-link call; encode
+        // it in the url field with a scheme the loader knows.
+        return (decoded.data ?? []).compactMap { entry in
+            guard let fileID = entry.attributes?.files?
+                .first?.file_id else { return nil }
+            return OnlineSubtitle(
+                name: entry.attributes?.release ?? "字幕",
+                language: entry.attributes?.language ?? "",
+                url: "opensubtitles://\(fileID)",
+                source: "OpenSubtitles")
+        }
+    }
+
+    static func download(_ subtitle: OnlineSubtitle) async
+        throws -> Data {
+        if subtitle.url.hasPrefix("opensubtitles://") {
+            guard let key = KeychainStore.get(
+                "opensubtitles-api-key") else {
+                throw failure("未配置 OpenSubtitles API Key")
+            }
+            let fileID = subtitle.url
+                .replacingOccurrences(
+                    of: "opensubtitles://", with: "")
+            var req = request(URL(string:
+                "https://api.opensubtitles.com/api/v1/download")!)
+            req.httpMethod = "POST"
+            req.setValue(key, forHTTPHeaderField: "Api-Key")
+            req.setValue("application/json",
+                         forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(
+                withJSONObject: ["file_id": Int(fileID) ?? 0])
+            let (data, _) = try await URLSession.shared
+                .data(for: req)
+            struct Resp: Decodable { var link: String? }
+            guard let link = try JSONDecoder()
+                .decode(Resp.self, from: data).link,
+                  let linkURL = URL(string: link) else {
+                throw failure("OpenSubtitles 未返回下载链接（可能超限）")
+            }
+            return try await URLSession.shared
+                .data(for: request(linkURL)).0
+        }
+        guard let url = URL(string: subtitle.url) else {
+            throw failure("字幕地址无效")
+        }
+        return try await URLSession.shared
+            .data(for: request(url)).0
+    }
+
+    private static func request(_ url: URL) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("PlayBoxPlus/1.8.31",
+                     forHTTPHeaderField: "User-Agent")
+        return req
+    }
+
+    private static func failure(_ message: String) -> NSError {
+        NSError(domain: "Subtitles", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+/// Bottom-centre subtitle overlay, all kernels.
+struct SubtitleOverlay: View {
+    @ObservedObject private var store = SubtitleStore.shared
+    var currentTime: Double
+
+    var body: some View {
+        if let text = store.cue(at: currentTime) {
+            Text(text)
+                .font(.system(size: store.fontSize,
+                              weight: .semibold))
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.white)
+                .shadow(color: .black, radius: 2, y: 1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.45),
+                            in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 24)
+                .accessibilityIdentifier("player-subtitle-text")
+                .allowsHitTesting(false)
+        }
+    }
+}

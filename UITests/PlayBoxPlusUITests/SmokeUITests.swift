@@ -180,7 +180,7 @@ final class SmokeUITests: XCTestCase {
     /// portrait, and the detail navigation title shares the label,
     /// e.g. 解析, so a label tap can hit the title, not the row).
     private func sectionID(_ name: String) -> Int {
-        ["首页": 0, "解析": 1, "任务": 2, "我的": 3][name] ?? 0
+        ["首页": 0, "视频源": 4, "解析": 1, "任务": 2, "我的": 3][name] ?? 0
     }
 
     /// Tap a top-level section whether it lives in the iPhone tab
@@ -1140,5 +1140,50 @@ final class SmokeUITests: XCTestCase {
             }
             screenshot(app, shot)
         }
+    }
+
+    /// v1.8.31: 视频源聚合 (mock source) search -> detail ->
+    /// episode -> player, plus subtitle sheet opens.
+    func testVideoSourcesAndSubtitles() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-sources", "--uitest-player"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "视频源"),
+                      "视频源 tab should exist")
+        let input = element(app, "sources-search-input")
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("演示")
+        let search = element(app, "sources-search-button")
+        XCTAssertTrue(waitHittable(search))
+        search.tap()
+        let result = element(app, "source-result-1")
+        XCTAssertTrue(result.waitForExistence(timeout: 10),
+                      "mock source result should appear")
+        screenshot(app, "33-sources-search")
+        result.tap()
+        let episode = element(app, "source-episode-第1集")
+        XCTAssertTrue(episode.waitForExistence(timeout: 10),
+                      "episode list should appear")
+        screenshot(app, "34-source-detail")
+        episode.tap()
+        let back = element(app, "player-back")
+        XCTAssertTrue(back.waitForExistence(timeout: 15),
+                      "player should open from source episode")
+        // Subtitle sheet via more panel.
+        let more = element(app, "player-more-menu")
+        if waitHittable(more, timeout: 5) {
+            more.tap()
+            if let subs = hittableMenuItem(app, "player-subtitles") {
+                subs.tap()
+                XCTAssertTrue(element(app, "subtitle-import")
+                    .waitForExistence(timeout: 10),
+                    "subtitle sheet should open")
+                screenshot(app, "35-subtitle-sheet")
+                element(app, "subtitle-done").tap()
+            }
+        }
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        back.tap()
     }
 }

@@ -125,6 +125,7 @@ struct PlayerView: View {
     @State private var openPanel: PlayerPanel?
     @State private var screenshot: UIImage?
     @State private var showShare = false
+    @State private var showSubtitles = false
     @State private var dragAnchor: DragAnchor?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -272,6 +273,12 @@ struct PlayerView: View {
                 bottomBar
             }
         }
+        // v1.8.31 external subtitle overlay (all kernels),
+        // sits above the bottom bar when controls show.
+        .overlay(alignment: .bottom) {
+            SubtitleOverlay(currentTime: controller.currentTime)
+                .padding(.bottom, controlsVisible ? 118 : 36)
+        }
         .overlay {
             if let openPanel, !locked {
                 panelOverlay(openPanel)
@@ -393,6 +400,9 @@ struct PlayerView: View {
             if let screenshot {
                 ShareSheet(items: [screenshot])
             }
+        }
+        .sheet(isPresented: $showSubtitles) {
+            SubtitleSheetView(videoTitle: displayTitle)
         }
     }
 
@@ -1032,6 +1042,11 @@ struct PlayerView: View {
                         }
                     }
                     trackPanelContent
+                    panelItem("外挂/在线字幕",
+                              icon: "captions.bubble",
+                              identifier: "player-subtitles") {
+                        showSubtitles = true
+                    }
                     panelItem("锁屏", icon: "lock.open",
                               identifier: "player-lock") {
                         locked = true
@@ -1063,7 +1078,7 @@ struct PlayerView: View {
         case .rate:
             rows = 7
         case .more:
-            var count = 2 // screenshot + lock
+            var count = 3 // screenshot + subtitles + lock
             if controller.kernel == .system { count += 1 }
             let audio = cachedAudioTracks.count
             let subs = cachedSubtitleTracks.count

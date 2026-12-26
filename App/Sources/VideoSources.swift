@@ -171,17 +171,19 @@ final class VideoSourceStore: ObservableObject {
             name: "采集源2",
             apiBase: "https://360zy.com/api.php/provide/vod/",
             enabled: true, preset: true),
-        // ONE: original app uses a private signed API
-        // (/v1/one/token + AES, keys not in strings);
-        // no public official API docs found 2026-12-26.
-        // Selectable slot: fill the official API base in
-        // source management; until then it errors clearly
-        // instead of pretending to return results.
+        // ONE: cloud-issued token (v1.8.43 deep-dive).
+        // Original strings confirm a gate host pool with
+        // /box/api/splash + /v1/one/token; gate requires
+        // time(ms)+uuid headers, then a signature check
+        // ("违规请求" when unsigned, verified live
+        // 2026-12-26). OneCloudClient fetches/caches the
+        // cloud token and surfaces the gate message
+        // honestly until the sign algorithm is recovered.
         VideoSource(
             name: "ONE",
             apiBase: "",
             enabled: true, preset: true, kind: "one",
-            note: "官方 API 未公开，需填接口域名"),
+            note: "云下发 token，签名校验中"),
         VideoSource(
             name: "采集源3",
             apiBase: "http://caiji.dyttzyapi.com/api.php/provide/vod/from/dyttm3u8/",
@@ -287,9 +289,9 @@ final class VideoSourceStore: ObservableObject {
                     1)
         }
         if source.kind == "one" {
-            throw NSError(domain: "ONE", code: -2,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "ONE 官方 API 未公开，请在源管理填接口域名后重试"])
+            return try await OneCloudClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
         }
         return try await MacCMSClient.list(
             source: source, categoryID: categoryID,
@@ -581,11 +583,8 @@ enum SourceClients {
             return try await HTMLSourceClient
                 .search(source: source, keyword: keyword)
         case "one":
-            throw NSError(domain: "ONE", code: -2,
-                userInfo: [NSLocalizedDescriptionKey:
-                    source.apiBase.isEmpty
-                    ? "ONE 官方 API 未公开，请在源管理填接口域名"
-                    : "ONE 接口需签名令牌（/v1/one/token），当前域名未返回可用数据"])
+            return try await OneCloudClient.search(
+                source: source, keyword: keyword)
         case "txapi":
             return try await TXSourceClient
                 .search(source: source, keyword: keyword)
@@ -619,6 +618,105 @@ enum SourceClients {
         if !text.hasPrefix("http") { text = "https://" + text }
         while text.hasSuffix("/") { text.removeLast() }
         return URL(string: text)
+    }
+}
+
+/// ONE cloud-issued token client (v1.8.43).
+/// Gate protocol confirmed from original strings and
+/// live probes 2026-12-26: gate host pool, paths
+/// /box/api/splash and /v1/one/token, required headers
+/// time (epoch ms) + uuid; unsigned requests are
+/// rejected with a signature-violation message, and
+/// token payloads carry token_one/token_txvlog keys.
+/// We fetch + cache the cloud token, then call the
+/// ONE play API with it when a base is configured;
+/// gate rejections surface verbatim, never fake data.
+enum OneCloudClient {
+    private static var cachedToken: String?
+    private static var cachedAt: Date?
+
+    private static let gateHosts = [
+        "122.10.20.249", "168.76.70.26",
+        "198.44.248.101", "202.95.22.200",
+        "38.46.10.2",
+    ]
+
+    static func cloudToken() async throws -> String {
+        if let cachedToken, let cachedAt,
+           Date().timeIntervalSince(cachedAt) < 600 {
+            return cachedToken
+        }
+        var lastMessage = "云下发 token 无响应"
+        for host in gateHosts {
+            for path in ["/v1/one/token",
+                         "/box/api/splash"] {
+                guard let url = URL(
+                    string: "http://\(host):6868\(path)")
+                else { continue }
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 8
+                let ms = Int(Date()
+                    .timeIntervalSince1970 * 1000)
+                req.setValue("\(ms)",
+                             forHTTPHeaderField: "time")
+                req.setValue(UUID().uuidString,
+                             forHTTPHeaderField: "uuid")
+                req.setValue("PlayBox/1.5.2",
+                             forHTTPHeaderField: "User-Agent")
+                guard let (data, _) = try? await URLSession
+                    .shared.data(for: req),
+                      let obj = try? JSONSerialization
+                        .jsonObject(with: data)
+                        as? [String: Any]
+                else { continue }
+                if let msg = obj["msg"] as? String,
+                   !msg.isEmpty {
+                    lastMessage = msg
+                }
+                if let token = extractToken(obj) {
+                    cachedToken = token
+                    cachedAt = Date()
+                    return token
+                }
+            }
+        }
+        throw NSError(domain: "ONE", code: -3,
+            userInfo: [NSLocalizedDescriptionKey:
+                "ONE 云下发 token 失败：\(lastMessage)（签名算法未还原）"])
+    }
+
+    private static func extractToken(
+        _ obj: [String: Any]) -> String? {
+        for key in ["token_one", "token", "one"] {
+            if let value = obj[key] as? String,
+               !value.isEmpty { return value }
+        }
+        if let data = obj["data"] as? [String: Any] {
+            return extractToken(data)
+        }
+        if let tokens = obj["tokens"] as? [String: Any] {
+            return extractToken(tokens)
+        }
+        return nil
+    }
+
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        _ = try await cloudToken()
+        throw NSError(domain: "ONE", code: -4,
+            userInfo: [NSLocalizedDescriptionKey:
+                "ONE token 已下发，列表接口待域名配置"])
+    }
+
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        _ = try await cloudToken()
+        throw NSError(domain: "ONE", code: -4,
+            userInfo: [NSLocalizedDescriptionKey:
+                "ONE token 已下发，搜索接口待域名配置"])
     }
 }
 

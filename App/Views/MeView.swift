@@ -259,7 +259,7 @@ struct MeView: View {
                     LabeledContent("应用", value: "PlayBox+ 解析版")
                     LabeledContent("版本", value: Self.versionText)
                     LabeledContent("最低系统", value: "iOS 16.0")
-                    Text("只处理你自己提供的链接和文件，不内置资源站。")
+                    Text("红果短剧源由开源项目 openhongguo（Apache-2.0）提供，匿名免登录；许可证见仓库 LICENSE-openhongguo.txt。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

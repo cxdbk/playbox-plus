@@ -51,7 +51,7 @@ struct SourcesView: View {
                             "source-result-\(video.vodID)")
                     }
                     if !searched {
-                        Text("在已启用的源里聚合搜索。原版源为私有签名接口，无法直接内置；预置了对应源槽位，在源管理里填入可用的采集接口（MacCMS 格式）即可启用，也可以添加任意自定义源。")
+                        Text("在已启用的源里聚合搜索。红果短剧已内置开源 SDK（匿名免登录）；另预置实测可搜的公开采集源，也可以添加任意 MacCMS 自定义源。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .pbCard()
@@ -124,8 +124,10 @@ struct SourcesView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                Text("\(video.lines.count) 条线路 · "
-                     + "\(video.lines.first?.episodes.count ?? 0) 集")
+                Text(video.sourceKind == HongguoSource.kind
+                     ? "红果短剧 · 点开选集播放"
+                     : "\(video.lines.count) 条线路 · "
+                       + "\(video.lines.first?.episodes.count ?? 0) 集")
                     .font(.caption2)
                     .foregroundStyle(PBTheme.accent)
             }
@@ -154,10 +156,16 @@ struct SourcesView: View {
 }
 
 struct SourceDetailView: View {
-    let video: SourceVideo
+    @State private var video: SourceVideo
     @State private var playing: Episode?
     @State private var toast: PBToast?
     @State private var downloading: String?
+    @State private var loadingDetail = false
+    @State private var resolving: String?
+
+    init(video: SourceVideo) {
+        _video = State(initialValue: video)
+    }
 
     var body: some View {
         ScrollView {
@@ -219,10 +227,27 @@ struct SourceDetailView: View {
                     }
                     .pbCard()
                 }
-                if video.lines.isEmpty {
+                if loadingDetail {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("加载选集中…")
+                            .foregroundStyle(.secondary)
+                    }
+                    .pbCard()
+                    .accessibilityIdentifier("source-detail-loading")
+                } else if video.lines.isEmpty {
                     Text("该条目没有可播放线路（源未返回播放地址）。")
                         .foregroundStyle(.secondary)
                         .pbCard()
+                }
+                if let resolving {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("解析播放地址中：\(resolving)（加密集需先解密）")
+                            .font(.caption)
+                    }
+                    .pbCard()
+                    .accessibilityIdentifier("source-resolving")
                 }
             }
             .padding(16)
@@ -239,10 +264,45 @@ struct SourceDetailView: View {
                            title: "\(video.title) \(episode.name)")
             }
         }
+        .task {
+            // Hongguo rows arrive without episodes; load
+            // series detail + episode list on open.
+            guard video.sourceKind == HongguoSource.kind,
+                  video.lines.isEmpty, !loadingDetail
+            else { return }
+            loadingDetail = true
+            do {
+                video = try await HongguoSource
+                    .loadDetail(video)
+            } catch {
+                toast = .warn(error.localizedDescription)
+            }
+            loadingDetail = false
+        }
     }
 
     private func play(_ episode: Episode) {
-        if episode.url.hasPrefix("htmlpage://") {
+        if episode.url.hasPrefix(HongguoSource.episodeScheme) {
+            let episodeID = String(
+                episode.url.dropFirst(
+                    HongguoSource.episodeScheme.count))
+            resolving = episode.name
+            Task {
+                do {
+                    let url = try await HongguoSource
+                        .resolvePlayableURL(
+                            episodeID: episodeID,
+                            title: video.title,
+                            episodeName: episode.name)
+                    playing = Episode(
+                        name: episode.name,
+                        url: url.absoluteString)
+                } catch {
+                    toast = .warn(error.localizedDescription)
+                }
+                resolving = nil
+            }
+        } else if episode.url.hasPrefix("htmlpage://") {
             let page = String(episode.url.dropFirst(11))
             toast = .ok("正在解析播放地址…")
             Task {
@@ -261,6 +321,29 @@ struct SourceDetailView: View {
     }
 
     private func download(_ episode: Episode) {
+        if episode.url.hasPrefix(HongguoSource.episodeScheme) {
+            guard downloading == nil else { return }
+            let episodeID = String(
+                episode.url.dropFirst(
+                    HongguoSource.episodeScheme.count))
+            downloading = episode.name
+            Task {
+                do {
+                    let dest = try await HongguoSource
+                        .downloadEpisode(
+                            episodeID: episodeID,
+                            title: video.title,
+                            episodeName: episode.name)
+                    toast = .ok(
+                        "已下载到本地：\(dest.lastPathComponent)")
+                } catch {
+                    toast = .warn(
+                        "下载失败：\(error.localizedDescription)")
+                }
+                downloading = nil
+            }
+            return
+        }
         guard let url = URL(string: episode.url),
               downloading == nil else { return }
         downloading = episode.name
@@ -329,16 +412,24 @@ struct SourceManageView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        TextField(
-                            source.kind == "html"
-                                ? "站点地址，如 https://example.com"
-                                : "采集接口地址，如 https://example.com/api.php/provide/vod/",
-                            text: $source.apiBase)
-                            .font(.caption)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .accessibilityIdentifier(
-                                "source-api-\(source.name)")
+                        if source.kind == HongguoSource.kind {
+                            Text("内置 SDK，无需填地址；首次搜索自动注册匿名设备")
+                                .font(.caption2)
+                                .foregroundStyle(PBTheme.accent)
+                                .accessibilityIdentifier(
+                                    "source-api-\(source.name)")
+                        } else {
+                            TextField(
+                                source.kind == "html"
+                                    ? "站点地址，如 https://example.com"
+                                    : "采集接口地址，如 https://example.com/api.php/provide/vod/",
+                                text: $source.apiBase)
+                                .font(.caption)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .accessibilityIdentifier(
+                                    "source-api-\(source.name)")
+                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -347,7 +438,7 @@ struct SourceManageView: View {
             } header: {
                 Text("视频源（拖动排序，左滑删除）")
             } footer: {
-                Text("已预置 8 个实测可搜的公开采集源（默认启用 4 个）。支持 MacCMS 采集接口与 TVBox 配置导入；原版红果/ONE/INSAV 走私有签名，槽位在下方。")
+                Text("红果短剧已内置 openhongguo 开源 SDK（默认启用，匿名免登录）。另预置 8 个实测可搜的公开采集源（默认启用 4 个），支持 MacCMS 采集接口与 TVBox 配置导入；ONE/INSAV 仍是私有签名槽位。")
             }
             Section("导入源配置") {
                 TextField("配置 JSON 地址，如 https://example.com/source.json",

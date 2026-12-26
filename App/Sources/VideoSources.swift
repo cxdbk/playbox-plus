@@ -73,6 +73,9 @@ struct SourceVideo: Identifiable, Equatable {
     var intro: String
     /// Play lines: line name -> episodes.
     var lines: [PlayLine]
+    /// Source kind that produced this row (hongguo rows
+    /// load episodes lazily on the detail page).
+    var sourceKind: String = ""
 }
 
 struct PlayLine: Identifiable, Equatable {
@@ -104,6 +107,7 @@ final class VideoSourceStore: ObservableObject {
     private init() {
         if Self.isMock {
             _sources = Published(initialValue: [
+                HongguoSource.builtin,
                 VideoSource(name: "演示源",
                             apiBase: "mock://demo",
                             enabled: true),
@@ -119,10 +123,27 @@ final class VideoSourceStore: ObservableObject {
             // user-disabled/deleted-by-address source that is
             // still present is never duplicated or re-enabled).
             var merged = decoded
+            // v1.8.34: the old hongguo slot was a disabled
+            // private-signing placeholder; replace it with
+            // the working openhongguo SDK source (enabled)
+            // instead of leaving a duplicate dead slot.
+            if let index = merged.firstIndex(where: {
+                $0.name == "红果短剧" && $0.kind == "private"
+                    && $0.apiBase.isEmpty
+            }) {
+                var upgraded = HongguoSource.builtin
+                upgraded.id = merged[index].id
+                merged[index] = upgraded
+            }
             let known = Set(decoded.map { $0.apiBase })
             for builtin in Self.verifiedBuiltins
             where !known.contains(builtin.apiBase) {
                 merged.insert(builtin, at: 0)
+            }
+            if !merged.contains(where: {
+                $0.kind == HongguoSource.kind
+            }) {
+                merged.insert(HongguoSource.builtin, at: 0)
             }
             _sources = Published(initialValue: merged)
         } else {
@@ -178,10 +199,7 @@ final class VideoSourceStore: ObservableObject {
     ]
 
     static let presets: [VideoSource] =
-        verifiedBuiltins + [
-        VideoSource(name: "红果短剧", apiBase: "", enabled: false,
-                    preset: true, kind: "private",
-                    note: "私有签名；已确认有开源 iOS SDK 可接，待集成。填采集接口也可先用"),
+        [HongguoSource.builtin] + verifiedBuiltins + [
         VideoSource(name: "ONE", apiBase: "", enabled: false,
                     preset: true, kind: "private",
                     note: "AES 加密+令牌门，填采集接口可用"),
@@ -240,7 +258,11 @@ final class VideoSourceStore: ObservableObject {
     func search(_ keyword: String) async
         -> (results: [SourceVideo], errors: [String]) {
         if Self.isMock {
-            return ([Self.mockVideo], [])
+            let hongguo = sources.first {
+                $0.kind == HongguoSource.kind
+            } ?? HongguoSource.builtin
+            return ([HongguoSource.mockVideo(source: hongguo),
+                     Self.mockVideo], [])
         }
         let active = activeSources
         guard !active.isEmpty else {
@@ -411,6 +433,9 @@ enum SourceClients {
                        keyword: String) async throws
         -> [SourceVideo] {
         switch source.kind {
+        case HongguoSource.kind:
+            return try await HongguoSource
+                .search(source: source, keyword: keyword)
         case "html":
             return try await HTMLSourceClient
                 .search(source: source, keyword: keyword)

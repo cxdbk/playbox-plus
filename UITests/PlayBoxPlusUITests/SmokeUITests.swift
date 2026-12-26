@@ -1186,4 +1186,35 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(back.waitForExistence(timeout: 10))
         back.tap()
     }
+    /// v1.8.34: 红果源 (mock SDK data) search -> detail
+    /// loads episodes -> episode resolves -> player.
+    func testHongguoMockFlow() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-sources", "--uitest-player"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "视频源"),
+                      "视频源 tab should exist")
+        let input = element(app, "sources-search-input")
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("红果")
+        let search = element(app, "sources-search-button")
+        XCTAssertTrue(waitHittable(search))
+        search.tap()
+        let result = element(app, "source-result-hg-mock-1")
+        XCTAssertTrue(result.waitForExistence(timeout: 10),
+                      "hongguo mock result should appear")
+        screenshot(app, "36-hongguo-search")
+        result.tap()
+        let episode = element(app, "source-episode-第1集")
+        XCTAssertTrue(episode.waitForExistence(timeout: 10),
+                      "hongguo episodes should load on detail")
+        screenshot(app, "37-hongguo-detail")
+        episode.tap()
+        let back = element(app, "player-back")
+        XCTAssertTrue(back.waitForExistence(timeout: 15),
+                      "player should open from hongguo episode")
+        screenshot(app, "38-hongguo-player")
+        back.tap()
+    }
 }

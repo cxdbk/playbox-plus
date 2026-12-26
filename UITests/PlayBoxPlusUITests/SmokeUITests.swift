@@ -278,7 +278,9 @@ final class SmokeUITests: XCTestCase {
                 .waitForExistence(timeout: 10),
             "player kernel menu should be visible")
 
-        // v1.8.19: realtime net-speed capsule, top-left.
+        // v1.8.19 net-speed capsule top-left; v1.8.65 it is
+        // not resident — shown/hidden with the controls
+        // (controls stay visible under --uitest-player).
         XCTAssertTrue(
             element(app, "player-netspeed")
                 .waitForExistence(timeout: 5),

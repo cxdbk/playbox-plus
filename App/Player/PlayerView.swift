@@ -288,8 +288,10 @@ struct PlayerView: View {
                 levelIndicator(levelHUD)
             }
         }
+        // v1.8.65: net speed is not resident — it shows and
+        // hides together with the controls (tap screen).
         .overlay(alignment: .topLeading) {
-            if !locked {
+            if !locked, controlsVisible {
                 netSpeedCapsule
                     .padding(.leading, barPadding)
                     .padding(.top, isRegular ? 76 : 64)

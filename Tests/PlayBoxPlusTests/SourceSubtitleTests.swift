@@ -228,3 +228,48 @@ final class ReverseSourceTests: XCTestCase {
                        "https://cdn.example/v.m3u8")
     }
 }
+
+final class AutoSubtitleTests: XCTestCase {
+    func testScoreMatchesTitleAndEpisode() {
+        XCTAssertGreaterThan(
+            AutoSubtitle.score(video: "庆余年 第3集",
+                               candidate: "庆余年.E03.1080p.srt"),
+            0.5)
+        // Wrong episode never mounts.
+        XCTAssertEqual(
+            AutoSubtitle.score(video: "庆余年 第3集",
+                               candidate: "庆余年.E04.srt"), 0)
+        XCTAssertLessThan(
+            AutoSubtitle.score(video: "庆余年",
+                               candidate: "完全无关的电影.srt"),
+            0.5)
+    }
+
+    func testBestLocalAndKeyword() {
+        let files = [URL(fileURLWithPath: "/tmp/庆余年.E03.srt"),
+                     URL(fileURLWithPath: "/tmp/别的.srt")]
+        XCTAssertEqual(
+            AutoSubtitle.bestLocal(video: "庆余年 第3集",
+                                   files: files)?
+                .lastPathComponent, "庆余年.E03.srt")
+        XCTAssertEqual(AutoSubtitle.keyword(for: "庆余年 第3集"),
+                       "庆余年")
+    }
+
+    @MainActor
+    func testSubtitleAutoDeletesWithVideo() {
+        let store = SubtitleStore.shared
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n你好\n"
+        XCTAssertTrue(store.load(data: Data(srt.utf8),
+                                 filename: "a.srt",
+                                 owner: "庆余年 第3集",
+                                 auto: true))
+        // Another video ending does not clear it.
+        store.clearIfOwner("别的视频")
+        XCTAssertEqual(store.loadedName, "a.srt")
+        // Its own video ending deletes it.
+        store.clearIfOwner("庆余年 第3集")
+        XCTAssertNil(store.loadedName)
+        XCTAssertTrue(store.cues.isEmpty)
+    }
+}

@@ -111,6 +111,13 @@ final class SubtitleStore: ObservableObject {
 
     @Published var cues: [SubtitleCue] = []
     @Published var loadedName: String?
+    /// v1.8.59: the video this subtitle belongs to. When
+    /// that video ends (finish / episode switch / exit) the
+    /// subtitle auto-deletes instead of leaking onto the
+    /// next video.
+    @Published var ownerTitle: String?
+    /// True when auto-mounted by title match (vs manual).
+    @Published var autoMounted = false
     @Published var enabled: Bool {
         didSet { UserDefaults.standard.set(
             enabled, forKey: "pb-subtitle-enabled") }
@@ -136,12 +143,16 @@ final class SubtitleStore: ObservableObject {
             defaults.double(forKey: "pb-subtitle-delay"))
     }
 
-    func load(data: Data, filename: String) -> Bool {
+    func load(data: Data, filename: String,
+              owner: String? = nil,
+              auto: Bool = false) -> Bool {
         let parsed = SubtitleParser.parse(data,
                                           filename: filename)
         guard !parsed.isEmpty else { return false }
         cues = parsed
         loadedName = filename
+        ownerTitle = owner
+        autoMounted = auto
         enabled = true
         return true
     }
@@ -149,6 +160,15 @@ final class SubtitleStore: ObservableObject {
     func clear() {
         cues = []
         loadedName = nil
+        ownerTitle = nil
+        autoMounted = false
+    }
+
+    /// Playback of `title` ended: drop its subtitle.
+    func clearIfOwner(_ title: String) {
+        if ownerTitle == nil || ownerTitle == title {
+            clear()
+        }
     }
 
     func cue(at time: Double) -> String? {
@@ -374,6 +394,186 @@ enum OnlineSubtitles {
     private static func failure(_ message: String) -> NSError {
         NSError(domain: "Subtitles", code: -1,
                 userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+
+/// v1.8.59 auto-mount: on playback start, match the video
+/// title/filename against local subtitle files first, then
+/// online sources (迅雷/SubtitleCat/OpenSubtitles when a
+/// key exists), and load the best-scoring hit. No match =
+/// no subtitle, never a random one.
+enum AutoSubtitle {
+    /// Normalised match score 0...1 between a video title
+    /// and a subtitle candidate name. Episode markers
+    /// (第3集 / E03 / EP3) must agree when both sides have
+    /// one, so episode 3 never mounts episode 4's subtitle.
+    static func score(video: String, candidate: String)
+        -> Double {
+        if let v = episodeNumber(video),
+           let c = episodeNumber(candidate), v != c {
+            return 0
+        }
+        let a = normalize(video), b = normalize(candidate)
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        if a == b { return 1 }
+        if b.contains(a) || a.contains(b) { return 0.9 }
+        let ta = Set(a.split(separator: " ").map(String.init))
+        let tb = Set(b.split(separator: " ").map(String.init))
+        guard !ta.isEmpty, !tb.isEmpty else { return 0 }
+        let hit = ta.intersection(tb).count
+        return Double(hit) / Double(max(ta.count, tb.count))
+    }
+
+    static func normalize(_ raw: String) -> String {
+        var text = (raw as NSString).deletingPathExtension
+            .lowercased()
+        for junk in ["1080p", "720p", "2160p", "4k", "bluray",
+                     "web-dl", "webrip", "hdtv", "x264", "x265",
+                     "hevc", "aac", "chs", "cht", "简体", "繁体",
+                     "中字", "双语", "字幕", "srt", "ass", "vtt"] {
+            text = text.replacingOccurrences(of: junk,
+                                             with: " ")
+        }
+        let scalars = text.unicodeScalars.map {
+            CharacterSet.alphanumerics.contains($0)
+                ? Character($0) : " "
+        }
+        return String(scalars)
+            .split(separator: " ").joined(separator: " ")
+    }
+
+    static func episodeNumber(_ raw: String) -> Int? {
+        let patterns = [#"第\s*(\d+)\s*[集话]"#,
+                        #"(?i)\b(?:e|ep)\s*(\d{1,3})\b"#,
+                        #"(?i)s\d{1,2}e(\d{1,3})"#]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(
+                pattern: pattern),
+               let match = regex.firstMatch(
+                in: raw,
+                range: NSRange(raw.startIndex..., in: raw)),
+               match.numberOfRanges > 1,
+               let range = Range(match.range(at: 1),
+                                 in: raw) {
+                return Int(raw[range])
+            }
+        }
+        return nil
+    }
+
+    /// Local subtitle files beside downloads / in Documents.
+    static func localCandidates() -> [URL] {
+        let fm = FileManager.default
+        var roots: [URL] = []
+        if let docs = fm.urls(for: .documentDirectory,
+                              in: .userDomainMask).first {
+            roots.append(docs)
+        }
+        var out: [URL] = []
+        for root in roots {
+            guard let walker = fm.enumerator(
+                at: root,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]) else { continue }
+            for case let file as URL in walker {
+                if ["srt", "ass", "ssa", "vtt"].contains(
+                    file.pathExtension.lowercased()) {
+                    out.append(file)
+                }
+                if out.count >= 500 { return out }
+            }
+        }
+        return out
+    }
+
+    /// Best local file for a title, if it clears the bar.
+    static func bestLocal(video: String,
+                          files: [URL]) -> URL? {
+        files.map { ($0, score(video: video,
+                               candidate: $0.lastPathComponent)) }
+            .filter { $0.1 >= 0.5 }
+            .max { $0.1 < $1.1 }?.0
+    }
+
+    static func bestOnline(video: String,
+                           items: [OnlineSubtitle])
+        -> OnlineSubtitle? {
+        items.map { ($0, score(video: video,
+                               candidate: $0.name)) }
+            .filter { $0.1 >= 0.5 }
+            .max { $0.1 < $1.1 }?.0
+    }
+
+    /// Search keyword: strip episode/quality noise so the
+    /// online sources get the show/movie name.
+    static func keyword(for title: String) -> String {
+        var text = (title as NSString).deletingPathExtension
+        for pattern in [#"第\s*\d+\s*[集话]"#,
+                        #"(?i)\b(?:e|ep)\s*\d{1,3}\b"#,
+                        #"(?i)s\d{1,2}e\d{1,3}"#] {
+            text = text.replacingOccurrences(
+                of: pattern, with: " ",
+                options: .regularExpression)
+        }
+        return text.split(separator: " ")
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Auto-mount for a starting video. Returns the loaded
+    /// subtitle name, nil when nothing matched. Skips when
+    /// the user already mounted one for this same video.
+    @MainActor
+    static func mount(videoTitle: String) async -> String? {
+        let store = SubtitleStore.shared
+        let title = videoTitle.trimmingCharacters(
+            in: .whitespaces)
+        guard title.count >= 2 else { return nil }
+        if store.ownerTitle == title,
+           store.loadedName != nil { return store.loadedName }
+        // 1) local files beside the video/downloads
+        if let file = bestLocal(video: title,
+                                files: localCandidates()),
+           let data = try? Data(contentsOf: file),
+           store.load(data: data,
+                      filename: file.lastPathComponent,
+                      owner: title, auto: true) {
+            return file.lastPathComponent
+        }
+        // 2) online sources by title
+        let keyword = keyword(for: title)
+        guard keyword.count >= 2 else { return nil }
+        var found: [OnlineSubtitle] = []
+        if let items = try? await OnlineSubtitles
+            .searchXunlei(name: keyword) { found += items }
+        if found.isEmpty,
+           let items = try? await OnlineSubtitles
+            .searchSubtitleCat(name: keyword) {
+            found += items
+        }
+        if found.isEmpty,
+           let items = try? await OnlineSubtitles
+            .searchOpenSubtitles(name: keyword) {
+            found += items
+        }
+        guard let best = bestOnline(video: title, items: found)
+            ?? found.first(where: {
+                score(video: keyword, candidate: $0.name) >= 0.5
+            }),
+            let data = try? await OnlineSubtitles
+                .download(best) else { return nil }
+        let ext = (best.url as NSString).pathExtension
+            .lowercased()
+        let filename = best.name.contains(".")
+            ? best.name
+            : "\(best.name).\(ext.isEmpty ? "srt" : ext)"
+        // The video may have changed while downloading.
+        guard store.ownerTitle == nil
+                || store.ownerTitle == title else { return nil }
+        return store.load(data: data, filename: filename,
+                          owner: title, auto: true)
+            ? best.name : nil
     }
 }
 

@@ -136,6 +136,7 @@ struct PlayerView: View {
     @State private var episodeTitle = ""
     @State private var boostRate: Float?
     @State private var autoAdvancedFrom = -1
+    @State private var subtitleTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
 
@@ -374,10 +375,14 @@ struct PlayerView: View {
                                    preference: preference)
             }
             scheduleHideControls()
+            autoMountSubtitle()
         }
         .onDisappear {
             resolveTask?.cancel()
             resolveTask = nil
+            subtitleTask?.cancel()
+            // v1.8.59: leaving the video deletes its subtitle.
+            SubtitleStore.shared.clearIfOwner(displayTitle)
             controller.stop()
             if !isRegular {
                 OrientationLock.restorePortrait()
@@ -441,13 +446,19 @@ struct PlayerView: View {
             }
         }
         .onChange(of: controller.currentTime) { time in
-            guard hasNextEpisode,
-                  controller.duration > 0,
-                  time >= controller.duration - 0.6,
-                  autoAdvancedFrom != episodeIndex
+            guard controller.duration > 0,
+                  time >= controller.duration - 0.6
             else { return }
-            autoAdvancedFrom = episodeIndex
-            switchEpisode(to: episodeIndex + 1)
+            if hasNextEpisode {
+                guard autoAdvancedFrom != episodeIndex
+                else { return }
+                autoAdvancedFrom = episodeIndex
+                switchEpisode(to: episodeIndex + 1)
+            } else {
+                // v1.8.59: video finished — its subtitle
+                // auto-deletes with it.
+                SubtitleStore.shared.clearIfOwner(displayTitle)
+            }
         }
         .onChange(of: controller.stallHint) { hint in
             if let hint { flashHUD(hint) }
@@ -1536,12 +1547,31 @@ struct PlayerView: View {
         flashHUD("正在进入画中画")
     }
 
+    /// v1.8.59: auto-mount the matching subtitle (local
+    /// file by filename, else online by title) for the
+    /// video that just started.
+    private func autoMountSubtitle() {
+        subtitleTask?.cancel()
+        let title = displayTitle
+        guard title.count >= 2 else { return }
+        subtitleTask = Task {
+            if let name = await AutoSubtitle.mount(
+                videoTitle: title), !Task.isCancelled {
+                flashHUD("已自动挂载字幕：\(name)")
+            }
+        }
+    }
+
     private func switchEpisode(to index: Int) {
         guard episodes.indices.contains(index),
               index != episodeIndex else { return }
         let episode = episodes[index]
+        // v1.8.59: previous episode's subtitle dies with it;
+        // the new episode auto-mounts its own below.
+        SubtitleStore.shared.clearIfOwner(displayTitle)
         episodeIndex = index
         episodeTitle = episode.name
+        autoMountSubtitle()
         flashHUD(episode.name)
         PBHaptics.tap()
         if let resolveEpisode {

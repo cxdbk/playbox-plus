@@ -1016,7 +1016,7 @@ struct SubtitleSheetView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("当前字幕") {
+                Section("当前字幕（本视频播完自动删除）") {
                     if let name = store.loadedName {
                         Label("\(name)（\(store.cues.count) 条）",
                               systemImage: "captions.bubble.fill")
@@ -1141,7 +1141,8 @@ struct SubtitleSheetView: View {
                     }
                     if let data = try? Data(contentsOf: url),
                        store.load(data: data,
-                                  filename: url.lastPathComponent) {
+                                  filename: url.lastPathComponent,
+                                  owner: videoTitle) {
                         message = "已加载 \(url.lastPathComponent)"
                     } else {
                         message = "字幕解析失败，换个文件试试"
@@ -1197,7 +1198,8 @@ struct SubtitleSheetView: View {
                 let filename = item.name.contains(".")
                     ? item.name
                     : "\(item.name).\(ext.isEmpty ? "srt" : ext)"
-                if store.load(data: data, filename: filename) {
+                if store.load(data: data, filename: filename,
+                              owner: videoTitle) {
                     message = "已挂载：\(item.name)"
                     dismiss()
                 } else {

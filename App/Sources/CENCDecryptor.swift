@@ -578,8 +578,8 @@ enum CENCDecryptor {
                     walk(box.content)
                 case "stsd":
                     if box.content.count > 8 {
-                        walk((box.content.lowerBound + 8)
-                             ..<box.content.upperBound)
+                        let inner = (box.content.lowerBound + 8)..<box.content.upperBound
+                        walk(inner)
                     }
                 default:
                     // Only recurse into known containers to

@@ -137,8 +137,7 @@ final class CENCDecryptorTests: XCTestCase {
             Array(decrypted[sampleStart..<(sampleStart + 40)]),
             plain1)
         XCTAssertEqual(
-            Array(decrypted[(sampleStart + 40)
-                            ..<(sampleStart + 72)]),
+            Array(decrypted[(sampleStart + 40)..<(sampleStart + 72)]),
             plain2)
         let text = String(decoding: decrypted, as: UTF8.self)
         XCTAssertTrue(text.contains("hvc1"))

@@ -99,7 +99,7 @@ final class VideoSourceStore: ObservableObject {
         didSet { persist() }
     }
 
-    static var isMock: Bool {
+    nonisolated static var isMock: Bool {
         ProcessInfo.processInfo.arguments
             .contains("--uitest-sources")
     }

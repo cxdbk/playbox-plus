@@ -227,6 +227,12 @@ final class SmokeUITests: XCTestCase {
                 .waitForExistence(timeout: 10),
             "player kernel menu should be visible")
 
+        // v1.8.19: realtime net-speed capsule, top-left.
+        XCTAssertTrue(
+            element(app, "player-netspeed")
+                .waitForExistence(timeout: 5),
+            "net speed capsule should exist")
+
         // v1.5.1: player buttons must visibly react.
         let playPause = element(app, "player-play-pause")
         XCTAssertTrue(playPause.waitForExistence(timeout: 5),
@@ -261,6 +267,34 @@ final class SmokeUITests: XCTestCase {
         } else {
             // Never leave a menu open: the next tap would only
             // dismiss it instead of opening the rate menu.
+            app.coordinate(withNormalizedOffset:
+                CGVector(dx: 0.5, dy: 0.5)).tap()
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+
+        // mpv kernel switch (v1.8.19): manual mpv must either
+        // play or land on the error overlay with a way out —
+        // never a frozen/black player with no controls. The
+        // simulator cannot prove device MoltenVK playback, so
+        // assert the kernel took over and back stays reachable.
+        element(app, "player-kernel-menu").tap()
+        let mpv = hittableMenuItem(app, "player-kernel-mpv")
+        XCTAssertNotNil(mpv, "kernel menu mpv item should be hittable")
+        mpv?.tap()
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertTrue(
+            element(app, "player-kernel-menu").label.contains("mpv")
+                || hudExists(app, containing: "内核：mpv", timeout: 3),
+            "mpv switch should show feedback")
+        XCTAssertTrue(element(app, "player-back").exists,
+                      "back reachable after mpv switch")
+        screenshot(app, "23-player-mpv")
+        element(app, "player-kernel-menu").tap()
+        if let systemAgain = hittableMenuItem(
+            app, "player-kernel-system") {
+            systemAgain.tap()
+            Thread.sleep(forTimeInterval: 1)
+        } else {
             app.coordinate(withNormalizedOffset:
                 CGVector(dx: 0.5, dy: 0.5)).tap()
             Thread.sleep(forTimeInterval: 0.6)
@@ -368,13 +402,20 @@ final class SmokeUITests: XCTestCase {
                       "aspect button should exist")
         // Cycle all three modes; each tap must flash its HUD
         // (VLC crop/stretch regression, v1.8.7).
+        var aspectLabels: Set<String> = [aspect.label]
         for _ in 0..<3 {
             aspect.tap()
             XCTAssertTrue(
                 hudExists(app, containing: "画面比例", timeout: 3),
                 "aspect tap should flash mode HUD")
             Thread.sleep(forTimeInterval: 0.4)
+            aspectLabels.insert(aspect.label)
         }
+        // All three modes visited (适应/填充裁剪/拉伸), not
+        // stuck toggling between two.
+        XCTAssertGreaterThanOrEqual(
+            aspectLabels.count, 3,
+            "aspect cycle should visit all three modes")
         screenshot(app, "17-player-aspect")
 
         // Left-half vertical drag = brightness HUD.

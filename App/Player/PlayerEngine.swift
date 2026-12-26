@@ -40,7 +40,11 @@ enum PlayerKernel: String, CaseIterable, Identifiable {
             return .system
         case "mkv", "avi", "rmvb", "rm", "flv", "wmv", "ts", "m2ts",
              "webm", "mpg", "mpeg", "vob", "asf", "divx":
-            return .mpv
+            // VLC first (VideoToolbox hardware decode, proven
+            // on the user's iOS 16 device); mpv errored on
+            // device through 1.8.18, so it is manual-only in
+            // auto routing and only a last-resort fallback.
+            return .vlc
         default:
             return url.isFileURL ? .vlc : .system
         }
@@ -87,6 +91,8 @@ protocol PlayerBackend: AnyObject {
     var isBuffering: Bool { get }
     var bufferedFraction: Double { get }
     var errorText: String? { get }
+    /// Current download/buffer rate, bytes per second (0 for local).
+    var netSpeedBytesPerSecond: Double { get }
     func load(url: URL, headers: [String: String], startAt: Double)
     func play()
     func pause()
@@ -116,6 +122,8 @@ final class PlayerController: ObservableObject {
     /// Set once when playback stalls >8s after the first frame,
     /// so the UI can hint instead of spinning silently (v1.8).
     @Published private(set) var stallHint: String?
+    @Published private(set) var netSpeedBytesPerSecond: Double = 0
+    @Published private(set) var isLocalFile = false
     private var bufferingSince: Date?
     private var stallHintShown = false
     private var preparedKernel: PlayerKernel?
@@ -166,6 +174,7 @@ final class PlayerController: ObservableObject {
         self.url = url
         self.headers = headers
         self.title = title
+        isLocalFile = url.isFileURL
         autoMode = preference == .auto
         triedKernels = []
         let resolved = autoMode
@@ -235,6 +244,11 @@ final class PlayerController: ObservableObject {
         if backend.isPlaying != isPlaying { isPlaying = backend.isPlaying }
         if backend.isBuffering != isBuffering {
             isBuffering = backend.isBuffering
+        }
+        let newSpeed = isLocalFile ? 0 : backend.netSpeedBytesPerSecond
+        if abs(newSpeed - netSpeedBytesPerSecond)
+            > max(10240, netSpeedBytesPerSecond * 0.1) {
+            netSpeedBytesPerSecond = newSpeed
         }
         let newBuffered = backend.bufferedFraction
         if abs(newBuffered - bufferedFraction) >= 0.01 {
@@ -388,6 +402,11 @@ final class AVBackend: NSObject, PlayerBackend {
     var isPlaying: Bool { player?.timeControlStatus == .playing }
     var isBuffering: Bool {
         player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+    }
+    var netSpeedBytesPerSecond: Double {
+        // observedBitrate is bits/s actually delivered.
+        let bits = item?.accessLog()?.events.last?.observedBitrate ?? 0
+        return bits > 0 ? bits / 8 : 0
     }
     var bufferedFraction: Double {
         guard duration > 0,
@@ -574,6 +593,30 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         player.state == .opening || player.state == .nothingSpecial
     }
     var bufferedFraction: Double { 0 }
+    private var lastReadBytes: Int = 0
+    private var lastReadAt = Date()
+    private var smoothedSpeed: Double = 0
+    var netSpeedBytesPerSecond: Double {
+        // statistics.readBytes is cumulative input bytes; the
+        // delta over poll intervals is the real download rate
+        // (inputBitrate units are ambiguous across VLCKit
+        // versions, the byte counter is not).
+        guard let media = player.media else { return 0 }
+        let bytes = Int(media.statistics.readBytes)
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastReadAt)
+        if elapsed >= 0.4 {
+            if bytes >= lastReadBytes, lastReadBytes > 0 {
+                let instant = Double(bytes - lastReadBytes) / elapsed
+                smoothedSpeed = smoothedSpeed == 0
+                    ? instant
+                    : smoothedSpeed * 0.5 + instant * 0.5
+            }
+            lastReadBytes = bytes
+            lastReadAt = now
+        }
+        return smoothedSpeed
+    }
 
     func load(url: URL, headers: [String: String], startAt: Double) {
         pendingStart = startAt
@@ -587,6 +630,9 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         }
         media.addOptions(options)
         player.media = media
+        lastReadBytes = 0
+        smoothedSpeed = 0
+        lastReadAt = Date()
         appliedAspect = nil
         if videoView.window != nil {
             pendingPlay = false
@@ -670,13 +716,19 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         switch aspect {
         case .fit:
             player.videoAspectRatio = nil
+            player.videoCropGeometry = nil
             player.setCropRatioWithNumerator(0, denominator: 0)
         case .fill:
             // Clear aspect first: a leftover stretch ratio plus
-            // crop cancel each other out.
+            // crop cancel each other out. videoCropGeometry is
+            // what the iOS vout honours; the crop-ratio call
+            // alone never cropped on device (v1.8.18: 拉伸
+            // worked, 填充裁剪 did nothing).
             player.videoAspectRatio = nil
+            player.videoCropGeometry = "\(w):\(h)"
             player.setCropRatioWithNumerator(w, denominator: h)
         case .stretch:
+            player.videoCropGeometry = nil
             player.setCropRatioWithNumerator(0, denominator: 0)
             player.videoAspectRatio = "\(w):\(h)"
         }

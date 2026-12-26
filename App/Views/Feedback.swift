@@ -81,7 +81,7 @@ struct PBFeedbackButtonStyle: ButtonStyle {
         @ViewBuilder
         private var buttonBackground: some View {
             let shape = RoundedRectangle(
-                cornerRadius: PBTheme.isGlass ? 14 : 10,
+                cornerRadius: PBTheme.isGlass ? 18 : 10,
                 style: .continuous)
             switch kind {
             case .plain:
@@ -89,9 +89,13 @@ struct PBFeedbackButtonStyle: ButtonStyle {
             case .bordered:
                 if PBTheme.isGlass {
                     shape.fill(color.opacity(
-                        configuration.isPressed ? 0.32 : 0.16))
+                        configuration.isPressed ? 0.26 : 0.10))
+                        .overlay(shape.fill(LinearGradient(
+                            colors: [Color.white.opacity(0.14),
+                                     Color.clear],
+                            startPoint: .top, endPoint: .center)))
                         .overlay(shape.stroke(
-                            PBTheme.glassStroke, lineWidth: 1))
+                            PBTheme.glassStroke, lineWidth: 0.75))
                 } else {
                     shape.fill(color.opacity(
                         configuration.isPressed ? 0.35 : 0.16))
@@ -106,9 +110,9 @@ struct PBFeedbackButtonStyle: ButtonStyle {
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing))
                         .overlay(shape.stroke(
-                            Color.white.opacity(0.35), lineWidth: 1))
-                        .shadow(color: color.opacity(0.35),
-                                radius: 10, y: 4)
+                            Color.white.opacity(0.55), lineWidth: 0.75))
+                        .shadow(color: color.opacity(0.28),
+                                radius: 16, y: 7)
                 } else {
                     shape.fill(color.opacity(
                         configuration.isPressed ? 0.65 : 1))
@@ -184,7 +188,7 @@ private struct PBToastModifier: ViewModifier {
                         .padding(.vertical, 11)
                         .background {
                             if PBTheme.isGlass {
-                                Capsule().fill(.thinMaterial)
+                                Capsule().fill(.ultraThinMaterial)
                                     .overlay(Capsule().stroke(
                                         PBTheme.glassStroke,
                                         lineWidth: 1))

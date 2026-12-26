@@ -15,6 +15,8 @@ final class MPVBackend: PlayerBackend {
                                       qos: .userInitiated)
     private(set) var errorText: String?
     private var pendingStart: Double = 0
+    private var pendingLoad: (url: URL, headers: [String: String],
+                              startAt: Double)?
     private var loaded = false
     /// Last mpv log lines (warn level), shown in the error
     /// overlay so a device failure says why instead of the
@@ -32,13 +34,23 @@ final class MPVBackend: PlayerBackend {
             return
         }
         mpv = handle
-        mpv_request_log_messages(handle, "warn")
+        mpv_request_log_messages(handle, "info")
         // Non-zero frame before first layout: gpu-next/MoltenVK
         // reads the layer size when the VO opens; a 0x0 drawable
         // (view not yet in the hierarchy during prepare()) made
         // VO init fail and loadfile end in MPV_END_FILE_REASON_ERROR
         // on device even for healthy files.
         metalView.frame = UIScreen.main.bounds
+        // CAMetalLayer.drawableSize defaults to the layer
+        // bounds in points and is only synced in
+        // layoutSubviews once in a hierarchy; MoltenVK reads
+        // it when the VO opens, and a stale/zero drawable
+        // fails VO init (device: mpv error overlay on every
+        // file through 1.8.18). Set it explicitly, in pixels.
+        metalView.syncDrawableSize()
+        metalView.onWindow = { [weak self] in
+            self?.flushPendingLoad()
+        }
         // Hand mpv the metal layer to render into (wid option).
         var layerPointer = Unmanaged.passUnretained(metalView.metalLayer)
             .toOpaque()
@@ -49,7 +61,7 @@ final class MPVBackend: PlayerBackend {
         setOption("hwdec", "videotoolbox")
         // iOS has no coreaudio AO; without this mpv can fail
         // audio init and abort playback on some files.
-        setOption("ao", "audiounit")
+        setOption("ao", "avfoundation,audiounit")
         setOption("force-window", "yes")
         setOption("keep-open", "yes")
         setOption("video-rotate", "no")
@@ -75,16 +87,40 @@ final class MPVBackend: PlayerBackend {
     }
 
     func load(url: URL, headers: [String: String], startAt: Double) {
+        // Same window guard as VLC: activate() loads before
+        // SwiftUI swaps this view into the hierarchy, and mpv
+        // opening its VO against a layer with no window /
+        // stale drawable is the leading suspect for the
+        // on-device mpv failures. Defer loadfile to didMoveToWindow.
+        if metalView.window == nil {
+            pendingLoad = (url, headers, startAt)
+            return
+        }
+        performLoad(url: url, headers: headers, startAt: startAt)
+    }
+
+    private func flushPendingLoad() {
+        guard let pending = pendingLoad else { return }
+        pendingLoad = nil
+        metalView.syncDrawableSize()
+        performLoad(url: pending.url, headers: pending.headers,
+                    startAt: pending.startAt)
+    }
+
+    private func performLoad(url: URL, headers: [String: String],
+                             startAt: Double) {
         pendingStart = startAt
         errorText = nil
         // Runtime options must go through properties:
         // mpv_set_option_string after mpv_initialize silently
         // fails for these, so cloud direct links were fetched
         // without the required UA/headers and the CDN refused.
-        let joined = headers
-            .map { "\($0.key): \($0.value)" }
-            .joined(separator: ",")
-        setPropertyString("http-header-fields", joined)
+        if !headers.isEmpty {
+            let joined = headers
+                .map { "\($0.key): \($0.value)" }
+                .joined(separator: ",")
+            setPropertyString("http-header-fields", joined)
+        }
         setPropertyString("user-agent",
                           headers["User-Agent"] ?? "PlayBoxPlus")
         // Local files: plain path (file:// with percent-escapes
@@ -165,6 +201,13 @@ final class MPVBackend: PlayerBackend {
     var bufferedFraction: Double {
         min(max(getDouble("cache-buffering-state") / 100, 0), 1)
     }
+    var netSpeedBytesPerSecond: Double {
+        // cache-speed: bytes/s over a 1s window (INT64).
+        guard let mpv else { return 0 }
+        var value = Int64()
+        mpv_get_property(mpv, "cache-speed", MPV_FORMAT_INT64, &value)
+        return Double(max(value, 0))
+    }
 
     func play() { setFlag("pause", false) }
     func pause() { setFlag("pause", true) }
@@ -222,6 +265,8 @@ final class MPVBackend: PlayerBackend {
     }
 
     func teardown() {
+        pendingLoad = nil
+        metalView.onWindow = nil
         guard let mpv else { return }
         self.mpv = nil
         mpv_set_wakeup_callback(mpv, nil, nil)
@@ -284,6 +329,24 @@ final class MPVBackend: PlayerBackend {
 final class MPVMetalView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+    var onWindow: (() -> Void)?
+
+    func syncDrawableSize() {
+        let scale = UIScreen.main.nativeScale
+        metalLayer.contentsScale = scale
+        let size = bounds.size.width > 0
+            ? bounds.size : UIScreen.main.bounds.size
+        metalLayer.drawableSize = CGSize(
+            width: size.width * scale, height: size.height * scale)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            syncDrawableSize()
+            onWindow?()
+        }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -298,11 +361,7 @@ final class MPVMetalView: UIView {
         // MoltenVK swapchain follows drawableSize; without
         // updating it on rotation/resize mpv renders into a
         // stale (or zero) surface and playback errors out.
-        let scale = UIScreen.main.nativeScale
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(
-            width: bounds.width * scale,
-            height: bounds.height * scale)
+        syncDrawableSize()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
 }

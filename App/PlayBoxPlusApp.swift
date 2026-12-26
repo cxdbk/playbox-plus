@@ -1,28 +1,44 @@
 import SwiftUI
 import UIKit
 
-/// Orientation mask pinned during player fullscreen transitions
-/// (v1.8 freeze fix). requestGeometryUpdate alone can be dropped
-/// or race the fullScreenCover transition; the app delegate
-/// reporting the pinned mask makes the rotation authoritative.
-/// Released back to all-but-upside-down once settled so physical
-/// rotation keeps working. iPad is never pinned.
+/// Orientation policy (v1.8.19): iPhone app pages are portrait
+/// only; the player may auto-rotate with the device
+/// (allButUpsideDown) and the fullscreen button pins a target
+/// during its transition, then releases back to the player
+/// mask. Before this the default mask was allButUpsideDown
+/// everywhere, so rotating in the player flipped the whole
+/// app shell (and, via the size-class branch in ContentView,
+/// dismissed the player). iPad is never pinned.
 enum OrientationLock {
-    private(set) static var mask: UIInterfaceOrientationMask =
-        .allButUpsideDown
+    private(set) static var mask: UIInterfaceOrientationMask = .portrait
     private static var generation = 0
+    private static var playerActive = false
+
+    private static var restingMask: UIInterfaceOrientationMask {
+        playerActive ? .allButUpsideDown : .portrait
+    }
+
+    /// Player opened: allow device auto-rotation inside it.
+    static func playerEntered() {
+        playerActive = true
+        generation += 1
+        mask = restingMask
+    }
 
     static func pin(_ newMask: UIInterfaceOrientationMask) {
         generation += 1
         mask = newMask
     }
 
+    /// Back to the resting mask for the current context
+    /// (player auto-rotate, or portrait outside the player).
     static func release() {
-        mask = .allButUpsideDown
+        mask = restingMask
     }
 
     /// Leaving the player: back to portrait, then release.
     static func restorePortrait() {
+        playerActive = false
         pin(.portrait)
         let gen = generation
         if let scene = UIApplication.shared.connectedScenes

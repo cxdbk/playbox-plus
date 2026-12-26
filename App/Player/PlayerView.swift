@@ -1,3 +1,4 @@
+import Combine
 import AVFoundation
 import MediaPlayer
 import SwiftUI
@@ -118,7 +119,16 @@ struct PlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
 
-    private var isRegular: Bool { sizeClass == .regular }
+    // Pad only: a Max/Plus iPhone in landscape is regular
+    // width, and treating it as iPad made fullscreen mean
+    // immersive-hide-bars instead of rotate (and, with the
+    // old ContentView size-class branch, dismissed the
+    // player entirely on rotate, v1.8.18 device report).
+    private var isRegular: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+            && sizeClass == .regular
+    }
+    @State private var lastFullscreenTap = Date.distantPast
     private var barPadding: CGFloat { isRegular ? 32 : 16 }
 
     private var displayTitle: String {
@@ -217,6 +227,13 @@ struct PlayerView: View {
                 topBar
             }
         }
+        .overlay(alignment: .topLeading) {
+            if !locked {
+                netSpeedCapsule
+                    .padding(.leading, barPadding)
+                    .padding(.top, isRegular ? 76 : 64)
+            }
+        }
         .overlay(alignment: .bottom) {
             if controlsVisible, !locked,
                resolveError == nil, controller.errorText == nil {
@@ -241,6 +258,7 @@ struct PlayerView: View {
             // froze (user device report). Open in the current
             // orientation; the button enters landscape.
             isLandscape = currentInterfaceOrientation.isLandscape
+            if !isRegular { OrientationLock.playerEntered() }
             if let url {
                 controller.start(url: url, headers: headers,
                                  title: displayTitle,
@@ -272,6 +290,37 @@ struct PlayerView: View {
         // #39 round 1; same shape as the device freeze).
         // isLandscape is intent state: set on appear and by
         // the fullscreen button only.
+        // Auto-rotate (v1.8.19): inside the player the mask
+        // allows device rotation; sync the fullscreen button
+        // state after a physical rotation. Guarded against
+        // the requested-rotation notification undoing a manual
+        // toggle: only sync when no fullscreen tap happened
+        // in the last 1.5s and no transition is debouncing
+        // (the run #39 resync bug).
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIDevice.orientationDidChangeNotification)) { _ in
+            guard !isRegular, !locked, !rotating,
+                  Date().timeIntervalSince(lastFullscreenTap) > 1.5
+            else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                guard !rotating,
+                      Date().timeIntervalSince(lastFullscreenTap) > 1.5
+                else { return }
+                isLandscape =
+                    currentInterfaceOrientation.isLandscape
+            }
+        }
+        .onChange(of: locked) { isLocked in
+            // Controls lock also locks orientation; unlock
+            // returns to device auto-rotate.
+            guard !isRegular else { return }
+            if isLocked {
+                OrientationLock.pin(
+                    isLandscape ? .landscape : .portrait)
+            } else {
+                OrientationLock.release()
+            }
+        }
         .onChange(of: controller.stallHint) { hint in
             if let hint { flashHUD(hint) }
         }
@@ -446,6 +495,43 @@ struct PlayerView: View {
     }
 
     // MARK: Bars
+
+    /// Realtime download rate, top-left (user request
+    /// v1.8.19). Local files show 本地 instead of a rate.
+    private var netSpeedCapsule: some View {
+        HStack(spacing: 5) {
+            Image(systemName: controller.isLocalFile
+                  ? "internaldrive" : "arrow.down.circle")
+                .font(.system(size: 11, weight: .semibold))
+            Text(controller.isLocalFile
+                 ? "本地"
+                 : Self.speedText(controller.netSpeedBytesPerSecond))
+                .font(.caption2.bold().monospacedDigit())
+        }
+        .foregroundStyle(.white.opacity(0.92))
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(
+            .white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(controller.isLocalFile
+            ? "本地文件"
+            : "网速 \(Self.speedText(controller.netSpeedBytesPerSecond))")
+        .accessibilityIdentifier("player-netspeed")
+    }
+
+    static func speedText(_ bytesPerSecond: Double) -> String {
+        if bytesPerSecond >= 1024 * 1024 {
+            return String(format: "%.1f MB/s",
+                          bytesPerSecond / 1024 / 1024)
+        }
+        if bytesPerSecond >= 1024 {
+            return String(format: "%.0f KB/s",
+                          bytesPerSecond / 1024)
+        }
+        return "0 KB/s"
+    }
 
     private var topBar: some View {
             HStack(spacing: 12) {
@@ -646,6 +732,7 @@ struct PlayerView: View {
         // orientation notification re-syncs it when the user
         // physically rotates while not debouncing.
         let targetLandscape = !isLandscape
+        lastFullscreenTap = Date()
         isLandscape = targetLandscape
         rotating = true
         rotationGeneration += 1

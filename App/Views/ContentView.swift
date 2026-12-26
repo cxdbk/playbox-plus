@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// PlayBox+ shell: 首页 / 解析 / 任务 / 我的 (dark UI).
 /// v1.5 iPad canvas: regular width (iPad full screen, either
@@ -32,7 +33,15 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            if sizeClass == .regular {
+            // Idiom, not size class alone: a Max/Plus iPhone in
+            // landscape reports regular width, so branching on
+            // sizeClass alone rebuilt the whole shell on rotate
+            // and destroyed the presented player cover (v1.8.18
+            // device report: fullscreen tap rotated the whole
+            // app and the video exited). iPhone always tabs;
+            // iPad split-screen narrow still falls back to tabs.
+            if UIDevice.current.userInterfaceIdiom == .pad,
+               sizeClass == .regular {
                 splitShell
             } else {
                 tabShell

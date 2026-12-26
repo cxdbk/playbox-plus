@@ -85,21 +85,21 @@ enum PBTheme {
     /// Translucent row fill (no blur — scrolling-safe).
     static var rowFill: Color {
         if !isGlass { return card }
-        return isLight ? Color.white.opacity(0.55)
-            : Color.white.opacity(0.07)
+        return isLight ? Color.white.opacity(0.36)
+            : Color.white.opacity(0.045)
     }
     /// Hairline highlight stroke on glass surfaces.
     static var glassStroke: LinearGradient {
         LinearGradient(
             colors: isLight
-                ? [.white.opacity(0.9), .black.opacity(0.06)]
-                : [.white.opacity(0.38), .white.opacity(0.08)],
+                ? [.white.opacity(0.95), .black.opacity(0.05)]
+                : [.white.opacity(0.62), .white.opacity(0.10)],
             startPoint: .topLeading, endPoint: .bottomTrailing)
     }
     static var glassShadow: Color {
-        Color.black.opacity(isLight ? 0.14 : 0.35)
+        Color.black.opacity(isLight ? 0.10 : 0.26)
     }
-    static let cornerRadius: CGFloat = 20
+    static let cornerRadius: CGFloat = 26
 }
 
 /// Deep gradient + soft colour glows behind glass surfaces, so
@@ -124,12 +124,12 @@ struct PBGlassBackground: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing)
                 RadialGradient(
-                    colors: [PBTheme.accent.opacity(PBTheme.isLight ? 0.38 : 0.28), .clear],
+                    colors: [PBTheme.accent.opacity(PBTheme.isLight ? 0.46 : 0.44), .clear],
                     center: .topLeading,
                     startRadius: 0, endRadius: 420)
                 RadialGradient(
                     colors: [PBTheme.accentSecondary.opacity(
-                                PBTheme.isLight ? 0.34 : 0.24),
+                                PBTheme.isLight ? 0.42 : 0.38),
                              .clear],
                     center: .bottomTrailing,
                     startRadius: 0, endRadius: 460)
@@ -196,16 +196,32 @@ extension View {
     {
         if PBTheme.isGlass {
             self
-                .background(.thinMaterial,
+                // Liquid Glass (v1.8.19): ultraThin blur so the
+                // background glow refracts through, a specular
+                // sheen across the top edge, a finer brighter
+                // rim, and a softer wider shadow.
+                .background(.ultraThinMaterial,
                             in: RoundedRectangle(
                                 cornerRadius: cornerRadius,
                                 style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .stroke(PBTheme.glassStroke, lineWidth: 1))
+                        .fill(LinearGradient(
+                            colors: [
+                                Color.white.opacity(
+                                    PBTheme.isLight ? 0.35 : 0.16),
+                                Color.white.opacity(0.02),
+                                Color.clear,
+                            ],
+                            startPoint: .top,
+                            endPoint: .center)))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius,
+                                     style: .continuous)
+                        .stroke(PBTheme.glassStroke, lineWidth: 0.75))
                 .shadow(color: PBTheme.glassShadow,
-                        radius: 14, y: 6)
+                        radius: 22, y: 10)
         } else {
             self
                 .background(PBTheme.card,
@@ -218,7 +234,7 @@ extension View {
     /// Scrolling-row glass approximation: translucent fill +
     /// hairline stroke, no blur, so long lists/grids stay smooth.
     @ViewBuilder
-    func pbGlassRow(cornerRadius: CGFloat = 16) -> some View {
+    func pbGlassRow(cornerRadius: CGFloat = 20) -> some View {
         if PBTheme.isGlass {
             self
                 .background(PBTheme.rowFill,
@@ -228,10 +244,8 @@ extension View {
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius,
                                      style: .continuous)
-                        .stroke(PBTheme.isLight
-                                ? Color.black.opacity(0.08)
-                                : Color.white.opacity(0.14),
-                                lineWidth: 1))
+                        .stroke(PBTheme.glassStroke,
+                                lineWidth: 0.75))
         } else {
             self
                 .background(PBTheme.card,

@@ -919,9 +919,7 @@ struct SourceManageView: View {
                 ForEach($store.sources) { $source in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("\((store.sources.firstIndex(
-                                where: { $0.id == source.id })
-                                ?? 0) + 1). \(source.name)")
+                            Text("\(((store.sources.firstIndex(where: { $0.id == source.id }) ?? 0) + 1)). \(source.name)")
                                 .font(.headline)
                             if source.preset
                                 && source.apiBase.isEmpty {

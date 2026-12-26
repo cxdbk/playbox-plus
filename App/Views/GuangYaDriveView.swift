@@ -788,13 +788,19 @@ struct GuangYaDriveView: View {
                             downloadProgress = Double(step) / 4
                         }
                     } else {
-                        _ = try await client.downloadToLocal(
-                            file: file,
-                            downloadsDirectory:
-                                store.downloadsDirectory
-                        ) { fraction in
-                            Task { @MainActor in
-                                downloadProgress = fraction
+                        _ = try await DownloadQueue.shared.perform(
+                            title: file.name,
+                            totalBytes: file.size
+                        ) { report in
+                            try await client.downloadToLocal(
+                                file: file,
+                                downloadsDirectory:
+                                    store.downloadsDirectory
+                            ) { info in
+                                report(info)
+                                Task { @MainActor in
+                                    downloadProgress = info.fraction
+                                }
                             }
                         }
                     }

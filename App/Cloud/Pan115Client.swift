@@ -298,7 +298,7 @@ final class Pan115Client: ObservableObject {
 
     func downloadToLocal(
         file: CloudFileItem, downloadsDirectory: URL,
-        progress: @escaping @Sendable (Double) -> Void = { _ in }
+        progress: @escaping @Sendable (DownloadProgressInfo) -> Void = { _ in }
     ) async throws -> URL {
         let (url, headers) = try await downloadURL(file: file)
         var request = URLRequest(url: url)

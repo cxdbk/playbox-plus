@@ -1,0 +1,195 @@
+import Foundation
+
+/// Global queue for direct file downloads （云盘下载到本地 /
+/// 选集下载）: one at a time, the rest wait in line instead of
+/// all hammering the network at once with only a local %
+/// spinner in whichever view started them (v1.8.66 user
+/// request: 添加下载队列，显示实时速度、大小、预估剩余时间）.
+/// Shown at the top of the 任务 tab; P2P/cloud tasks keep
+/// their own sections below with the same speed/size/ETA line.
+@MainActor
+final class DownloadQueue: ObservableObject {
+    static let shared = DownloadQueue()
+
+    enum Status: String {
+        case waiting, downloading, completed, failed
+        var label: String {
+            switch self {
+            case .waiting: return "排队中"
+            case .downloading: return "下载中"
+            case .completed: return "已完成"
+            case .failed: return "失败"
+            }
+        }
+    }
+
+    struct Item: Identifiable {
+        let id = UUID()
+        var title: String
+        var totalBytes: Int64
+        var downloadedBytes: Int64 = 0
+        var speedBytesPerSecond: Double = 0
+        var status: Status = .waiting
+        var errorText: String?
+        var lastReportAt = Date()
+        var lastReportBytes: Int64 = 0
+
+        var fraction: Double {
+            guard totalBytes > 0 else { return 0 }
+            return min(Double(downloadedBytes)
+                       / Double(totalBytes), 1)
+        }
+        var etaSeconds: Double? {
+            guard status == .downloading,
+                  speedBytesPerSecond > 0,
+                  totalBytes > downloadedBytes else { return nil }
+            return Double(totalBytes - downloadedBytes)
+                / speedBytesPerSecond
+        }
+        var sizeText: String {
+            let done = ByteCountFormatter.string(
+                fromByteCount: downloadedBytes, countStyle: .file)
+            guard totalBytes > 0 else { return "已下载 \(done)" }
+            let total = ByteCountFormatter.string(
+                fromByteCount: totalBytes, countStyle: .file)
+            return "\(done) / \(total)"
+        }
+        var speedText: String {
+            guard status == .downloading else { return status.label }
+            guard speedBytesPerSecond > 0 else { return "0 KB/s" }
+            return ByteCountFormatter.string(
+                fromByteCount: Int64(speedBytesPerSecond),
+                countStyle: .file) + "/s"
+        }
+        var etaText: String {
+            guard let eta = etaSeconds else {
+                return status == .downloading ? "剩余 --" : ""
+            }
+            return "剩余 " + Self.durationText(eta)
+        }
+        static func durationText(_ seconds: Double) -> String {
+            let s = Int(seconds.rounded())
+            if s < 60 { return "约 \(max(s, 1)) 秒" }
+            if s < 3600 { return "约 \(s / 60) 分 \(s % 60) 秒" }
+            return "约 \(s / 3600) 小时 \(s % 3600 / 60) 分"
+        }
+    }
+
+    @Published private(set) var items: [Item] = []
+    private var running = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    private init() {
+        // UI-test seed: one live queue row so speed/size/ETA
+        // rendering is asserted without a real download.
+        if ProcessInfo.processInfo.arguments
+            .contains("--uitest-download-queue") {
+            var item = Item(title: "uitest-queue.mp4",
+                            totalBytes: 200_000_000)
+            item.downloadedBytes = 50_000_000
+            item.speedBytesPerSecond = 5_000_000
+            item.status = .downloading
+            items = [item]
+        }
+    }
+
+    var hasActive: Bool {
+        items.contains {
+            $0.status == .waiting || $0.status == .downloading
+        }
+    }
+
+    /// Enqueue and run `operation` when its turn comes. The
+    /// operation reports byte progress through the closure;
+    /// speed/ETA are derived here from report deltas.
+    func perform<T>(
+        title: String, totalBytes: Int64,
+        operation: @escaping (
+            @escaping @Sendable (DownloadProgressInfo) -> Void
+        ) async throws -> T
+    ) async throws -> T {
+        let item = Item(title: title, totalBytes: totalBytes)
+        items.append(item)
+        await acquire()
+        update(item.id) {
+            $0.status = .downloading
+            $0.lastReportAt = Date()
+        }
+        defer { release() }
+        do {
+            let result = try await operation { [weak self] info in
+                Task { @MainActor in
+                    self?.report(item.id, info: info)
+                }
+            }
+            update(item.id) {
+                $0.status = .completed
+                if $0.totalBytes > 0 {
+                    $0.downloadedBytes = $0.totalBytes
+                }
+                $0.speedBytesPerSecond = 0
+            }
+            return result
+        } catch {
+            update(item.id) {
+                $0.status = .failed
+                $0.errorText = error.localizedDescription
+                $0.speedBytesPerSecond = 0
+            }
+            throw error
+        }
+    }
+
+    func clearFinished() {
+        items.removeAll {
+            $0.status == .completed || $0.status == .failed
+        }
+    }
+
+    private func report(_ id: UUID, info: DownloadProgressInfo) {
+        update(id) { item in
+            if info.totalBytes > 0 {
+                item.totalBytes = info.totalBytes
+            }
+            let now = Date()
+            let elapsed = now.timeIntervalSince(item.lastReportAt)
+            if elapsed >= 0.4,
+               info.downloadedBytes >= item.lastReportBytes {
+                let instant = Double(info.downloadedBytes
+                                     - item.lastReportBytes)
+                    / elapsed
+                item.speedBytesPerSecond =
+                    item.speedBytesPerSecond == 0
+                    ? instant
+                    : item.speedBytesPerSecond * 0.5
+                        + instant * 0.5
+                item.lastReportAt = now
+                item.lastReportBytes = info.downloadedBytes
+            }
+            item.downloadedBytes = info.downloadedBytes
+        }
+    }
+
+    private func update(_ id: UUID, _ mutate: (inout Item) -> Void) {
+        guard let index = items.firstIndex(where: { $0.id == id })
+        else { return }
+        mutate(&items[index])
+    }
+
+    private func acquire() async {
+        if !running {
+            running = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    private func release() {
+        if waiters.isEmpty {
+            running = false
+        } else {
+            // Hand the slot straight to the next in line.
+            waiters.removeFirst().resume()
+        }
+    }
+}

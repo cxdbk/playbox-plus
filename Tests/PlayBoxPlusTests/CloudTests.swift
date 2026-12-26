@@ -42,3 +42,28 @@ final class CloudHelperTests: XCTestCase {
         XCTAssertEqual(parsed?.trackers, meta.trackers)
     }
 }
+
+@MainActor
+final class DownloadQueueTests: XCTestCase {
+    func testEtaAndSizeText() {
+        var item = DownloadQueue.Item(
+            title: "a.mp4", totalBytes: 200_000_000)
+        item.downloadedBytes = 50_000_000
+        item.speedBytesPerSecond = 5_000_000
+        item.status = .downloading
+        XCTAssertEqual(item.fraction, 0.25, accuracy: 0.001)
+        XCTAssertEqual(item.etaSeconds ?? 0, 30, accuracy: 0.1)
+        XCTAssertTrue(item.etaText.contains("30"))
+        XCTAssertTrue(item.speedText.hasSuffix("/s"))
+        XCTAssertTrue(item.sizeText.contains("/"))
+    }
+
+    func testDurationText() {
+        XCTAssertEqual(DownloadQueue.Item.durationText(45),
+                       "约 45 秒")
+        XCTAssertEqual(DownloadQueue.Item.durationText(125),
+                       "约 2 分 5 秒")
+        XCTAssertEqual(DownloadQueue.Item.durationText(3725),
+                       "约 1 小时 2 分")
+    }
+}

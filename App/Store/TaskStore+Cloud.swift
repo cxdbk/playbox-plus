@@ -235,7 +235,7 @@ extension TaskStore {
     @discardableResult
     func downloadCloudFileToLocal(
         task: DownloadTask, file: CloudFileItem,
-        progress: @escaping @Sendable (Double) -> Void = { _ in }
+        progress: @escaping @Sendable (DownloadProgressInfo) -> Void = { _ in }
     ) async throws -> URL {
         switch task.cloudProvider {
         case .guangya:

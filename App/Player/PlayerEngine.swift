@@ -520,9 +520,10 @@ final class PlayerController: ObservableObject {
         incomingBackend?.setRate(newRate)
     }
 
-    func setAspect(_ newAspect: PlayerAspect) {
+    func setAspect(_ newAspect: PlayerAspect,
+                   persist: Bool = true) {
         aspect = newAspect
-        PlayerAspect.stored = newAspect
+        if persist { PlayerAspect.stored = newAspect }
         backend?.setAspect(newAspect)
         incomingBackend?.setAspect(newAspect)
     }
@@ -790,6 +791,9 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         videoView.backgroundColor = .black
         videoView.clipsToBounds = true
         drawableView.backgroundColor = .black
+        // Frame is set explicitly (centred) in applyAspect;
+        // autoresizing would shift it left on bounds change.
+        drawableView.autoresizingMask = []
         videoView.addSubview(drawableView)
         player.drawable = drawableView
         player.delegate = self

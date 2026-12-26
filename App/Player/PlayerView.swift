@@ -182,11 +182,15 @@ struct PlayerView: View {
             // VLC/mpv vout), then swaps in with picture.
             if let incoming = controller.incomingBackend {
                 BackendView(backend: incoming, hasPicture: false)
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
                     .ignoresSafeArea()
             }
             if let backend = controller.backend {
                 BackendView(backend: backend,
                             hasPicture: controller.hasVideoOutput)
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
                     .ignoresSafeArea()
             }
             gestureLayer
@@ -369,8 +373,18 @@ struct PlayerView: View {
                }) {
                 episodeIndex = index
             }
+            // Aspect default per content, not persisted
+            // (v1.8.66 device report: 已下载界面点视频播放
+            // 画面比例不对偏左 — short-drama 填充裁剪 was
+            // persisted globally, so a downloaded single
+            // video opened fill-cropped/off-centre instead
+            // of fit). Episodes fill in portrait; a single
+            // video always starts 适应 centred. Manual
+            // aspect taps still persist for the session.
             if episodes.count > 1, !isLandscape {
-                controller.setAspect(.fill)
+                controller.setAspect(.fill, persist: false)
+            } else {
+                controller.setAspect(.fit, persist: false)
             }
             if !isRegular { OrientationLock.playerEntered() }
             if let url {
@@ -1692,8 +1706,19 @@ private struct BackendView: UIViewRepresentable {
     /// v1.5.2 freeze fix: swap the embedded view whenever the
     /// backend instance changes (kernel switch / fallback).
     func updateUIView(_ uiView: UIView, context: Context) {
+        let hadPicture = uiView.accessibilityValue == "picture"
         uiView.accessibilityValue = hasPicture
             ? "picture" : "no-picture"
+        // First decoded frame: re-centre/re-apply aspect
+        // against the final full-screen bounds (the view
+        // may have been laid out mid fullScreenCover
+        // presentation at a narrower size, leaving the
+        // picture squeezed toward the left, v1.8.66).
+        if hasPicture, !hadPicture {
+            DispatchQueue.main.async { [backend] in
+                backend.relayout()
+            }
+        }
         guard uiView.subviews.first !== backend.view else { return }
         uiView.subviews.forEach { $0.removeFromSuperview() }
         embed(backend.view, in: uiView)

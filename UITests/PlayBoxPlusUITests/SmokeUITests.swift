@@ -1311,4 +1311,25 @@ final class SmokeUITests: XCTestCase {
             "long-press boost hint should appear")
         element(app, "player-back").tap()
     }
+
+    /// v1.8.66: download queue at the top of 任务 with
+    /// realtime speed, size and ETA (seeded mock item).
+    func testDownloadQueue() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-download-queue"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "任务"),
+                      "tasks section tappable")
+        XCTAssertTrue(element(app, "download-queue-section")
+                        .waitForExistence(timeout: 10),
+                      "download queue section should appear")
+        let item = element(app, "queue-item-uitest-queue.mp4")
+        XCTAssertTrue(item.waitForExistence(timeout: 10),
+                      "queue item should appear")
+        XCTAssertTrue(labelExists(app, containing: "/s"),
+                      "realtime speed should show")
+        XCTAssertTrue(labelExists(app, containing: "剩余"),
+                      "ETA should show")
+        screenshot(app, "39-download-queue")
+    }
 }

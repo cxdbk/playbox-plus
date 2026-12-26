@@ -81,6 +81,17 @@ enum CloudLinkBuilder {
 }
 
 
+/// Byte-level download progress (v1.8.66 download queue:
+/// fraction alone cannot show size/speed/ETA).
+struct DownloadProgressInfo: Sendable {
+    var downloadedBytes: Int64
+    var totalBytes: Int64
+    var fraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(Double(downloadedBytes) / Double(totalBytes), 1)
+    }
+}
+
 /// Downloads a direct URL reporting progress, instead of
 /// URLSession.download(for:) which gave the UI nothing until
 /// done (a 276 MB cloud file looked frozen). Throws on
@@ -89,7 +100,7 @@ enum CloudFileDownloader {
     static func download(
         request: URLRequest, to destination: URL,
         expectedSize: Int64,
-        progress: @escaping @Sendable (Double) -> Void
+        progress: @escaping @Sendable (DownloadProgressInfo) -> Void
     ) async throws {
         let delegate = DownloadDelegate(
             destination: destination, expectedSize: expectedSize,
@@ -114,12 +125,12 @@ enum CloudFileDownloader {
         URLSessionDownloadDelegate, @unchecked Sendable {
         let destination: URL
         let expectedSize: Int64
-        let progress: @Sendable (Double) -> Void
+        let progress: @Sendable (DownloadProgressInfo) -> Void
         var continuation: CheckedContinuation<Void, Error>?
         private var finished = false
 
         init(destination: URL, expectedSize: Int64,
-             progress: @escaping @Sendable (Double) -> Void) {
+             progress: @escaping @Sendable (DownloadProgressInfo) -> Void) {
             self.destination = destination
             self.expectedSize = expectedSize
             self.progress = progress
@@ -131,11 +142,10 @@ enum CloudFileDownloader {
                         totalBytesWritten: Int64,
                         totalBytesExpectedToWrite: Int64) {
             let total = expectedSize > 0 ? expectedSize
-                : totalBytesExpectedToWrite
-            if total > 0 {
-                progress(min(Double(totalBytesWritten)
-                             / Double(total), 1))
-            }
+                : max(totalBytesExpectedToWrite, 0)
+            progress(DownloadProgressInfo(
+                downloadedBytes: totalBytesWritten,
+                totalBytes: total))
         }
 
         func urlSession(_ session: URLSession,
@@ -154,7 +164,9 @@ enum CloudFileDownloader {
             do {
                 try FileManager.default.moveItem(
                     at: location, to: destination)
-                progress(1)
+                progress(DownloadProgressInfo(
+                    downloadedBytes: max(expectedSize, 0),
+                    totalBytes: max(expectedSize, 0)))
                 finish(.success(()))
             } catch {
                 finish(.failure(error))

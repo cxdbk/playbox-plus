@@ -786,8 +786,6 @@ struct SourceDetailView: View {
         downloading = episode.name
         Task {
             do {
-                let (temp, _) = try await URLSession.shared
-                    .download(from: url)
                 let downloads = FileManager.default.urls(
                     for: .documentDirectory,
                     in: .userDomainMask)[0]
@@ -801,8 +799,16 @@ struct SourceDetailView: View {
                 let dest = downloads.appendingPathComponent(
                     "\(video.title)-\(episode.name).\(ext)")
                 try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.moveItem(at: temp,
-                                                 to: dest)
+                // Through the download queue (v1.8.66): waits
+                // its turn, 任务 tab shows speed/size/ETA.
+                try await DownloadQueue.shared.perform(
+                    title: dest.lastPathComponent, totalBytes: 0
+                ) { report in
+                    try await CloudFileDownloader.download(
+                        request: URLRequest(url: url),
+                        to: dest, expectedSize: 0,
+                        progress: report)
+                }
                 toast = .ok("已下载到本地：\(dest.lastPathComponent)")
             } catch {
                 toast = .warn("下载失败：\(error.localizedDescription)")

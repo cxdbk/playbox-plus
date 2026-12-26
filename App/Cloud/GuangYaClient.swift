@@ -366,7 +366,7 @@ final class GuangYaClient: ObservableObject {
     /// Download a cloud file into Documents/Downloads via its direct URL.
     func downloadToLocal(
         file: CloudFile, downloadsDirectory: URL,
-        progress: @escaping @Sendable (Double) -> Void = { _ in }
+        progress: @escaping @Sendable (DownloadProgressInfo) -> Void = { _ in }
     ) async throws -> URL {
         let url = try await downloadURL(fileID: file.fileID)
         try FileManager.default.createDirectory(at: downloadsDirectory,

@@ -5,19 +5,47 @@ import SwiftUI
 /// navigation into task detail (playback there).
 struct TaskListView: View {
     @EnvironmentObject private var store: TaskStore
+    @ObservedObject private var queue = DownloadQueue.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var toast: PBToast?
 
     var body: some View {
         NavigationStack {
             Group {
-                if store.tasks.isEmpty {
+                if store.tasks.isEmpty && queue.items.isEmpty {
                     EmptyStateView(
                         title: "暂无任务",
                         systemImage: "arrow.down.circle",
                         message: "到「首页」粘贴 magnet:、ed2k:// 或 http 链接，或导入 .torrent 文件，推荐用光鸭/115 云下载。")
                 } else {
                     List {
+                        if !queue.items.isEmpty {
+                            Section {
+                                ForEach(queue.items) { item in
+                                    queueRow(item)
+                                        .listRowBackground(
+                                            PBTheme.rowFill)
+                                }
+                                if queue.items.contains(where: {
+                                    $0.status == .completed
+                                        || $0.status == .failed
+                                }) {
+                                    Button("清除已完成") {
+                                        queue.clearFinished()
+                                        PBHaptics.tap()
+                                    }
+                                    .font(.subheadline)
+                                    .accessibilityIdentifier(
+                                        "queue-clear-finished")
+                                    .listRowBackground(
+                                        PBTheme.rowFill)
+                                }
+                            } header: {
+                                Text("下载队列")
+                                    .accessibilityIdentifier(
+                                        "download-queue-section")
+                            }
+                        }
                         let cloudTasks = store.tasks.filter(\.isCloudTask)
                         let localTasks = store.tasks.filter { !$0.isCloudTask }
                         if !cloudTasks.isEmpty {
@@ -89,6 +117,55 @@ struct TaskListView: View {
 }
 
 extension TaskListView {
+    fileprivate func queueRow(
+        _ item: DownloadQueue.Item) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(item.title)
+                    .lineLimit(2)
+                    .font(.headline)
+                Spacer()
+                Text(item.status.label)
+                    .font(.caption2.bold())
+                    .foregroundStyle(
+                        item.status == .failed ? .red
+                        : item.status == .completed
+                        ? .green : PBTheme.accent)
+            }
+            if item.status == .downloading
+                || item.status == .waiting
+                || item.fraction > 0 {
+                ProgressView(
+                    value: min(max(item.fraction, 0), 1))
+                    .tint(PBTheme.accent)
+            }
+            HStack(spacing: 10) {
+                Text(item.sizeText)
+                if item.status == .downloading {
+                    Text(item.speedText)
+                        .foregroundStyle(PBTheme.accent)
+                    Text(item.etaText)
+                }
+                Spacer()
+                if item.totalBytes > 0 {
+                    Text("\(Int(item.fraction * 100))%")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            if let error = item.errorText,
+               item.status == .failed {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("queue-item-\(item.title)")
+    }
+
     fileprivate func deleteTasks(_ tasks: [DownloadTask], at offsets: IndexSet) {
         PBHaptics.warning()
         toast = .ok("已删除任务（文件保留）")
@@ -105,6 +182,39 @@ struct TaskRow: View {
 
     private var live: DownloadTask {
         store.task(id: task.id) ?? task
+    }
+
+    /// Size + realtime speed + ETA in the row itself
+    /// (v1.8.66; previously only task detail had ETA).
+    private var taskProgressLine: String {
+        let percent = Int(live.progress * 100)
+        var parts = [live.isCloudTask
+                     ? "云端进度 \(percent)%"
+                     : "已下载 \(percent)%"]
+        if let stats = store.liveStats[live.id],
+           live.status == .downloading {
+            if let total = live.totalSize, total > 0 {
+                let done = ByteCountFormatter.string(
+                    fromByteCount: stats.downloadedBytes,
+                    countStyle: .file)
+                let all = ByteCountFormatter.string(
+                    fromByteCount: total, countStyle: .file)
+                parts.append("\(done) / \(all)")
+            }
+            if stats.downloadRate > 0 {
+                parts.append(ByteCountFormatter.string(
+                    fromByteCount: stats.downloadRate,
+                    countStyle: .file) + "/s")
+                if let total = live.totalSize,
+                   total > stats.downloadedBytes {
+                    let eta = Double(total - stats.downloadedBytes)
+                        / Double(stats.downloadRate)
+                    parts.append("剩余 "
+                        + DownloadQueue.Item.durationText(eta))
+                }
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     var body: some View {
@@ -138,10 +248,11 @@ struct TaskRow: View {
             if live.status == .downloading || live.progress > 0 {
                 ProgressView(value: min(max(live.progress, 0), 1))
                     .tint(PBTheme.accent)
-                Text(live.isCloudTask ? "云端进度 \(Int(live.progress * 100))%"
-                                      : "已下载 \(Int(live.progress * 100))%")
+                Text(taskProgressLine)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .accessibilityIdentifier(
+                        "task-progress-\(live.title)")
             }
             if let error = live.lastError, !error.isEmpty {
                 Text(error)

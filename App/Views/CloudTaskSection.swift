@@ -326,11 +326,16 @@ struct CloudTaskSection: View {
         downloadProgress = 0
         Task {
             do {
-                let saved = try await store.downloadCloudFileToLocal(
-                    task: current, file: file
-                ) { fraction in
-                    Task { @MainActor in
-                        downloadProgress = fraction
+                let saved = try await DownloadQueue.shared.perform(
+                    title: file.name, totalBytes: file.size
+                ) { report in
+                    try await store.downloadCloudFileToLocal(
+                        task: current, file: file
+                    ) { info in
+                        report(info)
+                        Task { @MainActor in
+                            downloadProgress = info.fraction
+                        }
                     }
                 }
                 message = "已下载到本地：\(saved.lastPathComponent)"

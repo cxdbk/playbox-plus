@@ -104,6 +104,44 @@ protocol PlayerBackend: AnyObject {
     func selectAudioTrack(_ id: Int)
     func selectSubtitleTrack(_ id: Int)
     func teardown()
+    /// True once the kernel actually has a video output
+    /// surface with a decoded size. Audio playing with this
+    /// false is the VLC first-open black screen (v1.8.28
+    /// device report): duration/time advance, so the old
+    /// first-frame watchdog counted it as success.
+    var hasVideoOutput: Bool { get }
+    /// Re-hang the video output (drawable / layer / VO) and
+    /// re-apply aspect. Called by the no-picture watchdog.
+    func recoverVideoOutput()
+    /// Bounds changed (rotation / resize): recompute drawable
+    /// frame, drawableSize and aspect/panscan for the final
+    /// size, not the rotation animation's intermediate size
+    /// (v1.8.28: mpv portrait fill stuck in the top strip and
+    /// VLC landscape fit squeezed/off-centre after rotating).
+    func relayout()
+}
+
+/// Rotation delivers a stream of intermediate bounds and the
+/// final layout pass does not always fire (SwiftUI animates
+/// the representable's frame), so a single layoutSubviews
+/// re-apply can bake in a mid-animation size. Re-run the
+/// relayout immediately and again after the rotation
+/// animation settles; each new size cancels the pending runs.
+final class DelayedRelayout {
+    private var items: [DispatchWorkItem] = []
+    func schedule(_ action: @escaping () -> Void) {
+        items.forEach { $0.cancel() }
+        items = [0, 0.45, 0.9].map { delay in
+            let item = DispatchWorkItem(block: action)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay, execute: item)
+            return item
+        }
+    }
+    func cancel() {
+        items.forEach { $0.cancel() }
+        items = []
+    }
 }
 
 /// Owns the active backend, polls state for SwiftUI, remembers
@@ -124,6 +162,12 @@ final class PlayerController: ObservableObject {
     @Published private(set) var stallHint: String?
     @Published private(set) var netSpeedBytesPerSecond: Double = 0
     @Published private(set) var isLocalFile = false
+    /// Kernel has a live video surface (see PlayerBackend).
+    /// Published for the surface's accessibility value so UI
+    /// tests can assert picture, not just controls.
+    @Published private(set) var hasVideoOutput = false
+    private var noPictureSince: Date?
+    private var pictureRecoveries = 0
     private var bufferingSince: Date?
     private var stallHintShown = false
     private var preparedKernel: PlayerKernel?
@@ -204,6 +248,9 @@ final class PlayerController: ObservableObject {
         isBuffering = true
         activatedAt = Date()
         sawFirstFrame = false
+        hasVideoOutput = false
+        noPictureSince = nil
+        pictureRecoveries = 0
         bufferingSince = nil
         stallHintShown = false
         stallHint = nil
@@ -258,6 +305,26 @@ final class PlayerController: ObservableObject {
         }
         if duration > 0 || currentTime > 0 || isPlaying {
             sawFirstFrame = true
+        }
+        if backend.hasVideoOutput != hasVideoOutput {
+            hasVideoOutput = backend.hasVideoOutput
+        }
+        // No-picture watchdog: playing (audio/time advancing)
+        // but no video surface for >3s — VLC first-open black
+        // screen. Re-hang the drawable, twice at most per
+        // activation so audio-only files are not churned.
+        if isPlaying, currentTime > 1, !hasVideoOutput,
+           errorText == nil {
+            if noPictureSince == nil { noPictureSince = Date() }
+            if let since = noPictureSince,
+               Date().timeIntervalSince(since) > 3,
+               pictureRecoveries < 2 {
+                pictureRecoveries += 1
+                noPictureSince = Date()
+                backend.recoverVideoOutput()
+            }
+        } else {
+            noPictureSince = nil
         }
         // Mid-playback stall: hint once after 8s of buffering
         // past the first frame (v1.8 "很卡" report — silent
@@ -397,6 +464,38 @@ final class AVBackend: NSObject, PlayerBackend {
     private var item: AVPlayerItem?
     private(set) var errorText: String?
     var pipController: AVPictureInPictureController?
+    private var aspect: PlayerAspect = .fit
+    private let relayouts = DelayedRelayout()
+
+    override init() {
+        super.init()
+        layerView.onLayout = { [weak self] in self?.relayout() }
+    }
+
+    var hasVideoOutput: Bool {
+        layerView.playerLayer.isReadyForDisplay
+    }
+    func recoverVideoOutput() {
+        // Re-hang the player on its layer, then re-apply
+        // gravity for the current bounds.
+        layerView.playerLayer.player = nil
+        layerView.playerLayer.player = player
+        relayout()
+    }
+    func relayout() {
+        relayouts.schedule { [weak self] in
+            guard let self else { return }
+            self.layerView.playerLayer.frame = self.layerView.bounds
+            self.applyGravity(self.aspect)
+        }
+    }
+    private func applyGravity(_ aspect: PlayerAspect) {
+        switch aspect {
+        case .fit: layerView.playerLayer.videoGravity = .resizeAspect
+        case .fill: layerView.playerLayer.videoGravity = .resizeAspectFill
+        case .stretch: layerView.playerLayer.videoGravity = .resize
+        }
+    }
 
     var currentTime: Double {
         player?.currentTime().seconds ?? 0
@@ -487,11 +586,8 @@ final class AVBackend: NSObject, PlayerBackend {
         if isPlaying || rate != 1 { player?.rate = rate }
     }
     func setAspect(_ aspect: PlayerAspect) {
-        switch aspect {
-        case .fit: layerView.playerLayer.videoGravity = .resizeAspect
-        case .fill: layerView.playerLayer.videoGravity = .resizeAspectFill
-        case .stretch: layerView.playerLayer.videoGravity = .resize
-        }
+        self.aspect = aspect
+        applyGravity(aspect)
     }
     func audioTracks() -> [PlayerTrack] { tracks(.audible) }
     func subtitleTracks() -> [PlayerTrack] { tracks(.legible) }
@@ -519,6 +615,7 @@ final class AVBackend: NSObject, PlayerBackend {
         item?.select(group.options[id], in: group)
     }
     func teardown() {
+        relayouts.cancel()
         item?.removeObserver(self, forKeyPath: "status")
         player?.removeObserver(self, forKeyPath: "timeControlStatus")
         player?.pause()
@@ -530,10 +627,20 @@ final class AVBackend: NSObject, PlayerBackend {
 final class PlayerLayerView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    var onLayout: (() -> Void)?
+    private var lastSize: CGSize = .zero
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
         playerLayer.videoGravity = .resizeAspect
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        playerLayer.frame = bounds
+        if bounds.size != lastSize {
+            lastSize = bounds.size
+            onLayout?()
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
 }
@@ -577,6 +684,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     /// vout opens (CI run #38: died right after kernel switch
     /// to VLC). Defer play() until the view is in a window.
     private var pendingPlay = false
+    private let relayouts = DelayedRelayout()
 
     override init() {
         super.init()
@@ -593,13 +701,69 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
             // after switching to the VLC kernel).
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.applyAspect()
+                self.flushPendingPlay()
+                self.relayout()
             }
         }
         videoView.onWindow = { [weak self] in
-            guard let self, self.pendingPlay else { return }
-            self.pendingPlay = false
-            self.player.play()
+            guard let self else { return }
+            // didMoveToWindow fires before the first layout:
+            // bounds can still be zero/stale here, and libVLC
+            // opening its vout against a zero-size drawable is
+            // the first-open black screen (audio only, v1.8.28
+            // device report). Force layout, then only play
+            // with a real size; onLayout flushes otherwise.
+            self.videoView.layoutIfNeeded()
+            self.flushPendingPlay()
+        }
+    }
+
+    /// Drawable is usable only in a window with a non-zero
+    /// laid-out size.
+    private var drawableReady: Bool {
+        videoView.window != nil
+            && videoView.bounds.width > 0
+            && videoView.bounds.height > 0
+    }
+
+    private func flushPendingPlay() {
+        guard pendingPlay, drawableReady else { return }
+        pendingPlay = false
+        drawableView.frame = videoView.bounds
+        player.drawable = drawableView
+        player.play()
+        appliedAspect = nil
+        applyAspect()
+    }
+
+    var hasVideoOutput: Bool {
+        player.videoSize.width > 0 && player.videoSize.height > 0
+    }
+
+    func recoverVideoOutput() {
+        // Re-hang the drawable so libVLC recreates the vout
+        // against the current, laid-out bounds.
+        guard drawableReady else {
+            pendingPlay = true
+            return
+        }
+        player.drawable = nil
+        drawableView.frame = videoView.bounds
+        player.drawable = drawableView
+        appliedAspect = nil
+        appliedSize = .zero
+        applyAspect()
+        if !player.isPlaying { player.play() }
+    }
+
+    func relayout() {
+        // Force past the applied-size cache and repeat after
+        // the rotation animation: the drawable frame computed
+        // from an intermediate size left the picture squeezed
+        // and off-centre in landscape (v1.8.28 screenshot).
+        relayouts.schedule { [weak self] in
+            guard let self else { return }
+            self.appliedAspect = nil
             self.applyAspect()
         }
     }
@@ -656,8 +820,12 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         smoothedSpeed = 0
         lastReadAt = Date()
         appliedAspect = nil
-        if videoView.window != nil {
+        appliedSize = .zero
+        appliedVideoSize = .zero
+        if drawableReady {
             pendingPlay = false
+            drawableView.frame = videoView.bounds
+            player.drawable = drawableView
             player.play()
             applyAspect()
         } else {
@@ -688,9 +856,9 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     }
 
     func play() {
-        // Same window guard as load(): never start libVLC
-        // against a drawable that is not in a window yet.
-        if videoView.window != nil {
+        // Same readiness guard as load(): never start libVLC
+        // against a drawable with no window or no size yet.
+        if drawableReady {
             pendingPlay = false
             player.play()
         } else {
@@ -800,6 +968,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     }
     func teardown() {
         pendingPlay = false
+        relayouts.cancel()
         player.stop()
         player.delegate = nil
         player.drawable = nil

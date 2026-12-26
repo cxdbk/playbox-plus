@@ -243,6 +243,16 @@ struct MeView: View {
                     Text("清透玻璃和原版深色固定深色；跟随系统按系统外观自动切换浅色/深色玻璃。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Text("当前生效：\(themeStore.style.label)"
+                         + (themeStore.style == .system
+                            ? (PBTheme.isLight ? "（浅色）" : "（深色）")
+                            : "（深色）"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("theme-effective")
+                        .accessibilityValue(
+                            "\(themeStore.style.rawValue)-"
+                            + (PBTheme.isLight ? "light" : "dark"))
                 }
 
                 Section("关于") {

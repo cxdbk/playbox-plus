@@ -153,7 +153,8 @@ struct PlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let backend = controller.backend {
-                BackendView(backend: backend)
+                BackendView(backend: backend,
+                            hasPicture: controller.hasVideoOutput)
                     .ignoresSafeArea()
             }
             gestureLayer
@@ -1411,15 +1412,27 @@ private struct VolumeSliderHost: UIViewRepresentable {
 
 private struct BackendView: UIViewRepresentable {
     let backend: PlayerBackend
+    /// Live video surface exists (not audio-only black).
+    /// Exposed as the accessibility value so UI tests assert
+    /// picture after kernel switch / rotation, which control
+    /// existence alone never proved (VLC first-open black
+    /// screen shipped through green tests).
+    var hasPicture: Bool
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
         container.backgroundColor = .black
+        container.isAccessibilityElement = true
+        container.accessibilityIdentifier = "player-video-surface"
+        container.accessibilityValue = hasPicture
+            ? "picture" : "no-picture"
         embed(backend.view, in: container)
         return container
     }
     /// v1.5.2 freeze fix: swap the embedded view whenever the
     /// backend instance changes (kernel switch / fallback).
     func updateUIView(_ uiView: UIView, context: Context) {
+        uiView.accessibilityValue = hasPicture
+            ? "picture" : "no-picture"
         guard uiView.subviews.first !== backend.view else { return }
         uiView.subviews.forEach { $0.removeFromSuperview() }
         embed(backend.view, in: uiView)

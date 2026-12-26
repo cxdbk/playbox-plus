@@ -297,6 +297,18 @@ final class SmokeUITests: XCTestCase {
             hudExists(app, containing: "内核：VLC", timeout: 3)
                 || element(app, "player-kernel-menu").label.contains("VLC"),
             "kernel switch should show feedback")
+        // VLC first-open must produce picture, not audio-only
+        // black screen (v1.8.28 device report; controls/HUD
+        // existed while the surface was black).
+        XCTAssertTrue(
+            app.descendants(matching: .any)
+                .matching(NSPredicate(
+                    format: "identifier == 'player-video-surface' "
+                        + "AND value == 'picture'"))
+                .firstMatch
+                .waitForExistence(timeout: 10),
+            "VLC first open should have video output")
+        screenshot(app, "23b-player-vlc-picture")
         // Back to system kernel for the rest of the flow.
         element(app, "player-kernel-menu").tap()
         if let system = hittableMenuItem(app, "player-kernel-system") {
@@ -431,6 +443,23 @@ final class SmokeUITests: XCTestCase {
             XCTAssertTrue(
                 element(app, "player-play-pause").exists,
                 "controls still present after fullscreen round \(round)")
+            // After rotation settles the video surface must
+            // fill the window exactly (not a stale
+            // intermediate-rotation frame: mpv top strip /
+            // VLC squeezed off-centre, v1.8.28 screenshots)
+            // and still carry picture.
+            Thread.sleep(forTimeInterval: 0.8)
+            let surface = element(app, "player-video-surface")
+            XCTAssertTrue(surface.exists,
+                          "video surface after round \(round)")
+            XCTAssertEqual(surface.frame.width, app.frame.width,
+                           accuracy: 4,
+                           "surface width fills window round \(round)")
+            XCTAssertEqual(surface.frame.height, app.frame.height,
+                           accuracy: 4,
+                           "surface height fills window round \(round)")
+            XCTAssertEqual(surface.value as? String, "picture",
+                           "picture survives rotation round \(round)")
         }
         screenshot(app, "22-player-fullscreen-x4")
 
@@ -1079,6 +1108,23 @@ final class SmokeUITests: XCTestCase {
                           "\(label) row should survive theme rebuild")
             XCTAssertTrue(selected.isSelected,
                           "\(label) should be the selected theme")
+            // Effective appearance must follow the choice:
+            // glass/original are fixed dark; system reports
+            // whichever appearance the simulator is in. The
+            // old build kept dark after switching to system
+            // (preferredColorScheme .dark -> nil never
+            // cleared), which selection alone did not catch.
+            let effective = element(app, "theme-effective")
+            XCTAssertTrue(reveal(app, effective),
+                          "theme-effective row should exist")
+            let value = effective.value as? String ?? ""
+            let styleID = String(identifier.dropFirst("theme-".count))
+            XCTAssertTrue(value.hasPrefix(styleID + "-"),
+                          "\(label) effective value \(value)")
+            if styleID != "system" {
+                XCTAssertTrue(value.hasSuffix("-dark"),
+                              "\(label) is fixed dark, got \(value)")
+            }
             screenshot(app, shot)
         }
     }

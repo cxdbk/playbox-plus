@@ -48,8 +48,18 @@ final class PBThemeStore: ObservableObject {
     @Published var style: PBThemeStyle {
         didSet {
             UserDefaults.standard.set(style.rawValue, forKey: Self.key)
+            applyWindowOverride()
         }
     }
+
+    /// System appearance, tracked explicitly. Reading
+    /// UITraitCollection.current inside view bodies (the old
+    /// isLight) returns the WINDOW's traits, which the fixed
+    /// dark override had already forced to dark — so 跟随系统
+    /// never saw light and stayed dark on device. ContentView
+    /// feeds the real environment scheme in here whenever the
+    /// window override is unspecified (system theme).
+    @Published private(set) var systemIsLight: Bool
 
     private init() {
         // Assign through the Published wrapper's storage, not
@@ -60,6 +70,41 @@ final class PBThemeStore: ObservableObject {
             initialValue: UserDefaults.standard
                 .string(forKey: Self.key)
                 .flatMap(PBThemeStyle.init(rawValue:)) ?? .glass)
+        // Screen traits are the system setting, unaffected by
+        // any window override.
+        _systemIsLight = Published(
+            initialValue: UIScreen.main.traitCollection
+                .userInterfaceStyle == .light)
+    }
+
+    /// Drive the window override directly instead of
+    /// SwiftUI preferredColorScheme: switching that modifier
+    /// from .dark back to nil does not reliably clear the
+    /// override it set, which is exactly how 跟随系统 stayed
+    /// dark after visiting a fixed-dark theme. Setting
+    /// overrideUserInterfaceStyle = .unspecified always
+    /// restores the system appearance, live.
+    func applyWindowOverride() {
+        let override: UIUserInterfaceStyle =
+            style == .system ? .unspecified : .dark
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene
+            else { continue }
+            for window in windowScene.windows {
+                window.overrideUserInterfaceStyle = override
+            }
+        }
+        if style == .system {
+            syncSystemScheme(
+                isLight: UIScreen.main.traitCollection
+                    .userInterfaceStyle == .light)
+        }
+    }
+
+    func syncSystemScheme(isLight: Bool) {
+        if systemIsLight != isLight {
+            systemIsLight = isLight
+        }
     }
 }
 
@@ -69,8 +114,7 @@ enum PBTheme {
     /// 跟随系统 + system light appearance. 玻璃/原版 are fixed
     /// dark regardless of the system setting.
     static var isLight: Bool {
-        style == .system
-            && UITraitCollection.current.userInterfaceStyle == .light
+        style == .system && PBThemeStore.shared.systemIsLight
     }
 
     /// Page background base. Glass pages layer PBGlassBackground

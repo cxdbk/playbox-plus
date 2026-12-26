@@ -114,9 +114,13 @@ struct PlayBoxPlusApp: App {
                 }
             }
                 .environmentObject(store)
-                .preferredColorScheme(
-                    themeStore.style == .system ? nil : .dark)
+                // No preferredColorScheme: .dark -> nil does
+                // not reliably clear the override, so 跟随系统
+                // stayed dark. PBThemeStore drives
+                // window.overrideUserInterfaceStyle instead
+                // (.unspecified = system, live).
                 .onAppear {
+                    themeStore.applyWindowOverride()
                     if !injectedUITestMagnet,
                        ProcessInfo.processInfo.arguments
                            .contains("--uitest-magnet") {

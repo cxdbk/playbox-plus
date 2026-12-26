@@ -53,6 +53,29 @@ struct ContentView: View {
         // tokens immediately; selectedTab lives here and survives.
         .id("\(themeStore.style.rawValue)-\(systemScheme)")
         .tint(PBTheme.accent)
+        // Feed the real system scheme to the theme store:
+        // with the window override unspecified (跟随系统) the
+        // environment scheme IS the system appearance and
+        // flips live; PBTheme.isLight reads the store, not
+        // the (possibly overridden) trait collection.
+        .onAppear {
+            if themeStore.style == .system {
+                themeStore.syncSystemScheme(
+                    isLight: systemScheme == .light)
+            }
+        }
+        .onChange(of: systemScheme) { scheme in
+            if themeStore.style == .system {
+                themeStore.syncSystemScheme(
+                    isLight: scheme == .light)
+            }
+        }
+        .onChange(of: themeStore.style) { style in
+            if style == .system {
+                themeStore.syncSystemScheme(
+                    isLight: systemScheme == .light)
+            }
+        }
         // v1.5.1: every button/link/menu in the app gets pressed
         // scale/opacity + haptic unless it opts into a variant.
         .buttonStyle(.pbPlain)

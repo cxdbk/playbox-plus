@@ -23,9 +23,32 @@ final class MPVBackend: PlayerBackend {
     /// generic 文件损坏或网络中断 (v1.8.7 user report: mpv
     /// unusable, no diagnosable reason on screen).
     private var recentLog: [String] = []
+    private var aspect: PlayerAspect = .fit
+    private let relayouts = DelayedRelayout()
 
     init() {
         setup()
+    }
+
+    var hasVideoOutput: Bool {
+        getFlag("vo-configured") && getDouble("dwidth") > 0
+    }
+
+    func recoverVideoOutput() { relayout() }
+
+    func relayout() {
+        // Re-sync the Metal drawable and re-apply panscan /
+        // aspect for the FINAL bounds, repeated after the
+        // rotation animation settles. Without this, exiting
+        // fullscreen left mpv rendering the portrait fill
+        // into a stale landscape/intermediate viewport: video
+        // stuck in the top strip, black below (v1.8.28
+        // device screenshot).
+        relayouts.schedule { [weak self] in
+            guard let self else { return }
+            self.metalView.syncDrawableSize()
+            self.applyAspect(self.aspect, force: true)
+        }
     }
 
     private func setup() {
@@ -50,6 +73,9 @@ final class MPVBackend: PlayerBackend {
         metalView.syncDrawableSize()
         metalView.onWindow = { [weak self] in
             self?.flushPendingLoad()
+        }
+        metalView.onLayout = { [weak self] in
+            self?.relayout()
         }
         // Hand mpv the metal layer to render into (wid option).
         var layerPointer = Unmanaged.passUnretained(metalView.metalLayer)
@@ -218,6 +244,11 @@ final class MPVBackend: PlayerBackend {
         setDouble("speed", Double(rate))
     }
     func setAspect(_ aspect: PlayerAspect) {
+        self.aspect = aspect
+        applyAspect(aspect, force: false)
+    }
+
+    private func applyAspect(_ aspect: PlayerAspect, force: Bool) {
         // Properties, not options: set_option after initialize
         // is a no-op for these (same bug as http headers).
         switch aspect {
@@ -226,8 +257,25 @@ final class MPVBackend: PlayerBackend {
             setDouble("panscan", 0)
         case .fill:
             setPropertyString("video-aspect-override", "no")
-            setDouble("panscan", 1)
+            if force {
+                // Nudge through a different value so mpv
+                // reconfigures the VO viewport for the new
+                // window size; re-setting panscan=1 alone is
+                // a no-change write mpv can ignore after
+                // rotation.
+                setDouble("panscan", 0.99)
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.05) { [weak self] in
+                    guard let self, self.aspect == .fill else { return }
+                    self.setDouble("panscan", 1)
+                }
+            } else {
+                setDouble("panscan", 1)
+            }
         case .stretch:
+            // Recomputed from current bounds on every
+            // relayout: the override baked in the landscape
+            // ratio and kept it in portrait before.
             let size = metalView.bounds.size.width > 0
                 ? metalView.bounds.size : UIScreen.main.bounds.size
             setPropertyString(
@@ -266,7 +314,9 @@ final class MPVBackend: PlayerBackend {
 
     func teardown() {
         pendingLoad = nil
+        relayouts.cancel()
         metalView.onWindow = nil
+        metalView.onLayout = nil
         guard let mpv else { return }
         self.mpv = nil
         mpv_set_wakeup_callback(mpv, nil, nil)
@@ -330,6 +380,8 @@ final class MPVMetalView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
     var onWindow: (() -> Void)?
+    var onLayout: (() -> Void)?
+    private var lastSize: CGSize = .zero
 
     func syncDrawableSize() {
         let scale = UIScreen.main.nativeScale
@@ -362,6 +414,10 @@ final class MPVMetalView: UIView {
         // updating it on rotation/resize mpv renders into a
         // stale (or zero) surface and playback errors out.
         syncDrawableSize()
+        if bounds.size != lastSize {
+            lastSize = bounds.size
+            onLayout?()
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
 }

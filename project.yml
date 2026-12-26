@@ -46,8 +46,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.8.34"
-        CURRENT_PROJECT_VERSION: "48"
+        MARKETING_VERSION: "1.8.35"
+        CURRENT_PROJECT_VERSION: "49"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO

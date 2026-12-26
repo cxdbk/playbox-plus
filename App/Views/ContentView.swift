@@ -63,6 +63,10 @@ struct ContentView: View {
         // flips live; PBTheme.isLight reads the store, not
         // the (possibly overridden) trait collection.
         .onAppear {
+            // Safety net: tab shell is portrait-only; if a
+            // player exit left the scene landscape, force
+            // it back without waiting for a tab switch.
+            OrientationLock.enforcePortrait()
             if themeStore.style == .system {
                 themeStore.syncSystemScheme(
                     isLight: systemScheme == .light)

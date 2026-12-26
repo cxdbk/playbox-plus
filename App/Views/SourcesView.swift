@@ -1,4 +1,5 @@
 import SwiftUI
+import CommonCrypto
 import UniformTypeIdentifiers
 
 /// 视频源 tab (v1.8.39): left-top source picker,
@@ -139,9 +140,11 @@ struct SourcesView: View {
     }
 
     private var posterGrid: some View {
+        // Fixed 3-column grid: adaptive columns + intrinsic
+        // image sizing made cells overlap on device.
         LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 104),
-                               spacing: 12)],
+            columns: Array(repeating: GridItem(
+                .flexible(), spacing: 12), count: 3),
             spacing: 14
         ) {
             ForEach(results) { video in
@@ -165,41 +168,51 @@ struct SourcesView: View {
 
     private func posterCell(_ video: SourceVideo) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            AsyncImage(url: URL(string: video.poster)) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                ZStack {
-                    Color.white.opacity(0.06)
-                    Image(systemName: "film")
-                        .foregroundStyle(.secondary)
+            // Color.clear pins the cell; image fills via
+            // overlay and clips. AsyncImage+scaledToFill
+            // sized to intrinsic pixels and overflowed into
+            // neighbours (device report). Square cell is the
+            // compromise for vertical （黄果/采集） and
+            // landscape (Jable/SupJav) posters: fill-crop,
+            // never stretch, never overflow.
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    PosterImage(video: video)
                 }
-            }
-            .aspectRatio(3 / 4, contentMode: .fill)
-            .frame(maxWidth: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(alignment: .bottomTrailing) {
-                if !video.remarks.isEmpty {
-                    Text(video.remarks)
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.black.opacity(0.55),
-                                    in: Capsule())
-                        .foregroundStyle(.white)
-                        .padding(6)
+                .frame(maxWidth: .infinity)
+                .background(Color.white.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .clipped()
+                .overlay(alignment: .bottomTrailing) {
+                    if !video.remarks.isEmpty {
+                        Text(video.remarks)
+                            .font(.caption2.bold())
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.55),
+                                        in: Capsule())
+                            .foregroundStyle(.white)
+                            .padding(6)
+                    }
                 }
-            }
             Text(video.title)
                 .font(.subheadline)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity,
+                       minHeight: 36, alignment: .topLeading)
             Text([video.typeName, video.year]
                 .filter { !$0.isEmpty }
-                .joined(separator: " · "))
+                .joined(separator: " \u{00B7} "))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .frame(height: 14)
         }
+        .frame(maxWidth: .infinity)
+        .clipped()
     }
 
     private var searchBar: some View {
@@ -563,6 +576,7 @@ struct SourceDetailView: View {
         } ?? video.lines.first
         var player = PlayerView(
             url: url,
+            headers: Self.playbackHeaders(for: video),
             title: "\(video.title) \(episode.name)")
         player.episodes = line?.episodes ?? []
         player.resolveEpisode = { next in
@@ -613,6 +627,22 @@ struct SourceDetailView: View {
             return nextURL
         }
         return player
+    }
+
+    /// Streams from html/jable/huangguo sources 403 in the
+    /// player without the site Referer + browser UA (the
+    /// resolve step had them, playback did not).
+    static func playbackHeaders(
+        for video: SourceVideo) -> [String: String] {
+        var headers = [
+            "User-Agent":
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 "
+                + "like Mac OS X) AppleWebKit/605.1.15",
+        ]
+        if let referer = PosterImage.referer(for: video) {
+            headers["Referer"] = referer
+        }
+        return headers
     }
 
     private func loadTokenDetail() async {
@@ -1122,5 +1152,151 @@ struct SubtitleSheetView: View {
             }
             searching = false
         }
+    }
+}
+
+
+/// Poster loader (v1.8.55): Huangguo covers are AES-CBC
+/// encrypted binary (verified live 2026-12-26: decrypted
+/// bytes are JPEG; protocol documented by open-source
+/// huangguo-web), so AsyncImage showed blanks. Fetch with
+/// site Referer/UA, decrypt when the payload is not already
+/// an image, cache decoded thumbnails.
+struct PosterImage: View {
+    let video: SourceVideo
+    @State private var image: UIImage?
+
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 400
+        return cache
+    }()
+
+    static func referer(for video: SourceVideo) -> String? {
+        switch video.sourceKind {
+        case "huangguo": return "https://huangguoai.io/"
+        case "jable": return "https://jable.tv/"
+        default:
+            switch video.sourceName {
+            case "SupJav": return "https://supjav.blog/"
+            case "Perverzija":
+                return "https://tube.perverzija.com/"
+            default: return nil
+            }
+        }
+    }
+
+    private var posterURL: URL? {
+        var text = video.poster.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "&amp;", with: "&")
+        guard !text.isEmpty else { return nil }
+        if text.hasPrefix("//") { text = "https:" + text }
+        if text.hasPrefix("/"),
+           let referer = Self.referer(for: video) {
+            text = referer.dropLast() + text
+        }
+        return URL(string: text)
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable().scaledToFill()
+            } else {
+                ZStack {
+                    Color.white.opacity(0.06)
+                    Image(systemName: "film")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .task(id: video.poster) {
+            guard let url = posterURL else { return }
+            let key = url.absoluteString as NSString
+            if let cached = Self.cache.object(forKey: key) {
+                image = cached
+                return
+            }
+            if let loaded = await Self.load(
+                url, referer: Self.referer(for: video)) {
+                Self.cache.setObject(loaded, forKey: key)
+                image = loaded
+            }
+        }
+    }
+
+    private static func load(_ url: URL,
+                             referer: String?) async
+        -> UIImage? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 "
+            + "like Mac OS X) AppleWebKit/605.1.15",
+            forHTTPHeaderField: "User-Agent")
+        request.setValue("image/*",
+                         forHTTPHeaderField: "Accept")
+        if let referer {
+            request.setValue(referer,
+                             forHTTPHeaderField: "Referer")
+        }
+        guard let (data, response) = try? await URLSession
+            .shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode
+                ?? 200 == 200
+        else { return nil }
+        return await Task.detached(priority: .utility) {
+            let plain = isImage(data)
+                ? data : (decryptCover(data) ?? data)
+            guard let source = CGImageSourceCreateWithData(
+                plain as CFData, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways:
+                    true,
+                kCGImageSourceThumbnailMaxPixelSize: 420,
+                kCGImageSourceCreateThumbnailWithTransform:
+                    true,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, options as CFDictionary)
+            else { return nil }
+            return UIImage(cgImage: cg)
+        }.value
+    }
+
+    private static func isImage(_ data: Data) -> Bool {
+        let head = [UInt8](data.prefix(4))
+        return head.starts(with: [0xFF, 0xD8])
+            || head.starts(with: [0x89, 0x50])
+            || head.starts(with: [0x47, 0x49])
+            || head.starts(with: [0x52, 0x49])
+    }
+
+    /// Huangguo cover AES-128-CBC (key/IV documented by
+    /// huangguo-web, verified against live cover bytes).
+    private static func decryptCover(_ data: Data) -> Data? {
+        let key = Array("f5d965df75336270".utf8)
+        let iv = Array("97b60394abc2fbe1".utf8)
+        var out = Data(count: data.count + kCCBlockSizeAES128)
+        var moved = 0
+        let status = out.withUnsafeMutableBytes { outBuf in
+            data.withUnsafeBytes { inBuf in
+                CCCrypt(
+                    CCOperation(kCCDecrypt),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCOptions(kCCOptionPKCS7Padding),
+                    key, key.count, iv,
+                    inBuf.baseAddress, data.count,
+                    outBuf.baseAddress, out.count, &moved)
+            }
+        }
+        guard status == kCCSuccess, moved > 0 else {
+            return nil
+        }
+        return out.prefix(moved)
     }
 }

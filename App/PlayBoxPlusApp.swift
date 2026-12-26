@@ -36,19 +36,49 @@ enum OrientationLock {
         mask = restingMask
     }
 
-    /// Leaving the player: back to portrait, then release.
+    /// Leaving the player: force portrait (v1.8.55 device
+    /// report: sometimes stayed landscape until switching
+    /// tabs). The old code requested once, only if the
+    /// scene already reported landscape during dismissal,
+    /// and never told the root VC the mask changed, so the
+    /// request could be dropped. Now: pin portrait, notify
+    /// supported-orientations, and retry while the scene
+    /// is still landscape.
     static func restorePortrait() {
         playerActive = false
         pin(.portrait)
         let gen = generation
-        if let scene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene }).first,
-           scene.interfaceOrientation.isLandscape {
-            scene.requestGeometryUpdate(
-                .iOS(interfaceOrientations: .portrait)) { _ in }
+        for delay in [0.0, 0.35, 0.8, 1.5] {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay) {
+                guard generation == gen,
+                      !playerActive else { return }
+                requestPortrait()
+            }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-            if generation == gen { release() }
+    }
+
+    /// Re-assert portrait outside the player (tab pages
+    /// call this on appear as a safety net).
+    static func enforcePortrait() {
+        guard !playerActive else { return }
+        if mask != .portrait { pin(.portrait) }
+        requestPortrait()
+    }
+
+    private static func requestPortrait() {
+        guard let scene = UIApplication.shared
+            .connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first
+        else { return }
+        scene.keyWindow?.rootViewController?
+            .setNeedsUpdateOfSupportedInterfaceOrientations()
+        if scene.interfaceOrientation.isLandscape {
+            scene.requestGeometryUpdate(
+                .iOS(interfaceOrientations: .portrait)) { _ in
+                scene.keyWindow?.rootViewController?
+                    .setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
         }
     }
 }

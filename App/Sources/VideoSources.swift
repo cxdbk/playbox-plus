@@ -792,28 +792,67 @@ enum SourceClients {
         }
     }
 
+    /// Browser-like headers + bounded retry: Jable (and
+    /// other html sources) intermittently answer 403 to
+    /// bare requests; a same-origin Referer, Accept and
+    /// Accept-Language plus two retries clears most of
+    /// the flaky blocks (device report v1.8.54).
     static func fetchText(_ url: URL,
                           referer: String? = nil)
         async throws -> String {
-        var req = URLRequest(url: url)
-        if let referer {
-            req.setValue(referer,
-                         forHTTPHeaderField: "Referer")
+        var lastError: Error?
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(attempt) * 800_000_000)
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 15
+            req.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1",
+                forHTTPHeaderField: "User-Agent")
+            req.setValue(
+                "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+                forHTTPHeaderField: "Accept")
+            req.setValue("zh-CN,zh;q=0.9,en;q=0.8",
+                         forHTTPHeaderField: "Accept-Language")
+            let origin = referer
+                ?? url.scheme.map { scheme in
+                    "\(scheme)://\(url.host ?? "")/"
+                }
+            if let origin {
+                req.setValue(origin,
+                             forHTTPHeaderField: "Referer")
+            }
+            do {
+                let (data, response) = try await URLSession
+                    .shared.data(for: req)
+                if let http = response as? HTTPURLResponse,
+                   http.statusCode != 200 {
+                    let error = NSError(
+                        domain: "Source",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "HTTP \(http.statusCode)"])
+                    // Only transient blocks are retried.
+                    if [403, 429, 500, 502, 503]
+                        .contains(http.statusCode),
+                       attempt < 2 {
+                        lastError = error
+                        continue
+                    }
+                    throw error
+                }
+                return String(data: data, encoding: .utf8)
+                    ?? String(decoding: data, as: UTF8.self)
+            } catch {
+                lastError = error
+                if attempt == 2 { throw error }
+            }
         }
-        req.timeoutInterval = 15
-        req.setValue(
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
-            forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared
-            .data(for: req)
-        if let http = response as? HTTPURLResponse,
-           http.statusCode != 200 {
-            throw NSError(domain: "Source", code: http.statusCode,
-                          userInfo: [NSLocalizedDescriptionKey:
-                                        "HTTP \(http.statusCode)"])
-        }
-        return String(data: data, encoding: .utf8)
-            ?? String(decoding: data, as: UTF8.self)
+        throw lastError ?? NSError(
+            domain: "Source", code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "请求失败"])
     }
 
     static func baseURL(_ raw: String) -> URL? {
@@ -1329,7 +1368,8 @@ enum JableClient {
                 userInfo: [NSLocalizedDescriptionKey:
                             "Jable 列表地址无效"])
         }
-        let html = try await SourceClients.fetchText(url)
+        let html = try await SourceClients.fetchText(
+            url, referer: base.absoluteString + "/")
         let videos = parseCards(html: html, base: base,
                                 source: source)
         return (videos, videos.isEmpty ? page : page + 1)
@@ -1680,6 +1720,20 @@ enum HTMLSourceClient {
         let unescaped = html
             .replacingOccurrences(of: "\\/", with: "/")
             .replacingOccurrences(of: "&amp;", with: "&")
+        // Named player variables first (Jable hlsUrl and
+        // friends): generic first-m3u8/mp4 matching can
+        // grab preview clips instead of the real stream.
+        for name in ["hlsUrl", "hls_url", "videoUrl",
+                     "video_url", "streamUrl", "playUrl",
+                     "source"] {
+            if let raw = firstMatch(
+                "\\b\(name)\\s*[:=]\\s*[\"'`](https?://[^\"'`]+)[\"'`]",
+                in: unescaped),
+               raw.contains(".m3u8") || raw.contains(".mp4"),
+               let url = URL(string: raw) {
+                return url
+            }
+        }
         for ext in ["m3u8", "mp4"] {
             if let raw = firstMatch(
                 "(https?://[^\"' <>]+\\.\(ext)(?:\\?[^\"' <>]*)?)",

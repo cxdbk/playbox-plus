@@ -1205,6 +1205,18 @@ final class SmokeUITests: XCTestCase {
         category.tap()
         XCTAssertTrue(element(app, "source-result-1")
             .waitForExistence(timeout: 10))
+        // Grid cells must not overlap (v1.8.55 device
+        // report: intrinsic image sizing overflowed into
+        // neighbouring cells).
+        let cell1 = element(app, "source-result-1").frame
+        let cell2 = element(app, "source-result-2").frame
+        let cell4 = element(app, "source-result-4").frame
+        XCTAssertFalse(cell1.intersects(cell2),
+                       "grid cells 1/2 overlap: \(cell1) \(cell2)")
+        XCTAssertFalse(cell1.intersects(cell4),
+                       "grid cells 1/4 overlap: \(cell1) \(cell4)")
+        XCTAssertEqual(cell1.width, cell2.width,
+                       accuracy: 2, "uniform cell width")
         screenshot(app, "36-source-grid")
         let picker = element(app, "sources-select")
         XCTAssertTrue(waitHittable(picker),

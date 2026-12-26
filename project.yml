@@ -38,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.8.23"
-        CURRENT_PROJECT_VERSION: "37"
+        MARKETING_VERSION: "1.8.24"
+        CURRENT_PROJECT_VERSION: "38"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -60,7 +60,33 @@ targets:
           TORRENT_USE_RTC=0 BOOST_ASIO_NO_DEPRECATED=1
           BOOST_SYSTEM_USE_UTF8=1 OPENSSL_NO_SSL2 OPENSSL_NO_SSL3
           OPENSSL_NO_TLS1 OPENSSL_NO_TLS1_1 OPENSSL_NO_DTLS1
-        OTHER_LDFLAGS: $(inherited) -lc++
+        # MPVKit (static) and VLCKit (dynamic) both bundle
+        # libplacebo + FFmpeg and export the same pl_*/av_*
+        # symbols. With VLCKit first on the link line, libmpv's
+        # references bound to VLCKit's copies (different
+        # libplacebo version/struct layout than MPVKit's
+        # 7.387.0): CI runs #50-#52 crashed in the mpv vo
+        # thread, pl_tex_create -> pl_msg -> realloc of a
+        # non-allocated pointer (SIGABRT, malloc report), and
+        # the av:h264 frame_worker_thread frames were in
+        # VLCKit too. MPVKit is therefore listed before VLCKit
+        # below so its static copies win for libmpv; VLCKit's
+        # internal references still bind to its own dynamic
+        # copy (two-level namespace). The -u anchors make the
+        # key entry points undefined from the start so the
+        # static archive members are pulled (and cascade to
+        # their sibling members) instead of the dynamic
+        # library satisfying them first.
+        OTHER_LDFLAGS: >-
+          $(inherited) -lc++
+          -Wl,-u,_pl_tex_create
+          -Wl,-u,_avcodec_send_frame
+          -Wl,-u,_avformat_open_input
+          -Wl,-u,_av_frame_alloc
+          -Wl,-u,_avfilter_graph_alloc
+          -Wl,-u,_avdevice_register_all
+          -Wl,-u,_sws_getContext
+          -Wl,-u,_swr_alloc_set_opts2
     dependencies:
       # Built by scripts/build-libtorrent-ios.sh (device + simulator
       # slices, libtorrent+OpenSSL merged static library). Run it before
@@ -72,10 +98,12 @@ targets:
       # OpenSSL/libtorrent platform glue.
       - sdk: Security.framework
       - sdk: CoreFoundation.framework
-      - package: VLCKit
-        product: VLCKit
+      # Order matters: MPVKit before VLCKit (see OTHER_LDFLAGS
+      # note above — duplicate libplacebo/FFmpeg symbols).
       - package: MPVKit
         product: MPVKit
+      - package: VLCKit
+        product: VLCKit
 
   PlayBoxPlusTests:
     type: bundle.unit-test

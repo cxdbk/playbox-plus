@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// 视频源：通用采集客户端（v1.8.39 大改）。
 ///
@@ -1075,9 +1076,16 @@ enum HuangguoClient {
         return result
     }
 
-    /// huangguo://<vodID>/<ep> -> stream URL via the
-    /// plaintext play endpoint; empty video_url (the
-    /// encrypted-channel move) is an honest error.
+    /// huangguo://<vodID>/<ep> -> stream URL.
+    /// Plaintext /play returns empty video_url since
+    /// 2026-11-09; playback moved to the dx150-edge-v1
+    /// encrypted channel (protocol documented by the
+    /// open-source huangguo-web project, verified live
+    /// 2026-12-26: full-length m3u8 returned).
+    /// Handshake: ECDH P-256 -> HKDF-SHA256 dual
+    /// AES-GCM keys -> encrypted inner HTTP packet
+    /// POST /api/videos/{id}/episodes/{ep}/playback,
+    /// stream at data.streams.main.
     static func resolve(source: VideoSource,
                         placeholder: String) async throws
         -> URL {
@@ -1089,6 +1097,12 @@ enum HuangguoClient {
                 userInfo: [NSLocalizedDescriptionKey:
                             "黄果选集地址无效"])
         }
+        if let url = try? await resolveViaDx(
+            source: source, id: String(parts[0]),
+            ep: String(parts[1])) {
+            return url
+        }
+        // Plaintext fallback (older mirrors).
         let json = try await fetchJSON(
             source: source,
             path: "/api/videos/\(parts[0])/play?ep=\(parts[1])")
@@ -1102,7 +1116,172 @@ enum HuangguoClient {
         }
         throw NSError(domain: "Huangguo", code: -4,
             userInfo: [NSLocalizedDescriptionKey:
-                "黄果播放走加密通道，明文接口未返回播放地址"])
+                "黄果播放地址解析失败，请稍后重试"])
+    }
+
+    private static func b64url(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func unb64url(_ s: String) -> Data? {
+        var t = s.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while t.count % 4 != 0 { t += "=" }
+        return Data(base64Encoded: t)
+    }
+
+    private static func postJSON(
+        source: VideoSource, path: String,
+        object: [String: Any]) async throws
+        -> [String: Any] {
+        guard let base = SourceClients.baseURL(
+            source.apiBase),
+              let url = URL(string: path, relativeTo: base)
+        else {
+            throw NSError(domain: "Huangguo", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "黄果接口地址无效"])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("application/json",
+                     forHTTPHeaderField: "Content-Type")
+        req.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+            forHTTPHeaderField: "User-Agent")
+        req.httpBody = try JSONSerialization.data(
+            withJSONObject: object)
+        let (data, response) = try await URLSession.shared
+            .data(for: req)
+        if let http = response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            throw NSError(domain: "Huangguo",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "黄果加密通道 HTTP \(http.statusCode)"])
+        }
+        guard let obj = try JSONSerialization
+            .jsonObject(with: data) as? [String: Any]
+        else {
+            throw NSError(domain: "Huangguo", code: -2,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "黄果加密通道返回无法解析"])
+        }
+        return obj
+    }
+
+    private static func resolveViaDx(
+        source: VideoSource, id: String, ep: String)
+        async throws -> URL {
+        let priv = P256.KeyAgreement.PrivateKey()
+        let hello = try await postJSON(
+            source: source, path: "/api/playback/request",
+            object: ["v": 1, "type": "hello",
+                     "client_pub": b64url(
+                        priv.publicKey
+                            .x963Representation)])
+        guard let serverPubRaw = hello["server_pub"]
+                as? String,
+              let serverPubData = unb64url(serverPubRaw),
+              let saltRaw = hello["salt"] as? String,
+              let salt = unb64url(saltRaw),
+              let site = hello["site"] as? String,
+              let kid = hello["kid"] as? String,
+              let sid = hello["sid"] as? String,
+              let serverTime = (hello["server_time"]
+                as? NSNumber)?.intValue
+        else {
+            throw NSError(domain: "Huangguo", code: -5,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "黄果加密通道握手失败"])
+        }
+        let serverPub = try P256.KeyAgreement.PublicKey(
+            x963Representation: serverPubData)
+        let shared = try priv.sharedSecretFromKeyAgreement(
+            with: serverPub)
+        let info = ["dx150-edge-v1", "playback", site,
+                    kid, sid].joined(separator: "\n")
+        let reqKey = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self, salt: salt,
+            sharedInfo: Data((info + "\nreq").utf8),
+            outputByteCount: 32)
+        let resKey = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self, salt: salt,
+            sharedInfo: Data((info + "\nres").utf8),
+            outputByteCount: 32)
+        let seq = 1
+        var nonceData = Data(count: 12)
+        nonceData[11] = UInt8(seq)
+        let nonce = try AES.GCM.Nonce(data: nonceData)
+        let packet: [String: Any] = ["request": [
+            "method": "POST",
+            "path": "/api/videos/\(id)/episodes/\(ep)/playback",
+            "body": Data("{}".utf8)
+                .base64EncodedString(),
+            "content_type": "application/json",
+            "visitor_id": "",
+        ]]
+        let plainReq = try JSONSerialization.data(
+            withJSONObject: packet)
+        let sealed = try AES.GCM.seal(
+            plainReq, using: reqKey, nonce: nonce,
+            authenticating: Data(
+                (info + "\nreq\n\(seq)\n\(serverTime)")
+                    .utf8))
+        let call = try await postJSON(
+            source: source, path: "/api/playback/request",
+            object: ["v": 1, "type": "call", "kid": kid,
+                     "sid": sid, "seq": seq,
+                     "ts": serverTime,
+                     "ciphertext": b64url(
+                        sealed.ciphertext + sealed.tag)])
+        guard let ctRaw = call["ciphertext"] as? String,
+              let ct = unb64url(ctRaw), ct.count > 16
+        else {
+            throw NSError(domain: "Huangguo", code: -6,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "黄果加密通道无响应"])
+        }
+        let box = try AES.GCM.SealedBox(
+            nonce: nonce,
+            ciphertext: ct.dropLast(16),
+            tag: ct.suffix(16))
+        let plainRes = try AES.GCM.open(
+            box, using: resKey,
+            authenticating: Data(
+                (info + "\nres\n\(seq)\n\(serverTime)")
+                    .utf8))
+        guard let inner = try JSONSerialization
+                .jsonObject(with: plainRes)
+                as? [String: Any],
+              let bodyRaw = inner["body"] as? String,
+              let bodyData = Data(
+                base64Encoded: bodyRaw),
+              let body = try JSONSerialization
+                .jsonObject(with: bodyData)
+                as? [String: Any],
+              let data = body["data"] as? [String: Any],
+              let streams = data["streams"]
+                as? [String: Any]
+        else {
+            throw NSError(domain: "Huangguo", code: -7,
+                userInfo: [NSLocalizedDescriptionKey:
+                            "黄果播放响应无法解析"])
+        }
+        for key in ["main", "hevc", "preview"] {
+            if let raw = streams[key] as? String,
+               raw.hasPrefix("http"),
+               let url = URL(string: raw) {
+                return url
+            }
+        }
+        throw NSError(domain: "Huangguo", code: -8,
+            userInfo: [NSLocalizedDescriptionKey:
+                        "黄果未返回播放地址"])
     }
 }
 

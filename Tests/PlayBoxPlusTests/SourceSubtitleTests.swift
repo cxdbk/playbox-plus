@@ -80,6 +80,15 @@ final class ReverseSourceTests: XCTestCase {
             base: URL(string: "https://example.com")!)
         XCTAssertEqual(stream?.absoluteString,
                        "https://cdn.example/v.m3u8?token=1")
+        // SupJav cards use single-quoted attributes.
+        let single = HTMLSourceClient.parseSearch(
+            html: "<a href='video/demo-1'><img src='https://img.example/a.jpg' alt='演示标题'></a>",
+            base: URL(string: "https://example.com")!,
+            source: source)
+        XCTAssertEqual(single.count, 1)
+        XCTAssertEqual(single[0].title, "演示标题")
+        XCTAssertEqual(single[0].poster,
+                       "https://img.example/a.jpg")
     }
 
     func testTXParseAndConfigImport() throws {
@@ -103,10 +112,11 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(VideoSourceStore.presets
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["采集源1", "采集源2", "采集源3", "Perverzija"])
+            ["采集源1", "采集源2", "采集源3",
+             "Perverzija", "SupJav"])
         // Unverified original families stay disabled slots.
         XCTAssertTrue(VideoSourceStore.presets
-            .filter { ["SupJav", "GetAV", "TXVlog",
+            .filter { ["GetAV", "TXVlog",
                        "INSAV", "MRDS", "HDDJ"]
                 .contains($0.name) }
             .allSatisfy { !$0.enabled })

@@ -151,6 +151,23 @@ final class VideoSourceStore: ObservableObject {
                     seeded.append(preset)
                 }
             }
+            // v1.8.47: SupJav rechecked reachable; upgrade
+            // the existing disabled slot in place once.
+            if !UserDefaults.standard.bool(
+                forKey: "pb-supjav-v1847") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-supjav-v1847")
+                if let idx = seeded.firstIndex(where: {
+                    $0.name == "SupJav" && $0.preset
+                }), let preset = Self.presets.first(where: {
+                    $0.name == "SupJav"
+                }) {
+                    seeded[idx].apiBase = preset.apiBase
+                    seeded[idx].enabled = true
+                    seeded[idx].kind = preset.kind
+                    seeded[idx].note = preset.note
+                }
+            }
             _sources = Published(initialValue: seeded)
         } else {
             _sources = Published(initialValue: Self.presets)
@@ -195,7 +212,7 @@ final class VideoSourceStore: ObservableObject {
         // verified end to end (WP REST search + player
         // iframe m3u8 loader, playlist 200 with referer),
         // so only it ships enabled. The rest stay honest
-        // slots: SupJav/GetAV behind bot-wall 403 from
+        // slots: GetAV behind bot-wall 403 from
         // this network, HDDJ detail pages carry only
         // netdisk links (no stream), TXVlog/INSAV/MRDS
         // need signed/private APIs not recovered.
@@ -204,10 +221,16 @@ final class VideoSourceStore: ObservableObject {
             apiBase: "https://tube.perverzija.com",
             enabled: true, preset: true, kind: "html",
             note: "已验证搜索与播放"),
+        // SupJav rechecked 2026-12-26: homepage and
+        // /search?keyword= return 200 with parseable
+        // single-quoted video cards; detail pages embed
+        // a player iframe. Player host still 403s from
+        // the build VM, so playback needs device check.
         VideoSource(
-            name: "SupJav", apiBase: "",
-            enabled: false, preset: true, kind: "html",
-            note: "站点防护拦截，待可用地址"),
+            name: "SupJav",
+            apiBase: "https://supjav.blog",
+            enabled: true, preset: true, kind: "html",
+            note: "已验证搜索与详情，播放待真机"),
         VideoSource(
             name: "GetAV", apiBase: "",
             enabled: false, preset: true, kind: "html",
@@ -643,8 +666,14 @@ enum SourceClients {
         }
     }
 
-    static func fetchText(_ url: URL) async throws -> String {
+    static func fetchText(_ url: URL,
+                          referer: String? = nil)
+        async throws -> String {
         var req = URLRequest(url: url)
+        if let referer {
+            req.setValue(referer,
+                         forHTTPHeaderField: "Referer")
+        }
         req.timeoutInterval = 15
         req.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
@@ -774,7 +803,7 @@ enum OneCloudClient {
 /// original app's strings. User supplies the site base.
 enum HTMLSourceClient {
     static let searchPaths = [
-        "/zh/search?q=", "/?s=", "/search?keyword=",
+        "/search?keyword=", "/zh/search?q=", "/?s=",
         "/index.php?search=", "/search/",
     ]
 
@@ -899,7 +928,7 @@ enum HTMLSourceClient {
         var seen = Set<String>()
         var out: [SourceVideo] = []
         let pattern =
-            "<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>"
+            "<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>"
         guard let regex = try? NSRegularExpression(
             pattern: pattern,
             options: [.caseInsensitive, .dotMatchesLineSeparators])
@@ -920,15 +949,16 @@ enum HTMLSourceClient {
                 .absoluteURL, !seen.contains(detail.absoluteString)
             else { continue }
             let title = firstMatch(
-                "title=\"([^\"]+)\"", in: inner)
-                ?? firstMatch("alt=\"([^\"]+)\"", in: inner)
+                "title=[\"']([^\"']+)[\"']", in: inner)
+                ?? firstMatch("alt=[\"']([^\"']+)[\"']",
+                              in: inner)
                 ?? MacCMSClient.stripHTML(inner)
             let clean = title.trimmingCharacters(
                 in: .whitespacesAndNewlines)
             guard clean.count >= 2 else { continue }
             seen.insert(detail.absoluteString)
             let poster = firstMatch(
-                "(?:data-src|src)=\"([^\"]+\\.(?:jpg|jpeg|png|webp)[^\"]*)\"",
+                "(?:data-src|src)=[\"']([^\"']+\\.(?:jpg|jpeg|png|webp)[^\"']*)[\"']",
                 in: inner) ?? ""
             out.append(SourceVideo(
                 sourceID: source.id, sourceName: source.name,
@@ -973,6 +1003,25 @@ enum HTMLSourceClient {
         }
         if let found = extractStream(html: html, base: url) {
             return found
+        }
+        // Generic player iframe (SupJav detail pages):
+        // follow it with the detail page as referer and
+        // extract the stream from the player document.
+        if let iframe = firstMatch(
+            "<iframe[^>]*src=[\"']([^\"']+)[\"']",
+            in: html) {
+            let normalized = iframe.hasPrefix("//")
+                ? "https:" + iframe : iframe
+            if let iframeURL = URL(
+                string: normalized, relativeTo: url)?
+                .absoluteURL,
+               let playerHTML = try? await SourceClients
+                   .fetchText(iframeURL,
+                              referer: url.absoluteString),
+               let found = extractStream(
+                   html: playerHTML, base: iframeURL) {
+                return found
+            }
         }
         throw NSError(domain: "Source", code: -2,
                       userInfo: [NSLocalizedDescriptionKey:

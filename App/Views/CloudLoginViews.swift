@@ -24,7 +24,7 @@ struct GuangYaLoginView: View {
                     Label(client.accountLabel ?? "已登录",
                           systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                    Text("解析页点「光鸭云下载」即可把磁力/ed2k/http 链接提交到光鸭云端，服务器缓存命中时秒完成。")
+                    Text("首页点「光鸭云下载」即可把磁力/ed2k/http 链接提交到光鸭云端，服务器缓存命中时秒完成。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("退出登录", role: .destructive) {
@@ -186,7 +186,7 @@ struct Pan115LoginView: View {
                     Label(client.accountLabel ?? "已登录",
                           systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                    Text("解析页点「115 云下载」即可把磁力/ed2k/http 链接提交到 115 离线下载，服务器缓存命中时秒完成。")
+                    Text("首页点「115 云下载」即可把磁力/ed2k/http 链接提交到 115 离线下载，服务器缓存命中时秒完成。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("退出登录", role: .destructive) {

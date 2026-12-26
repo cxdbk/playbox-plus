@@ -180,7 +180,7 @@ final class SmokeUITests: XCTestCase {
     /// portrait, and the detail navigation title shares the label,
     /// e.g. 解析, so a label tap can hit the title, not the row).
     private func sectionID(_ name: String) -> Int {
-        ["首页": 0, "视频源": 4, "解析": 1, "任务": 2, "我的": 3][name] ?? 0
+        ["首页": 0, "任务": 2, "视频源": 4, "我的": 3][name] ?? 0
     }
 
     /// Tap a top-level section whether it lives in the iPhone tab
@@ -223,9 +223,23 @@ final class SmokeUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(sectionExists(app, "首页"),
                       "home section should appear (tab bar or sidebar)")
+        // v1.8.58 dock: 首页/任务/视频源/我的, no 解析 tab;
+        // parse lives on 首页 (paste entry + input section).
+        XCTAssertFalse(element(app, "tab-1").exists,
+                       "解析 tab should be removed")
+        XCTAssertTrue(element(app, "home-paste-parse")
+                        .waitForExistence(timeout: 5),
+                      "home paste-parse entry should exist")
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            let xs = ["tab-0", "tab-2", "tab-4", "tab-3"].map {
+                element(app, $0).frame.minX
+            }
+            XCTAssertTrue(zip(xs, xs.dropFirst()).allSatisfy { $0 < $1 },
+                          "dock order 首页<任务<视频源<我的: \(xs)")
+        }
         screenshot(app, "01-home")
 
-        for (index, tab) in ["解析", "任务", "我的"].enumerated() {
+        for (index, tab) in ["任务", "视频源", "我的"].enumerated() {
             XCTAssertTrue(tapSection(app, tab), "\(tab) section tappable")
             Thread.sleep(forTimeInterval: 1)
             if UIDevice.current.userInterfaceIdiom != .pad {
@@ -588,8 +602,8 @@ final class SmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--uitest-magnet"]
         app.launch()
-        XCTAssertTrue(tapSection(app, "解析"),
-                      "parse section should appear and be tappable")
+        XCTAssertTrue(tapSection(app, "首页"),
+                      "home section (with embedded parse) should be tappable")
 
         let input = element(app, "parse-input")
         XCTAssertTrue(input.waitForExistence(timeout: 10),
@@ -670,7 +684,7 @@ final class SmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--uitest-magnet"]
         app.launch()
-        XCTAssertTrue(tapSection(app, "解析"), "parse section tappable")
+        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
         XCTAssertTrue(element(app, "preview-name")
                         .waitForExistence(timeout: 10),
                       "magnet preview should appear")
@@ -830,7 +844,7 @@ final class SmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--uitest-magnet"]
         app.launch()
-        XCTAssertTrue(tapSection(app, "解析"), "parse section tappable")
+        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
         XCTAssertTrue(element(app, "preview-name")
                         .waitForExistence(timeout: 10),
                       "magnet preview should appear")

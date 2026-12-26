@@ -2,10 +2,11 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// 解析 tab: paste a magnet/ed2k link (auto-detected) or import a
-/// .torrent file, preview name/size/hash/files/trackers, pick files,
-/// then download or stream while downloading.
-struct ParseView: View {
+/// Link-parse section embedded on 首页 (v1.8.58, was the 解析
+/// tab): paste a magnet/ed2k/http link (auto-detected) or
+/// import a .torrent file, preview name/size/hash/files/
+/// trackers, pick files, then cloud/local download or stream.
+struct ParseSectionView: View {
     @EnvironmentObject private var store: TaskStore
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var text = ""
@@ -64,69 +65,56 @@ struct ParseView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                // iPad (regular width): input on the left, preview +
-                // actions on the right. Compact stays single column.
-                if sizeClass == .regular {
-                    HStack(alignment: .top, spacing: 20) {
-                        inputSection
-                            .frame(maxWidth: 460)
-                        previewColumn
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(24)
-                    .pbContentWidth(PBLayout.wide)
-                } else {
-                    VStack(alignment: .leading, spacing: 16) {
-                        inputSection
-                        previewColumn
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 16)
-                    // Last action row must scroll clear of the
-                    // floating tab capsule (run #54: 本地下载
-                    // tap landed on tab-0 under the capsule).
-                    .padding(.bottom, 16 + PBLayout.tabClearance)
+        // Embedded in 首页's scroll view: no own NavigationStack,
+        // title or background — just input + preview + actions.
+        Group {
+            if sizeClass == .regular {
+                HStack(alignment: .top, spacing: 20) {
+                    inputSection
+                        .frame(maxWidth: 460)
+                    previewColumn
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 16) {
+                    inputSection
+                    previewColumn
                 }
             }
-            .pbToast($toast)
-            .pbGlassBackground()
-            .navigationTitle("解析")
-        .pbGlassBar(.navigationBar)
-            .onAppear { consumePending() }
-            .onChange(of: store.pendingParseText) { _ in consumePending() }
-            .onChange(of: store.pendingTorrent?.name) { _ in consumePending() }
-            .fileImporter(
-                isPresented: $showingTorrentImporter,
-                allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data]
-            ) { result in
-                switch result {
-                case .success(let url):
-                    loadTorrent(at: url)
-                case .failure(let error):
-                    errorMessage = error.localizedDescription
+        }
+        .pbToast($toast)
+        .onAppear { consumePending() }
+        .onChange(of: store.pendingParseText) { _ in consumePending() }
+        .onChange(of: store.pendingTorrent?.name) { _ in consumePending() }
+        .fileImporter(
+            isPresented: $showingTorrentImporter,
+            allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data]
+        ) { result in
+            switch result {
+            case .success(let url):
+                loadTorrent(at: url)
+            case .failure(let error):
+                errorMessage = error.localizedDescription
+            }
+        }
+        .sheet(item: $loginProvider) { provider in
+            CloudLoginSheet(provider: provider) {
+                // Login done: resume the pending cloud submit with
+                // the already-parsed link still on screen.
+                if let pending = pendingProvider {
+                    pendingProvider = nil
+                    submitToCloud(pending)
                 }
             }
-            .sheet(item: $loginProvider) { provider in
-                CloudLoginSheet(provider: provider) {
-                    // Login done: resume the pending cloud submit with
-                    // the already-parsed link still on screen.
-                    if let pending = pendingProvider {
-                        pendingProvider = nil
-                        submitToCloud(pending)
-                    }
-                }
-            }
-            .sheet(item: $streamItem) { item in
-                NavigationStack {
-                    PlayerView(url: item.url)
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("关闭") { streamItem = nil }
-                            }
+        }
+        .sheet(item: $streamItem) { item in
+            NavigationStack {
+                PlayerView(url: item.url)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { streamItem = nil }
                         }
-                }
+                    }
             }
         }
     }

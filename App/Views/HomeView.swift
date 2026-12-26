@@ -18,6 +18,10 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     header
                     quickActions
+                    // v1.8.58: 解析 merged into 首页 — paste above
+                    // (or type/import here), preview + cloud/local
+                    // download actions render right below.
+                    ParseSectionView()
                     recentSection
                     localSection
                 }
@@ -47,7 +51,6 @@ struct HomeView: View {
                     do {
                         let data = try Data(contentsOf: url)
                         store.pendingTorrent = (name: url.lastPathComponent, data: data)
-                        store.requestedTab = 1
                     } catch {
                         importError = error.localizedDescription
                     }
@@ -85,7 +88,6 @@ struct HomeView: View {
                 if let pasted = UIPasteboard.general.string,
                    !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     store.pendingParseText = pasted
-                    store.requestedTab = 1
                 } else {
                     PBHaptics.warning()
                     toast = .warn("剪贴板里没有链接，先复制 magnet/ed2k 链接再点")

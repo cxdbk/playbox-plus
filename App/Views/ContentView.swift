@@ -1,7 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// PlayBox+ shell: 首页 / 解析 / 任务 / 我的 (dark UI).
+/// PlayBox+ shell: 首页 / 任务 / 视频源 / 我的 (dark UI).
+/// v1.8.58: 解析 tab removed — link parsing lives on 首页
+/// (paste entry + embedded parse section); 视频源 sits
+/// immediately left of 我的.
 /// v1.5 iPad canvas: regular width (iPad full screen, either
 /// orientation) gets a NavigationSplitView sidebar; compact width
 /// (iPhone, iPad split-screen narrow window) keeps the tab bar.
@@ -25,14 +28,14 @@ struct ContentView: View {
         let systemImage: String
     }
 
+    // Order is the dock order: 首页 / 任务 / 视频源 / 我的.
+    // Ids stay stable (视频源=4, 任务=2, 我的=3); id 1 was
+    // the removed 解析 tab and is intentionally unused.
     private let sections = [
         Section(id: 0, title: "首页", systemImage: "house.fill"),
-        // v1.8.31 视频源聚合; id 4 keeps existing tab ids
-        // (解析1/任务2/我的3) stable for tests and deep links.
+        Section(id: 2, title: "任务", systemImage: "arrow.down.circle.fill"),
         Section(id: 4, title: "视频源",
                 systemImage: "play.rectangle.on.rectangle.fill"),
-        Section(id: 1, title: "解析", systemImage: "link.badge.plus"),
-        Section(id: 2, title: "任务", systemImage: "arrow.down.circle.fill"),
         Section(id: 3, title: "我的", systemImage: "person.crop.circle.fill"),
     ]
 
@@ -230,7 +233,6 @@ struct ContentView: View {
     private func sectionView(_ id: Int) -> some View {
         switch id {
         case 4: SourcesView()
-        case 1: ParseView()
         case 2: TaskListView()
         case 3: MeView()
         default: HomeView()

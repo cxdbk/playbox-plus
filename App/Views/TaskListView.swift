@@ -15,7 +15,7 @@ struct TaskListView: View {
                     EmptyStateView(
                         title: "暂无任务",
                         systemImage: "arrow.down.circle",
-                        message: "到「解析」页粘贴 magnet:、ed2k:// 或 http 链接，或导入 .torrent 文件，推荐用光鸭/115 云下载。")
+                        message: "到「首页」粘贴 magnet:、ed2k:// 或 http 链接，或导入 .torrent 文件，推荐用光鸭/115 云下载。")
                 } else {
                     List {
                         let cloudTasks = store.tasks.filter(\.isCloudTask)
@@ -76,7 +76,7 @@ struct TaskListView: View {
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        store.requestedTab = 1
+                        store.requestedTab = 0
                     } label: {
                         Image(systemName: "plus")
                     }

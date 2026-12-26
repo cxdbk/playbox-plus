@@ -162,7 +162,7 @@ struct PlayBoxPlusApp: App {
                            .contains("--uitest-magnet") {
                         injectedUITestMagnet = true
                         store.pendingParseText = Self.uiTestMagnet
-                        store.requestedTab = 1
+                        store.requestedTab = 0
                     }
                 }
                 .onOpenURL { url in
@@ -172,19 +172,19 @@ struct PlayBoxPlusApp: App {
     }
 
     /// magnet: / ed2k:// links and .torrent files opened from other apps
-    /// land on the parse tab for preview instead of starting silently.
+    /// land on 首页's parse section for preview instead of starting silently.
     private func handleIncoming(_ url: URL) {
         if url.isFileURL {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             if let data = try? Data(contentsOf: url) {
                 store.pendingTorrent = (name: url.lastPathComponent, data: data)
-                store.requestedTab = 1
+                store.requestedTab = 0
             }
             return
         }
         store.pendingParseText = url.absoluteString
-        store.requestedTab = 1
+        store.requestedTab = 0
     }
 }
 

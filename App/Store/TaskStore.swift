@@ -18,9 +18,9 @@ final class TaskStore: ObservableObject {
     @Published private(set) var liveStats: [UUID: EngineProgress] = [:]
     /// Latest connection diagnostics per task (DHT/trackers/peers), v1.2.
     @Published private(set) var diagnostics: [UUID: EngineDiagnostics] = [:]
-    /// Link handed over from another app / the home tab, consumed by ParseView.
+    /// Link handed over from another app / the home tab, consumed by the 首页 parse section.
     @Published var pendingParseText: String?
-    /// .torrent data handed over for preview in ParseView (name, data).
+    /// .torrent data handed over for preview in the 首页 parse section (name, data).
     @Published var pendingTorrent: (name: String, data: Data)?
     /// Tab the UI should switch to (0 home, 1 parse, 2 tasks, 3 me).
     @Published var requestedTab: Int?

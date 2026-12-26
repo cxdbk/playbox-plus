@@ -1289,6 +1289,7 @@ struct PlayerView: View {
             .overlay(RoundedRectangle(cornerRadius: 12)
                 .stroke(.white.opacity(0.15)))
             .allowsHitTesting(false)
+            .accessibilityLabel(text)
             .accessibilityIdentifier("player-hud")
     }
 

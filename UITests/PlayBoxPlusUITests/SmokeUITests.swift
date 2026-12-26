@@ -274,6 +274,8 @@ final class SmokeUITests: XCTestCase {
         let playPause = element(app, "player-play-pause")
         XCTAssertTrue(playPause.waitForExistence(timeout: 5),
                       "play/pause button should exist")
+        XCTAssertTrue(waitHittable(playPause),
+                      "play/pause should be hittable")
         playPause.tap()
         // One predicate for both states: checking 已暂停 first
         // would burn the HUD's whole hold time when the tap
@@ -1146,7 +1148,7 @@ final class SmokeUITests: XCTestCase {
     /// episode -> player, plus subtitle sheet opens.
     func testVideoSourcesAndSubtitles() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["--uitest-sources", "--uitest-player"]
+        app.launchArguments = ["--uitest-sources"]
         app.launch()
         XCTAssertTrue(tapSection(app, "视频源"),
                       "视频源 tab should exist")
@@ -1190,7 +1192,7 @@ final class SmokeUITests: XCTestCase {
     /// loads episodes -> episode resolves -> player.
     func testHongguoMockFlow() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["--uitest-sources", "--uitest-player"]
+        app.launchArguments = ["--uitest-sources"]
         app.launch()
         XCTAssertTrue(tapSection(app, "视频源"),
                       "视频源 tab should exist")

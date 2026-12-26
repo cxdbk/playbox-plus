@@ -131,9 +131,9 @@ struct ContentView: View {
             }
         }
         .padding(6)
-        .frame(maxWidth: 520)
+        .frame(maxWidth: 560)
         .background { tabBarSurface }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 10)
         .padding(.bottom, 8)
     }
 
@@ -155,12 +155,13 @@ struct ContentView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: section.systemImage)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                     .scaleEffect(selected ? 1.20 : 1.0)
                 if selected {
                     Text(section.title)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .lineLimit(1)
+                        .fixedSize()
                         .transition(.opacity.combined(
                             with: .move(edge: .leading)))
                 }

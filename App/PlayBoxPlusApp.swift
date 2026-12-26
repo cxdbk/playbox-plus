@@ -105,6 +105,12 @@ struct PlayBoxPlusApp: App {
                     UITestCloudPlayView()
                 } else if ProcessInfo.processInfo.arguments
                     .contains("--uitest-player"),
+                   // Source-flow tests also pass --uitest-player
+                   // for the mock sample, but they must start on
+                   // the tab shell to tap 视频源 (run #69: the
+                   // direct-player branch hid tab-4 entirely).
+                   !ProcessInfo.processInfo.arguments
+                    .contains("--uitest-sources"),
                    let sample = Bundle.main.url(
                        forResource: "uitest-sample",
                        withExtension: "mp4") {

@@ -4,6 +4,7 @@ import SwiftUI
 /// cleanup, about (v1.1 cloud-first scope).
 struct MeView: View {
     @EnvironmentObject private var store: TaskStore
+    @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @ObservedObject private var guangya = GuangYaClient.shared
     @ObservedObject private var pan115 = Pan115Client.shared
@@ -28,6 +29,20 @@ struct MeView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("我的收藏") {
+                    NavigationLink {
+                        FavoritesView()
+                    } label: {
+                        HStack {
+                            Label("我的收藏", systemImage: "star.fill")
+                            Spacer()
+                            Text("\(favorites.items.count) 条")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("me-favorites")
+                }
+
                 Section("云下载账号") {
                     NavigationLink {
                         GuangYaLoginView()
@@ -256,6 +271,13 @@ struct MeView: View {
                 }
 
                 Section("关于") {
+                    NavigationLink {
+                        LogExportView()
+                    } label: {
+                        Label("导出日志（查修 bug）",
+                              systemImage: "doc.text.magnifyingglass")
+                    }
+                    .accessibilityIdentifier("me-export-log")
                     LabeledContent("应用", value: "PlayBox+ 解析版")
                     LabeledContent("版本", value: Self.versionText)
                     LabeledContent("最低系统", value: "iOS 16.0")

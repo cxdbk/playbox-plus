@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import CoreMedia
 import SwiftUI
 import UIKit
 import VLCKit
@@ -91,6 +92,71 @@ struct PlayerTrack: Identifiable, Equatable {
     var name: String
 }
 
+/// Decoded video parameters of the current stream, shown
+/// top-left with the controls (分辨率/帧率/编码/码率).
+/// Fields a kernel cannot report stay 0/nil and render as
+/// placeholders instead of hiding the capsule.
+struct VideoStreamInfo: Equatable {
+    var width: Int = 0
+    var height: Int = 0
+    var frameRate: Double = 0
+    var codec: String?
+    var bitrate: Double = 0 // bits per second
+
+    var size: CGSize {
+        CGSize(width: width, height: height)
+    }
+    var label: String {
+        var parts: [String] = []
+        parts.append(width > 0 && height > 0
+            ? "\(width)×\(height)" : "—×—")
+        if frameRate > 0 {
+            let rounded = frameRate.rounded()
+            parts.append(abs(frameRate - rounded) < 0.01
+                ? "\(Int(rounded))fps"
+                : String(format: "%.2ffps", frameRate))
+        } else {
+            parts.append("--fps")
+        }
+        if let codec, !codec.isEmpty { parts.append(codec) }
+        if bitrate >= 1_000_000 {
+            parts.append(String(format: "%.1f Mbps",
+                                bitrate / 1_000_000))
+        } else if bitrate >= 1_000 {
+            parts.append(String(format: "%.0f kbps",
+                                bitrate / 1_000))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// FourCC (AVFoundation media subtype / libVLC codec) to a
+/// display name; unknown printable codes pass through
+/// upper-cased, non-printable ones report nil.
+func playerCodecName(fourCC: UInt32) -> String? {
+    let bytes: [UInt8] = [24, 16, 8, 0].map {
+        UInt8((fourCC >> $0) & 0xff)
+    }
+    guard bytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7f })
+    else { return nil }
+    let code = String(bytes: bytes, encoding: .ascii) ?? ""
+    switch code.lowercased() {
+    case "avc1", "h264", "x264": return "H.264"
+    case "hvc1", "hev1", "hevc", "h265": return "HEVC"
+    case "vp09", "vp9": return "VP9"
+    case "vp08", "vp8": return "VP8"
+    case "av01": return "AV1"
+    case "mp4v": return "MPEG-4"
+    case "mp2v", "mpg2": return "MPEG-2"
+    case "wmv3": return "WMV3"
+    case "rv40": return "RealVideo"
+    case "mjpeg", "jpeg": return "MJPEG"
+    default:
+        let trimmed = code.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? nil : trimmed.uppercased()
+    }
+}
+
 protocol PlayerBackend: AnyObject {
     var view: UIView { get }
     var currentTime: Double { get }
@@ -101,6 +167,9 @@ protocol PlayerBackend: AnyObject {
     var errorText: String? { get }
     /// Current download/buffer rate, bytes per second (0 for local).
     var netSpeedBytesPerSecond: Double { get }
+    /// Decoded video parameters, nil until the kernel knows
+    /// them (or cannot report them at all).
+    var videoInfo: VideoStreamInfo? { get }
     func load(url: URL, headers: [String: String], startAt: Double)
     func play()
     func pause()
@@ -127,6 +196,10 @@ protocol PlayerBackend: AnyObject {
     /// (v1.8.28: mpv portrait fill stuck in the top strip and
     /// VLC landscape fit squeezed/off-centre after rotating).
     func relayout()
+}
+
+extension PlayerBackend {
+    var videoInfo: VideoStreamInfo? { nil }
 }
 
 /// Rotation delivers a stream of intermediate bounds and the
@@ -169,6 +242,9 @@ final class PlayerController: ObservableObject {
     /// so the UI can hint instead of spinning silently (v1.8).
     @Published private(set) var stallHint: String?
     @Published private(set) var netSpeedBytesPerSecond: Double = 0
+    /// Current kernel's decoded video parameters for the
+    /// top-left capsule; nil = placeholder.
+    @Published private(set) var videoInfo: VideoStreamInfo?
     @Published private(set) var isLocalFile = false
     /// Kernel has a live video surface (see PlayerBackend).
     /// Published for the surface's accessibility value so UI
@@ -314,6 +390,7 @@ final class PlayerController: ObservableObject {
             incomingKernel = nil
             isSwitchingKernel = false
             errorText = nil
+            videoInfo = nil
             activatedAt = Date()
             sawFirstFrame = true
             if wasPlayingBeforeSwitch { incoming.play() }
@@ -340,6 +417,7 @@ final class PlayerController: ObservableObject {
         activatedAt = Date()
         sawFirstFrame = false
         hasVideoOutput = false
+        videoInfo = nil
         noPictureSince = nil
         pictureRecoveries = 0
         bufferingSince = nil
@@ -401,6 +479,8 @@ final class PlayerController: ObservableObject {
         if backend.hasVideoOutput != hasVideoOutput {
             hasVideoOutput = backend.hasVideoOutput
         }
+        let newInfo = backend.videoInfo
+        if newInfo != videoInfo { videoInfo = newInfo }
         // No-picture watchdog: playing (audio/time advancing)
         // but no video surface for >3s — VLC first-open black
         // screen. Re-hang the drawable, twice at most per
@@ -543,6 +623,7 @@ final class PlayerController: ObservableObject {
         isSwitchingKernel = false
         backend?.teardown()
         backend = nil
+        videoInfo = nil
     }
 
     private func positionKey(for url: URL) -> String {
@@ -619,6 +700,45 @@ final class AVBackend: NSObject, PlayerBackend,
         return min(max(end / duration, 0), 1)
     }
 
+    /// fps/codec/bitrate from the video track, read once the
+    /// item is ready (querying tracks earlier can block on a
+    /// remote asset); resolution follows presentationSize
+    /// live so HLS variant switches update the capsule.
+    private var cachedTrackInfo: VideoStreamInfo?
+    var videoInfo: VideoStreamInfo? {
+        guard let item, item.status == .readyToPlay
+        else { return nil }
+        if cachedTrackInfo == nil {
+            var info = VideoStreamInfo()
+            if let track = item.tracks
+                .compactMap(\.assetTrack)
+                .first(where: { $0.mediaType == .video }) {
+                let display = track.naturalSize.applying(
+                    track.preferredTransform)
+                info.width = Int(abs(display.width).rounded())
+                info.height = Int(abs(display.height).rounded())
+                info.frameRate = Double(track.nominalFrameRate)
+                info.bitrate = Double(track.estimatedDataRate)
+                if let first = track.formatDescriptions.first {
+                    let description =
+                        first as! CMFormatDescription
+                    info.codec = playerCodecName(
+                        fourCC: CMFormatDescriptionGetMediaSubType(
+                            description))
+                }
+            }
+            cachedTrackInfo = info
+        }
+        guard var info = cachedTrackInfo else { return nil }
+        let presented = item.presentationSize
+        if presented.width > 0, presented.height > 0 {
+            info.width = Int(presented.width.rounded())
+            info.height = Int(presented.height.rounded())
+        }
+        guard info.width > 0, info.height > 0 else { return nil }
+        return info
+    }
+
     func load(url: URL, headers: [String: String], startAt: Double) {
         let asset = headers.isEmpty
             ? AVURLAsset(url: url)
@@ -631,6 +751,7 @@ final class AVBackend: NSObject, PlayerBackend,
         // so rebuffers are rarer. See observeValue.
         item.preferredForwardBufferDuration = 8
         self.item = item
+        cachedTrackInfo = nil
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = false
         self.player = player
@@ -927,6 +1048,50 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         return smoothedSpeed
     }
 
+    /// Resolution from the vout's videoSize (proven API in
+    /// this codebase); fps/codec/bitrate from the media's
+    /// tracksInformation dictionaries, reached through a
+    /// responds(to:)-guarded KVC lookup because that API is
+    /// not referenced anywhere else in the pinned VLCKit
+    /// 4.0.0-b1 build — if it is absent or its keys differ,
+    /// the fields stay placeholders instead of crashing or
+    /// breaking the build. Cached once fps/codec land.
+    private var cachedVideoInfo: VideoStreamInfo?
+    var videoInfo: VideoStreamInfo? {
+        if let cachedVideoInfo { return cachedVideoInfo }
+        let size = player.videoSize
+        guard size.width > 0, size.height > 0,
+              let media = player.media else { return nil }
+        var info = VideoStreamInfo(
+            width: Int(size.width.rounded()),
+            height: Int(size.height.rounded()))
+        if media.responds(to: Selector("tracksInformation")),
+           let tracks = media.value(forKey: "tracksInformation")
+               as? [[String: Any]],
+           let track = tracks.first(where: {
+               ($0["type"] as? String) == "video"
+           }) {
+            func number(_ key: String) -> Double {
+                (track[key] as? NSNumber)?.doubleValue ?? 0
+            }
+            let rate = number("frameRate")
+            let denominator = number("frameRateDenominator")
+            if rate > 0 {
+                info.frameRate = denominator > 0
+                    ? rate / denominator : rate
+            }
+            if let codec = track["codec"] as? NSNumber {
+                info.codec = playerCodecName(fourCC:
+                    UInt32(truncatingIfNeeded: codec.intValue))
+            }
+            info.bitrate = number("bitrate")
+        }
+        if info.frameRate > 0 || info.codec != nil {
+            cachedVideoInfo = info
+        }
+        return info
+    }
+
     func load(url: URL, headers: [String: String], startAt: Double) {
         pendingStart = startAt
         guard let media = VLCMedia(url: url) else {
@@ -945,6 +1110,7 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         appliedAspect = nil
         appliedSize = .zero
         appliedVideoSize = .zero
+        cachedVideoInfo = nil
         if drawableReady {
             pendingPlay = false
             drawableView.frame = videoView.bounds

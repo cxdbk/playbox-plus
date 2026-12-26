@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 /// trackers, pick files, then cloud/local download or stream.
 struct ParseSectionView: View {
     @EnvironmentObject private var store: TaskStore
+    @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var text = ""
     @State private var torrentPreview: (name: String, data: Data, meta: TorrentMetainfo)?
@@ -300,8 +301,59 @@ struct ParseSectionView: View {
         .pbCard()
     }
 
+    /// The previewed link as a favorite (magnet / ed2k /
+    /// http / imported torrent, the latter via its magnet).
+    private var currentFavorite: FavoriteItem? {
+        if let torrentPreview {
+            return .link(
+                CloudLinkBuilder.magnet(from: torrentPreview.meta),
+                title: torrentPreview.meta.name,
+                infoHash: torrentPreview.meta.infoHashV1,
+                totalSize: torrentPreview.meta.totalLength)
+        }
+        if let magnet {
+            return .link(trimmed,
+                         title: magnet.displayName,
+                         infoHash: magnet.primaryInfoHash,
+                         totalSize: magnet.exactLength)
+        }
+        if let ed2k {
+            return .link(trimmed,
+                         title: ed2k.fileName,
+                         infoHash: ed2k.fileHash,
+                         totalSize: ed2k.fileSize)
+        }
+        if let httpLink {
+            return .link(httpLink,
+                         title: URL(string: httpLink)?
+                             .lastPathComponent)
+        }
+        return nil
+    }
+
     private var actionSection: some View {
         VStack(spacing: 10) {
+            if let favorite = currentFavorite {
+                let favorited = favorites.contains(favorite)
+                Button {
+                    let now = favorites.toggle(favorite)
+                    if now { PBHaptics.success() }
+                    toast = .ok(now
+                                ? "已收藏到「我的收藏」"
+                                : "已取消收藏")
+                } label: {
+                    Label(favorited ? "已收藏" : "收藏",
+                          systemImage: favorited
+                              ? "star.fill" : "star")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.pbBordered())
+                .accessibilityIdentifier("parse-favorite")
+                .accessibilityAddTraits(
+                    favorited ? .isSelected : [])
+            }
+
             // Cloud first: server cache hit = seconds, while local P2P
             // often gets no peers at all.
             ForEach(CloudProvider.allCases) { provider in

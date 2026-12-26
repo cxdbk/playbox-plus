@@ -143,8 +143,10 @@ struct MountedFoldersSection: View {
 struct MountedFolderDetailView: View {
     let folder: MountedFolder
     @ObservedObject private var mounts = MountedFolderStore.shared
+    @EnvironmentObject private var store: TaskStore
     @State private var videos: [URL] = []
     @State private var playURL: URL?
+    @State private var trimURL: URL?
     @State private var searchText = ""
 
     private var filtered: [URL] {
@@ -186,6 +188,12 @@ struct MountedFolderDetailView: View {
             PlayerView(url: item.url,
                        title: item.url.lastPathComponent)
         }
+        .sheet(item: trimItemBinding) { item in
+            VideoTrimView(
+                sourceURL: item.url,
+                folder: folder,
+                downloadsDirectory: store.downloadsDirectory)
+        }
     }
 
     private struct PlayItem: Identifiable {
@@ -198,32 +206,60 @@ struct MountedFolderDetailView: View {
                 set: { playURL = $0?.url })
     }
 
+    private var trimItemBinding: Binding<PlayItem?> {
+        Binding(get: { trimURL.map(PlayItem.init) },
+                set: { trimURL = $0?.url })
+    }
+
     private func videoRow(_ url: URL) -> some View {
-        Button {
-            PBHaptics.tap()
-            playURL = url
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "film")
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(url.lastPathComponent).lineLimit(2)
-                    Text(subtitle(url))
-                        .font(.caption)
+        HStack(spacing: 4) {
+            Button {
+                PBHaptics.tap()
+                playURL = url
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "film")
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(url.lastPathComponent).lineLimit(2)
+                        Text(subtitle(url))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: "play.circle")
+                        .foregroundStyle(PBTheme.accent)
                 }
-                Spacer()
-                Image(systemName: "play.circle")
-                    .foregroundStyle(PBTheme.accent)
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
-            .padding(.horizontal, 20)
-            .padding(.vertical, 11)
+            .buttonStyle(.pbPlain)
+            .accessibilityIdentifier(
+                "mount-video-\(url.lastPathComponent)")
+
+            // Simple trim entry, mp4/mov/m4v only: those are
+            // the containers AVAssetExportSession can write;
+            // mkv/avi/audio rows get no scissors rather than
+            // an export that can only fail.
+            if VideoTrimLogic.isTrimmable(
+                fileExtension: url.pathExtension) {
+                Button {
+                    PBHaptics.tap()
+                    trimURL = url
+                } label: {
+                    Image(systemName: "scissors")
+                        .foregroundStyle(PBTheme.accent)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityLabel("剪辑视频")
+                .accessibilityIdentifier(
+                    "mount-trim-\(url.lastPathComponent)")
+            }
         }
-        .buttonStyle(.pbPlain)
-        .accessibilityIdentifier(
-            "mount-video-\(url.lastPathComponent)")
+        .padding(.horizontal, 20)
+        .padding(.vertical, 11)
     }
 
     private func subtitle(_ url: URL) -> String {

@@ -140,6 +140,25 @@ struct PlayerView: View {
     @State private var episodeIndex = 0
     @State private var episodeTitle = ""
     @State private var boostRate: Float?
+    /// VR转2D: single-eye crop of a side-by-side / top-bottom
+    /// VR frame, applied as one affine transform on the
+    /// backend view (see VRMath / BackendContainerView), so
+    /// AVPlayerLayer, the VLC drawable and mpv's Metal view
+    /// all behave the same. Upper-half drag pans the crop
+    /// window, lower-half drag keeps scrub/brightness/volume,
+    /// pinch zooms. Off = identity transform, fully restored.
+    @State private var vrEnabled = false
+    @State private var vrLayout: VRLayout = .sideBySide
+    @State private var vrZoom: CGFloat = 1
+    @State private var vrPanOffset: CGSize = .zero
+    /// Zoom captured when the pinch began (scale is relative
+    /// to pinch start); non-nil also marks "pinching" so taps
+    /// and long-press boost stay out of the way.
+    @State private var vrPinchAnchorZoom: CGFloat?
+    /// A pan that was in flight when a pinch took over must
+    /// not resume afterwards: its cumulative translation
+    /// would jump the crop window / scrub position.
+    @State private var vrSuppressDrag = false
     @State private var autoAdvancedFrom = -1
     @State private var subtitleTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
@@ -193,14 +212,24 @@ struct PlayerView: View {
             // last frame during a switch (needs a window for
             // VLC/mpv vout), then swaps in with picture.
             if let incoming = controller.incomingBackend {
-                BackendView(backend: incoming, hasPicture: false)
+                BackendView(backend: incoming, hasPicture: false,
+                            vrEnabled: vrEnabled,
+                            vrLayout: vrLayout,
+                            vrZoom: vrZoom, vrPan: vrPanOffset,
+                            videoSize: controller.videoInfo?.size,
+                            aspect: controller.aspect)
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity)
                     .ignoresSafeArea()
             }
             if let backend = controller.backend {
                 BackendView(backend: backend,
-                            hasPicture: controller.hasVideoOutput)
+                            hasPicture: controller.hasVideoOutput,
+                            vrEnabled: vrEnabled,
+                            vrLayout: vrLayout,
+                            vrZoom: vrZoom, vrPan: vrPanOffset,
+                            videoSize: controller.videoInfo?.size,
+                            aspect: controller.aspect)
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity)
                     .ignoresSafeArea()
@@ -308,9 +337,12 @@ struct PlayerView: View {
         // hides together with the controls (tap screen).
         .overlay(alignment: .topLeading) {
             if !locked, controlsVisible {
-                netSpeedCapsule
-                    .padding(.leading, barPadding)
-                    .padding(.top, isRegular ? 76 : 64)
+                VStack(alignment: .leading, spacing: 6) {
+                    netSpeedCapsule
+                    videoInfoCapsule
+                }
+                .padding(.leading, barPadding)
+                .padding(.top, isRegular ? 76 : 64)
             }
         }
         // v1.8.57: lock button on the left edge of the video
@@ -572,14 +604,16 @@ struct PlayerView: View {
     private var gestureLayer: some View {
         GestureLayer(
             onSingleTap: {
-                guard !locked else { return }
+                guard !locked, vrPinchAnchorZoom == nil
+                else { return }
                 withAnimation(.easeInOut(duration: 0.2)) {
                     controlsVisible.toggle()
                 }
                 if controlsVisible { scheduleHideControls() }
             },
             onDoubleTap: { x in
-                guard !locked else { return }
+                guard !locked, vrPinchAnchorZoom == nil
+                else { return }
                 let width = UIScreen.main.bounds.width
                 if x < width / 3 {
                     seekFlashHUD(by: -10)
@@ -590,7 +624,10 @@ struct PlayerView: View {
                 }
             },
             onLongPress: { began in
+                // Only the start is blocked while pinching:
+                // the end must always restore the rate.
                 guard !locked else { return }
+                if began, vrPinchAnchorZoom != nil { return }
                 if began {
                     boostRate = controller.rate
                     controller.setRate(2)
@@ -600,9 +637,42 @@ struct PlayerView: View {
                     boostRate = nil
                 }
             },
-            onDrag: { translation, startX, ended in
+            onPinch: { scale, viewSize, ended in
+                guard vrEnabled, !locked else {
+                    vrPinchAnchorZoom = nil
+                    if ended { vrSuppressDrag = false }
+                    return
+                }
+                if vrPinchAnchorZoom == nil {
+                    vrPinchAnchorZoom = vrZoom
+                    // Pinch takes over: cancel any in-flight
+                    // drag without committing its scrub, and
+                    // swallow the rest of that pan.
+                    dragAnchor = nil
+                    scrubPreview = nil
+                    vrSuppressDrag = true
+                }
+                if let anchorZoom = vrPinchAnchorZoom {
+                    vrZoom = min(max(anchorZoom * scale, 0.5), 4)
+                    vrPanOffset = VRMath.clampedPan(
+                        vrPanOffset, container: viewSize,
+                        videoSize: controller.videoInfo?.size,
+                        aspect: controller.aspect,
+                        layout: vrLayout, zoom: vrZoom)
+                }
+                if ended { vrPinchAnchorZoom = nil }
+            },
+            onDrag: { translation, start, viewSize, ended in
                 guard !locked else { return }
-                if ended, shortDramaMode,
+                if vrSuppressDrag {
+                    if ended {
+                        vrSuppressDrag = false
+                        dragAnchor = nil
+                        scrubPreview = nil
+                    }
+                    return
+                }
+                if ended, shortDramaMode, !vrEnabled,
                    abs(translation.height) > 90,
                    abs(translation.height)
                        > abs(translation.width) * 1.5 {
@@ -637,7 +707,8 @@ struct PlayerView: View {
                         }
                     }
                 } else {
-                    handleDrag(translation: translation, startX: startX)
+                    handleDrag(translation: translation,
+                               start: start, viewSize: viewSize)
                 }
             })
     }
@@ -645,30 +716,59 @@ struct PlayerView: View {
     /// Drags anchor to the value captured when the drag's mode
     /// locked, so the level tracks the finger 1:1 instead of
     /// accumulating per-event deltas.
-    private func handleDrag(translation: CGSize, startX: CGFloat) {
+    private func handleDrag(translation: CGSize, start: CGPoint,
+                            viewSize: CGSize) {
         let dx = translation.width
         let dy = translation.height
         if dragAnchor == nil {
             guard max(abs(dx), abs(dy)) > 18 else { return }
             // Short-drama portrait: vertical drags are
-            // episode swipes, not brightness/volume.
-            if shortDramaMode, abs(dy) > abs(dx) { return }
-            let mode: DragAnchor.Mode =
-                abs(dx) > abs(dy) * 1.3 && controller.duration > 0
-                ? .scrub
-                : (startX < UIScreen.main.bounds.width / 2
-                   ? .brightness : .volume)
+            // episode swipes, not brightness/volume (VR mode
+            // disables the episode swipe: upper half is the
+            // viewpoint, lower half keeps the level drags).
+            if shortDramaMode, !vrEnabled, abs(dy) > abs(dx) {
+                return
+            }
+            // Gesture partition. VR on: a drag starting in
+            // the upper half pans the single-eye crop window
+            // (any direction); the lower half keeps the
+            // existing horizontal scrub and vertical
+            // brightness (left) / volume (right). VR off:
+            // exactly the old behaviour everywhere. Sizes
+            // come from the gesture view itself, not
+            // UIScreen, so landscape partitions are right.
+            let mode: DragAnchor.Mode
+            if vrEnabled, start.y < viewSize.height / 2 {
+                mode = .vrPan
+            } else if abs(dx) > abs(dy) * 1.3,
+                      controller.duration > 0 {
+                mode = .scrub
+            } else {
+                mode = start.x < viewSize.width / 2
+                    ? .brightness : .volume
+            }
             dragAnchor = DragAnchor(
                 mode: mode,
                 startBrightness: UIScreen.main.brightness,
                 startVolume: AVAudioSession.sharedInstance().outputVolume,
-                startTime: controller.currentTime)
+                startTime: controller.currentTime,
+                startVRPan: vrPanOffset)
         }
         guard let anchor = dragAnchor else { return }
-        let height = max(UIScreen.main.bounds.height, 1)
+        let height = max(viewSize.height, 1)
         switch anchor.mode {
+        case .vrPan:
+            // Content follows the finger, clamped so the
+            // crop window never leaves the single eye.
+            vrPanOffset = VRMath.clampedPan(
+                CGSize(width: anchor.startVRPan.width + dx,
+                       height: anchor.startVRPan.height + dy),
+                container: viewSize,
+                videoSize: controller.videoInfo?.size,
+                aspect: controller.aspect,
+                layout: vrLayout, zoom: vrZoom)
         case .scrub:
-            let width = max(UIScreen.main.bounds.width, 1)
+            let width = max(viewSize.width, 1)
             let delta = Double(dx / width) * 120
             scrubPreview = min(max(anchor.startTime + delta, 0),
                                controller.duration)
@@ -747,6 +847,32 @@ struct PlayerView: View {
             ? "本地文件"
             : "网速 \(Self.speedText(controller.netSpeedBytesPerSecond))")
         .accessibilityIdentifier("player-netspeed")
+    }
+
+    /// Decoded video parameters under the net-speed capsule
+    /// (same top-left group, same show/hide with controls):
+    /// kernel · 分辨率 · 帧率 · 编码 · 码率, placeholders
+    /// while the kernel has not reported them (mpv reports
+    /// none yet — see PlayerBackend.videoInfo).
+    private var videoInfoCapsule: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "film")
+                .font(.system(size: 11, weight: .semibold))
+            Text("\(controller.kernel.label) · \(controller.videoInfo?.label ?? "—×— · --fps")")
+                .font(.caption2.bold().monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .foregroundStyle(.white.opacity(0.92))
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(
+            .white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "视频参数 \(controller.videoInfo?.label ?? "未知")")
+        .accessibilityIdentifier("player-video-info")
     }
 
     static func speedText(_ bytesPerSecond: Double) -> String {
@@ -1273,6 +1399,29 @@ struct PlayerView: View {
                             startPiP()
                         }
                     }
+                    panelItem(
+                        vrEnabled ? "VR转2D：开" : "VR转2D：关",
+                        icon: "eyeglasses",
+                        identifier: "player-vr-toggle") {
+                        toggleVR()
+                    }
+                    if vrEnabled {
+                        panelItem(
+                            "VR布局：\(vrLayout.label)",
+                            icon: vrLayout == .sideBySide
+                                ? "rectangle.split.2x1"
+                                : "rectangle.split.1x2",
+                            identifier: "player-vr-layout") {
+                            toggleVRLayout()
+                        }
+                        panelItem("VR视角复位",
+                                  icon: "arrow.counterclockwise",
+                                  identifier: "player-vr-reset") {
+                            vrZoom = 1
+                            vrPanOffset = .zero
+                            flashHUD("VR视角已复位")
+                        }
+                    }
                     trackPanelContent
                     panelItem("外挂/在线字幕",
                               icon: "captions.bubble",
@@ -1309,7 +1458,9 @@ struct PlayerView: View {
         case .rate:
             rows = 7
         case .more:
-            var count = 3 // screenshot + subtitles + danmaku
+            // screenshot + VR toggle + subtitles + danmaku
+            var count = 4
+            if vrEnabled { count += 2 } // layout + reset
             if controller.kernel == .system { count += 1 }
             let audio = cachedAudioTracks.count
             let subs = cachedSubtitleTracks.count
@@ -1583,6 +1734,8 @@ struct PlayerView: View {
                         in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12)
                 .stroke(.white.opacity(0.15)))
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 24)
             .allowsHitTesting(false)
             .accessibilityLabel(text)
             .accessibilityIdentifier("player-hud")
@@ -1763,6 +1916,31 @@ struct PlayerView: View {
         scheduleHideControls()
     }
 
+    private func toggleVR() {
+        vrEnabled.toggle()
+        // Entering starts centred at cover zoom; leaving
+        // drops the transform entirely (identity), so the
+        // picture is exactly as before VR.
+        vrZoom = 1
+        vrPanOffset = .zero
+        vrPinchAnchorZoom = nil
+        vrSuppressDrag = false
+        dragAnchor = nil
+        flashHUD(vrEnabled
+            ? "VR转2D：上拖视角·下拖进度·双指缩放"
+            : "VR转2D已关")
+        scheduleHideControls()
+    }
+
+    private func toggleVRLayout() {
+        vrLayout = vrLayout == .sideBySide
+            ? .topBottom : .sideBySide
+        vrZoom = 1
+        vrPanOffset = .zero
+        flashHUD("VR布局：\(vrLayout.label)")
+        scheduleHideControls()
+    }
+
     private func togglePlayWithHUD() {
         let wasPlaying = controller.isPlaying
         controller.togglePlay()
@@ -1800,11 +1978,134 @@ struct PlayerView: View {
 }
 
 private struct DragAnchor {
-    enum Mode { case scrub, brightness, volume }
+    enum Mode { case scrub, brightness, volume, vrPan }
     var mode: Mode
     var startBrightness: CGFloat
     var startVolume: Float
     var startTime: Double
+    var startVRPan: CGSize = .zero
+}
+
+/// Which half of a VR frame is the single eye shown in
+/// VR转2D: side-by-side takes the left half, top-bottom
+/// takes the top half.
+private enum VRLayout {
+    case sideBySide, topBottom
+    var label: String {
+        switch self {
+        case .sideBySide: return "左右眼（取左）"
+        case .topBottom: return "上下眼（取上）"
+        }
+    }
+}
+
+/// Single-eye crop geometry, shared by the drag clamp and
+/// the render transform so they can never disagree. The
+/// eye rect is computed in backend-view coordinates: the
+/// video as actually displayed (fit letterbox / fill cover
+/// of the full frame), halved per layout. Unknown video
+/// size (mpv, or not decoded yet) assumes the canonical
+/// VR frame shape for the layout (SBS 2:1, TB 1:1) so the
+/// crop still lands on the letterboxed frame.
+private enum VRMath {
+    static func eyeRect(container: CGSize, videoSize: CGSize?,
+                        aspect: PlayerAspect,
+                        layout: VRLayout) -> CGRect {
+        let frameSize: CGSize
+        if let videoSize, videoSize.width > 0,
+           videoSize.height > 0 {
+            frameSize = videoSize
+        } else {
+            frameSize = layout == .sideBySide
+                ? CGSize(width: 2, height: 1)
+                : CGSize(width: 1, height: 1)
+        }
+        let scale = aspect == .fill
+            ? max(container.width / frameSize.width,
+                  container.height / frameSize.height)
+            : min(container.width / frameSize.width,
+                  container.height / frameSize.height)
+        let width = frameSize.width * scale
+        let height = frameSize.height * scale
+        let displayed = CGRect(
+            x: (container.width - width) / 2,
+            y: (container.height - height) / 2,
+            width: width, height: height)
+        switch layout {
+        case .sideBySide:
+            return CGRect(x: displayed.minX, y: displayed.minY,
+                          width: displayed.width / 2,
+                          height: displayed.height)
+        case .topBottom:
+            return CGRect(x: displayed.minX, y: displayed.minY,
+                          width: displayed.width,
+                          height: displayed.height / 2)
+        }
+    }
+
+    /// Cover scale (eye fills the container, overflow
+    /// cropped) times the user's pinch zoom.
+    static func scale(container: CGSize, eye: CGRect,
+                      zoom: CGFloat) -> CGFloat {
+        max(container.width / eye.width,
+            container.height / eye.height) * zoom
+    }
+
+    /// Pan is the eye centre's offset from the container
+    /// centre; clamp it so the crop window stays inside
+    /// the eye (never reveals the other eye or letterbox).
+    static func clampedPan(_ pan: CGSize, container: CGSize,
+                           videoSize: CGSize?,
+                           aspect: PlayerAspect,
+                           layout: VRLayout,
+                           zoom: CGFloat) -> CGSize {
+        guard container.width > 0, container.height > 0
+        else { return .zero }
+        let eye = eyeRect(container: container,
+                          videoSize: videoSize,
+                          aspect: aspect, layout: layout)
+        guard eye.width > 0, eye.height > 0 else { return .zero }
+        let scale = scale(container: container, eye: eye,
+                          zoom: zoom)
+        let maxX = max(0, (eye.width * scale
+                           - container.width) / 2)
+        let maxY = max(0, (eye.height * scale
+                           - container.height) / 2)
+        return CGSize(
+            width: min(max(pan.width, -maxX), maxX),
+            height: min(max(pan.height, -maxY), maxY))
+    }
+
+    /// Affine transform for the backend view (anchor =
+    /// its centre, which the constraints pin to the
+    /// container centre): scale about the centre, then
+    /// translate so the eye centre lands on container
+    /// centre + pan.
+    static func transform(container: CGSize,
+                          videoSize: CGSize?,
+                          aspect: PlayerAspect,
+                          layout: VRLayout, zoom: CGFloat,
+                          pan: CGSize) -> CGAffineTransform {
+        guard container.width > 0, container.height > 0
+        else { return .identity }
+        let eye = eyeRect(container: container,
+                          videoSize: videoSize,
+                          aspect: aspect, layout: layout)
+        guard eye.width > 0, eye.height > 0
+        else { return .identity }
+        let scale = scale(container: container, eye: eye,
+                          zoom: zoom)
+        let pan = clampedPan(pan, container: container,
+                             videoSize: videoSize,
+                             aspect: aspect, layout: layout,
+                             zoom: zoom)
+        return CGAffineTransform(
+            a: scale, b: 0, c: 0, d: scale,
+            tx: pan.width
+                - scale * (eye.midX - container.width / 2),
+            ty: pan.height
+                - scale * (eye.midY - container.height / 2))
+    }
 }
 
 private struct LevelHUD: Equatable {
@@ -1857,19 +2158,45 @@ private struct BackendView: UIViewRepresentable {
     /// existence alone never proved (VLC first-open black
     /// screen shipped through green tests).
     var hasPicture: Bool
-    func makeUIView(context: Context) -> UIView {
-        let container = UIView()
+    /// VR转2D single-eye crop, applied uniformly to every
+    /// kernel's render view (AVPlayerLayer view / VLC
+    /// drawable container / mpv Metal view) as a transform
+    /// on the backend view inside a clipping container.
+    /// The kernels keep rendering the full frame into their
+    /// own surface; the transform scales/translates that
+    /// surface so only the one eye is visible. Off restores
+    /// identity + no clipping.
+    var vrEnabled: Bool = false
+    var vrLayout: VRLayout = .sideBySide
+    var vrZoom: CGFloat = 1
+    var vrPan: CGSize = .zero
+    var videoSize: CGSize?
+    var aspect: PlayerAspect = .fit
+    func makeUIView(context: Context) -> BackendContainerView {
+        let container = BackendContainerView()
         container.backgroundColor = .black
         container.isAccessibilityElement = true
         container.accessibilityIdentifier = "player-video-surface"
         container.accessibilityValue = hasPicture
             ? "picture" : "no-picture"
+        configure(container)
         embed(backend.view, in: container)
         return container
     }
+    private func configure(_ container: BackendContainerView) {
+        container.vrEnabled = vrEnabled
+        container.vrLayout = vrLayout
+        container.vrZoom = vrZoom
+        container.vrPan = vrPan
+        container.videoSize = videoSize
+        container.aspect = aspect
+        container.applyVRTransform()
+    }
     /// v1.5.2 freeze fix: swap the embedded view whenever the
     /// backend instance changes (kernel switch / fallback).
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: BackendContainerView,
+                      context: Context) {
+        configure(uiView)
         let hadPicture = uiView.accessibilityValue == "picture"
         uiView.accessibilityValue = hasPicture
             ? "picture" : "no-picture"
@@ -1887,9 +2214,15 @@ private struct BackendView: UIViewRepresentable {
         uiView.subviews.forEach { $0.removeFromSuperview() }
         embed(backend.view, in: uiView)
     }
-    private func embed(_ view: UIView, in container: UIView) {
+    private func embed(_ view: UIView,
+                       in container: BackendContainerView) {
+        // A swapped-in backend view may carry a transform
+        // from its previous container; start clean, the
+        // container re-applies VR below.
+        view.transform = .identity
         view.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(view)
+        container.contentView = view
         NSLayoutConstraint.activate([
             view.leadingAnchor.constraint(
                 equalTo: container.leadingAnchor),
@@ -1899,6 +2232,40 @@ private struct BackendView: UIViewRepresentable {
             view.bottomAnchor.constraint(
                 equalTo: container.bottomAnchor),
         ])
+        container.applyVRTransform()
+    }
+}
+
+/// Clipping container that owns the VR transform. It
+/// recomputes in layoutSubviews so rotation / resize
+/// re-derives the crop for the final bounds (pan is
+/// re-clamped there, never mutated), and on every SwiftUI
+/// update so pan/zoom/layout/aspect/video-size changes
+/// apply immediately.
+private final class BackendContainerView: UIView {
+    var vrEnabled = false
+    var vrLayout: VRLayout = .sideBySide
+    var vrZoom: CGFloat = 1
+    var vrPan: CGSize = .zero
+    var videoSize: CGSize?
+    var aspect: PlayerAspect = .fit
+    weak var contentView: UIView?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        applyVRTransform()
+    }
+
+    func applyVRTransform() {
+        clipsToBounds = vrEnabled
+        guard let contentView else { return }
+        contentView.transform = vrEnabled
+            ? VRMath.transform(container: bounds.size,
+                               videoSize: videoSize,
+                               aspect: aspect,
+                               layout: vrLayout,
+                               zoom: vrZoom, pan: vrPan)
+            : .identity
     }
 }
 
@@ -1914,38 +2281,53 @@ private struct ShareSheet: UIViewControllerRepresentable {
 }
 
 /// UIKit gesture recognizers (single tap waits for double tap to
-/// fail; pan for scrub/brightness/volume). Avoids iOS 17-only
-/// SwiftUI tap-location APIs.
+/// fail; pan for scrub/brightness/volume and, in VR mode,
+/// upper-half viewpoint pan; pinch for VR zoom). Avoids
+/// iOS 17-only SwiftUI tap-location APIs.
 private struct GestureLayer: UIViewRepresentable {
     var onSingleTap: () -> Void
     var onDoubleTap: (CGFloat) -> Void
     var onLongPress: (Bool) -> Void = { _ in }
-    var onDrag: (CGSize, CGFloat, Bool) -> Void
+    var onPinch: (CGFloat, CGSize, Bool) -> Void = { _, _, _ in }
+    /// translation, start point, view size, ended
+    var onDrag: (CGSize, CGPoint, CGSize, Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
         view.backgroundColor = .clear
+        let coordinator = context.coordinator
         let single = UITapGestureRecognizer(
-            target: context.coordinator,
+            target: coordinator,
             action: #selector(Coordinator.singleTap))
         let double = UITapGestureRecognizer(
-            target: context.coordinator,
+            target: coordinator,
             action: #selector(Coordinator.doubleTap(_:)))
         double.numberOfTapsRequired = 2
         single.require(toFail: double)
         let pan = UIPanGestureRecognizer(
-            target: context.coordinator,
+            target: coordinator,
             action: #selector(Coordinator.pan(_:)))
         let longPress = UILongPressGestureRecognizer(
-            target: context.coordinator,
+            target: coordinator,
             action: #selector(Coordinator.longPress(_:)))
         longPress.minimumPressDuration = 0.45
+        let pinch = UIPinchGestureRecognizer(
+            target: coordinator,
+            action: #selector(Coordinator.pinch(_:)))
+        // Pinch must be able to take over from a one-finger
+        // pan already in flight (second finger lands while
+        // dragging); every other pair keeps the default
+        // exclusive behaviour.
+        coordinator.pinchRecognizer = pinch
+        pan.delegate = coordinator
+        pinch.delegate = coordinator
         view.addGestureRecognizer(single)
         view.addGestureRecognizer(double)
         view.addGestureRecognizer(pan)
         view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(pinch)
         return view
     }
 
@@ -1953,10 +2335,26 @@ private struct GestureLayer: UIViewRepresentable {
         context.coordinator.parent = self
     }
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject,
+        UIGestureRecognizerDelegate {
         var parent: GestureLayer
-        private var panStartX: CGFloat = 0
+        weak var pinchRecognizer: UIPinchGestureRecognizer?
+        private var panStart: CGPoint = .zero
         init(_ parent: GestureLayer) { self.parent = parent }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith
+                otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            gestureRecognizer === pinchRecognizer
+                || otherGestureRecognizer === pinchRecognizer
+        }
+
+        private var isPinching: Bool {
+            pinchRecognizer?.state == .began
+                || pinchRecognizer?.state == .changed
+        }
 
         @objc func singleTap() { parent.onSingleTap() }
         @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {
@@ -1965,6 +2363,8 @@ private struct GestureLayer: UIViewRepresentable {
         }
         @objc func longPress(
             _ recognizer: UILongPressGestureRecognizer) {
+            // A held pinch is not a long-press boost.
+            if recognizer.state == .began, isPinching { return }
             switch recognizer.state {
             case .began: parent.onLongPress(true)
             case .ended, .cancelled, .failed:
@@ -1972,10 +2372,21 @@ private struct GestureLayer: UIViewRepresentable {
             default: break
             }
         }
+        @objc func pinch(_ recognizer: UIPinchGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let ended = recognizer.state == .ended
+                || recognizer.state == .cancelled
+                || recognizer.state == .failed
+            guard recognizer.state == .began
+                    || recognizer.state == .changed || ended
+            else { return }
+            parent.onPinch(recognizer.scale, view.bounds.size,
+                           ended)
+        }
         @objc func pan(_ recognizer: UIPanGestureRecognizer) {
             guard let view = recognizer.view else { return }
             if recognizer.state == .began {
-                panStartX = recognizer.location(in: view).x
+                panStart = recognizer.location(in: view)
             }
             let translation = recognizer.translation(in: view)
             let ended = recognizer.state == .ended
@@ -1984,8 +2395,9 @@ private struct GestureLayer: UIViewRepresentable {
             if abs(translation.x) > 12 || abs(translation.y) > 12
                 || ended {
                 parent.onDrag(
-                    CGSize(width: translation.x, height: translation.y),
-                    panStartX, ended)
+                    CGSize(width: translation.x,
+                           height: translation.y),
+                    panStart, view.bounds.size, ended)
             }
         }
     }

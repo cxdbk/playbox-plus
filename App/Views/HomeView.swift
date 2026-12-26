@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// sources are not replicated in this build).
 struct HomeView: View {
     @EnvironmentObject private var store: TaskStore
+    @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showingTorrentImporter = false
     @State private var importError: String?
@@ -156,6 +157,30 @@ struct HomeView: View {
 
     private var localSection: some View {
         VStack(spacing: 10) {
+            NavigationLink {
+                FavoritesView()
+            } label: {
+                HStack {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(PBTheme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("我的收藏")
+                        Text(favorites.items.isEmpty
+                             ? "收藏的磁链和视频源剧集都在这里"
+                             : "\(favorites.items.count) 条收藏 · 磁链与剧集")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .pbCard()
+            }
+            .buttonStyle(.pbPlain)
+            .accessibilityIdentifier("home-favorites")
+
             NavigationLink {
                 GuangYaDriveView()
             } label: {

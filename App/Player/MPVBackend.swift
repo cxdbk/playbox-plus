@@ -63,6 +63,23 @@ final class MPVBackend: PlayerBackend {
         getFlag("vo-configured") && getDouble("dwidth") > 0
     }
 
+    /// Top-left video parameters for the mpv kernel.
+    var videoInfo: VideoStreamInfo? {
+        let width = Int(getDouble("dwidth"))
+        let height = Int(getDouble("dheight"))
+        guard width > 0, height > 0 else { return nil }
+        var info = VideoStreamInfo(width: width, height: height)
+        info.frameRate = getDouble("container-fps")
+        if info.frameRate <= 0 {
+            info.frameRate = getDouble("estimated-vf-fps")
+        }
+        if let codec = getString("video-codec"), !codec.isEmpty {
+            info.codec = codec.uppercased()
+        }
+        info.bitrate = getDouble("video-bitrate")
+        return info
+    }
+
     func recoverVideoOutput() { relayout() }
 
     func relayout() {

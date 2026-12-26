@@ -127,37 +127,43 @@ struct CloudTaskSection: View {
                 .foregroundStyle(.secondary)
         }
         ForEach(files) { file in
-            VStack(alignment: .leading, spacing: 4) {
-                Text(file.name).lineLimit(2)
-                Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    if file.isMedia {
-                        Button {
-                            play(file)
-                        } label: {
-                            PBActionLabel(title: "云端播放",
-                                          systemImage: "play.circle.fill",
-                                          busyTitle: "正在获取播放地址…",
-                                          isBusy: busyAction == "play-\(file.id)")
-                                .accessibilityIdentifier(
-                                    "cloud-play-\(file.id)")
-                        }
-                        .buttonStyle(.pbBordered())
-                                        }
-                    Button {
-                        download(file)
-                    } label: {
-                        PBActionLabel(title: "下载到本地",
-                                      systemImage: "arrow.down.circle",
-                                      busyTitle: "下载中…",
-                                      isBusy: busyAction == "download-\(file.id)")
-                    }
-                    .buttonStyle(.pbBordered())
+            // Play/download sit on the file title line's right,
+            // same as the task list rows; non-media files keep
+            // a dimmed play button so rows stay aligned.
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(file.name).lineLimit(2)
+                    Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+                Spacer()
+                Button {
+                    play(file)
+                } label: {
+                    TaskTitleIcon(
+                        name: "play.circle.fill",
+                        enabled: file.isMedia,
+                        busy: busyAction == "play-\(file.id)")
+                }
+                .buttonStyle(.borderless)
+                .disabled(busy || !file.isMedia)
+                .accessibilityLabel(file.isMedia ? "云端播放" : "暂不能播放")
+                .accessibilityIdentifier("cloud-play-\(file.id)")
+                Button {
+                    download(file)
+                } label: {
+                    TaskTitleIcon(
+                        name: "arrow.down.circle.fill",
+                        enabled: true,
+                        busy: busyAction == "download-\(file.id)")
+                }
+                .buttonStyle(.borderless)
                 .disabled(busy)
+                .accessibilityLabel("下载到本地")
+                .accessibilityIdentifier("cloud-download-\(file.id)")
             }
+            .padding(.vertical, 2)
         }
         if current.status == .completed {
             Button {

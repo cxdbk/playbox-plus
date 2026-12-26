@@ -92,6 +92,7 @@ final class PlayBoxAppDelegate: NSObject, UIApplicationDelegate {
         // Downloads that outlived the app (background
         // URLSession): reconnect so finished files land.
         CloudFileDownloader.reconnectPending()
+        AppLog.log("app launched", category: "app")
         return true
     }
 

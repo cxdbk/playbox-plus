@@ -543,6 +543,7 @@ struct SourcePickerView: View {
 }
 
 struct SourceDetailView: View {
+    @ObservedObject private var favorites = FavoritesStore.shared
     @State private var video: SourceVideo
     @State private var playing: Episode?
     @State private var toast: PBToast?
@@ -552,6 +553,27 @@ struct SourceDetailView: View {
 
     init(video: SourceVideo) {
         _video = State(initialValue: video)
+    }
+
+    /// 收藏整部剧集 (poster + lines snapshot); single
+    /// episodes favorite from their context menu.
+    private var favoriteButton: some View {
+        let item = FavoriteItem.source(video)
+        let favorited = favorites.contains(item)
+        return Button {
+            let now = favorites.toggle(item)
+            if now { PBHaptics.success() }
+            toast = .ok(now ? "已收藏到「我的收藏」"
+                            : "已取消收藏")
+        } label: {
+            Label(favorited ? "已收藏" : "收藏",
+                  systemImage: favorited
+                      ? "star.fill" : "star")
+                .padding(.vertical, 2)
+        }
+        .buttonStyle(.pbBordered())
+        .accessibilityIdentifier("source-favorite")
+        .accessibilityAddTraits(favorited ? .isSelected : [])
     }
 
     var body: some View {
@@ -581,6 +603,7 @@ struct SourceDetailView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(6)
                     }
+                    favoriteButton
                     }
                     Spacer(minLength: 0)
                 }
@@ -610,6 +633,32 @@ struct SourceDetailView: View {
                                 .accessibilityIdentifier(
                                     "source-episode-\(episode.name)")
                                 .contextMenu {
+                                    Button {
+                                        let item = FavoriteItem
+                                            .source(video,
+                                                    episode: episode)
+                                        let now = favorites
+                                            .toggle(item)
+                                        if now {
+                                            PBHaptics.success()
+                                        }
+                                        toast = .ok(now
+                                            ? "已收藏本集"
+                                            : "已取消收藏本集")
+                                    } label: {
+                                        let favorited = favorites
+                                            .contains(FavoriteItem
+                                                .source(
+                                                    video,
+                                                    episode:
+                                                        episode))
+                                        Label(favorited
+                                              ? "取消收藏本集"
+                                              : "收藏本集",
+                                              systemImage: favorited
+                                                  ? "star.slash"
+                                                  : "star")
+                                    }
                                     Button {
                                         download(episode)
                                     } label: {
@@ -762,6 +811,9 @@ struct SourceDetailView: View {
         do {
             video = try await VideoSourceStore.shared
                 .detail(for: video)
+            // Favorited before lines arrived: refresh the
+            // snapshot so the favorite opens with episodes.
+            favorites.refresh(FavoriteItem.source(video))
         } catch {
             toast = .warn(error.localizedDescription)
         }

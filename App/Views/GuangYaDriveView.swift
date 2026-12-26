@@ -79,6 +79,15 @@ struct GuangYaDriveView: View {
     private static var mockLoadAttempts = 0
     @State private var downloadProgress: Double?
     @State private var dropTargetID: String?
+    /// Drag-select （滑动连续勾选）: cell frames in the grid's
+    /// coordinate space, plus the in-flight drag's target state
+    /// (select vs deselect, decided by the first cell touched)
+    /// and the cells already applied during this drag.
+    @State private var cellFrames: [String: CGRect] = [:]
+    @State private var dragSelectActive = false
+    @State private var dragSelectDecided = false
+    @State private var dragSelectTarget: Bool?
+    @State private var dragVisited: Set<String> = []
 
     // Mock backing store (UI tests only).
     @State private var mockFiles: [String: [GuangYaClient.CloudFile]] =
@@ -357,13 +366,72 @@ struct GuangYaDriveView: View {
             .padding(16)
             .pbContentWidth(PBLayout.wide)
             .accessibilityIdentifier("gy-grid")
+            .coordinateSpace(name: "gyGrid")
+            .onPreferenceChange(GYCellFramePreference.self) {
+                cellFrames = $0
+            }
+            // Drag-select runs simultaneously with scrolling
+            // and only takes over once the finger moves
+            // sideways/diagonally across cells; a mostly
+            // vertical swipe stays a scroll (see
+            // dragSelectChanged). While it is active the
+            // scroll view is locked so the grid does not run
+            // away under the finger.
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 14,
+                            coordinateSpace: .named("gyGrid"))
+                    .onChanged { dragSelectChanged($0) }
+                    .onEnded { _ in dragSelectEnded() })
         }
+        .scrollDisabled(dragSelectActive)
         .refreshable { await reload() }
     }
 
+    /// Slide across cells to check/uncheck them in one motion:
+    /// the first cell touched decides whether this drag selects
+    /// or deselects, every new cell entered follows, with a
+    /// haptic tick per cell. Vertical-dominant drags are left
+    /// to scrolling, so the folder stays browsable while
+    /// selecting; tap still toggles single cells.
+    private func dragSelectChanged(_ value: DragGesture.Value) {
+        guard selecting else { return }
+        if !dragSelectDecided {
+            let dx = abs(value.translation.width)
+            let dy = abs(value.translation.height)
+            guard max(dx, dy) >= 14 else { return }
+            dragSelectDecided = true
+            // Sideways or diagonal across the grid selects;
+            // straight up/down scrolls.
+            dragSelectActive = dx >= dy * 0.6
+            guard dragSelectActive else { return }
+        }
+        guard dragSelectActive else { return }
+        guard let fileID = cellFrames.first(where: {
+            $0.value.contains(value.location)
+        })?.key, !dragVisited.contains(fileID) else { return }
+        dragVisited.insert(fileID)
+        if dragSelectTarget == nil {
+            dragSelectTarget = !selected.contains(fileID)
+        }
+        if dragSelectTarget == true {
+            selected.insert(fileID)
+        } else {
+            selected.remove(fileID)
+        }
+        PBHaptics.tap()
+    }
+
+    private func dragSelectEnded() {
+        dragSelectActive = false
+        dragSelectDecided = false
+        dragSelectTarget = nil
+        dragVisited.removeAll()
+    }
+
+    @ViewBuilder
     private func cell(_ file: GuangYaClient.CloudFile) -> some View {
         let isSelected = selected.contains(file.fileID)
-        return VStack(spacing: 6) {
+        let content = VStack(spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 cover(file)
                     .aspectRatio(4 / 3, contentMode: .fit)
@@ -410,27 +478,45 @@ struct GuangYaDriveView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture { tap(file) }
-        .contextMenu { contextMenu(file) }
-        .draggable(file.fileID) {
-            Label(file.name, systemImage: iconName(file))
-                .padding(8)
-                .background(.ultraThinMaterial,
-                            in: RoundedRectangle(cornerRadius: 10))
-        }
-        .dropDestination(for: String.self) { ids, _ in
-            guard file.isDir else { return false }
-            let moving = files.filter {
-                ids.contains($0.fileID) && $0.fileID != file.fileID
+        // Frame in grid coordinates for drag-select hit-testing.
+        .background {
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: GYCellFramePreference.self,
+                    value: [file.fileID:
+                                geo.frame(in: .named("gyGrid"))])
             }
-            guard !moving.isEmpty else { return false }
-            moveTargets = moving
-            performMove(to: (id: file.fileID, name: file.name))
-            return true
-        } isTargeted: { targeted in
-            dropTargetID = targeted && file.isDir ? file.fileID : nil
-            if targeted && file.isDir { PBHaptics.tap() }
         }
-        .accessibilityIdentifier("gy-cell-\(file.fileID)")
+        // While selecting, long-press menu and drag-to-move
+        // would fight drag-select, so they are only attached
+        // outside multi-select mode.
+        if selecting {
+            content
+                .accessibilityIdentifier("gy-cell-\(file.fileID)")
+        } else {
+            content
+                .contextMenu { contextMenu(file) }
+                .draggable(file.fileID) {
+                    Label(file.name, systemImage: iconName(file))
+                        .padding(8)
+                        .background(.ultraThinMaterial,
+                                    in: RoundedRectangle(cornerRadius: 10))
+                }
+                .dropDestination(for: String.self) { ids, _ in
+                    guard file.isDir else { return false }
+                    let moving = files.filter {
+                        ids.contains($0.fileID) && $0.fileID != file.fileID
+                    }
+                    guard !moving.isEmpty else { return false }
+                    moveTargets = moving
+                    performMove(to: (id: file.fileID, name: file.name))
+                    return true
+                } isTargeted: { targeted in
+                    dropTargetID = targeted && file.isDir ? file.fileID : nil
+                    if targeted && file.isDir { PBHaptics.tap() }
+                }
+                .accessibilityIdentifier("gy-cell-\(file.fileID)")
+        }
     }
 
     /// Fixed 3 columns on iPhone (adaptive minimum squeezed
@@ -539,11 +625,28 @@ struct GuangYaDriveView: View {
         } label: { Label("删除", systemImage: "trash") }
     }
 
+    /// Every visible (search-filtered) file is checked.
+    private var allVisibleSelected: Bool {
+        !visibleFiles.isEmpty
+            && visibleFiles.allSatisfy { selected.contains($0.fileID) }
+    }
+
     private var selectionBar: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 14) {
             Text("已选 \(selected.count)")
                 .font(.subheadline.bold())
                 .accessibilityIdentifier("gy-selected-count")
+            Button(allVisibleSelected ? "取消全选" : "全选") {
+                if allVisibleSelected {
+                    selected.subtract(visibleFiles.map(\.fileID))
+                } else {
+                    selected.formUnion(visibleFiles.map(\.fileID))
+                }
+                PBHaptics.tap()
+            }
+            .font(.subheadline)
+            .accessibilityIdentifier("gy-select-all")
+            .disabled(visibleFiles.isEmpty || busy)
             Spacer()
             Button {
                 download(files.filter { selected.contains($0.fileID) && !$0.isDir })
@@ -1062,4 +1165,15 @@ enum CoverImageCache {
         cache.countLimit = 300
         return cache
     }()
+}
+
+/// Cell frames in the grid's coordinate space, collected for
+/// drag-select hit-testing in GuangYaDriveView.
+struct GYCellFramePreference: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect],
+                       nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
 }

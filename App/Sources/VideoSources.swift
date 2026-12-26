@@ -202,7 +202,7 @@ final class VideoSourceStore: ObservableObject {
             name: "ONE",
             apiBase: "",
             enabled: true, preset: true, kind: "one",
-            note: "手动填 token 与接口域名（源管理）"),
+            note: "网关域名已预置，填 token 即可（源管理）"),
         VideoSource(
             name: "采集源3",
             apiBase: "http://caiji.dyttzyapi.com/api.php/provide/vod/from/dyttm3u8/",
@@ -238,7 +238,7 @@ final class VideoSourceStore: ObservableObject {
         VideoSource(
             name: "TXVlog", apiBase: "",
             enabled: false, preset: true, kind: "txapi",
-            note: "手动填 token 与接口域名（源管理）"),
+            note: "网关域名已预置，填 token 即可（源管理）"),
         VideoSource(
             name: "INSAV", apiBase: "",
             enabled: false, preset: true, kind: "private",

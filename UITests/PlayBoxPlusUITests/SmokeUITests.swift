@@ -379,9 +379,16 @@ final class SmokeUITests: XCTestCase {
         element(app, "player-more-menu").tap()
         XCTAssertNotNil(hittableMenuItem(app, "player-screenshot"),
                         "more menu should list screenshot")
-        let lock = hittableMenuItem(app, "player-lock")
-        XCTAssertNotNil(lock, "more menu lock item should be hittable")
-        lock?.tap()
+        app.coordinate(withNormalizedOffset:
+            CGVector(dx: 0.5, dy: 0.5)).tap()
+        Thread.sleep(forTimeInterval: 0.6)
+        // v1.8.57: lock button on the left edge of the video.
+        let lock = element(app, "player-lock")
+        XCTAssertTrue(lock.waitForExistence(timeout: 5),
+                      "left-edge lock button should exist")
+        XCTAssertLessThan(lock.frame.midX, app.frame.width / 2,
+                          "lock button sits on the left side")
+        lock.tap()
         let unlock = element(app, "player-unlock")
         XCTAssertTrue(unlock.waitForExistence(timeout: 5),
                       "lock should reveal unlock button")
@@ -519,6 +526,26 @@ final class SmokeUITests: XCTestCase {
                 || labelExists(app, containing: "亮度", timeout: 2),
             "left drag should show brightness HUD")
         screenshot(app, "18-player-gesture-hud")
+
+        // v1.8.57: manual volume button bar on the right edge;
+        // tapping + shows the realtime percent tip at the top.
+        let volumeUp = element(app, "player-volume-up")
+        XCTAssertTrue(volumeUp.waitForExistence(timeout: 5),
+                      "volume button bar should exist")
+        XCTAssertGreaterThan(volumeUp.frame.midX,
+                             app.frame.width / 2,
+                             "volume bar sits on the right side")
+        volumeUp.tap()
+        XCTAssertTrue(
+            element(app, "player-volume-hud")
+                .waitForExistence(timeout: 3),
+            "volume + tap should show percent tip")
+        XCTAssertLessThan(
+            element(app, "player-volume-hud").frame.midY,
+            app.frame.height / 2,
+            "percent tip sits at the top of the player")
+        element(app, "player-volume-down").tap()
+        screenshot(app, "18b-player-volume-bar")
 
         // Right-half vertical drag = volume HUD.
         let rightStart = app.coordinate(

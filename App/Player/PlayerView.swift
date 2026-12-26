@@ -271,19 +271,6 @@ struct PlayerView: View {
             // covered the whole screen above the top bar in the
             // ZStack, swallowing taps meant for the back button
             // and the gesture layer.
-            if locked {
-                VStack {
-                    Spacer()
-                    glassButton(systemImage: "lock.fill", size: 52) {
-                        locked = false
-                        controlsVisible = true
-                        flashHUD("已解锁")
-                    }
-                    .accessibilityLabel("解锁")
-                    .accessibilityIdentifier("player-unlock")
-                    .padding(.bottom, 28)
-                }
-            }
         }
         .overlay(alignment: .top) {
             if !locked,
@@ -298,6 +285,41 @@ struct PlayerView: View {
                 netSpeedCapsule
                     .padding(.leading, barPadding)
                     .padding(.top, isRegular ? 76 : 64)
+            }
+        }
+        // v1.8.57: lock button on the left edge of the video
+        // (was buried in the more panel; unlock was bottom
+        // centre). Visible with controls, and stays as the
+        // unlock affordance while locked.
+        .overlay(alignment: .leading) {
+            if controlsVisible || locked {
+                glassButton(
+                    systemImage: locked ? "lock.fill" : "lock.open",
+                    size: 48) {
+                    if locked {
+                        locked = false
+                        controlsVisible = true
+                        flashHUD("已解锁")
+                        scheduleHideControls()
+                    } else {
+                        locked = true
+                        controlsVisible = false
+                        flashHUD("已锁屏，点左侧锁图标解锁")
+                    }
+                }
+                .accessibilityLabel(locked ? "解锁" : "锁屏")
+                .accessibilityIdentifier(
+                    locked ? "player-unlock" : "player-lock")
+                .padding(.leading, barPadding)
+            }
+        }
+        // v1.8.57: manual volume button bar on the right edge
+        // (+ / - step buttons) instead of relying on the
+        // right-half swipe alone.
+        .overlay(alignment: .trailing) {
+            if controlsVisible, !locked {
+                volumeButtonBar
+                    .padding(.trailing, barPadding)
             }
         }
         .overlay(alignment: .bottom) {
@@ -609,12 +631,58 @@ struct PlayerView: View {
         levelHUDGeneration += 1
         levelHUD = LevelHUD(kind: .volume, value: CGFloat(level))
         let generation = levelHUDGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+        let hold: TimeInterval = TaskStore.isUITest ? 8 : 0.9
+        DispatchQueue.main.asyncAfter(deadline: .now() + hold) {
             if levelHUD?.kind == .volume,
                levelHUDGeneration == generation {
                 withAnimation { levelHUD = nil }
             }
         }
+    }
+
+    /// Right-edge manual volume bar: + raises, - lowers by
+    /// 1/16 per tap; the realtime percent tip shows at the
+    /// top of the player (levelIndicator).
+    private var volumeButtonBar: some View {
+        VStack(spacing: 2) {
+            volumeStepButton(icon: "plus", label: "音量加",
+                             identifier: "player-volume-up") {
+                adjustVolume(by: 1.0 / 16)
+            }
+            Image(systemName: "speaker.wave.2.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(width: 44, height: 30)
+            volumeStepButton(icon: "minus", label: "音量减",
+                             identifier: "player-volume-down") {
+                adjustVolume(by: -1.0 / 16)
+            }
+        }
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(
+            .white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("player-volume-bar")
+    }
+
+    private func volumeStepButton(
+        icon: String, label: String, identifier: String,
+        action: @escaping () -> Void) -> some View {
+        Button {
+            PBHaptics.tap()
+            action()
+            scheduleHideControls()
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(identifier)
     }
 
     private func setSystemVolume(_ level: Float) {
@@ -1053,7 +1121,7 @@ struct PlayerView: View {
         .accessibilityIdentifier("player-rate-menu")
     }
 
-    /// Secondary controls (screenshot / PiP / tracks / lock)
+    /// Secondary controls (screenshot / PiP / tracks)
     /// folded into one panel; aspect moved to the bottom bar.
     private var moreMenu: some View {
         Button {
@@ -1153,12 +1221,6 @@ struct PlayerView: View {
                               identifier: "player-subtitles") {
                         showSubtitles = true
                     }
-                    panelItem("锁屏", icon: "lock.open",
-                              identifier: "player-lock") {
-                        locked = true
-                        controlsVisible = false
-                        flashHUD("已锁屏，点锁图标解锁")
-                    }
                 }
             }
             .padding(8)
@@ -1184,7 +1246,7 @@ struct PlayerView: View {
         case .rate:
             rows = 7
         case .more:
-            var count = 3 // screenshot + subtitles + lock
+            var count = 2 // screenshot + subtitles (lock moved left)
             if controller.kernel == .system { count += 1 }
             let audio = cachedAudioTracks.count
             let subs = cachedSubtitleTracks.count
@@ -1297,39 +1359,38 @@ struct PlayerView: View {
         .transition(.opacity)
     }
 
-    /// Side vertical indicator for brightness (left) / volume
-    /// (right) with icon and percent.
+    /// Realtime level tip at the TOP of the player
+    /// (v1.8.57, was side vertical bars): icon + horizontal
+    /// bar + percent for brightness / volume.
     private func levelIndicator(_ hud: LevelHUD) -> some View {
-        HStack {
-            if hud.kind == .volume { Spacer() }
-            VStack(spacing: 8) {
+        VStack {
+            HStack(spacing: 10) {
                 Image(systemName: hud.kind == .brightness
                       ? "sun.max.fill"
                       : (hud.value <= 0.01
                          ? "speaker.slash.fill" : "speaker.wave.2.fill"))
-                    .font(.system(size: 17, weight: .semibold))
-                ZStack(alignment: .bottom) {
+                    .font(.system(size: 15, weight: .semibold))
+                ZStack(alignment: .leading) {
                     Capsule()
                         .fill(.white.opacity(0.25))
-                        .frame(width: 6, height: 130)
+                        .frame(width: 130, height: 6)
                     Capsule()
                         .fill(.white)
-                        .frame(width: 6,
-                               height: 130 * min(max(hud.value, 0), 1))
+                        .frame(width: 130 * min(max(hud.value, 0), 1),
+                               height: 6)
                 }
                 Text("\(Int(hud.value * 100))%")
                     .font(.caption.bold().monospacedDigit())
+                    .frame(width: 42, alignment: .trailing)
             }
             .foregroundStyle(.white)
-            .padding(.vertical, 14)
-            .padding(.horizontal, 12)
-            .background(.ultraThinMaterial,
-                        in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16)
-                .stroke(.white.opacity(0.15)))
-            .padding(.horizontal, 26)
-            if hud.kind == .brightness { Spacer() }
+            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.15)))
+            Spacer()
         }
+        .padding(.top, isRegular ? 84 : 72)
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(hud.kind == .brightness

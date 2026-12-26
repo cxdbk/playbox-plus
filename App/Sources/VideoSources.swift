@@ -511,7 +511,7 @@ enum MacCMSClient {
 enum SourceClients {
     private static func fetch(
         source: VideoSource, query: String) async throws
-        -> Response {
+        -> MacCMSClient.Response {
         var base = source.apiBase
         if !base.hasSuffix("/") && !base.contains("?") {
             base += "/"
@@ -539,7 +539,7 @@ enum SourceClients {
                                         "HTTP \(http.statusCode)"])
         }
         return try JSONDecoder().decode(
-            Response.self, from: data)
+            MacCMSClient.Response.self, from: data)
     }
 
     /// ?ac=list -> top-level categories.
@@ -633,7 +633,7 @@ enum HTMLSourceClient {
 
     private static func fetch(
         source: VideoSource, query: String) async throws
-        -> Response {
+        -> MacCMSClient.Response {
         var base = source.apiBase
         if !base.hasSuffix("/") && !base.contains("?") {
             base += "/"
@@ -661,7 +661,7 @@ enum HTMLSourceClient {
                                         "HTTP \(http.statusCode)"])
         }
         return try JSONDecoder().decode(
-            Response.self, from: data)
+            MacCMSClient.Response.self, from: data)
     }
 
     /// ?ac=list -> top-level categories.
@@ -831,7 +831,7 @@ enum HTMLSourceClient {
 enum TXSourceClient {
     private static func fetch(
         source: VideoSource, query: String) async throws
-        -> Response {
+        -> MacCMSClient.Response {
         var base = source.apiBase
         if !base.hasSuffix("/") && !base.contains("?") {
             base += "/"
@@ -859,7 +859,7 @@ enum TXSourceClient {
                                         "HTTP \(http.statusCode)"])
         }
         return try JSONDecoder().decode(
-            Response.self, from: data)
+            MacCMSClient.Response.self, from: data)
     }
 
     /// ?ac=list -> top-level categories.

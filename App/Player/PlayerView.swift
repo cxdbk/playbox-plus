@@ -152,6 +152,13 @@ struct PlayerView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+            // Incoming kernel loads underneath the retained
+            // last frame during a switch (needs a window for
+            // VLC/mpv vout), then swaps in with picture.
+            if let incoming = controller.incomingBackend {
+                BackendView(backend: incoming, hasPicture: false)
+                    .ignoresSafeArea()
+            }
             if let backend = controller.backend {
                 BackendView(backend: backend,
                             hasPicture: controller.hasVideoOutput)
@@ -176,6 +183,20 @@ struct PlayerView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("正在获取播放地址")
                 .accessibilityIdentifier("player-loading")
+            } else if controller.isSwitchingKernel {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(1.4)
+                    Text("正在切换内核：\(controller.switchingToLabel)…")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .padding(20)
+                .background(.black.opacity(0.45),
+                            in: RoundedRectangle(cornerRadius: 18))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("player-switching")
             } else if controller.isBuffering,
                       controller.errorText == nil {
                 VStack(spacing: 14) {
@@ -976,6 +997,14 @@ struct PlayerView: View {
                             flashHUD("内核：\(kernel.label)")
                         }
                     }
+                    Text(PlayerKernel.allCases
+                        .map(\.strengthNote)
+                        .joined(separator: "\n"))
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .accessibilityIdentifier("player-kernel-notes")
                 case .rate:
                     ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2, 3],
                             id: \.self) { rate in

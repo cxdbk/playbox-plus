@@ -20,6 +20,16 @@ enum PlayerKernel: String, CaseIterable, Identifiable {
         case .mpv: return "mpv"
         }
     }
+    /// Which kernel is "strongest" depends on the file; shown
+    /// under the kernel menu so the choice is informed.
+    var strengthNote: String {
+        switch self {
+        case .auto: return "自动：按格式选最合适的内核（推荐）"
+        case .system: return "系统：MP4/HLS 硬件解码最快最省电，支持画中画"
+        case .vlc: return "VLC：MKV/多音轨字幕兼容最强，硬件解码"
+        case .mpv: return "mpv：格式最广画质好，但更耗电"
+        }
+    }
     private static let key = "playbox.playerKernel"
     static var stored: PlayerKernel {
         get {
@@ -166,6 +176,18 @@ final class PlayerController: ObservableObject {
     /// Published for the surface's accessibility value so UI
     /// tests can assert picture, not just controls.
     @Published private(set) var hasVideoOutput = false
+    /// Kernel switch in flight: the old backend stays on
+    /// screen (paused, last frame) while the incoming one
+    /// loads underneath; swapping only once it has picture
+    /// keeps the UI responsive instead of freezing for
+    /// seconds on synchronous teardown+init (v1.8.29 report:
+    /// 切换解码整个界面卡好几秒).
+    @Published private(set) var isSwitchingKernel = false
+    @Published private(set) var switchingToLabel = ""
+    private(set) var incomingBackend: PlayerBackend?
+    private var incomingKernel: PlayerKernel?
+    private var switchStartedAt = Date()
+    private var wasPlayingBeforeSwitch = false
     private var noPictureSince: Date?
     private var pictureRecoveries = 0
     private var bufferingSince: Date?
@@ -234,11 +256,82 @@ final class PlayerController: ObservableObject {
     }
 
     func switchKernel(_ next: PlayerKernel) {
-        guard let url else { return }
+        guard let url, !isSwitchingKernel else { return }
         autoMode = next == .auto
         let resolved = autoMode
             ? PlayerKernel.resolved(url: url, title: title) : next
-        activate(resolved, startAt: currentTime)
+        guard resolved != kernel, backend != nil else {
+            if backend == nil { activate(resolved, startAt: currentTime) }
+            return
+        }
+        // Show the switching state and let this runloop turn
+        // render before paying backend init; the old backend
+        // keeps its last frame on screen meanwhile.
+        isSwitchingKernel = true
+        switchingToLabel = resolved.label
+        switchStartedAt = Date()
+        wasPlayingBeforeSwitch = isPlaying
+        let startAt = currentTime
+        backend?.pause()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isSwitchingKernel else { return }
+            let created: PlayerBackend
+            switch resolved {
+            case .vlc: created = VLCBackend()
+            case .mpv: created = MPVBackend()
+            default: created = AVBackend()
+            }
+            created.setAspect(self.aspect)
+            created.setRate(self.rate)
+            self.incomingBackend = created
+            self.incomingKernel = resolved
+            self.objectWillChange.send()
+            // Load after the incoming view is in the hierarchy
+            // (VLC/mpv defer to didMoveToWindow otherwise and
+            // would never start while hidden underneath).
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.incomingBackend === created
+                else { return }
+                created.load(url: url, headers: self.headers,
+                             startAt: startAt)
+            }
+        }
+    }
+
+    /// Poll-driven switch completion: swap once the incoming
+    /// kernel has picture, roll back on error/timeout so a
+    /// bad switch never strands the user on a black player.
+    private func finishSwitchIfReady() {
+        guard isSwitchingKernel, let incoming = incomingBackend,
+              let target = incomingKernel else { return }
+        let ready = incoming.hasVideoOutput
+            && (incoming.duration > 0 || incoming.currentTime > 0
+                || incoming.isPlaying)
+        if ready {
+            let old = backend
+            backend = incoming
+            kernel = target
+            triedKernels.insert(target)
+            incomingBackend = nil
+            incomingKernel = nil
+            isSwitchingKernel = false
+            errorText = nil
+            activatedAt = Date()
+            sawFirstFrame = true
+            if wasPlayingBeforeSwitch { incoming.play() }
+            else { incoming.pause() }
+            old?.teardown()
+            objectWillChange.send()
+        } else if incoming.errorText != nil
+                    || Date().timeIntervalSince(switchStartedAt) > 10 {
+            incoming.teardown()
+            incomingBackend = nil
+            incomingKernel = nil
+            isSwitchingKernel = false
+            stallHint = "内核切换失败，已恢复原内核"
+            if wasPlayingBeforeSwitch { backend?.play() }
+            objectWillChange.send()
+        }
     }
 
     private func activate(_ kernel: PlayerKernel, startAt: Double) {
@@ -280,6 +373,7 @@ final class PlayerController: ObservableObject {
     private var lastPositionSave = Date.distantPast
 
     private func poll() {
+        finishSwitchIfReady()
         guard let backend else { return }
         // Publish only on real change: assigning every @Published
         // 2x/s re-rendered the whole player (bars, menus, gesture
@@ -423,12 +517,14 @@ final class PlayerController: ObservableObject {
     func setRate(_ newRate: Float) {
         rate = newRate
         backend?.setRate(newRate)
+        incomingBackend?.setRate(newRate)
     }
 
     func setAspect(_ newAspect: PlayerAspect) {
         aspect = newAspect
         PlayerAspect.stored = newAspect
         backend?.setAspect(newAspect)
+        incomingBackend?.setAspect(newAspect)
     }
 
     func stop() {
@@ -443,6 +539,9 @@ final class PlayerController: ObservableObject {
         }
         timer?.invalidate()
         timer = nil
+        incomingBackend?.teardown()
+        incomingBackend = nil
+        isSwitchingKernel = false
         backend?.teardown()
         backend = nil
     }
@@ -969,9 +1068,16 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     func teardown() {
         pendingPlay = false
         relayouts.cancel()
-        player.stop()
         player.delegate = nil
         player.drawable = nil
+        // libVLC stop() joins its input/vout threads and can
+        // block for seconds on a network stream; doing it on
+        // the main thread froze the whole UI on every kernel
+        // switch (v1.8.29 report). Detach first, stop behind.
+        let stopping = player
+        DispatchQueue.global(qos: .userInitiated).async {
+            stopping.stop()
+        }
     }
 }
 

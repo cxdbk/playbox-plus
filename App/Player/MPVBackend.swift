@@ -25,9 +25,29 @@ final class MPVBackend: PlayerBackend {
     private var recentLog: [String] = []
     private var aspect: PlayerAspect = .fit
     private let relayouts = DelayedRelayout()
+    /// mpv_create + mpv_initialize (Vulkan/MoltenVK bring-up)
+    /// took long enough on the main thread to freeze the UI
+    /// for seconds on kernel switch (v1.8.29 report). Init
+    /// and terminate run on this serial queue instead; the
+    /// handle is lock-guarded because poll reads it on main.
+    private static let lifecycleQueue = DispatchQueue(
+        label: "playbox.mpv.lifecycle", qos: .userInitiated)
+    private let handleLock = NSLock()
+    private var pendingRate: Float = 1
+    private var tornDown = false
 
     init() {
-        setup()
+        metalView.frame = UIScreen.main.bounds
+        metalView.syncDrawableSize()
+        metalView.onWindow = { [weak self] in
+            self?.flushPendingLoad()
+        }
+        metalView.onLayout = { [weak self] in
+            self?.relayout()
+        }
+        Self.lifecycleQueue.async { [weak self] in
+            self?.setup()
+        }
     }
 
     var hasVideoOutput: Bool {
@@ -53,50 +73,37 @@ final class MPVBackend: PlayerBackend {
 
     private func setup() {
         guard let handle = mpv_create() else {
-            errorText = "mpv 内核初始化失败"
+            DispatchQueue.main.async {
+                self.errorText = "mpv 内核初始化失败"
+            }
             return
         }
-        mpv = handle
         mpv_request_log_messages(handle, "info")
-        // Non-zero frame before first layout: gpu-next/MoltenVK
-        // reads the layer size when the VO opens; a 0x0 drawable
-        // (view not yet in the hierarchy during prepare()) made
-        // VO init fail and loadfile end in MPV_END_FILE_REASON_ERROR
-        // on device even for healthy files.
-        metalView.frame = UIScreen.main.bounds
-        // CAMetalLayer.drawableSize defaults to the layer
-        // bounds in points and is only synced in
-        // layoutSubviews once in a hierarchy; MoltenVK reads
-        // it when the VO opens, and a stale/zero drawable
-        // fails VO init (device: mpv error overlay on every
-        // file through 1.8.18). Set it explicitly, in pixels.
-        metalView.syncDrawableSize()
-        metalView.onWindow = { [weak self] in
-            self?.flushPendingLoad()
-        }
-        metalView.onLayout = { [weak self] in
-            self?.relayout()
-        }
         // Hand mpv the metal layer to render into (wid option).
+        // The view was framed + drawable-sized on main in
+        // init(): a 0x0 drawable made VO init fail on device.
         var layerPointer = Unmanaged.passUnretained(metalView.metalLayer)
             .toOpaque()
         mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &layerPointer)
-        setOption("vo", "gpu-next")
-        setOption("gpu-api", "vulkan")
-        setOption("gpu-context", "moltenvk")
-        setOption("hwdec", "videotoolbox")
+        setOption(handle, "vo", "gpu-next")
+        setOption(handle, "gpu-api", "vulkan")
+        setOption(handle, "gpu-context", "moltenvk")
+        setOption(handle, "hwdec", "videotoolbox")
         // iOS has no coreaudio AO; without this mpv can fail
         // audio init and abort playback on some files.
-        setOption("ao", "avfoundation,audiounit")
-        setOption("force-window", "yes")
-        setOption("keep-open", "yes")
-        setOption("video-rotate", "no")
-        setOption("subs-match-os-language", "yes")
-        setOption("subs-fallback", "yes")
-        setOption("cache", "yes")
-        setOption("demuxer-max-bytes", "64MiB")
+        setOption(handle, "ao", "avfoundation,audiounit")
+        setOption(handle, "force-window", "yes")
+        setOption(handle, "keep-open", "yes")
+        setOption(handle, "video-rotate", "no")
+        setOption(handle, "subs-match-os-language", "yes")
+        setOption(handle, "subs-fallback", "yes")
+        setOption(handle, "cache", "yes")
+        setOption(handle, "demuxer-max-bytes", "64MiB")
         if mpv_initialize(handle) < 0 {
-            errorText = "mpv 内核初始化失败"
+            mpv_terminate_destroy(handle)
+            DispatchQueue.main.async {
+                self.errorText = "mpv 内核初始化失败"
+            }
             return
         }
         mpv_set_wakeup_callback(handle, { ctx in
@@ -105,11 +112,32 @@ final class MPVBackend: PlayerBackend {
                 .takeUnretainedValue()
             backend.readEvents()
         }, Unmanaged.passUnretained(self).toOpaque())
+        handleLock.lock()
+        let dead = tornDown
+        if !dead { mpv = handle }
+        handleLock.unlock()
+        if dead {
+            mpv_set_wakeup_callback(handle, nil, nil)
+            mpv_terminate_destroy(handle)
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.setRate(self.pendingRate)
+            self.applyAspect(self.aspect, force: true)
+            self.flushPendingLoad()
+        }
     }
 
-    private func setOption(_ name: String, _ value: String) {
-        guard let mpv else { return }
-        mpv_set_option_string(mpv, name, value)
+    private func setOption(_ handle: OpaquePointer,
+                           _ name: String, _ value: String) {
+        mpv_set_option_string(handle, name, value)
+    }
+
+    private var handle: OpaquePointer? {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        return mpv
     }
 
     func load(url: URL, headers: [String: String], startAt: Double) {
@@ -118,7 +146,7 @@ final class MPVBackend: PlayerBackend {
         // opening its VO against a layer with no window /
         // stale drawable is the leading suspect for the
         // on-device mpv failures. Defer loadfile to didMoveToWindow.
-        if metalView.window == nil {
+        if metalView.window == nil || handle == nil {
             pendingLoad = (url, headers, startAt)
             return
         }
@@ -126,7 +154,8 @@ final class MPVBackend: PlayerBackend {
     }
 
     private func flushPendingLoad() {
-        guard let pending = pendingLoad else { return }
+        guard handle != nil, metalView.window != nil,
+              let pending = pendingLoad else { return }
         pendingLoad = nil
         metalView.syncDrawableSize()
         performLoad(url: pending.url, headers: pending.headers,
@@ -157,13 +186,13 @@ final class MPVBackend: PlayerBackend {
     }
 
     private func setPropertyString(_ name: String, _ value: String) {
-        guard let mpv else { return }
+        guard let mpv = handle else { return }
         mpv_set_property_string(mpv, name, value)
     }
 
     private func readEvents() {
         queue.async { [weak self] in
-            guard let self, let mpv = self.mpv else { return }
+            guard let self, let mpv = self.handle else { return }
             while true {
                 guard let event = mpv_wait_event(mpv, 0),
                       event.pointee.event_id != MPV_EVENT_NONE
@@ -229,7 +258,7 @@ final class MPVBackend: PlayerBackend {
     }
     var netSpeedBytesPerSecond: Double {
         // cache-speed: bytes/s over a 1s window (INT64).
-        guard let mpv else { return 0 }
+        guard let mpv = handle else { return 0 }
         var value = Int64()
         mpv_get_property(mpv, "cache-speed", MPV_FORMAT_INT64, &value)
         return Double(max(value, 0))
@@ -241,6 +270,7 @@ final class MPVBackend: PlayerBackend {
         command(["seek", String(seconds), "absolute"])
     }
     func setRate(_ rate: Float) {
+        pendingRate = rate
         setDouble("speed", Double(rate))
     }
     func setAspect(_ aspect: PlayerAspect) {
@@ -317,17 +347,25 @@ final class MPVBackend: PlayerBackend {
         relayouts.cancel()
         metalView.onWindow = nil
         metalView.onLayout = nil
-        guard let mpv else { return }
-        self.mpv = nil
-        mpv_set_wakeup_callback(mpv, nil, nil)
-        command(on: mpv, ["quit"])
-        mpv_terminate_destroy(mpv)
+        handleLock.lock()
+        tornDown = true
+        let handle = mpv
+        mpv = nil
+        handleLock.unlock()
+        guard let handle else { return }
+        mpv_set_wakeup_callback(handle, nil, nil)
+        // terminate_destroy joins mpv's threads; on main it
+        // froze the UI for seconds per switch (v1.8.29).
+        Self.lifecycleQueue.async { [weak self] in
+            self?.command(on: handle, ["quit"])
+            mpv_terminate_destroy(handle)
+        }
     }
 
     // MARK: mpv helpers
 
     private func command(_ args: [String]) {
-        guard let mpv else { return }
+        guard let mpv = handle else { return }
         command(on: mpv, args)
     }
 
@@ -345,29 +383,29 @@ final class MPVBackend: PlayerBackend {
     }
 
     private func getDouble(_ name: String) -> Double {
-        guard let mpv else { return 0 }
+        guard let mpv = handle else { return 0 }
         var value = Double()
         mpv_get_property(mpv, name, MPV_FORMAT_DOUBLE, &value)
         return value
     }
     private func setDouble(_ name: String, _ value: Double) {
-        guard let mpv else { return }
+        guard let mpv = handle else { return }
         var value = value
         mpv_set_property(mpv, name, MPV_FORMAT_DOUBLE, &value)
     }
     private func getFlag(_ name: String) -> Bool {
-        guard let mpv else { return false }
+        guard let mpv = handle else { return false }
         var value = Int64()
         mpv_get_property(mpv, name, MPV_FORMAT_FLAG, &value)
         return value > 0
     }
     private func setFlag(_ name: String, _ flag: Bool) {
-        guard let mpv else { return }
+        guard let mpv = handle else { return }
         var value: Int64 = flag ? 1 : 0
         mpv_set_property(mpv, name, MPV_FORMAT_FLAG, &value)
     }
     private func getString(_ name: String) -> String? {
-        guard let mpv,
+        guard let mpv = handle,
               let cstr = mpv_get_property_string(mpv, name)
         else { return nil }
         defer { mpv_free(cstr) }

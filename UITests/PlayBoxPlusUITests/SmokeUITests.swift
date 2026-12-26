@@ -290,9 +290,18 @@ final class SmokeUITests: XCTestCase {
         playPause.tap()
 
         element(app, "player-kernel-menu").tap()
+        XCTAssertTrue(element(app, "player-kernel-notes")
+            .waitForExistence(timeout: 3),
+            "kernel menu should explain each kernel's strength")
         let vlc = hittableMenuItem(app, "player-kernel-vlc")
         XCTAssertNotNil(vlc, "kernel menu VLC item should be hittable")
+        let switchStart = Date()
         vlc?.tap()
+        // UI must stay responsive during the switch (v1.8.29:
+        // whole interface froze for seconds): back remains
+        // hittable while the incoming kernel loads underneath.
+        XCTAssertTrue(element(app, "player-back").isHittable,
+                      "UI responsive during kernel switch")
         XCTAssertTrue(
             hudExists(app, containing: "内核：VLC", timeout: 3)
                 || element(app, "player-kernel-menu").label.contains("VLC"),
@@ -308,6 +317,10 @@ final class SmokeUITests: XCTestCase {
                 .firstMatch
                 .waitForExistence(timeout: 10),
             "VLC first open should have video output")
+        XCTAssertLessThan(Date().timeIntervalSince(switchStart), 15,
+                          "kernel switch should complete promptly")
+        XCTAssertFalse(element(app, "player-switching").exists,
+                       "switching indicator clears after swap")
         screenshot(app, "23b-player-vlc-picture")
         // Back to system kernel for the rest of the flow.
         element(app, "player-kernel-menu").tap()

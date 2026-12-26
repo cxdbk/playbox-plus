@@ -43,6 +43,7 @@ struct LocalFilesView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                MountedFoldersSection(toast: $toast)
                 sectionHeader("已下载文件", id: "local-downloaded-section")
                 if files.isEmpty {
                     Text("还没有下载完成的文件。本地或云端下载到本地完成后会出现在这里；也可以通过「文件」App 把视频拷进 Downloads 文件夹。")
@@ -437,5 +438,6 @@ struct LocalFilesView: View {
         PlayHistory.seedMock(
             url: dir.appendingPathComponent("uitest-history.mp4"),
             title: "uitest-history.mp4")
+        MountedFolderStore.shared.seedMockMount(in: dir)
     }
 }

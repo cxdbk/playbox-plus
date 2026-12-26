@@ -1,0 +1,51 @@
+import XCTest
+@testable import PlayBoxPlus
+
+final class MountedFolderTests: XCTestCase {
+    @MainActor
+    func testMountListAndRemove() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(
+            "pb-mount-test-\(UUID().uuidString)", isDirectory: true)
+        let sub = root.appendingPathComponent(
+            "sub", isDirectory: true)
+        try fm.createDirectory(at: sub,
+                               withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for url in [root.appendingPathComponent("a.mp4"),
+                    sub.appendingPathComponent("b.mkv"),
+                    root.appendingPathComponent("note.txt")] {
+            try Data(repeating: 0, count: 16).write(to: url)
+        }
+
+        let store = MountedFolderStore.shared
+        XCTAssertNil(store.add(url: root), "mount should succeed")
+        let folder = try XCTUnwrap(
+            store.folders.first { $0.name == root.lastPathComponent })
+        defer { store.remove(folder) }
+
+        XCTAssertTrue(store.isAvailable(folder))
+        let names = store.videos(in: folder).map(\.lastPathComponent)
+        XCTAssertEqual(names, ["a.mp4", "b.mkv"],
+                       "recursive media only, sorted")
+        XCTAssertEqual(
+            store.relativePath(
+                of: sub.appendingPathComponent("b.mkv"),
+                in: folder),
+            "sub/b.mkv")
+
+        // Duplicate mount is a no-op.
+        XCTAssertNil(store.add(url: root))
+        XCTAssertEqual(
+            store.folders.filter {
+                $0.name == root.lastPathComponent
+            }.count, 1)
+
+        store.remove(folder)
+        XCTAssertFalse(store.folders.contains(folder))
+        XCTAssertFalse(store.isAvailable(folder))
+        // Files untouched by remove.
+        XCTAssertTrue(fm.fileExists(
+            atPath: root.appendingPathComponent("a.mp4").path))
+    }
+}

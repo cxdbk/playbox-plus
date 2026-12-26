@@ -1,0 +1,246 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// v1.8.73: 挂载文件夹 section (top of 已下载文件 page) +
+/// per-folder video list. Picking a folder authorizes it
+/// once; the bookmark in MountedFolderStore keeps it
+/// available across relaunches. Removing a mount only
+/// drops the authorization — files are never touched.
+struct MountedFoldersSection: View {
+    @ObservedObject private var mounts = MountedFolderStore.shared
+    @State private var showingPicker = false
+    @State private var removeTarget: MountedFolder?
+    @State private var showRemoveConfirm = false
+    @Binding var toast: PBToast?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("挂载文件夹")
+                    .font(.headline)
+                    .accessibilityIdentifier("mounted-section")
+                Spacer()
+                Button {
+                    PBHaptics.tap()
+                    showingPicker = true
+                } label: {
+                    Label("挂载文件夹", systemImage: "folder.badge.plus")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityIdentifier("mount-folder-add")
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 6)
+
+            if mounts.folders.isEmpty {
+                Text("选手机里的文件夹挂载进来，直接列出里面的视频播放，不用拷贝。授权会记住，重启 App 还在。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+            } else {
+                ForEach(mounts.folders) { folder in
+                    mountRow(folder)
+                    Divider()
+                        .overlay(Color.white.opacity(0.12))
+                        .padding(.leading, 20)
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $showingPicker,
+            allowedContentTypes: [.folder]
+        ) { result in
+            switch result {
+            case .success(let url):
+                if let error = mounts.add(url: url) {
+                    PBHaptics.warning()
+                    toast = .warn(error)
+                } else {
+                    PBHaptics.success()
+                    toast = .ok("已挂载「\(url.lastPathComponent)」")
+                }
+            case .failure(let error):
+                PBHaptics.warning()
+                toast = .warn("挂载失败：\(error.localizedDescription)")
+            }
+        }
+        .confirmationDialog(
+            "移除挂载？",
+            isPresented: $showRemoveConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("移除挂载", role: .destructive) {
+                if let removeTarget {
+                    mounts.remove(removeTarget)
+                    PBHaptics.success()
+                    toast = .ok("已移除挂载，文件夹和文件不受影响")
+                }
+                removeTarget = nil
+            }
+            .accessibilityIdentifier("mount-remove-confirm")
+            Button("取消", role: .cancel) { removeTarget = nil }
+        } message: {
+            Text("将移除「\(removeTarget?.name ?? "")」的挂载授权，文件夹和里面的文件不会被删除，之后可重新挂载。")
+        }
+    }
+
+    private func mountRow(_ folder: MountedFolder) -> some View {
+        let available = mounts.isAvailable(folder)
+        let count = available ? mounts.videos(in: folder).count : 0
+        return HStack(spacing: 12) {
+            NavigationLink {
+                MountedFolderDetailView(folder: folder)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: available
+                          ? "folder.fill" : "folder.badge.questionmark")
+                        .foregroundStyle(available
+                                         ? PBTheme.accent : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(folder.name).lineLimit(1)
+                        Text(available
+                             ? "\(count) 个视频"
+                             : "授权失效，移除后重新挂载")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.pbPlain)
+            .disabled(!available)
+            .accessibilityIdentifier("mount-row-\(folder.name)")
+
+            Button {
+                PBHaptics.tap()
+                removeTarget = folder
+                showRemoveConfirm = true
+            } label: {
+                Image(systemName: "minus.circle")
+                    .foregroundStyle(.red.opacity(0.85))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.pbPlain)
+            .accessibilityLabel("移除挂载")
+            .accessibilityIdentifier("mount-remove-\(folder.name)")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 11)
+    }
+}
+
+/// Videos inside one mounted folder (recursive). Tap plays
+/// in place; the mount's security scope stays open in the
+/// store, so playback keeps access.
+struct MountedFolderDetailView: View {
+    let folder: MountedFolder
+    @ObservedObject private var mounts = MountedFolderStore.shared
+    @State private var videos: [URL] = []
+    @State private var playURL: URL?
+    @State private var searchText = ""
+
+    private var filtered: [URL] {
+        guard !searchText.isEmpty else { return videos }
+        return videos.filter {
+            $0.lastPathComponent.localizedCaseInsensitiveContains(
+                searchText)
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if videos.isEmpty {
+                    Text("这个文件夹里没有可播放的视频。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 16)
+                } else {
+                    ForEach(filtered, id: \.self) { url in
+                        videoRow(url)
+                        Divider()
+                            .overlay(Color.white.opacity(0.12))
+                            .padding(.leading, 20)
+                    }
+                }
+            }
+            .padding(.bottom, 6 + PBLayout.tabClearance)
+        }
+        .navigationTitle(folder.name)
+        .pbGlassBar(.navigationBar)
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "搜索视频")
+        .pbGlassBackground()
+        .refreshable { reload() }
+        .onAppear { reload() }
+        .fullScreenCover(item: playItemBinding) { item in
+            PlayerView(url: item.url,
+                       title: item.url.lastPathComponent)
+        }
+    }
+
+    private struct PlayItem: Identifiable {
+        let url: URL
+        var id: String { url.absoluteString }
+    }
+
+    private var playItemBinding: Binding<PlayItem?> {
+        Binding(get: { playURL.map(PlayItem.init) },
+                set: { playURL = $0?.url })
+    }
+
+    private func videoRow(_ url: URL) -> some View {
+        Button {
+            PBHaptics.tap()
+            playURL = url
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "film")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(url.lastPathComponent).lineLimit(2)
+                    Text(subtitle(url))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "play.circle")
+                    .foregroundStyle(PBTheme.accent)
+            }
+            .contentShape(Rectangle())
+            .padding(.horizontal, 20)
+            .padding(.vertical, 11)
+        }
+        .buttonStyle(.pbPlain)
+        .accessibilityIdentifier(
+            "mount-video-\(url.lastPathComponent)")
+    }
+
+    private func subtitle(_ url: URL) -> String {
+        let size = Int64((try? url.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        let sizeText = ByteCountFormatter.string(
+            fromByteCount: size, countStyle: .file)
+        let relative = mounts.relativePath(of: url, in: folder)
+        let dir = (relative as NSString).deletingLastPathComponent
+        return dir.isEmpty ? sizeText : "\(dir) · \(sizeText)"
+    }
+
+    private func reload() {
+        // Re-resolve by id: the store's copy may carry a
+        // refreshed bookmark.
+        let current = mounts.folders.first { $0.id == folder.id }
+            ?? folder
+        videos = mounts.videos(in: current)
+    }
+}

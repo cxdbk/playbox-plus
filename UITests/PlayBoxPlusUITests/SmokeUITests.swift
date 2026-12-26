@@ -1043,6 +1043,7 @@ final class SmokeUITests: XCTestCase {
         // event loop unresponsive and no action appeared; a
         // slow press-drag is how a finger reveals swipe actions
         // and is not swallowed by the context-menu recognizer).
+        scrollUntilHittable(app, rowA)
         XCTAssertTrue(rowA.isHittable, "row A hittable before swipe")
         // Standard swipeLeft first (row is now plain content +
         // swipeActions); coordinate drag as fallback. Assert on
@@ -1119,6 +1120,44 @@ final class SmokeUITests: XCTestCase {
                       "batch delete should toast")
         XCTAssertFalse(rowC.exists, "C should be gone after batch delete")
         screenshot(app, "27-local-files-deleted")
+    }
+
+    /// v1.8.73 挂载文件夹: seeded mount lists its video,
+    /// remove drops only the authorization row.
+    func testMountedFolder() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-local-files"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
+        let entry = element(app, "home-local-files")
+        scrollUntilHittable(app, entry)
+        entry.tap()
+        XCTAssertTrue(element(app, "mount-folder-add")
+            .waitForExistence(timeout: 10),
+                      "mount folder button should render")
+        let mountRow = element(app, "mount-row-uitest-mount")
+        XCTAssertTrue(mountRow.waitForExistence(timeout: 10),
+                      "seeded mount should render")
+        screenshot(app, "40-mounted-folders")
+        mountRow.tap()
+        let video = element(app, "mount-video-uitest-mount.mp4")
+        XCTAssertTrue(video.waitForExistence(timeout: 10),
+                      "mounted folder should list its video")
+        screenshot(app, "40b-mounted-folder-videos")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let remove = element(app, "mount-remove-uitest-mount")
+        XCTAssertTrue(remove.waitForExistence(timeout: 10),
+                      "remove mount button should render")
+        remove.tap()
+        let confirm = element(app, "mount-remove-confirm")
+        XCTAssertTrue(confirm.waitForExistence(timeout: 8),
+                      "remove confirmation should appear")
+        confirm.tap()
+        XCTAssertTrue(toast(app, containing: "已移除挂载",
+                            timeout: 8),
+                      "remove mount should toast")
+        XCTAssertFalse(mountRow.exists,
+                       "mount row gone after remove")
     }
 
     /// v1.8.8 theme switch: 清透玻璃 / 原版深色 / 跟随系统 in

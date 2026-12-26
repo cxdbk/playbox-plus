@@ -1,6 +1,13 @@
 import SwiftUI
 import UIKit
 
+extension Notification.Name {
+    /// Dock tap on the already-selected tab: pop that
+    /// section's navigation stack to its root.
+    static let pbPopToRoot =
+        Notification.Name("pb-pop-to-root")
+}
+
 /// PlayBox+ shell: 首页 / 任务 / 视频源 / 我的 (dark UI).
 /// v1.8.58: 解析 tab removed — link parsing lives on 首页
 /// (paste entry + embedded parse section); 视频源 sits
@@ -21,6 +28,7 @@ struct ContentView: View {
     // columns visible; also what the iPad canvas wants.
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @Namespace private var tabLens
+    @State private var dockPressIndex: Int?
 
     private struct Section: Identifiable {
         let id: Int
@@ -118,12 +126,13 @@ struct ContentView: View {
                     // pushed pages' bottom bars above the island.
                     .safeAreaInset(edge: .bottom) {
                         Color.clear.frame(height: 86)
+                            .allowsHitTesting(false)
                     }
                     .toolbar(.hidden, for: .tabBar)
                     .tag(section.id)
             }
         }
-        .overlay(alignment: .bottom) { floatingTabBar }
+        .overlay(alignment: .bottom) { floatingTabBar.zIndex(10) }
     }
 
     /// v1.8.22 磨砂透镜+浮岛底栏 (original implementation):
@@ -132,14 +141,56 @@ struct ContentView: View {
     /// matchedGeometryEffect, icon enlarged with its label
     /// shown, unselected tabs icon-only and dimmed.
     private var floatingTabBar: some View {
-        HStack(spacing: 2) {
-            ForEach(sections) { section in
-                tabButton(section)
+        // Press-and-slide (v1.8.67, iOS glass style):
+        // touch down and slide across the dock, the lens
+        // follows the finger and switches live; a plain
+        // tap is just a zero-distance slide. Tapping the
+        // already-selected tab pops its stack to root
+        // (集数/简介界面点 dock 没反应 report).
+        GeometryReader { geo in
+            HStack(spacing: 2) {
+                ForEach(Array(sections.enumerated()),
+                        id: \.element.id) { index, section in
+                    tabCell(section, index: index)
+                }
             }
+            .padding(6)
+            .background { tabBarSurface }
+            .contentShape(Capsule(style: .continuous))
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let width = geo.size.width - 12
+                        let slot = width
+                            / CGFloat(sections.count)
+                        let index = min(
+                            max(Int((value.location.x - 6)
+                                    / slot), 0),
+                            sections.count - 1)
+                        if dockPressIndex != index {
+                            dockPressIndex = index
+                            PBHaptics.tap()
+                            withAnimation(.spring(
+                                response: 0.42,
+                                dampingFraction: 0.72)) {
+                                selectedTab =
+                                    sections[index].id
+                            }
+                        }
+                    }
+                    .onEnded { _ in
+                        if let index = dockPressIndex,
+                           sections[index].id
+                               == selectedTab {
+                            NotificationCenter.default.post(
+                                name: .pbPopToRoot,
+                                object: selectedTab)
+                        }
+                        dockPressIndex = nil
+                    })
         }
-        .padding(6)
+        .frame(height: 64)
         .frame(maxWidth: 560)
-        .background { tabBarSurface }
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
     }
@@ -152,47 +203,45 @@ struct ContentView: View {
             .shadow(color: PBTheme.glassShadow, radius: 24, y: 10)
     }
 
-    private func tabButton(_ section: Section) -> some View {
+    private func tabCell(_ section: Section,
+                         index: Int) -> some View {
         let selected = selectedTab == section.id
-        return Button {
-            withAnimation(.spring(response: 0.42,
-                                  dampingFraction: 0.72)) {
-                selectedTab = section.id
+        let pressed = dockPressIndex == index
+        return HStack(spacing: 5) {
+            Image(systemName: section.systemImage)
+                .font(.system(size: 18, weight: .semibold))
+                .scaleEffect(selected ? 1.20 : 1.0)
+            if selected {
+                Text(section.title)
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .transition(.opacity.combined(
+                        with: .move(edge: .leading)))
             }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: section.systemImage)
-                    .font(.system(size: 18, weight: .semibold))
-                    .scaleEffect(selected ? 1.20 : 1.0)
-                if selected {
-                    Text(section.title)
-                        .font(.footnote.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .transition(.opacity.combined(
-                            with: .move(edge: .leading)))
-                }
-            }
-            .foregroundStyle(selected
-                ? AnyShapeStyle(PBTheme.accent)
-                : AnyShapeStyle(.secondary))
-            .frame(maxWidth: .infinity)
-            .frame(height: 52)
-            .background {
-                if selected {
-                    PBLiquidLens(shape: Capsule(style: .continuous))
-                        .matchedGeometryEffect(id: "tab-lens",
-                                               in: tabLens)
-                }
-            }
-            .contentShape(Capsule(style: .continuous))
         }
-        .buttonStyle(.plain)
+        .foregroundStyle(selected
+            ? AnyShapeStyle(PBTheme.accent)
+            : AnyShapeStyle(.secondary))
+        .frame(maxWidth: .infinity)
+        .frame(height: 52)
+        .scaleEffect(pressed ? 0.94 : 1)
+        .background {
+            if selected {
+                PBLiquidLens(shape: Capsule(style: .continuous))
+                    .matchedGeometryEffect(id: "tab-lens",
+                                           in: tabLens)
+            }
+        }
+        .contentShape(Capsule(style: .continuous))
+        .accessibilityElement(children: .ignore)
         .accessibilityIdentifier("tab-\(section.id)")
         .accessibilityLabel(section.title)
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .accessibilityAddTraits(
+            selected ? [.isButton, .isSelected] : [.isButton])
         .animation(.spring(response: 0.38, dampingFraction: 0.55),
                    value: selectedTab)
+        .animation(.easeOut(duration: 0.12), value: pressed)
     }
 
     // MARK: - Regular (iPad)
@@ -206,6 +255,16 @@ struct ContentView: View {
                             .accessibilityIdentifier("section-\(section.id)")
                             .tag(section.id)
                             .listRowBackground(Color.clear)
+                            .simultaneousGesture(
+                                TapGesture().onEnded {
+                                    if selectedTab
+                                        == section.id {
+                                        NotificationCenter
+                                            .default.post(
+                                                name: .pbPopToRoot,
+                                                object: section.id)
+                                    }
+                                })
                     }
                 } header: {
                     Text("PlayBox+")

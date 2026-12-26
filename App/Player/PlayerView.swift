@@ -129,9 +129,12 @@ struct PlayerView: View {
     /// device the nested 音轨/字幕 submenu was fiddly. A plain
     /// overlay panel has one copy of every row.
     @State private var openPanel: PlayerPanel?
+    @State private var panelHighlight: Int?
     @State private var screenshot: UIImage?
     @State private var showShare = false
     @State private var showSubtitles = false
+    @State private var showDanmaku = false
+    @State private var danmakuTask: Task<Void, Never>?
     @State private var dragAnchor: DragAnchor?
     @State private var episodeIndex = 0
     @State private var episodeTitle = ""
@@ -147,11 +150,19 @@ struct PlayerView: View {
     // old ContentView size-class branch, dismissed the
     // player entirely on rotate, v1.8.18 device report).
     private var isRegular: Bool {
+        // Idiom only (v1.8.67): requiring regular size
+        // class made iPad in a compact-width cover fall
+        // into the phone paths — short-drama vertical
+        // swipe ate the left brightness drag, and
+        // fullscreen went down the orientation-pin path
+        // so 退出全屏 did nothing. iPad is always iPad;
+        // bar padding still follows size class below.
         UIDevice.current.userInterfaceIdiom == .pad
-            && sizeClass == .regular
     }
     @State private var lastFullscreenTap = Date.distantPast
-    private var barPadding: CGFloat { isRegular ? 32 : 16 }
+    private var barPadding: CGFloat {
+        sizeClass == .regular ? 32 : 16
+    }
 
     private var displayTitle: String {
         if !episodeTitle.isEmpty { return episodeTitle }
@@ -340,6 +351,10 @@ struct PlayerView: View {
                 .padding(.bottom, controlsVisible ? 118 : 36)
         }
         .overlay {
+            DanmakuOverlay(
+                currentTime: controller.currentTime)
+        }
+        .overlay {
             if let openPanel, !locked {
                 panelOverlay(openPanel)
             }
@@ -400,11 +415,14 @@ struct PlayerView: View {
             }
             scheduleHideControls()
             autoMountSubtitle()
+            autoMountDanmaku()
         }
         .onDisappear {
             resolveTask?.cancel()
             resolveTask = nil
             subtitleTask?.cancel()
+            danmakuTask?.cancel()
+            DanmakuStore.shared.clear(owner: displayTitle)
             // v1.8.59: leaving the video deletes its subtitle.
             SubtitleStore.shared.clearIfOwner(displayTitle)
             controller.stop()
@@ -511,6 +529,12 @@ struct PlayerView: View {
         }
         .sheet(isPresented: $showSubtitles) {
             SubtitleSheetView(videoTitle: displayTitle)
+        }
+        .sheet(isPresented: $showDanmaku) {
+            DanmakuSheetView(
+                videoTitle: episodeTitle.isEmpty
+                    ? displayTitle
+                    : "\(DanmakuStore.splitTitle(title).0) \(episodeTitle)")
         }
     }
 
@@ -1119,7 +1143,7 @@ struct PlayerView: View {
                 .overlay(Capsule().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pbPlain)
         .accessibilityIdentifier("player-kernel-menu")
     }
 
@@ -1135,7 +1159,7 @@ struct PlayerView: View {
                 .overlay(Capsule().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pbPlain)
         .accessibilityLabel("倍速")
         .accessibilityIdentifier("player-rate-menu")
     }
@@ -1154,7 +1178,7 @@ struct PlayerView: View {
                 .overlay(Circle().stroke(.white.opacity(PBTheme.isGlass ? 0.32 : 0.18)))
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pbPlain)
         .accessibilityLabel("更多")
         .accessibilityIdentifier("player-more-menu")
     }
@@ -1186,19 +1210,26 @@ struct PlayerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 switch panel {
                 case .kernel:
-                    ForEach(PlayerKernel.allCases) { kernel in
-                        panelItem(
+                    dragSelectRows(
+                        count: PlayerKernel.allCases.count
+                    ) { index in
+                        let kernel =
+                            PlayerKernel.allCases[index]
+                        preference = kernel
+                        PlayerKernel.stored = kernel
+                        controller.switchKernel(kernel)
+                        flashHUD("内核：\(kernel.label)")
+                    } row: { index in
+                        let kernel =
+                            PlayerKernel.allCases[index]
+                        panelRow(
                             kernel.label,
                             icon: preference == kernel
                                 ? "checkmark" : "circle",
                             identifier:
-                                "player-kernel-\(kernel.rawValue)"
-                        ) {
-                            preference = kernel
-                            PlayerKernel.stored = kernel
-                            controller.switchKernel(kernel)
-                            flashHUD("内核：\(kernel.label)")
-                        }
+                                "player-kernel-\(kernel.rawValue)",
+                            highlighted:
+                                panelHighlight == index)
                     }
                     Text(PlayerKernel.allCases
                         .map(\.strengthNote)
@@ -1209,19 +1240,22 @@ struct PlayerView: View {
                         .padding(.vertical, 8)
                         .accessibilityIdentifier("player-kernel-notes")
                 case .rate:
-                    ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2, 3],
-                            id: \.self) { rate in
-                        panelItem(
+                    dragSelectRows(count: Self.rates.count) {
+                        index in
+                        let rate = Self.rates[index]
+                        controller.setRate(rate)
+                        flashHUD(
+                            "倍速 \(String(format: "%g", rate))x")
+                    } row: { index in
+                        let rate = Self.rates[index]
+                        panelRow(
                             "\(String(format: "%g", rate))x",
                             icon: controller.rate == rate
                                 ? "checkmark" : "circle",
                             identifier:
-                                "player-rate-\(String(format: "%g", rate))"
-                        ) {
-                            controller.setRate(rate)
-                            flashHUD(
-                                "倍速 \(String(format: "%g", rate))x")
-                        }
+                                "player-rate-\(String(format: "%g", rate))",
+                            highlighted:
+                                panelHighlight == index)
                     }
                 case .more:
                     panelItem("截图", icon: "camera",
@@ -1239,6 +1273,11 @@ struct PlayerView: View {
                               icon: "captions.bubble",
                               identifier: "player-subtitles") {
                         showSubtitles = true
+                    }
+                    panelItem("弹幕",
+                              icon: "text.bubble",
+                              identifier: "player-danmaku") {
+                        showDanmaku = true
                     }
                 }
             }
@@ -1265,7 +1304,7 @@ struct PlayerView: View {
         case .rate:
             rows = 7
         case .more:
-            var count = 2 // screenshot + subtitles (lock moved left)
+            var count = 3 // screenshot + subtitles + danmaku
             if controller.kernel == .system { count += 1 }
             let audio = cachedAudioTracks.count
             let subs = cachedSubtitleTracks.count
@@ -1278,6 +1317,74 @@ struct PlayerView: View {
             rows = count
         }
         return min(440, CGFloat(rows) * 44 + 24)
+    }
+
+    static let rates: [Float] =
+        [0.5, 0.75, 1, 1.25, 1.5, 2, 3]
+
+    /// Press-and-slide selection (v1.8.67, iOS glass
+    /// style): touch down on the list, slide, the glass
+    /// highlight follows the finger with haptic ticks,
+    /// release selects. A tap is a zero-distance slide,
+    /// so existing tap behaviour (and UI tests) hold.
+    private func dragSelectRows<Row: View>(
+        count: Int,
+        select: @escaping (Int) -> Void,
+        @ViewBuilder row: @escaping (Int) -> Row
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(0..<count, id: \.self) { index in
+                row(index)
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    let index = min(
+                        max(Int(value.location.y / 46), 0),
+                        count - 1)
+                    if panelHighlight != index {
+                        panelHighlight = index
+                        PBHaptics.tap()
+                    }
+                }
+                .onEnded { _ in
+                    if let index = panelHighlight {
+                        openPanel = nil
+                        select(index)
+                    }
+                    panelHighlight = nil
+                })
+    }
+
+    private func panelRow(_ title: String, icon: String,
+                          identifier: String,
+                          highlighted: Bool) -> some View {
+        Label(title, systemImage: icon)
+            .font(.subheadline)
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .frame(height: 44)
+            .background {
+                if highlighted {
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(.ultraThinMaterial)
+                        .overlay(RoundedRectangle(
+                            cornerRadius: 12)
+                            .stroke(.white.opacity(0.35)))
+                }
+            }
+            .scaleEffect(highlighted ? 1.03 : 1)
+            .animation(.spring(response: 0.3,
+                               dampingFraction: 0.7),
+                       value: highlighted)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+            .accessibilityIdentifier(identifier)
+            .accessibilityAddTraits(.isButton)
     }
 
     private func panelItem(_ title: String, icon: String,
@@ -1295,7 +1402,7 @@ struct PlayerView: View {
                 .frame(height: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pbPlain)
         .accessibilityIdentifier(identifier)
     }
 
@@ -1567,6 +1674,20 @@ struct PlayerView: View {
         }
     }
 
+    private func autoMountDanmaku(
+        titleOverride: String? = nil) {
+        danmakuTask?.cancel()
+        let title = titleOverride ?? displayTitle
+        guard title.count >= 2 else { return }
+        danmakuTask = Task {
+            if let name = await DanmakuStore.shared
+                .autoMount(videoTitle: title),
+               !Task.isCancelled {
+                flashHUD("已自动挂载弹幕：\(name)")
+            }
+        }
+    }
+
     private func switchEpisode(to index: Int) {
         guard episodes.indices.contains(index),
               index != episodeIndex else { return }
@@ -1577,6 +1698,9 @@ struct PlayerView: View {
         episodeIndex = index
         episodeTitle = episode.name
         autoMountSubtitle()
+        DanmakuStore.shared.clear()
+        autoMountDanmaku(
+            titleOverride: "\(DanmakuStore.splitTitle(title).0) \(episode.name)")
         flashHUD(episode.name)
         PBHaptics.tap()
         if let resolveEpisode {

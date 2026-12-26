@@ -100,7 +100,7 @@ struct MeView: View {
                                         }
                                         .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.pbPlain)
                                 .accessibilityIdentifier(
                                     "me-network-\(mode.rawValue)")
                                 .accessibilityAddTraits(
@@ -233,7 +233,7 @@ struct MeView: View {
                             }
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pbPlain)
                         .accessibilityIdentifier(
                             "theme-\(style.rawValue)")
                         .accessibilityAddTraits(

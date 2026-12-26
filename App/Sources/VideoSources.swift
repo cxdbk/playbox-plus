@@ -1,4 +1,5 @@
 import Foundation
+import CommonCrypto
 import CryptoKit
 
 /// 视频源：通用采集客户端（v1.8.39 大改）。
@@ -56,7 +57,7 @@ struct VideoSource: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-struct SourceVideo: Identifiable, Equatable, Sendable {
+struct SourceVideo: Identifiable, Equatable, Hashable, Sendable {
     var id: String { "\(sourceID)-\(vodID)" }
     var sourceID: UUID
     var sourceName: String
@@ -73,13 +74,13 @@ struct SourceVideo: Identifiable, Equatable, Sendable {
     var sourceKind: String = ""
 }
 
-struct PlayLine: Identifiable, Equatable, Sendable {
+struct PlayLine: Identifiable, Equatable, Hashable, Sendable {
     var id: String { name }
     var name: String
     var episodes: [Episode]
 }
 
-struct Episode: Identifiable, Equatable, Sendable {
+struct Episode: Identifiable, Equatable, Hashable, Sendable {
     var id: String { url }
     var name: String
     var url: String
@@ -129,7 +130,13 @@ final class VideoSourceStore: ObservableObject {
                 "guangsuapi.com", "hongniuzy2.com",
                 "apibdzy.com", "moduapi.cc"]
             let merged = decoded.filter { source in
-                source.kind != "hongguo"
+                // v1.8.67: 采集源1/3 removed (device:
+                // unplayable / stuttering), keep 采集源2.
+                !(source.preset
+                  && ["采集源1", "采集源3", "GetAV",
+                      "INSAV", "MRDS", "HDDJ"]
+                      .contains(source.name))
+                    && source.kind != "hongguo"
                     && source.name != "红果短剧"
                     && !removedHosts.contains {
                         source.apiBase.contains($0)
@@ -225,10 +232,6 @@ final class VideoSourceStore: ObservableObject {
             enabled: true, preset: true, kind: "huangguo",
             note: "已验证分类/列表/搜索/选集，播放待真机"),
         VideoSource(
-            name: "采集源1",
-            apiBase: "https://hhzyapi.com/api.php/provide/vod/from/hhm3u8/",
-            enabled: true, preset: true),
-        VideoSource(
             name: "采集源2",
             apiBase: "https://360zy.com/api.php/provide/vod/",
             enabled: true, preset: true),
@@ -245,10 +248,6 @@ final class VideoSourceStore: ObservableObject {
             apiBase: "",
             enabled: true, preset: true, kind: "one",
             note: "网关域名已预置，填 token 即可（源管理）"),
-        VideoSource(
-            name: "采集源3",
-            apiBase: "http://caiji.dyttzyapi.com/api.php/provide/vod/from/dyttm3u8/",
-            enabled: true, preset: true),
         // Original-app families (v1.8.44): each candidate
         // was live-checked 2026-12-26. Only Perverzija
         // verified end to end (WP REST search + player
@@ -285,25 +284,9 @@ final class VideoSourceStore: ObservableObject {
             enabled: true, preset: true, kind: "jable",
             note: "配置已内嵌本地，站点防护待真机验证"),
         VideoSource(
-            name: "GetAV", apiBase: "",
-            enabled: false, preset: true, kind: "html",
-            note: "站点防护拦截，待可用地址"),
-        VideoSource(
             name: "TXVlog", apiBase: "",
             enabled: false, preset: true, kind: "txapi",
             note: "网关域名已预置，填 token 即可（源管理）"),
-        VideoSource(
-            name: "INSAV", apiBase: "",
-            enabled: false, preset: true, kind: "private",
-            note: "自有签名加密，无云下发 token"),
-        VideoSource(
-            name: "MRDS", apiBase: "",
-            enabled: false, preset: true, kind: "private",
-            note: "工作量证明校验，无云下发 token"),
-        VideoSource(
-            name: "HDDJ", apiBase: "",
-            enabled: false, preset: true, kind: "html",
-            note: "详情只有网盘链接，无直链播放"),
     ]
 
     private func persist() {
@@ -2248,8 +2231,180 @@ enum TokenAPIClient {
 /// accepts [{name, api|apiBase|url, kind}] or
 /// {sources: [...]}.
 enum SourceConfigImport {
-    static func parse(data: Data) throws -> [VideoSource] {
-        let json = try JSONSerialization.jsonObject(with: data)
+    /// TVBox/影视仓 encrypted configs (users call these
+    /// "MD5 配置"): FongMi Decoder chain — plain JSON,
+    /// `**` base64 shell, `2423` AES-CBC self-keyed hex,
+    /// `;pk;<key>` AES-ECB (key rides in the config URL),
+    /// plus a pure-base64 fallback. Each step only
+    /// accepts output that parses as JSON.
+    static func decrypt(data: Data,
+                        sourceURL: String = "") -> Data {
+        if (try? JSONSerialization.jsonObject(with: data))
+            != nil {
+            return data
+        }
+        var current = data
+        if let text = String(data: current, encoding: .utf8),
+           text.contains("**"),
+           let decoded = base64Shell(text),
+           isJSON(decoded) {
+            return decoded
+        }
+        if let text = String(data: current, encoding: .utf8) {
+            let hex = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if hex.hasPrefix("2423"),
+               let decoded = cbcShell(hex), isJSON(decoded) {
+                return decoded
+            }
+            let parts = sourceURL.split(
+                separator: ";", omittingEmptySubsequences: false)
+            if parts.count >= 3 {
+                let key = String(parts[2])
+                if let cipher = hexDecode(hex),
+                   let decoded = aesDecrypt(
+                       cipher, key: padEnd16(key), iv: nil),
+                   isJSON(decoded) {
+                    return decoded
+                }
+            }
+            if let decoded = Data(
+                base64Encoded: hex.filter {
+                    !$0.isWhitespace
+                }), isJSON(decoded) {
+                return decoded
+            }
+        }
+        return current
+    }
+
+    private static func isJSON(_ data: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: data))
+            != nil
+    }
+
+    private static func base64Shell(_ text: String) -> Data? {
+        guard let regex = try? NSRegularExpression(
+            pattern: "[A-Za-z0-9]{8}\\*\\*"),
+              let match = regex.firstMatch(
+                  in: text,
+                  range: NSRange(text.startIndex...,
+                                 in: text)),
+              let range = Range(match.range, in: text)
+        else { return nil }
+        var payload = String(text[range.upperBound...])
+        if payload.count > 10 {
+            payload = String(payload.dropFirst(10))
+        }
+        payload = payload.filter { !$0.isWhitespace }
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        return Data(base64Encoded: payload)
+    }
+
+    /// 2423 shell: hex("$#" + key + "#$" + cipher + iv13).
+    /// Java original lowercases the whole decoded string,
+    /// so the key is effectively lowercase — replicate.
+    private static func cbcShell(_ hex: String) -> Data? {
+        guard let raw = hexDecode(hex),
+              let decoded = String(data: raw, encoding: .utf8)
+        else { return nil }
+        let lowered = decoded.lowercased()
+        guard lowered.hasPrefix("$#"),
+              let separator = lowered.range(of: "#$")
+        else { return nil }
+        let key = String(
+            lowered[lowered.index(lowered.startIndex,
+                                  offsetBy: 2)
+                    ..< separator.lowerBound])
+        guard key.count <= 16, lowered.count > 13
+        else { return nil }
+        let iv = String(lowered.suffix(13))
+        // Cipher hex sits between first 2324 and last 26
+        // hex chars (the 13-char iv).
+        guard let marker = hex.range(of: "2324"),
+              hex.count > 26 else { return nil }
+        let cipherHex = String(
+            hex[marker.upperBound...].dropLast(26))
+        guard let cipher = hexDecode(cipherHex) else {
+            return nil
+        }
+        if let plain = aesDecrypt(
+            cipher, key: padEnd16(key), iv: padEnd16(iv)),
+           isJSON(plain) {
+            return plain
+        }
+        // 16-byte iv variant some tools emit.
+        let iv16 = String(lowered.suffix(16))
+        let cipherHex16 = String(
+            hex[marker.upperBound...].dropLast(32))
+        if let cipher16 = hexDecode(cipherHex16) {
+            return aesDecrypt(cipher16, key: padEnd16(key),
+                              iv: padEnd16(iv16))
+        }
+        return nil
+    }
+
+    private static func padEnd16(_ text: String) -> Data {
+        Data(String((text + "0000000000000000")
+            .prefix(16)).utf8)
+    }
+
+    private static func hexDecode(_ hex: String) -> Data? {
+        let clean = hex.filter { !$0.isWhitespace }
+        guard clean.count % 2 == 0,
+              clean.allSatisfy({ $0.isHexDigit })
+        else { return nil }
+        var data = Data(capacity: clean.count / 2)
+        var index = clean.startIndex
+        while index < clean.endIndex {
+            let next = clean.index(index, offsetBy: 2)
+            guard let byte = UInt8(
+                clean[index..<next], radix: 16)
+            else { return nil }
+            data.append(byte)
+            index = next
+        }
+        return data
+    }
+
+    private static func aesDecrypt(_ cipher: Data,
+                                   key: Data,
+                                   iv: Data?) -> Data? {
+        var out = Data(
+            count: cipher.count + kCCBlockSizeAES128)
+        var moved = 0
+        let options = CCOptions(
+            kCCOptionPKCS7Padding
+                | (iv == nil ? kCCOptionECBMode : 0))
+        let status = out.withUnsafeMutableBytes { outBuf in
+            cipher.withUnsafeBytes { inBuf in
+                key.withUnsafeBytes { keyBuf in
+                    CCCrypt(
+                        CCOperation(kCCDecrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        options,
+                        keyBuf.baseAddress, key.count,
+                        iv?.withUnsafeBytes {
+                            $0.baseAddress
+                        },
+                        inBuf.baseAddress, cipher.count,
+                        outBuf.baseAddress, outBuf.count,
+                        &moved)
+                }
+            }
+        }
+        guard status == kCCSuccess, moved > 0 else {
+            return nil
+        }
+        return out.prefix(moved)
+    }
+
+    static func parse(data: Data,
+                      sourceURL: String = "") throws
+        -> [VideoSource] {
+        let plain = decrypt(data: data, sourceURL: sourceURL)
+        let json = try JSONSerialization.jsonObject(with: plain)
         let list: [[String: Any]]
         if let array = json as? [[String: Any]] {
             list = array
@@ -2273,10 +2428,21 @@ enum SourceConfigImport {
                           userInfo: [NSLocalizedDescriptionKey:
                                         "配置格式不对（需源数组）"])
         }
+        if let dict = json as? [String: Any],
+           let template = dict["danmaku"] as? String,
+           !template.isEmpty {
+            Task { @MainActor in
+                DanmakuStore.shared
+                    .registerConfigTemplate(template)
+            }
+        }
         return list.compactMap { item in
-            let api = (item["api"] as? String)
+            let rawAPI = (item["api"] as? String)
                 ?? (item["apiBase"] as? String)
                 ?? (item["url"] as? String) ?? ""
+            // Strip spider-style ;md5;<hash> suffixes.
+            let api = rawAPI.split(separator: ";")
+                .first.map(String.init) ?? rawAPI
             guard !api.isEmpty else { return nil }
             return VideoSource(
                 name: (item["name"] as? String) ?? "导入源",

@@ -182,7 +182,7 @@ struct LocalFilesView: View {
                         .background(Color.red.opacity(0.9))
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.pbPlain)
                 .accessibilityIdentifier("local-swipe-delete")
             }
             HStack(spacing: 12) {
@@ -229,7 +229,7 @@ struct LocalFilesView: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.pbPlain)
                 if !selecting {
                     Button {
                         PBHaptics.tap()
@@ -241,7 +241,7 @@ struct LocalFilesView: View {
                             .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pbPlain)
                     .accessibilityLabel("删除文件")
                     .accessibilityIdentifier(
                         "local-delete-\(url.lastPathComponent)")
@@ -329,7 +329,7 @@ struct LocalFilesView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pbPlain)
             Button {
                 PBHaptics.tap()
                 PlayHistory.remove(urlString: entry.urlString)
@@ -341,7 +341,7 @@ struct LocalFilesView: View {
                     .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pbPlain)
             .accessibilityLabel("删除记录")
             .accessibilityIdentifier("history-delete-\(entry.title)")
         }

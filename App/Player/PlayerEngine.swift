@@ -62,20 +62,18 @@ enum PlayerKernel: String, CaseIterable, Identifiable {
 }
 
 enum PlayerAspect: String, CaseIterable, Identifiable {
-    case fit, fill, stretch
+    case fit, fill
     var id: String { rawValue }
     var label: String {
         switch self {
         case .fit: return "适应"
         case .fill: return "填充裁剪"
-        case .stretch: return "拉伸"
         }
     }
     var next: PlayerAspect {
         switch self {
         case .fit: return .fill
-        case .fill: return .stretch
-        case .stretch: return .fit
+        case .fill: return .fit
         }
     }
     private static let key = "playbox.playerAspect"
@@ -593,7 +591,6 @@ final class AVBackend: NSObject, PlayerBackend {
         switch aspect {
         case .fit: layerView.playerLayer.videoGravity = .resizeAspect
         case .fill: layerView.playerLayer.videoGravity = .resizeAspectFill
-        case .stretch: layerView.playerLayer.videoGravity = .resize
         }
     }
 
@@ -980,6 +977,19 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         self.aspect = aspect
         fillRetryCount = 0
         applyAspect()
+        // First switch on iPad landed offset, second tap
+        // fixed it: libVLC's vout resizes a beat after the
+        // drawable frame changes. Force re-applies after
+        // the resize settles, past the applied cache.
+        for delay in [0.35, 0.8] {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay) { [weak self] in
+                guard let self, self.aspect == aspect
+                else { return }
+                self.appliedAspect = nil
+                self.applyAspect()
+            }
+        }
     }
 
     private func applyAspect() {
@@ -1001,8 +1011,6 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         appliedAspect = aspect
         appliedSize = size
         appliedVideoSize = videoSize
-        let w = max(UInt32(size.width.rounded()), 1)
-        let h = max(UInt32(size.height.rounded()), 1)
         player.scaleFactor = 0
         // Always clear libVLC's own crop/fit state first:
         // videoFitMode Larger + setCropRatio never cropped on
@@ -1044,9 +1052,6 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
                     }
                 }
             }
-        case .stretch:
-            drawableView.frame = CGRect(origin: .zero, size: size)
-            player.videoAspectRatio = "\(w):\(h)"
         }
     }
     func audioTracks() -> [PlayerTrack] {

@@ -311,16 +311,6 @@ final class MPVBackend: PlayerBackend {
             } else {
                 setDouble("panscan", 1)
             }
-        case .stretch:
-            // Recomputed from current bounds on every
-            // relayout: the override baked in the landscape
-            // ratio and kept it in portrait before.
-            let size = metalView.bounds.size.width > 0
-                ? metalView.bounds.size : UIScreen.main.bounds.size
-            setPropertyString(
-                "video-aspect-override",
-                "\(size.width / max(size.height, 1))")
-            setDouble("panscan", 0)
         }
     }
 

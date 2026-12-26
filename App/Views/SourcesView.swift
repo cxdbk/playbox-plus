@@ -22,9 +22,11 @@ struct SourcesView: View {
     @State private var page = 1
     @State private var pageCount = 1
     @State private var loadingList = false
+    @State private var navPath: [SourceVideo] = []
+    @State private var longPressedAt: Date?
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     searchBar
@@ -73,27 +75,39 @@ struct SourcesView: View {
                     // Tap: quick source list. Long-press:
                     // straight into source management
                     // (v1.8.56 device request).
-                    Label(store.currentSource?.name
-                          ?? "选择源",
-                          systemImage: "server.rack")
-                        .lineLimit(1)
-                        .contentShape(Rectangle())
-                        .gesture(
-                            LongPressGesture(
-                                minimumDuration: 0.45)
-                                .onEnded { _ in
-                                    showManage = true
-                                }
-                                .exclusively(before:
-                                    TapGesture()
-                                        .onEnded {
-                                            showPicker = true
-                                        }))
-                        .accessibilityIdentifier(
-                            "sources-select")
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityHint(
-                            "点按快捷选源，长按进入源管理")
+                    // Real Button for the tap (the old
+                    // LongPress.exclusively(before: Tap)
+                    // gesture on a toolbar Label swallowed
+                    // taps on device — only long-press
+                    // fired). Long-press rides alongside;
+                    // its timestamp suppresses the button
+                    // action that fires on release.
+                    Button {
+                        if let at = longPressedAt,
+                           Date().timeIntervalSince(at) < 1 {
+                            longPressedAt = nil
+                            return
+                        }
+                        showPicker = true
+                    } label: {
+                        Label(store.currentSource?.name
+                              ?? "选择源",
+                              systemImage: "server.rack")
+                            .lineLimit(1)
+                            .contentShape(Rectangle())
+                    }
+                    .simultaneousGesture(
+                        LongPressGesture(
+                            minimumDuration: 0.45)
+                            .onEnded { _ in
+                                longPressedAt = Date()
+                                PBHaptics.tap()
+                                showManage = true
+                            })
+                    .accessibilityIdentifier(
+                        "sources-select")
+                    .accessibilityHint(
+                        "点按快捷选源，长按进入源管理")
                 }
             }
             .sheet(isPresented: $showPicker) {
@@ -118,6 +132,19 @@ struct SourcesView: View {
             }
             .task(id: store.currentSource?.id) {
                 await reload()
+            }
+            .navigationDestination(
+                for: SourceVideo.self) { video in
+                SourceDetailView(video: video)
+            }
+            .onReceive(NotificationCenter.default
+                .publisher(for: .pbPopToRoot)) { note in
+                // Dock tap on the already-selected tab
+                // pops back to the grid (device report:
+                // tapping the dock in detail did nothing).
+                if note.object as? Int == 4 {
+                    navPath = []
+                }
             }
         }
     }
@@ -181,9 +208,7 @@ struct SourcesView: View {
             spacing: 14
         ) {
             ForEach(results) { video in
-                NavigationLink {
-                    SourceDetailView(video: video)
-                } label: {
+                NavigationLink(value: video) {
                     posterCell(video)
                 }
                 .buttonStyle(.pbPlain)
@@ -345,12 +370,13 @@ struct SourcePickerView: View {
         NavigationStack {
             List {
                 customAddSection
-                Section("选择源") {
+                Section("选择源（共 \(store.sources.count) 个）") {
                     if store.sources.isEmpty {
                         Text("暂无源，在下面添加采集接口或导入配置。")
                             .foregroundStyle(.secondary)
                     }
-                    ForEach(store.sources) { source in
+                    ForEach(Array(store.sources.enumerated()),
+                            id: \.element.id) { index, source in
                         Button {
                             store.selectedID = source.id
                             if !source.enabled {
@@ -365,6 +391,11 @@ struct SourcePickerView: View {
                             dismiss()
                         } label: {
                             HStack {
+                                Text("\(index + 1)")
+                                    .font(.caption.bold()
+                                        .monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 26)
                                 VStack(alignment: .leading,
                                        spacing: 2) {
                                     Text(source.name)
@@ -456,7 +487,7 @@ struct SourcePickerView: View {
                 .disabled(newAPI.trimmingCharacters(
                     in: .whitespaces).isEmpty)
                 .accessibilityIdentifier("source-add-button")
-                TextField("TVBox/影视仓配置 JSON 地址",
+                TextField("TVBox/影视仓配置地址（支持MD5加密配置）",
                           text: $importURL)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -481,7 +512,9 @@ struct SourcePickerView: View {
     }
 
     private func importConfig() {
-        guard let url = URL(string: importURL) else {
+        let fetchText = importURL.split(separator: ";")
+            .first.map(String.init) ?? importURL
+        guard let url = URL(string: fetchText) else {
             toast = .warn("配置地址无效"); return
         }
         importing = true
@@ -490,7 +523,7 @@ struct SourcePickerView: View {
                 let (data, _) = try await URLSession.shared
                     .data(from: url)
                 let imported = try SourceConfigImport
-                    .parse(data: data)
+                    .parse(data: data, sourceURL: importURL)
                 guard !imported.isEmpty else {
                     toast = .warn("配置里没有可用采集源")
                     importing = false; return
@@ -524,7 +557,17 @@ struct SourceDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 14) {
+                    Color.clear
+                        .frame(width: 104, height: 140)
+                        .overlay { PosterImage(video: video) }
+                        .background(Color.white.opacity(0.06))
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 12))
+                        .clipped()
+                        .accessibilityIdentifier(
+                            "source-detail-poster")
+                    VStack(alignment: .leading, spacing: 6) {
                     Text(video.title).font(.title3.bold())
                     Text([video.sourceName, video.typeName,
                           video.year, video.area, video.remarks]
@@ -538,6 +581,8 @@ struct SourceDetailView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(6)
                     }
+                    }
+                    Spacer(minLength: 0)
                 }
                 .pbCard()
                 ForEach(video.lines) { line in
@@ -545,7 +590,7 @@ struct SourceDetailView: View {
                         Text(line.name).font(.headline)
                         LazyVGrid(
                             columns: [GridItem(
-                                .adaptive(minimum: 96), spacing: 8)],
+                                .adaptive(minimum: 132), spacing: 8)],
                             spacing: 8
                         ) {
                             ForEach(line.episodes) { episode in
@@ -554,8 +599,12 @@ struct SourceDetailView: View {
                                 } label: {
                                     Label(episode.name,
                                           systemImage: "play.fill")
-                                        .lineLimit(1)
-                                        .frame(maxWidth: .infinity)
+                                        .lineLimit(2)
+                                        .minimumScaleFactor(0.75)
+                                        .multilineTextAlignment(
+                                            .center)
+                                        .frame(maxWidth: .infinity,
+                                               minHeight: 30)
                                 }
                                 .buttonStyle(.pbBordered())
                                 .accessibilityIdentifier(
@@ -849,7 +898,7 @@ struct SourceManageView: View {
                 .accessibilityIdentifier("source-add-button")
             }
             Section("导入源配置") {
-                TextField("配置 JSON 地址，如 https://example.com/source.json",
+                TextField("配置地址，支持MD5加密配置（;pk;密钥）",
                           text: $importURL)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -870,7 +919,10 @@ struct SourceManageView: View {
                 ForEach($store.sources) { $source in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text(source.name).font(.headline)
+                            Text("\((store.sources.firstIndex(
+                                where: { $0.id == source.id })
+                                ?? 0) + 1). \(source.name)")
+                                .font(.headline)
                             if source.preset
                                 && source.apiBase.isEmpty {
                                 Text("待配置")
@@ -961,7 +1013,7 @@ struct SourceManageView: View {
                 .onMove { store.move(from: $0, to: $1) }
                 .onDelete { store.delete(at: $0) }
             } header: {
-                Text("视频源（拖动排序，左滑删除）")
+                Text("视频源（共 \(store.sources.count) 个，拖动排序，左滑删除）")
             } footer: {
                 Text("支持苹果CMS采集接口与 TVBox/影视仓配置导入，不预置资源站。ONE/TXVlog 在此填接口域名并粘贴 token（只存钥匙串）。")
             }
@@ -976,7 +1028,9 @@ struct SourceManageView: View {
 
 extension SourceManageView {
     func importConfig() {
-        guard let url = URL(string: importURL) else {
+        let fetchText = importURL.split(separator: ";")
+            .first.map(String.init) ?? importURL
+        guard let url = URL(string: fetchText) else {
             toast = .warn("配置地址无效"); return
         }
         importing = true
@@ -985,7 +1039,7 @@ extension SourceManageView {
                 let (data, _) = try await URLSession.shared
                     .data(from: url)
                 let imported = try SourceConfigImport
-                    .parse(data: data)
+                    .parse(data: data, sourceURL: importURL)
                 guard !imported.isEmpty else {
                     toast = .warn("配置里没有可用源")
                     importing = false; return

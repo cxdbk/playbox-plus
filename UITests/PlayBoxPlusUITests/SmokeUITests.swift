@@ -504,8 +504,8 @@ final class SmokeUITests: XCTestCase {
         let aspect = element(app, "player-aspect")
         XCTAssertTrue(aspect.waitForExistence(timeout: 5),
                       "aspect button should exist")
-        // Cycle all three modes; each tap must flash its HUD
-        // (VLC crop/stretch regression, v1.8.7).
+        // Cycle both modes (适应/填充裁剪; 拉伸 removed
+        // v1.8.67); each tap must flash its HUD.
         var aspectLabels: Set<String> = [aspect.label]
         for _ in 0..<3 {
             aspect.tap()
@@ -515,11 +515,9 @@ final class SmokeUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.4)
             aspectLabels.insert(aspect.label)
         }
-        // All three modes visited (适应/填充裁剪/拉伸), not
-        // stuck toggling between two.
-        XCTAssertGreaterThanOrEqual(
-            aspectLabels.count, 3,
-            "aspect cycle should visit all three modes")
+        XCTAssertEqual(
+            aspectLabels.count, 2,
+            "aspect cycle should visit 适应 and 填充裁剪 only")
         screenshot(app, "17-player-aspect")
 
         // Left-half vertical drag = brightness HUD.
@@ -1280,6 +1278,19 @@ final class SmokeUITests: XCTestCase {
         let result = element(app, "source-result-1")
         XCTAssertTrue(waitHittable(result))
         result.tap()
+        XCTAssertTrue(element(app, "source-detail-poster")
+            .waitForExistence(timeout: 10),
+            "detail should show poster thumbnail")
+        screenshot(app, "37c-source-detail")
+        // Dock tap in detail pops back to the grid
+        // (v1.8.67 device report: dock did nothing here).
+        if element(app, "tab-4").exists {
+            element(app, "tab-4").tap()
+            XCTAssertTrue(element(app, "source-result-1")
+                .waitForExistence(timeout: 10),
+                "dock tap should pop detail to grid")
+            element(app, "source-result-1").tap()
+        }
         let episode = element(app, "source-episode-第1集")
         XCTAssertTrue(episode.waitForExistence(timeout: 10))
         episode.tap()

@@ -112,14 +112,20 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(VideoSourceStore.presets
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["黄果", "采集源1", "采集源2", "采集源3",
+            ["黄果", "采集源2",
              "Perverzija", "SupJav", "Jable"])
-        // Unverified original families stay disabled slots.
-        XCTAssertTrue(VideoSourceStore.presets
-            .filter { ["GetAV", "TXVlog",
-                       "INSAV", "MRDS", "HDDJ"]
-                .contains($0.name) }
-            .allSatisfy { !$0.enabled })
+        // Dead slots deleted v1.8.67; ONE/TXVlog token
+        // slots kept for the user's own token.
+        XCTAssertFalse(VideoSourceStore.presets.contains {
+            ["采集源1", "采集源3", "GetAV", "INSAV",
+             "MRDS", "HDDJ"].contains($0.name)
+        })
+        XCTAssertTrue(VideoSourceStore.presets.contains {
+            $0.name == "ONE"
+        })
+        XCTAssertTrue(VideoSourceStore.presets.contains {
+            $0.name == "TXVlog"
+        })
         XCTAssertEqual(VideoSourceStore.mockCategories
             .map { $0.name }, ["电影", "电视剧", "动漫"])
         XCTAssertEqual(VideoSourceStore

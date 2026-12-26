@@ -137,9 +137,22 @@ final class SmokeUITests: XCTestCase {
             // 本地下载 stayed under the capsule and its tap
             // landed on tab-0). Settle before re-reading the
             // frame so a bounce-back is not read mid-animation.
-            let scroll = app.scrollViews.firstMatch
-            if scroll.exists {
-                scroll.swipeUp()
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                // firstMatch scroll view can be the sidebar
+                // List; swipe the detail column instead
+                // (right of the ~240pt sidebar) so detail
+                // content actually scrolls (CI #107:
+                // me-reannounce never became hittable).
+                let start = app.coordinate(
+                    withNormalizedOffset: CGVector(dx: 0.65,
+                                                   dy: 0.75))
+                let end = app.coordinate(
+                    withNormalizedOffset: CGVector(dx: 0.65,
+                                                   dy: 0.35))
+                start.press(forDuration: 0.05,
+                            thenDragTo: end)
+            } else if app.scrollViews.firstMatch.exists {
+                app.scrollViews.firstMatch.swipeUp()
             } else {
                 app.swipeUp()
             }
@@ -1144,7 +1157,18 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(video.waitForExistence(timeout: 10),
                       "mounted folder should list its video")
         screenshot(app, "40b-mounted-folder-videos")
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        // Back by label, not navigationBars.buttons[0]: on
+        // iPad that first button is the sidebar toggle, so
+        // the tap never left this page (CI #107:
+        // mount-remove never rendered). System back label
+        // is the previous title 已下载文件.
+        let back = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS '已下载' "
+                + "OR label == 'Back' OR label == '返回'"))
+            .firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 8),
+                      "back button should exist")
+        back.tap()
         let remove = element(app, "mount-remove-uitest-mount")
         XCTAssertTrue(remove.waitForExistence(timeout: 10),
                       "remove mount button should render")

@@ -248,23 +248,42 @@ struct ContentView: View {
 
     private var splitShell: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(selection: sidebarSelection) {
+            // Plain Button rows, NOT List(selection:) +
+            // simultaneous TapGesture: the gesture on a
+            // selectable row swallowed List selection on
+            // iPad (CI runs #105/#107: every test tapping a
+            // non-home sidebar section stayed on 首页, so
+            // 任务/视频源/我的 content never appeared; only
+            // 首页 taps passed). A Button row switches
+            // explicitly and still posts pop-to-root on a
+            // re-tap of the selected section.
+            List {
                 SwiftUI.Section {
                     ForEach(sections) { section in
-                        Label(section.title, systemImage: section.systemImage)
-                            .accessibilityIdentifier("section-\(section.id)")
-                            .tag(section.id)
-                            .listRowBackground(Color.clear)
-                            .simultaneousGesture(
-                                TapGesture().onEnded {
-                                    if selectedTab
-                                        == section.id {
-                                        NotificationCenter
-                                            .default.post(
-                                                name: .pbPopToRoot,
-                                                object: section.id)
-                                    }
-                                })
+                        Button {
+                            if selectedTab == section.id {
+                                NotificationCenter.default.post(
+                                    name: .pbPopToRoot,
+                                    object: section.id)
+                            } else {
+                                selectedTab = section.id
+                            }
+                        } label: {
+                            Label(section.title,
+                                  systemImage: section.systemImage)
+                                .frame(maxWidth: .infinity,
+                                       alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityIdentifier(
+                            "section-\(section.id)")
+                        .accessibilityAddTraits(
+                            selectedTab == section.id
+                                ? [.isSelected] : [])
+                        .listRowBackground(
+                            selectedTab == section.id
+                                ? Color.primary.opacity(0.12)
+                                : Color.clear)
                     }
                 } header: {
                     Text("PlayBox+")
@@ -280,12 +299,6 @@ struct ContentView: View {
             sectionView(selectedTab)
         }
         .navigationSplitViewStyle(.balanced)
-    }
-
-    private var sidebarSelection: Binding<Int?> {
-        Binding(
-            get: { selectedTab },
-            set: { if let value = $0 { selectedTab = value } })
     }
 
     @ViewBuilder

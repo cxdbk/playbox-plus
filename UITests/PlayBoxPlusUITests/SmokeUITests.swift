@@ -432,9 +432,36 @@ final class SmokeUITests: XCTestCase {
         element(app, "player-more-menu").tap()
         XCTAssertNotNil(hittableMenuItem(app, "player-screenshot"),
                         "more menu should list screenshot")
+        // CI #120: closing the more panel with a centre tap
+        // is not safe — the panel card is 240pt wide pinned
+        // right, so the screen centre can land on a card row
+        // (字幕/弹幕 rows present a sheet over the player)
+        // instead of the dim layer. The lock button then
+        // still exists in the AX tree behind the sheet and
+        // every coordinate tap on it hits the sheet, so
+        // "lock should reveal unlock button" could never
+        // pass. Tap the dim layer at lower-left (clear of
+        // the card, the lock button and the bottom bar),
+        // then prove the panel is actually gone before
+        // touching the lock button.
         app.coordinate(withNormalizedOffset:
-            CGVector(dx: 0.5, dy: 0.5)).tap()
-        Thread.sleep(forTimeInterval: 0.6)
+            CGVector(dx: 0.08, dy: 0.82)).tap()
+        let panelGone = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"),
+            object: element(app, "player-screenshot"))
+        if XCTWaiter().wait(for: [panelGone],
+                            timeout: 3) != .completed {
+            element(app, "player-more-menu").tap()
+            let panelGoneRetry = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == false"),
+                object: element(app, "player-screenshot"))
+            XCTAssertEqual(
+                XCTWaiter().wait(for: [panelGoneRetry],
+                                 timeout: 5),
+                .completed,
+                "more panel should close before lock test")
+        }
+        screenshot(app, "07c-panel-closed")
         // v1.8.57: lock button on the left edge of the video.
         let lock = element(app, "player-lock")
         XCTAssertTrue(lock.waitForExistence(timeout: 5),
@@ -455,9 +482,9 @@ final class SmokeUITests: XCTestCase {
         // button's centre coordinate like a finger would —
         // re-querying the frame each attempt — and only
         // centre-tap when the button is actually gone
-        // (controls hidden). A still-open more panel also
-        // resolves itself: the first coordinate tap lands on
-        // its dim layer and closes it, the retry locks.
+        // (controls hidden). The more panel is proven closed
+        // above (CI #120), so no sheet/panel sits over the
+        // lock button here.
         let unlock = element(app, "player-unlock")
         var lockedOK = false
         for _ in 0..<4 where !lockedOK {

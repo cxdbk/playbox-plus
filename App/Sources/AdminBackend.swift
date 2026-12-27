@@ -79,9 +79,13 @@ struct AdminRemoteSource: Equatable, Decodable, Sendable {
     var note: String
     var sort: Int
     var enabled: Bool
+    /// 备用域名列表（javdb 等多域名源）：后台热推，
+    /// App 轮换时读取，免发包换域名。
+    var mirrors: [String]
 
     private enum CodingKeys: String, CodingKey {
         case id, name, type, url, note, sort, enabled
+        case mirrors
     }
 
     init(id: String, name: String, type: String,
@@ -94,6 +98,7 @@ struct AdminRemoteSource: Equatable, Decodable, Sendable {
         self.note = note
         self.sort = sort
         self.enabled = enabled
+        self.mirrors = mirrors
     }
 
     init(from decoder: Decoder) throws {
@@ -112,6 +117,8 @@ struct AdminRemoteSource: Equatable, Decodable, Sendable {
             FlexibleInt.self, forKey: .sort)?.value ?? 0
         enabled = try c.decodeIfPresent(
             FlexibleBool.self, forKey: .enabled)?.value ?? true
+        mirrors = try c.decodeIfPresent(
+            [String].self, forKey: .mirrors) ?? []
     }
 }
 
@@ -269,6 +276,13 @@ final class AdminBackend: ObservableObject {
         if let selected = store.selectedID,
            !result.sources.contains(where: { $0.id == selected }) {
             store.selectedID = nil
+        }
+        // JavDB 备用域名热推：存本地供轮换读取。
+        if let javdb = config.sources.first(where: {
+            Self.normalizedKind($0.type) == "javdb"
+                && !$0.mirrors.isEmpty
+        }) {
+            JavDBClient.remoteHosts = javdb.mirrors
         }
         defaults.set(result.mapping, forKey: Self.sourceMapKey)
         if let updated = config.updated {

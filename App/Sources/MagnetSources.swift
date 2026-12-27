@@ -906,6 +906,28 @@ enum JavDBClient {
         "pb-javdb-custom-domain"
     private static let workingHostKey =
         "pb-javdb-working-host"
+    private static let remoteHostsKey =
+        "pb-javdb-remote-hosts"
+
+    /// 后台热推的备用域名（admin /api/config 的
+    /// mirrors），优先于内置列表，免发包换域名。
+    static var remoteHosts: [String] {
+        get {
+            (UserDefaults.standard.stringArray(
+                forKey: remoteHostsKey) ?? [])
+                .compactMap(normalizedHost)
+        }
+        set {
+            let hosts = newValue.compactMap(normalizedHost)
+            if hosts.isEmpty {
+                UserDefaults.standard.removeObject(
+                    forKey: remoteHostsKey)
+            } else {
+                UserDefaults.standard.set(
+                    hosts, forKey: remoteHostsKey)
+            }
+        }
+    }
 
     /// User-filled custom domain (源管理 → JavDB 自定义
     /// 域名), persisted in UserDefaults as a bare host
@@ -985,9 +1007,11 @@ enum JavDBClient {
     /// the built-in mirrors. Deduped by host.
     static func candidateHosts(
         custom: String?, apiBase: String?,
-        working: String?) -> [String] {
+        working: String?,
+        remote: [String] = []) -> [String] {
         var out: [String] = []
         for raw in [custom, working, apiBase]
+            + remote.map({ Optional($0) })
             + mirrorHosts.map({ Optional($0) }) {
             guard let raw,
                   let host = normalizedHost(raw),
@@ -1003,7 +1027,8 @@ enum JavDBClient {
         candidateHosts(
             custom: customDomain,
             apiBase: source?.apiBase,
-            working: workingHost)
+            working: workingHost,
+            remote: remoteHosts)
     }
 
     /// Hosts holding a saved verification cookie go

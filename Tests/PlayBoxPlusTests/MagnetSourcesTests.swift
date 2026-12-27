@@ -317,6 +317,13 @@ final class MagnetSourcesTests: XCTestCase {
             working: nil)
         XCTAssertEqual(plain.first, "javdb.com")
         XCTAssertTrue(plain.count > 2)
+        // 后台热推域名排在配置地址后、内置前。
+        let remote = JavDBClient.candidateHosts(
+            custom: nil, apiBase: "https://javdb36.com",
+            working: nil,
+            remote: ["javdb36.com", "mirror2.example.com"])
+        XCTAssertEqual(remote[0], "javdb36.com")
+        XCTAssertEqual(remote[1], "mirror2.example.com")
     }
 
     func testJavDBCustomDomainPersists() {

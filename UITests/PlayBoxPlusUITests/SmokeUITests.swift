@@ -17,6 +17,13 @@ final class SmokeUITests: XCTestCase {
     }
 
     private func screenshot(_ app: XCUIApplication, _ name: String) {
+        // CI #122: a dead app surfaced only as "cannot
+        // request screenshot data because it does not
+        // exist" at this line, hiding where it died.
+        // Name the screenshot and the app state instead.
+        XCTAssertEqual(app.state, .runningForeground,
+                       "app should be alive at screenshot \(name), "
+                       + "state=\(app.state.rawValue)")
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "\(devicePrefix)-\(name)"
         attachment.lifetime = .keepAlways
@@ -1568,15 +1575,31 @@ final class SmokeUITests: XCTestCase {
         // never navigates (same trap as runs #53/#54).
         // Scroll until the row also clears the capsule,
         // and retry once if the editor still does not show.
-        scrollUntilHittable(app, entry)
-        entry.tap()
-        if !element(app, "feedback-text")
-            .waitForExistence(timeout: 8), entry.exists {
+        // CI #122 (iPad): editor never appeared after two
+        // element taps. Element.tap() can resolve to a
+        // stale/zero hit point on a List row that just
+        // scrolled; tap the row centre by coordinate like
+        // a finger, re-querying the frame each attempt,
+        // and keep a diagnostic screenshot if it still
+        // does not navigate.
+        var editorShown = false
+        for _ in 0..<3 where !editorShown {
             scrollUntilHittable(app, entry)
-            entry.tap()
+            if entry.exists, entry.frame.width > 0,
+               app.frame.contains(entry.frame) {
+                app.coordinate(withNormalizedOffset: CGVector(
+                    dx: entry.frame.midX / app.frame.width,
+                    dy: entry.frame.midY / app.frame.height)).tap()
+            } else if entry.exists {
+                entry.tap()
+            }
+            editorShown = element(app, "feedback-text")
+                .waitForExistence(timeout: 8)
         }
-        XCTAssertTrue(element(app, "feedback-text")
-                        .waitForExistence(timeout: 10),
+        if !editorShown {
+            screenshot(app, "41-feedback-missing")
+        }
+        XCTAssertTrue(editorShown,
                       "feedback text editor should appear")
         XCTAssertTrue(element(app, "feedback-pick-photo").exists,
                       "photo picker should exist")

@@ -372,8 +372,17 @@ final class MPVBackend: PlayerBackend {
         mpv_set_wakeup_callback(handle, nil, nil)
         // terminate_destroy joins mpv's threads; on main it
         // froze the UI for seconds per switch (v1.8.29).
-        Self.lifecycleQueue.async { [weak self] in
-            self?.command(on: handle, ["quit"])
+        // Strong capture (CI #122): the queued kernel switch
+        // now really tears mpv down mid-playback, and with a
+        // weak capture the backend — metalView/metalLayer
+        // included — could dealloc while mpv was still
+        // destroying/rendering into that layer, and the
+        // wakeup callback ctx is passUnretained(self). The
+        // app died before the next screenshot ("cannot
+        // request screenshot data because it does not
+        // exist"). Retain self until destroy completes.
+        Self.lifecycleQueue.async { [self] in
+            command(on: handle, ["quit"])
             mpv_terminate_destroy(handle)
         }
     }

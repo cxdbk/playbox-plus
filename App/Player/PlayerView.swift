@@ -146,6 +146,11 @@ struct PlayerView: View {
     @State private var screenshot: UIImage?
     @State private var showShare = false
     @State private var showSubtitles = false
+    /// On-picture subtitle position panel (opened from
+    /// the subtitle sheet): while up, a sample subtitle
+    /// is overlaid on the picture and follows the
+    /// panel's sliders live.
+    @State private var adjustingSubtitlePosition = false
     @State private var showDanmaku = false
     @State private var danmakuTask: Task<Void, Never>?
     /// Count from a manual mount inside the danmaku
@@ -172,8 +177,8 @@ struct PlayerView: View {
     @State private var vrFOV: Double = VRMath.defaultFOV
     /// Panorama texture state: the layer stays transparent
     /// (original picture visible) until the first real frame
-    /// lands, and again if frame capture fails (VLC/mpv
-    /// snapshot black screen), instead of covering the
+    /// lands, and again if frame capture fails, instead
+    /// of covering the
     /// picture with black.
     @State private var vrFrameState: VRFrameState = .waiting
     /// One automatic switch to the system kernel per VR
@@ -273,6 +278,8 @@ struct PlayerView: View {
                         videoSize: controller.videoInfo?.size,
                         aspect: controller.aspect,
                         isPlaying: controller.isPlaying,
+                        captureSuspended:
+                            controller.isSwitchingKernel,
                         frameState: vrFrameState,
                         onFrameState: { state in
                             handleVRFrameState(state)
@@ -442,7 +449,16 @@ struct PlayerView: View {
         .overlay {
             SubtitleOverlay(
                 currentTime: controller.currentTime,
-                bottomPadding: controlsVisible ? 118 : 36)
+                bottomPadding: controlsVisible ? 118 : 36,
+                // Sample line while the subtitle sheet /
+                // position panel is open, so position
+                // sliders move it on the picture live
+                // (visible around the iPad sheet, and in
+                // full once the on-picture panel replaces
+                // the sheet on iPhone).
+                previewText: showSubtitles
+                    || adjustingSubtitlePosition
+                    ? "字幕预览 Preview" : nil)
         }
         // Danmaku above backend/gesture/bars/subtitle on
         // every kernel (system/VLC/mpv share this one
@@ -459,6 +475,19 @@ struct PlayerView: View {
         .overlay {
             if let openPanel, !locked {
                 panelOverlay(openPanel)
+            }
+        }
+        // Subtitle position panel pinned to the top, so
+        // the sample subtitle at the bottom of the
+        // picture stays visible while its sliders move.
+        .overlay(alignment: .top) {
+            if adjustingSubtitlePosition, !locked {
+                SubtitlePositionPanel {
+                    adjustingSubtitlePosition = false
+                    scheduleHideControls()
+                }
+                .padding(.top, isRegular ? 76 : 64)
+                .transition(.opacity)
             }
         }
         // v1.8.57: lock button on the left edge of the video
@@ -683,7 +712,7 @@ struct PlayerView: View {
         }
         .onChange(of: controller.kernel) { _ in
             // New kernel = new frame source; a previous
-            // kernel's snapshot failure must not stick.
+            // kernel's capture failure must not stick.
             if vrEnabled { vrFrameState = .waiting }
         }
         .onChange(of: openPanel) { panel in
@@ -723,7 +752,15 @@ struct PlayerView: View {
             }
         }
         .sheet(isPresented: $showSubtitles) {
-            SubtitleSheetView(videoTitle: displayTitle)
+            SubtitleSheetView(
+                videoTitle: displayTitle,
+                onAdjustPosition: {
+                    // Panel goes up under the sheet; the
+                    // sheet's dismiss reveals it over the
+                    // picture with the sample subtitle.
+                    adjustingSubtitlePosition = true
+                    controlsVisible = true
+                })
         }
         .sheet(isPresented: $showDanmaku, onDismiss: {
             if let count = danmakuMountNoticeCount {
@@ -2003,6 +2040,7 @@ struct PlayerView: View {
             // reachable (CI runs #28/#29, user freeze reports).
             if controller.isPlaying, !locked, !resolving,
                openPanel == nil, !showSubtitles, !showDanmaku,
+               !adjustingSubtitlePosition,
                resolveError == nil, controller.errorText == nil {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     controlsVisible = false
@@ -2160,21 +2198,36 @@ struct PlayerView: View {
         vrPinchAnchorFOV = nil
         vrSuppressDrag = false
         dragAnchor = nil
-        flashHUD(vrEnabled
-            ? "VR全景360：上拖看四周·下拖进度·双指缩放"
-            : "VR全景360已关")
+        // VLC/mpv must be recreated in frame-tap mode (mpv
+        // render API / VLC vmem) to vend decoded frames —
+        // their normal GPU surfaces cannot be captured,
+        // which was the 取帧失败 on every non-system
+        // kernel. The controller keeps the old picture up
+        // until the tap backend has frames and rolls back
+        // on failure. System kernel needs no recreate.
+        controller.setPanoramaMode(vrEnabled)
+        if vrEnabled, controller.kernel != .system {
+            flashHUD("VR全景360：正在切换取帧，上拖看四周·下拖进度·双指缩放")
+        } else {
+            flashHUD(vrEnabled
+                ? "VR全景360：上拖看四周·下拖进度·双指缩放"
+                : "VR全景360已关")
+        }
         scheduleHideControls()
     }
 
     /// Panorama frame state changes. On failure the
-    /// layer is already transparent (original picture,
-    /// never a black cover): VLC/mpv get ONE automatic
-    /// switch to the system kernel, whose
-    /// AVPlayerItemVideoOutput always vends frames when
-    /// it can play the format at all (a format it cannot
-    /// play rolls back to the old kernel via the existing
-    /// switch machinery, state stays .failed + badge).
-    /// Already-system / already-switched: prompt only.
+    /// layer is already transparent (never a black
+    /// cover): VLC/mpv get ONE automatic switch to the
+    /// system kernel, whose AVPlayerItemVideoOutput
+    /// always vends frames when it can play the format
+    /// at all. If that fails too (or rolls back to the
+    /// tap backend, whose own view is black), VR turns
+    /// itself off and the normal backend is recreated so
+    /// the original picture really does come back —
+    /// the badge must not claim 已显示原画面 over a
+    /// black tap surface. System-kernel failure keeps
+    /// VR on over the visible original picture.
     private func handleVRFrameState(_ state: VRFrameState) {
         guard vrFrameState != state else { return }
         vrFrameState = state
@@ -2188,9 +2241,13 @@ struct PlayerView: View {
             flashHUD("全景取帧失败，自动切系统内核…")
             controller.switchKernel(.system)
         case .showOriginal:
-            flashHUD(controller.kernel == .system
-                ? "全景取帧失败，已显示原画面"
-                : "全景取帧失败，已显示原画面，可手动切系统内核再试")
+            if controller.kernel == .system {
+                flashHUD("全景取帧失败，已显示原画面")
+            } else {
+                vrEnabled = false
+                controller.setPanoramaMode(false)
+                flashHUD("全景取帧失败，已恢复原画面")
+            }
         }
         scheduleHideControls()
     }
@@ -2200,7 +2257,7 @@ struct PlayerView: View {
         // （取上半幅）-> 整幅360 … Viewpoint is kept: it is
         // the same scene, only the source region changes.
         // A format switch also retries frame capture after
-        // a snapshot failure.
+        // a capture failure.
         vrLayout = vrLayout.next
         if vrFrameState == .failed {
             vrFrameState = .waiting
@@ -2377,7 +2434,9 @@ enum VRMath {
                 pitch + Double(dy) * radiansPerPoint))
     }
 
-    /// Is a BGRA snapshot (premultipliedFirst +
+    /// Legacy helper from the removed view-snapshot
+    /// capture path, kept (unit-tested) for diagnosing
+    /// black frames. Is a BGRA snapshot (premultipliedFirst +
     /// byteOrder32Little, so bytes are B,G,R,A) a failed
     /// GPU-surface capture rather than a real picture?
     /// A failed capture is uniformly (near) black; a real
@@ -2412,9 +2471,10 @@ enum VRMath {
             && Double(bright) / Double(samples) < 0.001
     }
 
-    /// Where the video actually sits inside the backend
-    /// view (fit letterbox / fill cover), for cropping
-    /// VLC/mpv snapshot textures: the snapshot includes
+    /// Legacy helper from the removed view-snapshot
+    /// capture path (unit-tested). Where the video
+    /// actually sits inside the backend view (fit
+    /// letterbox / fill cover): a snapshot includes
     /// the black bars, and feeding those into the
     /// equirect projection would squash the panorama.
     /// Unknown video size assumes the canonical 2:1
@@ -2577,22 +2637,21 @@ private final class BackendContainerView: UIView {
 /// equirect UV (longitude wraps via repeat sampling, so
 /// the ±180° seam is invisible).
 ///
-/// Frame source per kernel, one shader for all:
-/// - 系统 (AVPlayer): AVPlayerItemVideoOutput pixel
-///   buffers via PanoramaFrameProviding, zero-copy into
-///   a Metal texture (CVMetalTextureCache) every draw.
-/// - VLC / mpv: no frame API is exposed, so the backend
-///   view is snapshotted (drawHierarchy, cropped to the
-///   displayed video rect, capped ~1440px wide) at
-///   ~15 fps and uploaded as a texture. Known risk:
-///   drawHierarchy cannot always capture GPU surfaces
-///   (mpv's CAMetalLayer, VLC's GL/Metal drawable) and
-///   may return pure black; a run of near-black
-///   snapshots while playing (or no first frame at all
-///   within 5s of playing) is reported as .failed;
-///   PlayerView keeps this layer transparent over the
-///   original picture, prompts, and auto-switches once
-///   to the system kernel instead of showing black.
+/// Frame source per kernel, one shader for all — always
+/// real decoded frames via PanoramaFrameProviding, into a
+/// Metal texture (CVMetalTextureCache) every draw:
+/// - 系统 (AVPlayer): AVPlayerItemVideoOutput, zero-copy.
+/// - mpv: libmpv render API (SW) in a tap-mode backend.
+/// - VLC: libvlc vmem callbacks in a tap-mode backend
+///   (public snapshot API only if vmem cannot install).
+/// The old drawHierarchy view-snapshot path is gone: GPU
+/// surfaces (MoltenVK CAMetalLayer, VLC drawable) do not
+/// composite into snapshots, so it captured uniform black
+/// and VR failed on every non-system kernel. No first
+/// frame within 5s of playing is still reported .failed;
+/// PlayerView keeps this layer transparent over the
+/// original picture, prompts, and auto-switches once to
+/// the system kernel instead of showing black.
 private struct PanoramaView: UIViewRepresentable {
     let backend: PlayerBackend
     var layout: VRLayout
@@ -2602,6 +2661,11 @@ private struct PanoramaView: UIViewRepresentable {
     var videoSize: CGSize?
     var aspect: PlayerAspect
     var isPlaying: Bool
+    /// A kernel/mode switch is in flight: the live backend
+    /// is the old one (no tap yet) and owes no frame, so
+    /// the first-frame deadline is paused instead of
+    /// failing VR before the tap backend even swaps in.
+    var captureSuspended: Bool
     /// PlayerView's copy of the frame state, so the
     /// coordinator can re-sync after PlayerView resets it
     /// (kernel switch) or asks for a capture retry
@@ -2628,8 +2692,8 @@ private struct PanoramaView: UIViewRepresentable {
         view.framebufferOnly = true
         view.enableSetNeedsDisplay = false
         view.isPaused = false
-        // 30 fps is plenty for look-around; the snapshot
-        // path throttles itself to ~15 fps on top.
+        // 30 fps is plenty for look-around; tap backends
+        // throttle their frame production below that.
         view.preferredFramesPerSecond = 30
         view.isAccessibilityElement = true
         view.accessibilityIdentifier = "player-vr-panorama"
@@ -2655,10 +2719,6 @@ private struct PanoramaView: UIViewRepresentable {
         private var pipeline: MTLRenderPipelineState?
         private var textureCache: CVMetalTextureCache?
         private var texture: MTLTexture?
-        private var snapshotTextureSize = CGSize.zero
-        private var snapshotBytes: [UInt8] = []
-        private var lastSnapshotAt: TimeInterval = 0
-        private var blackStreak = 0
         private var reportedState: VRFrameState = .waiting
         private var failed = false
         /// Once a real frame has landed the capture
@@ -2667,9 +2727,9 @@ private struct PanoramaView: UIViewRepresentable {
         private var hasBeenLive = false
         /// When the current backend started owing us a
         /// first frame; no live frame within the timeout
-        /// while playing = capture failure (covers
-        /// snapshot-impossible and pixel-buffer-nil,
-        /// which previously waited silently forever).
+        /// while playing = capture failure (a tap that
+        /// never vends a frame must not wait silently
+        /// forever over a transparent layer).
         private var waitingSince: TimeInterval?
         private static let firstFrameTimeout: TimeInterval = 5
 
@@ -2682,6 +2742,7 @@ private struct PanoramaView: UIViewRepresentable {
         private var videoSize: CGSize?
         private var aspect: PlayerAspect = .fit
         private var isPlaying = false
+        private var captureSuspended = false
         private var onFrameState: (VRFrameState) -> Void = { _ in }
 
         override init() {
@@ -2717,12 +2778,10 @@ private struct PanoramaView: UIViewRepresentable {
                 backend = parent.backend
                 backendID = ObjectIdentifier(parent.backend)
                 texture = nil
-                blackStreak = 0
                 failed = false
                 hasBeenLive = false
                 waitingSince = nil
                 reportedState = .waiting
-                lastSnapshotAt = 0
             }
             layout = parent.layout
             yaw = parent.yaw
@@ -2731,6 +2790,7 @@ private struct PanoramaView: UIViewRepresentable {
             videoSize = parent.videoSize
             aspect = parent.aspect
             isPlaying = parent.isPlaying
+            captureSuspended = parent.captureSuspended
             onFrameState = parent.onFrameState
             view.accessibilityValue = reportedState == .live
                 ? "live" : (failed ? "failed" : "waiting")
@@ -2738,7 +2798,6 @@ private struct PanoramaView: UIViewRepresentable {
                 // PlayerView asked for a retry (format
                 // switch): clear the failure verdict.
                 failed = false
-                blackStreak = 0
                 hasBeenLive = false
                 waitingSince = nil
                 reportedState = .waiting
@@ -2762,7 +2821,6 @@ private struct PanoramaView: UIViewRepresentable {
 
         func teardown() {
             texture = nil
-            snapshotBytes = []
             backend = nil
             backendID = nil
         }
@@ -2846,9 +2904,10 @@ private struct PanoramaView: UIViewRepresentable {
             guard let backend else { return nil }
             if !hasBeenLive {
                 // First-frame deadline, only while playing
-                // (a paused/buffering start owes no frame
+                // and no switch is in flight (a paused /
+                // buffering / switching start owes no frame
                 // yet; the layer is transparent meanwhile).
-                if isPlaying {
+                if isPlaying, !captureSuspended {
                     let now = CACurrentMediaTime()
                     if let since = waitingSince {
                         if now - since
@@ -2863,141 +2922,34 @@ private struct PanoramaView: UIViewRepresentable {
                     waitingSince = nil
                 }
             }
-            if let provider =
-                backend as? PanoramaFrameProviding {
-                guard let pixelBuffer =
+            // Every kernel vends decoded frames through
+            // PanoramaFrameProviding now (system zero-copy,
+            // mpv render API, VLC vmem/snapshot). A backend
+            // in the wrong mode — old backend while the tap
+            // recreate is in flight — vends nil and the
+            // deadline above is suspended for the switch.
+            guard let provider =
+                backend as? PanoramaFrameProviding,
+                  let pixelBuffer =
                     provider.panoramaPixelBuffer(),
-                      let device, let textureCache
-                else { return nil }
-                var cvTexture: CVMetalTexture?
-                let width = CVPixelBufferGetWidth(pixelBuffer)
-                let height = CVPixelBufferGetHeight(pixelBuffer)
-                guard width > 0, height > 0,
-                      CVMetalTextureCacheCreateTextureFromImage(
-                        kCFAllocatorDefault, textureCache,
-                        pixelBuffer, nil, .bgra8Unorm,
-                        width, height, 0,
-                        &cvTexture) == kCVReturnSuccess,
-                      let cvTexture,
-                      let metalTexture =
-                        CVMetalTextureGetTexture(cvTexture)
-                else { return nil }
-                texture = metalTexture
-                snapshotTextureSize = .zero
-                report(.live)
-                return cvTexture
-            }
-            acquireSnapshot(backend: backend)
-            return nil
-        }
-
-        /// VLC/mpv: snapshot the backend view at ~15 fps,
-        /// cropped to the displayed video rect and capped
-        /// in width, then upload. Pure-black runs while
-        /// playing mean the GPU surface did not capture —
-        /// report .failed so the original picture returns.
-        private func acquireSnapshot(backend: PlayerBackend) {
-            let now = CACurrentMediaTime()
-            guard now - lastSnapshotAt >= 1.0 / 15.0
-            else { return }
-            let source = backend.view
-            let crop = VRMath.displayedRect(
-                container: source.bounds.size,
-                videoSize: videoSize, aspect: aspect)
-            guard crop.width > 8, crop.height > 8,
-                  source.window != nil else { return }
-            lastSnapshotAt = now
-            let format = UIGraphicsImageRendererFormat()
-            format.opaque = true
-            format.scale = min(
-                2, max(0.25, 1440 / crop.width))
-            let renderer = UIGraphicsImageRenderer(
-                size: crop.size, format: format)
-            let image = renderer.image { context in
-                context.cgContext.translateBy(
-                    x: -crop.minX, y: -crop.minY)
-                source.drawHierarchy(
-                    in: source.bounds,
-                    afterScreenUpdates: false)
-            }
-            guard let cgImage = image.cgImage,
-                  upload(cgImage) else { return }
-            if !hasBeenLive,
-               VRMath.isNearlyBlack(
-                   bgra: snapshotBytes,
-                   pixelCount: cgImage.width
-                       * cgImage.height) {
-                if isPlaying {
-                    blackStreak += 1
-                    // ~2s of black while playing, before
-                    // any real frame: the GPU surface is
-                    // not capturing on this kernel.
-                    if blackStreak >= 30 {
-                        failCapture()
-                    }
-                }
-            } else {
-                blackStreak = 0
-                report(.live)
-            }
-        }
-
-        /// CGImage -> BGRA bytes -> Metal texture (reused
-        /// across frames when the size is stable). Memory
-        /// row 0 is the image top, matching the shader's
-        /// v=0 at the equirect north pole and the system
-        /// kernel's pixel-buffer orientation.
-        private func upload(_ cgImage: CGImage) -> Bool {
-            guard let device else { return false }
-            let width = cgImage.width
-            let height = cgImage.height
-            guard width > 0, height > 0 else { return false }
-            let bytesPerRow = width * 4
-            if snapshotBytes.count != bytesPerRow * height {
-                snapshotBytes = [UInt8](
-                    repeating: 0, count: bytesPerRow * height)
-            }
-            let drawn = snapshotBytes.withUnsafeMutableBytes {
-                raw -> Bool in
-                guard let base = raw.baseAddress,
-                      let context = CGContext(
-                        data: base, width: width,
-                        height: height, bitsPerComponent: 8,
-                        bytesPerRow: bytesPerRow,
-                        space: CGColorSpaceCreateDeviceRGB(),
-                        bitmapInfo: CGImageAlphaInfo
-                            .premultipliedFirst.rawValue
-                            | CGBitmapInfo.byteOrder32Little
-                                .rawValue)
-                else { return false }
-                context.draw(cgImage, in: CGRect(
-                    x: 0, y: 0, width: width, height: height))
-                return true
-            }
-            guard drawn else { return false }
-            let size = CGSize(width: width, height: height)
-            if texture == nil || snapshotTextureSize != size {
-                let descriptor = MTLTextureDescriptor
-                    .texture2DDescriptor(
-                        pixelFormat: .bgra8Unorm,
-                        width: width, height: height,
-                        mipmapped: false)
-                descriptor.usage = .shaderRead
-                descriptor.storageMode = .shared
-                texture = device.makeTexture(
-                    descriptor: descriptor)
-                snapshotTextureSize = size
-            }
-            guard let texture else { return false }
-            snapshotBytes.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                texture.replace(
-                    region: MTLRegionMake2D(
-                        0, 0, width, height),
-                    mipmapLevel: 0, withBytes: base,
-                    bytesPerRow: bytesPerRow)
-            }
-            return true
+                  device != nil, let textureCache
+            else { return nil }
+            var cvTexture: CVMetalTexture?
+            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let height = CVPixelBufferGetHeight(pixelBuffer)
+            guard width > 0, height > 0,
+                  CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, textureCache,
+                    pixelBuffer, nil, .bgra8Unorm,
+                    width, height, 0,
+                    &cvTexture) == kCVReturnSuccess,
+                  let cvTexture,
+                  let metalTexture =
+                    CVMetalTextureGetTexture(cvTexture)
+            else { return nil }
+            texture = metalTexture
+            report(.live)
+            return cvTexture
         }
 
         private static let shaderSource = """
@@ -3044,7 +2996,11 @@ private struct PanoramaView: UIViewRepresentable {
                 coord::normalized, filter::linear,
                 s_address::repeat,
                 t_address::clamp_to_edge);
-            return tex.sample(s, uv);
+            // Alpha forced opaque: mpv's bgr0 tap leaves
+            // the 4th byte undefined (often 0), which made
+            // the whole panorama transparent over the
+            // backend view.
+            return float4(tex.sample(s, uv).rgb, 1.0);
         }
         """
     }

@@ -225,8 +225,17 @@ struct MeView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                // Exactly three rows （清透玻璃/原版深色/跟随系统）.
+                // The theme-effective probe used to be a 4th
+                // Color.clear row — List gave it a full-height
+                // black grouped bar （多出一栏）. It now lives
+                // on the section header, not a row.
                 meSection(id: "theme", title: "主题",
-                          rowCount: PBThemeStyle.allCases.count) {
+                          rowCount: PBThemeStyle.allCases.count,
+                          probeID: "theme-effective",
+                          probeValue: "\(themeStore.style.rawValue)-"
+                            + (themeStore.isLight
+                               ? "light" : "dark")) {
                     ForEach(PBThemeStyle.allCases) { style in
                         Button {
                             // No toast: the whole UI restyling
@@ -234,8 +243,13 @@ struct MeView: View {
                             // feedback. (The shell no longer
                             // rebuilds on switch — that .id
                             // destroyed navigation stacks.)
+                            // Animated so the restyle is
+                            // visibly immediate on tap.
                             PBHaptics.tap()
-                            themeStore.style = style
+                            withAnimation(
+                                .easeInOut(duration: 0.25)) {
+                                themeStore.style = style
+                            }
                         } label: {
                             HStack {
                                 Label(style.label,
@@ -269,12 +283,6 @@ struct MeView: View {
                             themeStore.style == style
                                 ? .isSelected : [])
                     }
-                    Color.clear
-                        .frame(height: 0)
-                        .accessibilityIdentifier("theme-effective")
-                        .accessibilityValue(
-                            "\(themeStore.style.rawValue)-"
-                            + (PBTheme.isLight ? "light" : "dark"))
                 }
 
                 meSection(id: "about", title: "关于",
@@ -294,15 +302,23 @@ struct MeView: View {
                     LabeledContent("最低系统", value: "iOS 16.0")
                 }
             }
-            .pbToast($toast)
-            .scrollContentBackground(.hidden)
-            .safeAreaInset(edge: .bottom) {
-                Color.clear.frame(height: PBLayout.tabClearance)
-            }
-            .listRowBackground(PBTheme.rowFill)
+            // Row background directly on the List (and again
+            // per-section in meSection): it used to sit
+            // outside pbToast/safeAreaInset wrappers with the
+            // near-invisible PBTheme.rowFill, so rows kept
+            // the default black grouped background on device
+            // and a theme switch only showed after 切 App.
+            // PBGlassRowBackground observes themeStore
+            // itself, so rows restyle on tap in place.
+            .listRowBackground(PBGlassRowBackground())
             .listRowSeparatorTint(themeStore.isLight
                 ? Color.black.opacity(0.12)
                 : Color.white.opacity(0.12))
+            .scrollContentBackground(.hidden)
+            .pbToast($toast)
+            .safeAreaInset(edge: .bottom) {
+                Color.clear.frame(height: PBLayout.tabClearance)
+            }
             .pbContentWidth(sizeClass == .regular
                             ? PBLayout.column : .infinity)
             .pbGlassBackground()
@@ -379,6 +395,7 @@ struct MeView: View {
     @ViewBuilder
     private func meSection<Content: View>(
         id: String, title: String, rowCount: Int,
+        probeID: String? = nil, probeValue: String? = nil,
         @ViewBuilder content: () -> Content) -> some View {
         if MeSectionFolding.shouldFold(rowCount: rowCount) {
             let expanded = MeSectionFolding
@@ -411,13 +428,29 @@ struct MeView: View {
                 .accessibilityValue(expanded ? "已展开" : "已收起")
                 .accessibilityAddTraits(
                     expanded ? .isSelected : [])
+                .listRowBackground(
+                    PBGlassRowBackground())
                 if expanded {
                     content()
+                        .listRowBackground(
+                            PBGlassRowBackground())
                 }
             }
         } else {
-            Section(title) {
+            Section {
                 content()
+                    .listRowBackground(
+                        PBGlassRowBackground())
+            } header: {
+                // Probe (theme-effective) rides the header
+                // text instead of a 4th invisible row.
+                if let probeID {
+                    Text(title)
+                        .accessibilityIdentifier(probeID)
+                        .accessibilityValue(probeValue ?? "")
+                } else {
+                    Text(title)
+                }
             }
         }
     }

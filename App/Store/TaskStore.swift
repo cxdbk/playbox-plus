@@ -38,6 +38,31 @@ final class TaskStore: ObservableObject {
         documentsDirectory.appendingPathComponent("Downloads", isDirectory: true)
     }
 
+    /// Downloads is the sandbox Documents/Downloads (not a
+    /// mounted folder). A plain file sitting at that path
+    /// (copied in via the Files app, stray payload) made
+    /// every finished download fail to land with a
+    /// permission error at 100%: move the blocker aside
+    /// (preserved, not deleted) and recreate the directory.
+    /// DownloadLanding repeats this check at landing time;
+    /// doing it at launch keeps 本地文件/engines consistent.
+    func ensureDownloadsDirectory() {
+        var isDir: ObjCBool = false
+        if fileManager.fileExists(
+            atPath: downloadsDirectory.path,
+            isDirectory: &isDir), !isDir.boolValue {
+            let aside = documentsDirectory
+                .appendingPathComponent(
+                    "Downloads-冲突文件-"
+                    + "\(Int(Date().timeIntervalSince1970))")
+            try? fileManager.moveItem(
+                at: downloadsDirectory, to: aside)
+        }
+        try? fileManager.createDirectory(
+            at: downloadsDirectory,
+            withIntermediateDirectories: true)
+    }
+
     private var storeURL: URL {
         documentsDirectory.appendingPathComponent("tasks.json")
     }
@@ -66,7 +91,7 @@ final class TaskStore: ObservableObject {
         // loads persisted tasks; engine wiring, cloud polling
         // and resumable-task restart happen in bootstrap(),
         // after the UI is up.
-        try? fileManager.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+        ensureDownloadsDirectory()
         PBLog.info("TaskStore init uitest=\(Self.isUITest)")
         guard !Self.isUITest else { return }
         load()

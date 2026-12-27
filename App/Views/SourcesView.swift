@@ -17,6 +17,12 @@ struct SourcesView: View {
     @State private var toast: PBToast?
     @State private var showSourcePopup = false
     @State private var showManage = false
+    /// Persisted mirror of showManage （源管理 sheet):
+    /// 切别的软件复制再回来（进程被回收/场景丢弃）后
+    /// 重新打开源管理，而不是落回视频源根页。See
+    /// PBPresentedRestore in NavigationRestoration.
+    @SceneStorage("pb-sheet-sources-manage-v1")
+    private var storedShowManage = false
     @State private var categories: [SourceCategory] = []
     @State private var categoryID = ""
     @State private var page = 1
@@ -182,6 +188,9 @@ struct SourcesView: View {
                 storageKey: PBNavRestore.sourcesKey) {
                 PBNavRestore.sanitizedSourcePath($0)
             }
+            .pbRestorePresented(
+                $showManage, stored: $storedShowManage,
+                storageKey: PBNavRestore.sourcesManageKey)
         }
     }
 
@@ -1089,9 +1098,17 @@ struct SourceDetailView: View {
                     withIntermediateDirectories: true)
                 let ext = url.pathExtension.isEmpty
                     ? "mp4" : url.pathExtension
+                // Title/episode names can contain "/" or ":",
+                // which would turn the destination into a
+                // nested/invalid path and fail landing at
+                // 100%. No pre-delete either: the old file
+                // stays until the new one has landed
+                // (DownloadLanding replaces / uniquifies).
+                let safeName = "\(video.title)-\(episode.name)"
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: ":", with: "_")
                 let dest = downloads.appendingPathComponent(
-                    "\(video.title)-\(episode.name).\(ext)")
-                try? FileManager.default.removeItem(at: dest)
+                    "\(safeName).\(ext)")
                 // Through the download queue (v1.8.66): waits
                 // its turn, 任务 tab shows speed/size/ETA.
                 try await DownloadQueue.shared.perform(
@@ -1115,14 +1132,25 @@ struct SourceDetailView: View {
 
 struct SourceManageView: View {
     @ObservedObject private var store = VideoSourceStore.shared
-    @State private var newName = ""
-    @State private var newAPI = ""
+    // SceneStorage for the half-typed custom-add fields:
+    // copying a name/address from another app and coming
+    // back (even after process death, scene kept) keeps
+    // what was typed, matching the sheet restore above.
+    // importURL stays @State — it can carry a ;pk; key —
+    // and token inputs stay @State/Keychain-only.
+    @SceneStorage("pb-source-manage-new-name")
+    private var newName = ""
+    @SceneStorage("pb-source-manage-new-api")
+    private var newAPI = ""
     @State private var importURL = ""
     @State private var importing = false
     @State private var toast: PBToast?
     @State private var tokenInputs: [UUID: String] = [:]
     @State private var verifySource: VideoSource?
     @State private var verifyRefresh = 0
+    // JavDB custom domain input (persisted value lives
+    // in JavDBClient.customDomain / UserDefaults).
+    @State private var javdbDomainInput = ""
 
     var body: some View {
         List {
@@ -1254,10 +1282,91 @@ struct SourceManageView: View {
                                 .accessibilityIdentifier(
                                     "source-token-status-\(source.name)")
                         }
+                        if source.kind == "javdb" {
+                            // Region block （版权地区禁止）:
+                            // custom domain persisted and
+                            // tried first; built-in mirrors
+                            // rotate automatically on
+                            // 403 / region-block.
+                            HStack(spacing: 8) {
+                                TextField(
+                                    "JavDB 自定义域名，如 javdb36.com（优先使用）",
+                                    text: $javdbDomainInput)
+                                    .font(.caption)
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                                    .accessibilityIdentifier(
+                                        "source-javdb-domain")
+                                Button("保存") {
+                                    let raw = javdbDomainInput
+                                        .trimmingCharacters(
+                                            in: .whitespacesAndNewlines)
+                                    if raw.isEmpty {
+                                        JavDBClient.customDomain = nil
+                                        toast = .ok(
+                                            "JavDB 自定义域名已清除，"
+                                            + "用内置备用域名轮换")
+                                    } else if let host = JavDBClient
+                                        .normalizedHost(raw) {
+                                        JavDBClient.customDomain = host
+                                        javdbDomainInput = host
+                                        toast = .ok(
+                                            "JavDB 自定义域名已保存："
+                                            + "\(host)（优先使用，"
+                                            + "过验证也打开它）")
+                                    } else {
+                                        toast = .warn(
+                                            "域名格式不对，填如 "
+                                            + "javdb36.com")
+                                        return
+                                    }
+                                    verifyRefresh += 1
+                                }
+                                .accessibilityIdentifier(
+                                    "source-javdb-domain-save")
+                                if JavDBClient.customDomain != nil {
+                                    Button("清除") {
+                                        JavDBClient.customDomain = nil
+                                        javdbDomainInput = ""
+                                        verifyRefresh += 1
+                                        toast = .ok(
+                                            "JavDB 自定义域名已清除")
+                                    }
+                                    .accessibilityIdentifier(
+                                        "source-javdb-domain-clear")
+                                }
+                            }
+                            .onAppear {
+                                javdbDomainInput =
+                                    JavDBClient.customDomain ?? ""
+                            }
+                            Text(JavDBClient.customDomain.map {
+                                "当前优先域名：\($0)（自定义）；"
+                                + "被封/403 时自动轮换内置备用域名。"
+                                + "若显示版权地区禁止，是节点地区被封："
+                                + "换节点地区，或换一个能打开的域名填这里。"
+                            } ?? "未填自定义域名：默认 javdb.com，"
+                                + "地区封锁/403 时自动轮换内置备用域名"
+                                + "（javdb36.com 等）。若仍显示版权地区"
+                                + "禁止，请换节点地区，或填一个能打开的"
+                                + "JavDB 域名到上面（优先使用）。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier(
+                                    "source-javdb-domain-status")
+                        }
                         if ["ltx", "javdb"]
                             .contains(source.kind) {
-                            let host = SourceClients
-                                .baseURL(source.apiBase)?
+                            // JavDB 过验证 opens the
+                            // effective (custom-first)
+                            // domain, so cookie status
+                            // checks that host too.
+                            let host = (source.kind == "javdb"
+                                ? JavDBClient
+                                    .effectiveBaseURL(
+                                        source: source)
+                                : SourceClients
+                                    .baseURL(source.apiBase))?
                                 .host ?? ""
                             let saved = verifyRefresh >= 0
                                 && SiteCookieStore.hasSaved(
@@ -1338,6 +1447,12 @@ extension SourceManageView {
 /// Player subtitle panel: import / online search / settings.
 struct SubtitleSheetView: View {
     var videoTitle: String
+    /// Opens PlayerView's on-picture position panel
+    /// (this sheet then dismisses itself): the sheet
+    /// covers the bottom of the picture on iPhone, so
+    /// position is fine-tuned there with the sample
+    /// subtitle visible on the video.
+    var onAdjustPosition: (() -> Void)?
     @ObservedObject private var store = SubtitleStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
@@ -1348,8 +1463,10 @@ struct SubtitleSheetView: View {
     @State private var apiKey = KeychainStore.get(
         "opensubtitles-api-key") ?? ""
 
-    init(videoTitle: String) {
+    init(videoTitle: String,
+         onAdjustPosition: (() -> Void)? = nil) {
         self.videoTitle = videoTitle
+        self.onAdjustPosition = onAdjustPosition
         _keyword = State(initialValue: videoTitle)
     }
 
@@ -1444,13 +1561,8 @@ struct SubtitleSheetView: View {
                     // overlay on every kernel and mirrored
                     // in the preview below.
                     HStack {
-                        Text(store.offsetX == 0
-                             ? "水平 居中"
-                             : String(
-                                format: "水平 %@ %.0f%%",
-                                store.offsetX > 0
-                                    ? "右移" : "左移",
-                                abs(store.offsetX) * 100))
+                        Text(SubtitlePosition
+                            .horizontalLabel(store.offsetX))
                         Slider(
                             value: $store.offsetX,
                             in: SubtitlePosition
@@ -1460,13 +1572,8 @@ struct SubtitleSheetView: View {
                                 "subtitle-offset-x")
                     }
                     HStack {
-                        Text(store.offsetY == 0
-                             ? "垂直 默认"
-                             : String(
-                                format: "垂直 %@ %.0f%%",
-                                store.offsetY > 0
-                                    ? "上移" : "下移",
-                                abs(store.offsetY) * 100))
+                        Text(SubtitlePosition
+                            .verticalLabel(store.offsetY))
                         Slider(
                             value: $store.offsetY,
                             in: SubtitlePosition
@@ -1475,10 +1582,22 @@ struct SubtitleSheetView: View {
                             .accessibilityIdentifier(
                                 "subtitle-offset-y")
                     }
+                    if let onAdjustPosition {
+                        Button {
+                            onAdjustPosition()
+                            dismiss()
+                        } label: {
+                            Label("在画面上调节位置（示例字幕实时跟随）",
+                                  systemImage:
+                                    "rectangle.on.rectangle")
+                        }
+                        .accessibilityIdentifier(
+                            "subtitle-adjust-on-video")
+                    }
                     Button {
                         store.resetPosition()
                     } label: {
-                        Label("重置字幕位置",
+                        Label("重置字幕位置（默认底部）",
                               systemImage:
                                 "arrow.counterclockwise")
                     }
@@ -1490,6 +1609,16 @@ struct SubtitleSheetView: View {
                     // the player overlay, scaled to this
                     // stage (default = bottom-centre).
                     GeometryReader { geo in
+                      let previewOffset = SubtitlePosition
+                        .pixelOffset(
+                            horizontal: store.offsetX,
+                            vertical: store.offsetY,
+                            in: geo.size,
+                            // Stage's own bottom padding
+                            // below: slider bottom end is
+                            // 贴底 here exactly as on the
+                            // picture.
+                            bottomInset: 12)
                       ZStack(alignment: .bottom) {
                         Color.black.opacity(0.85)
                         // Centre guide, so horizontal
@@ -1522,21 +1651,8 @@ struct SubtitleSheetView: View {
                                 in: RoundedRectangle(
                                     cornerRadius: 8))
                             .padding(.bottom, 12)
-                            .offset(
-                                x: SubtitlePosition
-                                    .pixelOffset(
-                                        horizontal:
-                                            store.offsetX,
-                                        vertical:
-                                            store.offsetY,
-                                        in: geo.size).width,
-                                y: SubtitlePosition
-                                    .pixelOffset(
-                                        horizontal:
-                                            store.offsetX,
-                                        vertical:
-                                            store.offsetY,
-                                        in: geo.size).height)
+                            .offset(x: previewOffset.width,
+                                    y: previewOffset.height)
                       }
                     }
                     .frame(height: 220)

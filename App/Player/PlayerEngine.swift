@@ -205,9 +205,17 @@ extension PlayerBackend {
 }
 
 /// Read-only decoded-frame access for the VR 360 panorama
-/// renderer (PlayerView.PanoramaView). Only the system
-/// kernel can vend frames this way; VLC/mpv do not conform
-/// and the panorama falls back to backend-view snapshots.
+/// renderer (PlayerView.PanoramaView). Every kernel vends
+/// real decoded frames, never view snapshots (GPU surfaces
+/// do not composite into snapshots — that was the
+/// 取帧失败 on VLC/mpv):
+/// - 系统： AVPlayerItemVideoOutput, zero-copy.
+/// - mpv: libmpv render API (SW) in a tap-mode backend.
+/// - VLC: libvlc vmem callbacks in a tap-mode backend
+///   (snapshot-API fallback if vmem cannot install).
+/// Tap-mode backends have no on-screen VO of their own; the
+/// panorama layer is their picture. PlayerController
+/// recreates VLC/mpv backends in tap mode while VR is on.
 protocol PanoramaFrameProviding: AnyObject {
     /// Latest decoded frame as a BGRA, Metal-compatible
     /// pixel buffer, or nil if none is available yet.
@@ -293,6 +301,18 @@ final class PlayerController: ObservableObject {
     private var pendingKernel: PlayerKernel?
     private var switchStartedAt = Date()
     private var wasPlayingBeforeSwitch = false
+    /// VR 360 panorama is on: VLC/mpv backends must be
+    /// created in frame-tap mode (render API / vmem) because
+    /// their normal VO surfaces cannot be captured. The
+    /// system kernel vends frames either way and is never
+    /// recreated for VR. backendPanoramaMode records the
+    /// mode the live backend was actually created with, so
+    /// a failed/queued recreate is retried instead of
+    /// assumed done.
+    private(set) var panoramaMode = false
+    private var backendPanoramaMode = false
+    private var incomingPanoramaMode = false
+    private var preparedPanoramaMode = false
     private var noPictureSince: Date?
     private var pictureRecoveries = 0
     private var bufferingSince: Date?
@@ -315,6 +335,40 @@ final class PlayerController: ObservableObject {
     private var sawFirstFrame = false
     static let firstFrameDeadline: TimeInterval = 12
 
+    /// Backend factory honouring panoramaMode: VLC/mpv get
+    /// their frame-tap variant while VR is on (their normal
+    /// VO surfaces cannot be captured), the system kernel
+    /// vends frames in both modes.
+    private func makeBackend(_ kernel: PlayerKernel)
+        -> PlayerBackend {
+        switch kernel {
+        case .vlc: return VLCBackend(panoramaTap: panoramaMode)
+        case .mpv: return MPVBackend(panoramaTap: panoramaMode)
+        default: return AVBackend()
+        }
+    }
+
+    /// VR toggled. VLC/mpv cannot switch between their VO
+    /// surface and the frame tap in place (mpv's vo is fixed
+    /// at initialize; libvlc copies vmem callbacks when the
+    /// vout opens), so recreate the same kernel in the new
+    /// mode at the current position through the existing
+    /// switch machinery — old picture stays up until the
+    /// tap backend has frames, and a failure rolls back to
+    /// the original picture instead of black.
+    func setPanoramaMode(_ enabled: Bool) {
+        guard panoramaMode != enabled else { return }
+        panoramaMode = enabled
+        guard backend != nil, url != nil,
+              kernel != .system,
+              backendPanoramaMode != enabled
+                || isSwitchingKernel else { return }
+        // Same-kernel recreate; queued behind an in-flight
+        // switch via pendingKernel, and drainPendingKernel
+        // re-checks the mode mismatch when it runs.
+        switchKernel(kernel, forceRecreate: true)
+    }
+
     /// Create the backend early (VLC/mpv init is not free) while
     /// the cloud signed URL is still being fetched, so the two
     /// waits overlap instead of stacking (v1.8 slow-start fix).
@@ -327,14 +381,11 @@ final class PlayerController: ObservableObject {
             : preference
         guard backend == nil else { return }
         preparedKernel = resolved
+        preparedPanoramaMode = panoramaMode
         kernel = resolved
-        let created: PlayerBackend
-        switch resolved {
-        case .vlc: created = VLCBackend()
-        case .mpv: created = MPVBackend()
-        default: created = AVBackend()
-        }
+        let created = makeBackend(resolved)
         backend = created
+        backendPanoramaMode = panoramaMode
         created.setAspect(aspect)
         created.setRate(rate)
         objectWillChange.send()
@@ -360,7 +411,8 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    func switchKernel(_ next: PlayerKernel) {
+    func switchKernel(_ next: PlayerKernel,
+                      forceRecreate: Bool = false) {
         guard let url else { return }
         if isSwitchingKernel {
             pendingKernel = next
@@ -369,7 +421,13 @@ final class PlayerController: ObservableObject {
         autoMode = next == .auto
         let resolved = autoMode
             ? PlayerKernel.resolved(url: url, title: title) : next
-        guard resolved != kernel, backend != nil else {
+        // Same kernel is a no-op unless the live backend was
+        // created for the other panorama mode (VR toggle) —
+        // then it must be recreated in the new mode.
+        let modeMismatch = resolved != .system
+            && backendPanoramaMode != panoramaMode
+        guard resolved != kernel || forceRecreate
+                || modeMismatch, backend != nil else {
             if backend == nil { activate(resolved, startAt: currentTime) }
             return
         }
@@ -384,16 +442,12 @@ final class PlayerController: ObservableObject {
         backend?.pause()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isSwitchingKernel else { return }
-            let created: PlayerBackend
-            switch resolved {
-            case .vlc: created = VLCBackend()
-            case .mpv: created = MPVBackend()
-            default: created = AVBackend()
-            }
+            let created = self.makeBackend(resolved)
             created.setAspect(self.aspect)
             created.setRate(self.rate)
             self.incomingBackend = created
             self.incomingKernel = resolved
+            self.incomingPanoramaMode = self.panoramaMode
             self.objectWillChange.send()
             // Load after the incoming view is in the hierarchy
             // (VLC/mpv defer to didMoveToWindow otherwise and
@@ -420,6 +474,7 @@ final class PlayerController: ObservableObject {
             let old = backend
             backend = incoming
             kernel = target
+            backendPanoramaMode = incomingPanoramaMode
             triedKernels.insert(target)
             incomingBackend = nil
             incomingKernel = nil
@@ -469,20 +524,20 @@ final class PlayerController: ObservableObject {
         stallHintShown = false
         stallHint = nil
         let created: PlayerBackend
-        if let backend, preparedKernel == kernel {
+        if let backend, preparedKernel == kernel,
+           preparedPanoramaMode == panoramaMode {
             // Reuse the backend created by prepare() during the
             // signed-URL fetch instead of paying init again.
+            // A prepared backend for the other panorama mode
+            // cannot be reused: its VO/tap choice is fixed.
             created = backend
         } else {
             backend?.teardown()
-            switch kernel {
-            case .vlc: created = VLCBackend()
-            case .mpv: created = MPVBackend()
-            default: created = AVBackend()
-            }
+            created = makeBackend(kernel)
         }
         preparedKernel = nil
         backend = created
+        backendPanoramaMode = panoramaMode
         created.setAspect(aspect)
         created.setRate(rate)
         if let url {
@@ -528,17 +583,38 @@ final class PlayerController: ObservableObject {
         if newInfo != videoInfo { videoInfo = newInfo }
         // No-picture watchdog: playing (audio/time advancing)
         // but no video surface for >3s — VLC first-open black
-        // screen. Re-hang the drawable, twice at most per
-        // activation so audio-only files are not churned.
+        // screen, mpv VO/upload failure. Re-hang the
+        // drawable twice; if there is still no picture and
+        // the kernel knows a decoded video size (so this is
+        // not an audio-only file), give up on this kernel:
+        // switch to the next untried one with a hint, even
+        // in manual mode — black-with-audio forever was the
+        // device report, and the error/first-frame fallback
+        // never fired because time advancing counted as a
+        // first frame. All kernels tried: surface the error
+        // overlay instead of silent black.
         if isPlaying, currentTime > 1, !hasVideoOutput,
-           errorText == nil {
+           errorText == nil, !isSwitchingKernel {
             if noPictureSince == nil { noPictureSince = Date() }
             if let since = noPictureSince,
-               Date().timeIntervalSince(since) > 3,
-               pictureRecoveries < 2 {
-                pictureRecoveries += 1
-                noPictureSince = Date()
-                backend.recoverVideoOutput()
+               Date().timeIntervalSince(since) > 3 {
+                if pictureRecoveries < 2 {
+                    pictureRecoveries += 1
+                    noPictureSince = Date()
+                    backend.recoverVideoOutput()
+                } else if backend.videoInfo != nil {
+                    let failedKernel = kernel
+                    if [.system, .vlc, .mpv].contains(
+                        where: { !triedKernels.contains($0) }) {
+                        noPictureSince = nil
+                        pictureRecoveries = 0
+                        fallback()
+                        stallHint = "\(failedKernel.label) 内核无画面，已自动切 \(kernel.label) 内核"
+                    } else {
+                        errorText = "\(failedKernel.label) 内核无画面（只有声音），请换内核或重试"
+                        isBuffering = false
+                    }
+                }
             }
         } else {
             noPictureSince = nil
@@ -962,7 +1038,8 @@ final class PlayerLayerView: UIView {
 
 // MARK: - VLCKit backend
 
-final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
+final class VLCBackend: NSObject, PlayerBackend,
+    VLCMediaPlayerDelegate, PanoramaFrameProviding {
     // Stored subtype does not satisfy `var view: UIView { get }`
     // (run #37 compile error); expose it computed, like AV/MPV.
     private let videoView = VLCVideoView()
@@ -1000,8 +1077,22 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     /// to VLC). Defer play() until the view is in a window.
     private var pendingPlay = false
     private let relayouts = DelayedRelayout()
+    /// VR frame tap: libvlc vmem callbacks replace the
+    /// drawable vout (installed in init, before any media,
+    /// because libvlc copies the callbacks when the vout
+    /// opens). If installation fails on this VLCKit build
+    /// (no exposed player pointer / symbols), the drawable
+    /// stays and panorama frames come from the public
+    /// snapshot API instead — slower, still real frames.
+    private let panoramaTap: Bool
+    private var vmem: VLCVMemInstallation?
+    private var snapshotPool = BGRAPixelBufferPool()
+    private var snapshotBuffer: CVPixelBuffer?
+    private var snapshotRequestedAt: TimeInterval = 0
+    private var lastSnapshotID: ObjectIdentifier?
 
-    override init() {
+    init(panoramaTap: Bool = false) {
+        self.panoramaTap = panoramaTap
         super.init()
         videoView.backgroundColor = .black
         videoView.clipsToBounds = true
@@ -1010,7 +1101,16 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         // autoresizing would shift it left on bounds change.
         drawableView.autoresizingMask = []
         videoView.addSubview(drawableView)
-        player.drawable = drawableView
+        if panoramaTap {
+            vmem = VLCVMemInstaller.install(player: player)
+        }
+        if vmem == nil {
+            // Normal mode, or tap mode on the snapshot
+            // fallback: libvlc renders into the drawable.
+            // With vmem installed the drawable must stay
+            // unset or libvlc prefers it over the callbacks.
+            player.drawable = drawableView
+        }
         player.delegate = self
         videoView.onLayout = { [weak self] in
             // Defer out of layoutSubviews: pushing crop/aspect
@@ -1037,28 +1137,85 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     }
 
     /// Drawable is usable only in a window with a non-zero
-    /// laid-out size.
+    /// laid-out size. Vmem tap mode needs no drawable at
+    /// all — frames go to memory, so playback can start
+    /// before the view is in a window.
     private var drawableReady: Bool {
-        videoView.window != nil
-            && videoView.bounds.width > 0
-            && videoView.bounds.height > 0
+        vmem != nil
+            || (videoView.window != nil
+                && videoView.bounds.width > 0
+                && videoView.bounds.height > 0)
     }
 
     private func flushPendingPlay() {
         guard pendingPlay, drawableReady else { return }
         pendingPlay = false
-        drawableView.frame = videoView.bounds
-        player.drawable = drawableView
+        if vmem == nil {
+            drawableView.frame = videoView.bounds
+            player.drawable = drawableView
+        }
         player.play()
         appliedAspect = nil
         applyAspect()
     }
 
     var hasVideoOutput: Bool {
-        player.videoSize.width > 0 && player.videoSize.height > 0
+        if let vmem {
+            // A displayed vmem frame is the picture; before
+            // the first one, hasVideoOut + a decoded size
+            // says the vout exists and frames are coming.
+            return vmem.tap.hasFrame
+                || (player.hasVideoOut
+                    && player.videoSize.width > 0
+                    && player.videoSize.height > 0)
+        }
+        return player.videoSize.width > 0
+            && player.videoSize.height > 0
+    }
+
+    /// Latest decoded frame for the panorama shader.
+    /// Vmem: the last displayed BGRA buffer. Snapshot
+    /// fallback: request a snapshot at ~10 fps (async file
+    /// write inside VLCKit; lastSnapshot is the image) and
+    /// vend the converted buffer between requests.
+    func panoramaPixelBuffer() -> CVPixelBuffer? {
+        guard panoramaTap else { return nil }
+        if let vmem {
+            return vmem.tap.latestFrame()
+        }
+        if let image = player.lastSnapshot,
+           ObjectIdentifier(image) != lastSnapshotID,
+           let cgImage = image.cgImage {
+            lastSnapshotID = ObjectIdentifier(image)
+            snapshotBuffer = snapshotPool.makeBuffer(
+                from: cgImage)
+        }
+        let now = CACurrentMediaTime()
+        if player.isPlaying,
+           now - snapshotRequestedAt >= 0.1 {
+            snapshotRequestedAt = now
+            let size = panoramaTapSize(
+                videoWidth: Int(player.videoSize.width),
+                videoHeight: Int(player.videoSize.height))
+            let path = NSTemporaryDirectory()
+                + "playbox-vr-snapshot.jpg"
+            player.saveVideoSnapshotAt(
+                path,
+                withWidth: Int32(size.width),
+                andHeight: Int32(size.height))
+        }
+        return snapshotBuffer
     }
 
     func recoverVideoOutput() {
+        if vmem != nil {
+            // No drawable to re-hang; if the vout never
+            // produced a frame, a play nudge is all that is
+            // safe without losing position. The controller
+            // watchdog switches kernel if it stays black.
+            if !player.isPlaying { player.play() }
+            return
+        }
         // Re-hang the drawable so libVLC recreates the vout
         // against the current, laid-out bounds.
         guard drawableReady else {
@@ -1080,6 +1237,10 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     private var settledLandscape: Bool?
 
     func relayout() {
+        // Vmem frames have no drawable geometry to fix, and
+        // the settled pass below would re-hang a drawable
+        // over the callbacks.
+        guard vmem == nil else { return }
         // Force past the applied-size cache and repeat after
         // the rotation animation: the drawable frame computed
         // from an intermediate size left the picture squeezed
@@ -1214,10 +1375,14 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         appliedSize = .zero
         appliedVideoSize = .zero
         cachedVideoInfo = nil
+        snapshotBuffer = nil
+        lastSnapshotID = nil
         if drawableReady {
             pendingPlay = false
-            drawableView.frame = videoView.bounds
-            player.drawable = drawableView
+            if vmem == nil {
+                drawableView.frame = videoView.bounds
+                player.drawable = drawableView
+            }
             player.play()
             applyAspect()
         } else {
@@ -1285,6 +1450,9 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
     }
 
     private func applyAspect() {
+        // Vmem tap vends the whole equirect frame; crop /
+        // aspect state must not cut it before the shader.
+        guard vmem == nil else { return }
         // Nothing to configure before media is set (setAspect
         // runs in activate() before load()); the stored aspect
         // is applied in load() and again on .playing.
@@ -1371,6 +1539,14 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         relayouts.cancel()
         player.delegate = nil
         player.drawable = nil
+        // Detach vmem callbacks so no new vout picks them
+        // up; a vout that already copied them may still
+        // call into the tap until it closes, so the tap's
+        // opaque retain is released only after stop()
+        // returns (below), never here.
+        let installation = vmem
+        vmem = nil
+        installation?.uninstall()
         // libVLC stop() joins its input/vout threads and can
         // block for seconds on a network stream; doing it on
         // the main thread froze the whole UI on every kernel
@@ -1378,6 +1554,8 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         let stopping = player
         DispatchQueue.global(qos: .userInitiated).async {
             stopping.stop()
+            installation?.tap.invalidate()
+            installation?.releaseOpaque()
         }
     }
 }

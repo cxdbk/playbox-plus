@@ -205,7 +205,7 @@ enum CloudFileDownloader {
     private static func reconnect(identifier: String) {
         guard let record = pending()[identifier],
               let destination = record["destination"]
-                .map(URL.init(fileURLWithPath:)) else { return }
+                .map(resolvedDestination) else { return }
         let delegate = DownloadDelegate(
             identifier: identifier, destination: destination,
             expectedSize: Int64(record["expected"] ?? "") ?? 0,
@@ -222,16 +222,60 @@ enum CloudFileDownloader {
         session.getAllTasks { _ in }
     }
 
+    /// Persist the destination relative to Documents when it
+    /// lives there (every current caller: Documents/Downloads,
+    /// the app sandbox — NOT a mounted folder). The absolute
+    /// container path embeds the sandbox UUID, which changes
+    /// on reinstall / sideload update; a background download
+    /// reconnected after that tried to move its finished file
+    /// into the OLD container and died with "no permission"
+    /// at 100%, losing the file. Relative paths re-resolve
+    /// against the current container on relaunch.
     static func registerPending(identifier: String,
                                 destination: URL,
                                 expectedSize: Int64) {
         lock.lock(); defer { lock.unlock() }
         var all = pendingLocked()
         all[identifier] = [
-            "destination": destination.path,
+            "destination": storedDestination(destination),
             "expected": String(expectedSize),
         ]
         UserDefaults.standard.set(all, forKey: pendingKey)
+    }
+
+    private static var documentsDirectory: URL? {
+        FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first
+    }
+
+    private static func storedDestination(_ destination: URL) -> String {
+        let path = destination.standardizedFileURL.path
+        if let documents = documentsDirectory {
+            let root = documents.standardizedFileURL.path
+            if path.hasPrefix(root + "/") {
+                return "relative:"
+                    + String(path.dropFirst(root.count + 1))
+            }
+        }
+        return path
+    }
+
+    /// Inverse of storedDestination. Also repairs legacy
+    /// records that stored the absolute path: anything after
+    /// "/Documents/" is re-rooted in the current container,
+    /// so a stale-UUID path still lands in Downloads.
+    private static func resolvedDestination(_ stored: String) -> URL {
+        if stored.hasPrefix("relative:"),
+           let documents = documentsDirectory {
+            return documents.appendingPathComponent(
+                String(stored.dropFirst("relative:".count)))
+        }
+        if let range = stored.range(of: "/Documents/"),
+           let documents = documentsDirectory {
+            return documents.appendingPathComponent(
+                String(stored[range.upperBound...]))
+        }
+        return URL(fileURLWithPath: stored)
     }
 
     static func clearPending(identifier: String) {
@@ -419,6 +463,183 @@ private final class DownloadRunner: @unchecked Sendable {
     }
 }
 
+/// Landing a finished CFNetworkDownload tmp file (真机:
+/// 下载 100% 后移动到 Downloads 无权限失败、文件丢失).
+/// Downloads is the sandbox Documents/Downloads, so no
+/// bookmark is normally needed — but the old code swallowed
+/// createDirectory/removeItem errors with try? and then let
+/// moveItem fail raw (English error, tmp deleted by the
+/// system when the delegate returns). Failure modes seen /
+/// possible: stale absolute container path after reinstall
+/// (fixed in registerPending), a same-named folder sitting
+/// at the destination, a plain file blocking the Downloads
+/// directory, destination parent not writable, device
+/// locked / file-protection. This helper re-activates any
+/// security scope on the destination, ensures the parent
+/// directory exists and is writable, never deletes a
+/// folder to make room, falls back move -> copy, and if the
+/// intended destination still refuses, lands the file in
+/// app-internal storage (Documents/Downloads re-resolved
+/// fresh, then Application Support) so a 100% download is
+/// never lost. Returns where the file actually landed.
+enum DownloadLanding {
+    static func land(tmp: URL, destination: URL) throws -> URL {
+        // Re-activate security scope in case the destination
+        // is (or becomes) a mounted/bookmarked folder; for
+        // sandbox paths this returns false and is a no-op.
+        let parent = destination.deletingLastPathComponent()
+        let scopedParent = parent
+            .startAccessingSecurityScopedResource()
+        let scopedDest = destination
+            .startAccessingSecurityScopedResource()
+        defer {
+            if scopedDest {
+                destination.stopAccessingSecurityScopedResource()
+            }
+            if scopedParent {
+                parent.stopAccessingSecurityScopedResource()
+            }
+        }
+        do {
+            return try land(tmp: tmp, at: destination)
+        } catch let primaryError {
+            // Intended destination refused: keep the file.
+            // First a fresh name in the same folder (covers a
+            // locked/protected same-name file), then app-
+            // internal storage re-resolved from scratch.
+            var candidates = [uniqueURL(for: destination)]
+            candidates += fallbackDirectories(
+                excluding: parent).map {
+                $0.appendingPathComponent(
+                    destination.lastPathComponent)
+            }
+            for target in candidates {
+                if let landed = try? land(tmp: tmp, at: target) {
+                    AppLog.log(
+                        "download landing fell back: "
+                        + "\(destination.lastPathComponent) -> "
+                        + "\(landed.path) "
+                        + "(\(primaryError.localizedDescription))",
+                        category: "download", level: .warning)
+                    return landed
+                }
+            }
+            throw NSError(
+                domain: "CloudFileDownloader", code: -2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "下载已完成，但保存文件失败："
+                    + "无法写入下载文件夹"
+                    + "（\(primaryError.localizedDescription)）。"
+                    + "请检查存储空间后重新下载"])
+        }
+    }
+
+    private static func fallbackDirectories(
+        excluding parent: URL) -> [URL] {
+        let fm = FileManager.default
+        var dirs: [URL] = []
+        if let documents = fm.urls(
+            for: .documentDirectory,
+            in: .userDomainMask).first {
+            dirs.append(documents.appendingPathComponent(
+                "Downloads", isDirectory: true))
+        }
+        if let support = fm.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask).first {
+            dirs.append(support.appendingPathComponent(
+                "Downloads", isDirectory: true))
+        }
+        dirs.append(fm.temporaryDirectory
+            .appendingPathComponent(
+                "PlayBoxDownloads", isDirectory: true))
+        let excluded = parent.standardizedFileURL.path
+        return dirs.filter {
+            $0.standardizedFileURL.path != excluded
+        }
+    }
+
+    private static func land(tmp: URL, at destination: URL)
+        throws -> URL {
+        let fm = FileManager.default
+        let parent = destination.deletingLastPathComponent()
+        try ensureWritableDirectory(parent)
+        var target = destination
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: target.path,
+                         isDirectory: &isDir) {
+            if isDir.boolValue {
+                // A folder (e.g. torrent payload) owns the
+                // name: never delete it, land beside it.
+                target = uniqueURL(for: destination)
+            } else if (try? fm.removeItem(at: target)) == nil {
+                target = uniqueURL(for: destination)
+            }
+        }
+        do {
+            try fm.moveItem(at: tmp, to: target)
+        } catch {
+            // Move can refuse across volumes / protection
+            // classes where a copy still works. The tmp file
+            // only lives until the delegate returns, so copy
+            // synchronously here.
+            try fm.copyItem(at: tmp, to: target)
+            try? fm.removeItem(at: tmp)
+        }
+        return target
+    }
+
+    private static func ensureWritableDirectory(_ dir: URL)
+        throws {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: dir.path,
+                         isDirectory: &isDir),
+           !isDir.boolValue {
+            // A plain file blocks the directory (copied in
+            // via Files app, half-finished payload…): move
+            // it aside, preserving it, then create the dir.
+            let aside = dir.deletingLastPathComponent()
+                .appendingPathComponent(
+                    dir.lastPathComponent + "-冲突文件-"
+                    + "\(Int(Date().timeIntervalSince1970))")
+            try fm.moveItem(at: dir, to: aside)
+            AppLog.log(
+                "download dir blocked by file, moved aside: "
+                + aside.lastPathComponent,
+                category: "download", level: .warning)
+        }
+        try fm.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        guard fm.isWritableFile(atPath: dir.path) else {
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileWriteNoPermissionError,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "下载文件夹不可写"])
+        }
+    }
+
+    private static func uniqueURL(for url: URL) -> URL {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        let base = url.deletingPathExtension()
+            .lastPathComponent
+        let ext = url.pathExtension
+        for n in 1...999 {
+            let name = ext.isEmpty
+                ? "\(base)-\(n)" : "\(base)-\(n).\(ext)"
+            let candidate = dir.appendingPathComponent(name)
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return dir.appendingPathComponent(
+            "\(base)-\(UUID().uuidString.prefix(8))"
+            + (ext.isEmpty ? "" : ".\(ext)"))
+    }
+}
+
 private final class DownloadDelegate: NSObject,
     URLSessionDownloadDelegate, @unchecked Sendable {
     let identifier: String
@@ -467,12 +688,18 @@ private final class DownloadDelegate: NSObject,
             return
         }
         do {
-            try? FileManager.default.createDirectory(
-                at: destination.deletingLastPathComponent(),
-                withIntermediateDirectories: true)
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(
-                at: location, to: destination)
+            // Synchronous landing (with internal-storage
+            // fallback) before returning: the system deletes
+            // the CFNetworkDownload tmp file afterwards.
+            let landed = try DownloadLanding.land(
+                tmp: location, destination: destination)
+            if landed.standardizedFileURL
+                != destination.standardizedFileURL {
+                AppLog.log(
+                    "download landed at fallback path: "
+                    + landed.lastPathComponent,
+                    category: "download", level: .warning)
+            }
             CloudFileDownloader.clearPending(
                 identifier: identifier)
             progress(DownloadProgressInfo(
@@ -480,6 +707,8 @@ private final class DownloadDelegate: NSObject,
                 totalBytes: max(expectedSize, 0)))
             finish(.success(()))
         } catch {
+            CloudFileDownloader.clearPending(
+                identifier: identifier)
             finish(.failure(error))
         }
     }
@@ -497,7 +726,7 @@ private final class DownloadDelegate: NSObject,
             CloudFileDownloader.clearPending(
                 identifier: identifier)
         }
-        finish(.failure(error))
+        finish(.failure(Self.chineseError(error)))
     }
 
     func urlSessionDidFinishEvents(
@@ -505,6 +734,39 @@ private final class DownloadDelegate: NSObject,
         CloudFileDownloader.finishBackgroundEvents(
             identifier: identifier)
         session.finishTasksAndInvalidate()
+    }
+
+    /// Raw URLSession errors are English ("The operation
+    /// couldn't be completed…"); the toast shows
+    /// localizedDescription verbatim, so map the common
+    /// codes to Chinese here.
+    static func chineseError(_ error: Error) -> Error {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else {
+            return error
+        }
+        let message: String
+        switch nsError.code {
+        case NSURLErrorCancelled:
+            return CancellationError()
+        case NSURLErrorTimedOut:
+            message = "下载超时，请检查网络后重试"
+        case NSURLErrorNotConnectedToInternet,
+             NSURLErrorNetworkConnectionLost:
+            message = "网络连接已断开，请检查网络后重试"
+        case NSURLErrorCannotFindHost,
+             NSURLErrorCannotConnectToHost,
+             NSURLErrorDNSLookupFailed:
+            message = "无法连接下载服务器，直链可能已过期"
+        case NSURLErrorSecureConnectionFailed:
+            message = "安全连接失败，请稍后重试"
+        default:
+            message = "下载失败（错误码 \(nsError.code)），请重试"
+        }
+        return NSError(
+            domain: "CloudFileDownloader",
+            code: nsError.code,
+            userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     private func finish(_ result: Result<Void, Error>) {

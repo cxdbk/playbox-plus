@@ -1,0 +1,519 @@
+import CoreGraphics
+import CoreVideo
+import Darwin
+import Foundation
+import ObjectiveC
+import VLCKit
+
+/// Real decoded-frame taps for the VR 360 panorama layer.
+///
+/// Why this exists: the previous VLC/mpv path snapshotted the
+/// backend *view* with drawHierarchy. GPU surfaces (mpv's
+/// CAMetalLayer via MoltenVK, VLC's sample-buffer/GL drawable)
+/// do not composite into a view snapshot, so the capture was
+/// uniformly black and VR reported 取帧失败 on every kernel
+/// except the system one. Frames must come from the decoder:
+///
+/// - 系统 (AVPlayer): AVPlayerItemVideoOutput, zero-copy
+///   (PlayerEngine.AVBackend, unchanged).
+/// - mpv: libmpv render API, MPV_RENDER_API_TYPE_SW into a
+///   BGRA CVPixelBuffer (MPVBackend panorama mode,
+///   vo=libmpv — the render API owns the VO, so it cannot
+///   coexist with the gpu-next wid surface; the controller
+///   recreates the backend in tap mode while VR is on).
+/// - VLC: libvlc vmem callbacks
+///   (libvlc_video_set_format_callbacks +
+///   libvlc_video_set_callbacks) into a BGRA
+///   CVPixelBufferPool, below. VLCKit does not expose the
+///   libvlc_media_player_t or the C symbols in its public
+///   headers, so the player pointer is read from the
+///   wrapper's ivar and the functions are resolved with
+///   dlsym; if either is unavailable in the pinned VLCKit
+///   build, installation fails cleanly and VLCBackend falls
+///   back to the public snapshot API
+///   (saveVideoSnapshotAt + lastSnapshot), which is also a
+///   real decoded frame, just slower.
+
+/// BGRA, Metal-compatible CVPixelBuffer pool, recreated when
+/// the frame size changes. Not thread-safe by itself: callers
+/// serialise (mpv render lock, VLC tap lock, main thread for
+/// snapshots).
+final class BGRAPixelBufferPool {
+    private var pool: CVPixelBufferPool?
+    private var poolSize = CGSize.zero
+
+    func makeBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        guard width > 0, height > 0 else { return nil }
+        let size = CGSize(width: width, height: height)
+        if pool == nil || poolSize != size {
+            let attributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String:
+                    kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                // IOSurface backing is what
+                // CVMetalTextureCacheCreateTextureFromImage
+                // needs for a zero-copy texture.
+                kCVPixelBufferIOSurfacePropertiesKey as String:
+                    [String: Any](),
+            ]
+            var created: CVPixelBufferPool?
+            guard CVPixelBufferPoolCreate(
+                kCFAllocatorDefault, nil,
+                attributes as CFDictionary,
+                &created) == kCVReturnSuccess,
+                let created else {
+                pool = nil
+                poolSize = .zero
+                return nil
+            }
+            pool = created
+            poolSize = size
+        }
+        guard let pool else { return nil }
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(
+            kCFAllocatorDefault, pool,
+            &buffer) == kCVReturnSuccess else { return nil }
+        return buffer
+    }
+
+    /// Bytes-per-row a buffer from this pool will have at the
+    /// given size (VLC's format callback must publish the
+    /// pitch before any frame is locked).
+    func bytesPerRow(width: Int, height: Int) -> Int? {
+        guard let probe = makeBuffer(width: width,
+                                     height: height)
+        else { return nil }
+        return CVPixelBufferGetBytesPerRow(probe)
+    }
+
+    func reset() {
+        pool = nil
+        poolSize = .zero
+    }
+
+    /// CGImage (VLC snapshot fallback) -> BGRA pixel buffer.
+    /// Memory row 0 is the image top, matching the panorama
+    /// shader's v=0 at the equirect north pole.
+    func makeBuffer(from cgImage: CGImage) -> CVPixelBuffer? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard let buffer = makeBuffer(width: width,
+                                      height: height)
+        else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer),
+              let context = CGContext(
+                data: base, width: width, height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst
+                    .rawValue
+                    | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return nil }
+        context.draw(cgImage, in: CGRect(
+            x: 0, y: 0, width: width, height: height))
+        return buffer
+    }
+}
+
+/// Cap for panorama tap frames: equirect sources are commonly
+/// 3840x1920 or larger; the SW/vmem conversion and the Metal
+/// upload both scale with pixels, and 2048 wide is already
+/// past what a phone FOV slice can show. Aspect is preserved
+/// (the shader treats the whole frame as the panorama, so
+/// distorting it would bend the sphere).
+func panoramaTapSize(videoWidth: Int,
+                     videoHeight: Int) -> (width: Int,
+                                            height: Int) {
+    let maxWidth = 2048
+    guard videoWidth > 0, videoHeight > 0 else { return (0, 0) }
+    var width = videoWidth
+    var height = videoHeight
+    if width > maxWidth {
+        height = height * maxWidth / width
+        width = maxWidth
+    }
+    // Even dimensions: chroma subsampling in the decoders
+    // and the BGRA converters both prefer them.
+    width = max(2, width & ~1)
+    height = max(2, height & ~1)
+    return (width, height)
+}
+
+// MARK: - VLC vmem tap
+
+/// Owns the vmem frame pool and the latest displayed frame.
+/// libvlc calls lock/unlock/display on its vout thread;
+/// panoramaPixelBuffer() reads on the main thread. All state
+/// is behind one lock; the lock is never held across a libvlc
+/// call back into the player.
+final class VLCVMemTap {
+    private let lock = NSLock()
+    private let pool = BGRAPixelBufferPool()
+    private var negotiatedSize = CGSize.zero
+    private var latest: CVPixelBuffer?
+    /// Buffers handed to libvlc by lock() and not yet shown
+    /// by display(), as retained opaque pointers. A frame
+    /// libvlc drops never reaches display(); without pruning
+    /// its retain (and pool buffer) would leak per drop.
+    private var inFlight: [UnsafeMutableRawPointer] = []
+
+    var hasFrame: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return latest != nil
+    }
+
+    func latestFrame() -> CVPixelBuffer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latest
+    }
+
+    /// libvlc_video_format_cb: negotiate BGRA at (capped)
+    /// source size. Returns the number of picture buffers
+    /// libvlc may queue.
+    func setupFormat(
+        chroma: UnsafeMutablePointer<CChar>?,
+        width: UnsafeMutablePointer<UInt32>?,
+        height: UnsafeMutablePointer<UInt32>?,
+        pitches: UnsafeMutablePointer<UInt32>?,
+        lines: UnsafeMutablePointer<UInt32>?) -> UInt32 {
+        guard let chroma, let width, let height,
+              let pitches, let lines else { return 0 }
+        let size = panoramaTapSize(
+            videoWidth: Int(width.pointee),
+            videoHeight: Int(height.pointee))
+        guard size.width > 0, size.height > 0 else { return 0 }
+        // FourCC, not NUL-terminated: "BGRA".
+        let fourCC: [CChar] = [66, 71, 82, 65]
+        for index in 0..<4 { chroma[index] = fourCC[index] }
+        lock.lock()
+        negotiatedSize = CGSize(width: size.width,
+                                height: size.height)
+        let pitch = pool.bytesPerRow(width: size.width,
+                                     height: size.height)
+        lock.unlock()
+        guard let pitch, pitch >= size.width * 4 else { return 0 }
+        width.pointee = UInt32(size.width)
+        height.pointee = UInt32(size.height)
+        pitches[0] = UInt32(pitch)
+        lines[0] = UInt32(size.height)
+        return 3
+    }
+
+    /// Fixed-format variant (libvlc_video_set_format) for
+    /// builds without format callbacks: the size is chosen
+    /// up front and libvlc scales/converts into it.
+    func prepareFixedSize(width: Int, height: Int) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        negotiatedSize = CGSize(width: width, height: height)
+        return pool.bytesPerRow(width: width, height: height)
+    }
+
+    /// libvlc_video_lock_cb: hand libvlc a pool buffer's
+    /// base address; the returned pointer identifies the
+    /// picture to unlock/display.
+    func lockBuffer(
+        planes: UnsafeMutablePointer<UnsafeMutableRawPointer?>?)
+        -> UnsafeMutableRawPointer? {
+        guard let planes else { return nil }
+        lock.lock()
+        let size = negotiatedSize
+        let buffer = size.width > 0
+            ? pool.makeBuffer(width: Int(size.width),
+                              height: Int(size.height))
+            : nil
+        lock.unlock()
+        guard let buffer else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        guard let base = CVPixelBufferGetBaseAddress(buffer)
+        else {
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            return nil
+        }
+        planes[0] = base
+        let picture = Unmanaged.passRetained(buffer).toOpaque()
+        lock.lock()
+        inFlight.append(picture)
+        // Prune dropped frames (locked, never displayed):
+        // keep the newest few, release the rest so their
+        // pool buffers recycle.
+        while inFlight.count > 12 {
+            let dropped = inFlight.removeFirst()
+            Unmanaged<CVPixelBuffer>.fromOpaque(dropped)
+                .release()
+        }
+        lock.unlock()
+        return picture
+    }
+
+    /// libvlc_video_unlock_cb: decode copy is done; the
+    /// buffer stays retained (inFlight) until display, so
+    /// its contents cannot be recycled under the renderer.
+    func unlockBuffer(picture: UnsafeMutableRawPointer?) {
+        guard let picture else { return }
+        let buffer = Unmanaged<CVPixelBuffer>
+            .fromOpaque(picture).takeUnretainedValue()
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+    }
+
+    /// libvlc_video_display_cb: this frame is on screen now;
+    /// publish it as the panorama source.
+    func display(picture: UnsafeMutableRawPointer?) {
+        guard let picture else { return }
+        let buffer = Unmanaged<CVPixelBuffer>
+            .fromOpaque(picture).takeUnretainedValue()
+        lock.lock()
+        inFlight.removeAll { $0 == picture }
+        latest = buffer
+        lock.unlock()
+        // Balance lockBuffer's passRetained; `latest` now
+        // holds the strong reference.
+        Unmanaged<CVPixelBuffer>.fromOpaque(picture).release()
+    }
+
+    /// libvlc_video_cleanup_cb: vout closed. Drop the pool;
+    /// keep `latest` so a paused panorama does not blank.
+    func cleanup() {
+        lock.lock()
+        pool.reset()
+        negotiatedSize = .zero
+        lock.unlock()
+    }
+
+    /// Player stopped for good: release everything libvlc
+    /// might still reference. Only call after stop()
+    /// returns — libvlc copies the callback pointers when
+    /// the vout opens, so clearing them earlier does not
+    /// revoke a live vout's copy.
+    func invalidate() {
+        lock.lock()
+        let stranded = inFlight
+        inFlight = []
+        latest = nil
+        pool.reset()
+        negotiatedSize = .zero
+        lock.unlock()
+        for picture in stranded {
+            Unmanaged<CVPixelBuffer>.fromOpaque(picture)
+                .release()
+        }
+    }
+}
+
+/// C callbacks: non-capturing, the tap arrives via opaque.
+private enum VLCVMemCallbacks {
+    static func lock(
+        _ opaque: UnsafeMutableRawPointer?,
+        _ planes: UnsafeMutablePointer<UnsafeMutableRawPointer?>?)
+        -> UnsafeMutableRawPointer? {
+        guard let opaque else { return nil }
+        return Unmanaged<VLCVMemTap>.fromOpaque(opaque)
+            .takeUnretainedValue().lockBuffer(planes: planes)
+    }
+    static func unlock(
+        _ opaque: UnsafeMutableRawPointer?,
+        _ picture: UnsafeMutableRawPointer?,
+        _ planes: UnsafePointer<UnsafeMutableRawPointer?>?) {
+        guard let opaque else { return }
+        Unmanaged<VLCVMemTap>.fromOpaque(opaque)
+            .takeUnretainedValue()
+            .unlockBuffer(picture: picture)
+    }
+    static func display(
+        _ opaque: UnsafeMutableRawPointer?,
+        _ picture: UnsafeMutableRawPointer?) {
+        guard let opaque else { return }
+        Unmanaged<VLCVMemTap>.fromOpaque(opaque)
+            .takeUnretainedValue().display(picture: picture)
+    }
+    static func format(
+        _ opaque: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
+        _ chroma: UnsafeMutablePointer<CChar>?,
+        _ width: UnsafeMutablePointer<UInt32>?,
+        _ height: UnsafeMutablePointer<UInt32>?,
+        _ pitches: UnsafeMutablePointer<UInt32>?,
+        _ lines: UnsafeMutablePointer<UInt32>?) -> UInt32 {
+        guard let opaque, let tapPointer = opaque.pointee
+        else { return 0 }
+        return Unmanaged<VLCVMemTap>.fromOpaque(tapPointer)
+            .takeUnretainedValue()
+            .setupFormat(chroma: chroma, width: width,
+                         height: height, pitches: pitches,
+                         lines: lines)
+    }
+    static func cleanup(_ opaque: UnsafeMutableRawPointer?) {
+        guard let opaque else { return }
+        Unmanaged<VLCVMemTap>.fromOpaque(opaque)
+            .takeUnretainedValue().cleanup()
+    }
+}
+
+private typealias VLCLockCallback = @convention(c) (
+    UnsafeMutableRawPointer?,
+    UnsafeMutablePointer<UnsafeMutableRawPointer?>?)
+    -> UnsafeMutableRawPointer?
+private typealias VLCUnlockCallback = @convention(c) (
+    UnsafeMutableRawPointer?, UnsafeMutableRawPointer?,
+    UnsafePointer<UnsafeMutableRawPointer?>?) -> Void
+private typealias VLCDisplayCallback = @convention(c) (
+    UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void
+private typealias VLCFormatCallback = @convention(c) (
+    UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
+    UnsafeMutablePointer<CChar>?,
+    UnsafeMutablePointer<UInt32>?,
+    UnsafeMutablePointer<UInt32>?,
+    UnsafeMutablePointer<UInt32>?,
+    UnsafeMutablePointer<UInt32>?) -> UInt32
+private typealias VLCCleanupCallback = @convention(c) (
+    UnsafeMutableRawPointer?) -> Void
+private typealias VLCSetCallbacks = @convention(c) (
+    UnsafeMutableRawPointer?, VLCLockCallback?,
+    VLCUnlockCallback?, VLCDisplayCallback?,
+    UnsafeMutableRawPointer?) -> Void
+private typealias VLCSetFormatCallbacks = @convention(c) (
+    UnsafeMutableRawPointer?, VLCFormatCallback?,
+    VLCCleanupCallback?) -> Void
+private typealias VLCSetFormat = @convention(c) (
+    UnsafeMutableRawPointer?, UnsafePointer<CChar>?,
+    UInt32, UInt32, UInt32) -> Void
+
+/// A live vmem installation. The opaque retain keeps the tap
+/// alive for libvlc; release it only after the player has
+/// fully stopped (see VLCVMemTap.invalidate).
+struct VLCVMemInstallation {
+    let tap: VLCVMemTap
+    private let opaque: UnsafeMutableRawPointer
+    private let playerPointer: UnsafeMutableRawPointer
+    private let setCallbacks: VLCSetCallbacks
+    private let setFormatCallbacks: VLCSetFormatCallbacks?
+
+    fileprivate init(tap: VLCVMemTap,
+                     opaque: UnsafeMutableRawPointer,
+                     playerPointer: UnsafeMutableRawPointer,
+                     setCallbacks: VLCSetCallbacks,
+                     setFormatCallbacks: VLCSetFormatCallbacks?) {
+        self.tap = tap
+        self.opaque = opaque
+        self.playerPointer = playerPointer
+        self.setCallbacks = setCallbacks
+        self.setFormatCallbacks = setFormatCallbacks
+    }
+
+    /// Detach before stop(): prevents a *new* vout from
+    /// picking the callbacks up. A vout that already copied
+    /// them keeps calling until it closes, which is why the
+    /// opaque retain is released separately, after stop.
+    func uninstall() {
+        setCallbacks(playerPointer, nil, nil, nil, nil)
+        setFormatCallbacks?(playerPointer, nil, nil)
+    }
+
+    func releaseOpaque() {
+        Unmanaged<VLCVMemTap>.fromOpaque(opaque).release()
+    }
+}
+
+enum VLCVMemInstaller {
+    /// Install vmem callbacks on VLCKit's player. Must run
+    /// before playback starts (the vout copies the callbacks
+    /// when it opens) and the drawable must not be set, or
+    /// libvlc renders to the drawable instead. Returns nil
+    /// when the pinned VLCKit build does not expose the
+    /// player pointer or the libvlc symbols — the caller
+    /// then uses the snapshot fallback.
+    static func install(player: VLCMediaPlayer)
+        -> VLCVMemInstallation? {
+        guard let playerPointer = libVLCPlayerPointer(player),
+              let setCallbacks = resolve(
+                "libvlc_video_set_callbacks",
+                as: VLCSetCallbacks.self)
+        else { return nil }
+        let tap = VLCVMemTap()
+        let opaque = Unmanaged.passRetained(tap).toOpaque()
+        let setFormatCallbacks = resolve(
+            "libvlc_video_set_format_callbacks",
+            as: VLCSetFormatCallbacks.self)
+        if let setFormatCallbacks {
+            setFormatCallbacks(playerPointer,
+                               VLCVMemCallbacks.format,
+                               VLCVMemCallbacks.cleanup)
+        } else if let setFormat = resolve(
+            "libvlc_video_set_format", as: VLCSetFormat.self) {
+            // No format negotiation: fixed 2:1 BGRA surface,
+            // libvlc scales into it. Slight distortion for
+            // non-2:1 sources, still a real frame.
+            let width = 1920
+            let height = 960
+            guard let pitch = tap.prepareFixedSize(
+                width: width, height: height) else {
+                Unmanaged<VLCVMemTap>.fromOpaque(opaque)
+                    .release()
+                return nil
+            }
+            "BGRA".withCString { chroma in
+                setFormat(playerPointer, chroma,
+                          UInt32(width), UInt32(height),
+                          UInt32(pitch))
+            }
+        } else {
+            Unmanaged<VLCVMemTap>.fromOpaque(opaque).release()
+            return nil
+        }
+        setCallbacks(playerPointer,
+                     VLCVMemCallbacks.lock,
+                     VLCVMemCallbacks.unlock,
+                     VLCVMemCallbacks.display,
+                     opaque)
+        return VLCVMemInstallation(
+            tap: tap, opaque: opaque,
+            playerPointer: playerPointer,
+            setCallbacks: setCallbacks,
+            setFormatCallbacks: setFormatCallbacks)
+    }
+
+    private static func resolve<T>(_ symbol: String,
+                                   as type: T.Type) -> T? {
+        // RTLD_DEFAULT: search every loaded image, VLCKit's
+        // dynamic framework included.
+        guard let address = dlsym(
+            UnsafeMutableRawPointer(bitPattern: -2), symbol)
+        else { return nil }
+        return unsafeBitCast(address, to: T.self)
+    }
+
+    /// VLCKit's internal bridging header declares a
+    /// libVLCMediaPlayer property and the wrapper stores the
+    /// libvlc_media_player_t in an ivar (_playerInstance in
+    /// the open-source VLCKit). Neither is public API, so
+    /// probe defensively and validate non-nil; a rename in
+    /// a future VLCKit degrades to the snapshot fallback
+    /// instead of crashing.
+    private static func libVLCPlayerPointer(
+        _ player: VLCMediaPlayer) -> UnsafeMutableRawPointer? {
+        for name in ["_playerInstance", "playerInstance",
+                     "_mp", "_mediaPlayer",
+                     "_libVLCMediaPlayer"] {
+            guard let ivar = class_getInstanceVariable(
+                type(of: player), name) else { continue }
+            let base = Unmanaged.passUnretained(player)
+                .toOpaque()
+            let value = base.advanced(by: ivar_getOffset(ivar))
+                .load(as: UnsafeMutableRawPointer?.self)
+            if let value { return value }
+        }
+        if player.responds(to: Selector("libVLCMediaPlayer")),
+           let wrapped = player.value(
+               forKey: "libVLCMediaPlayer") as? NSValue {
+            return wrapped.pointerValue
+        }
+        return nil
+    }
+}

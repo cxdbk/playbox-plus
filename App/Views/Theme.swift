@@ -107,12 +107,43 @@ final class PBThemeStore: ObservableObject {
     /// overrideUserInterfaceStyle = .unspecified always
     /// restores the system appearance, live.
     func applyWindowOverride() {
+        // UIKit trait changes must land on the main thread,
+        // and a switch tapped in a List row must restyle
+        // NOW, not on the next background/foreground cycle
+        // (真机: 点击主题不立刻生效、切 App 才生效). Apply
+        // synchronously, then re-assert next runloop: the
+        // SwiftUI preferredColorScheme update for the same
+        // switch lands after didSet and can otherwise leave
+        // the window override in the pre-switch state.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.applyWindowOverride()
+            }
+            return
+        }
+        applyWindowOverrideNow()
+        DispatchQueue.main.async { [weak self] in
+            self?.applyWindowOverrideNow()
+        }
+    }
+
+    private func applyWindowOverrideNow() {
         let override = PBTheme.windowOverride(for: style)
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene
             else { continue }
             for window in windowScene.windows {
-                window.overrideUserInterfaceStyle = override
+                if window.overrideUserInterfaceStyle
+                    != override {
+                    window.overrideUserInterfaceStyle = override
+                }
+                // Force the trait change through the whole
+                // hierarchy in this runloop instead of
+                // waiting for the next layout pass / scene
+                // activation.
+                window.rootViewController?.view
+                    .setNeedsLayout()
+                window.layoutIfNeeded()
             }
         }
         if style == .system {
@@ -180,6 +211,25 @@ final class PBThemeStore: ObservableObject {
     }
 }
 
+/// Full clear-glass list-row background （我的页）: a sheen
+/// gradient strong enough to read as translucent glass over
+/// the page gradient. The plain rowFill (white 4.5% in dark
+/// glass) over the dark gradient rendered as near-black
+/// grouped bars on device — "栏背景黑的没清透玻璃".
+/// A View (listRowBackground takes a View, not a
+/// ShapeStyle) observing the store itself, so rows restyle
+/// in place the moment the theme switches, even if the
+/// parent list body is skipped.
+struct PBGlassRowBackground: View {
+    @ObservedObject private var themeStore = PBThemeStore.shared
+
+    var body: some View {
+        Rectangle().fill(PBTheme.glassRowBackground(
+            style: themeStore.style,
+            systemIsLight: themeStore.systemIsLight))
+    }
+}
+
 enum PBTheme {
     static var style: PBThemeStyle { PBThemeStore.shared.style }
     static var isGlass: Bool { resolvedIsGlass(style) }
@@ -233,6 +283,32 @@ enum PBTheme {
             style, systemIsLight: systemIsLight)
             ? Color.white.opacity(0.36)
             : Color.white.opacity(0.045)
+    }
+    /// Clear-glass list-row background (see
+    /// PBGlassRowBackground): sheen gradient,
+    /// no blur, so the page gradient/glow shows through
+    /// instead of a black grouped bar. Original theme
+    /// keeps its solid card colour.
+    static func glassRowBackground(
+        style: PBThemeStyle,
+        systemIsLight: Bool) -> AnyShapeStyle {
+        guard resolvedIsGlass(style) else {
+            return AnyShapeStyle(card)
+        }
+        if resolvedIsLight(style, systemIsLight: systemIsLight) {
+            return AnyShapeStyle(LinearGradient(
+                colors: [
+                    Color.white.opacity(0.58),
+                    Color.white.opacity(0.34),
+                ],
+                startPoint: .top, endPoint: .bottom))
+        }
+        return AnyShapeStyle(LinearGradient(
+            colors: [
+                Color.white.opacity(0.16),
+                Color.white.opacity(0.07),
+            ],
+            startPoint: .top, endPoint: .bottom))
     }
     /// Liquid-glass rim (v1.8.23, Apple-style principles,
     /// original implementation): light catches the top edge
@@ -494,7 +570,7 @@ private struct PBGlassListModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .scrollContentBackground(.hidden)
-            .listRowBackground(themeStore.rowFill)
+            .listRowBackground(PBGlassRowBackground())
             .background { PBGlassBackground() }
             .pbPresentationBackground()
     }

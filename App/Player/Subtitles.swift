@@ -199,16 +199,30 @@ enum SubtitleBackgroundStyle: String, CaseIterable, Identifiable {
 /// the same relative spot on iPhone/iPad and after
 /// rotation, on every kernel (one shared overlay).
 /// Horizontal: 0 = centred, positive = right.
-/// Vertical: 0 = default bottom spot, positive = up.
-/// The vertical range is asymmetric on purpose: down
-/// from the default bottom spot runs out of screen (and
-/// into the bottom bar) almost immediately, while up has
-/// most of the picture height to travel.
+/// Vertical: 0 = default bottom spot, positive = up
+/// (fraction of picture height), negative = down
+/// towards the bottom edge. The vertical range is
+/// asymmetric on purpose: down from the default bottom
+/// spot runs out of screen almost immediately, while up
+/// has most of the picture height to travel. Downward
+/// travel is therefore normalised (see pixelOffset):
+/// the slider's bottom end always lands the subtitle
+/// `minBottomMargin` above the bottom edge — 贴底 —
+/// whatever the picture height or whether the controls
+/// (and their taller bottom inset) are showing, instead
+/// of a fixed fraction of height that overshoots off
+/// screen in portrait/iPad and cannot reach the bottom
+/// in landscape with controls up (真机：默认在中间、
+/// 调不到下面 — the middle part was the overlay's
+/// missing bottom anchor, fixed in SubtitleOverlay).
 enum SubtitlePosition {
     static let horizontalRange: ClosedRange<Double> =
         -0.35...0.35
     static let verticalRange: ClosedRange<Double> =
         -0.10...0.75
+    /// Gap left under the subtitle at the slider's
+    /// bottom end （贴底）, so it never clips off screen.
+    static let minBottomMargin: Double = 4
 
     static func clampHorizontal(_ value: Double) -> Double {
         min(max(value, horizontalRange.lowerBound),
@@ -229,12 +243,68 @@ enum SubtitlePosition {
     /// SwiftUI `.offset`: right is +x, up is -y. Inputs
     /// are clamped, so a stale/hand-edited persisted
     /// value can never push subtitles off-screen.
+    /// `bottomInset` is how far above the container's
+    /// bottom edge the default (vertical == 0) spot sits
+    /// (the overlay's bottom padding): downward travel
+    /// is scaled to exactly that distance, so the
+    /// slider's bottom end is 贴底 in every size and
+    /// controls state, with no dead travel past the edge
+    /// and no unreachable gap above it. Upward travel
+    /// stays a plain fraction of height.
+    static func pixelOffset(horizontal: Double,
+                            vertical: Double,
+                            in size: CGSize,
+                            bottomInset: Double) -> CGSize {
+        let clampedVertical = clampVertical(vertical)
+        let y: Double
+        if clampedVertical >= 0 {
+            y = -clampedVertical * size.height
+        } else {
+            let travel = max(0, bottomInset
+                             - minBottomMargin)
+            y = (-clampedVertical
+                 / abs(verticalRange.lowerBound)) * travel
+        }
+        return CGSize(
+            width: clampHorizontal(horizontal) * size.width,
+            height: y)
+    }
+
+    /// Without a known bottom inset, downward travel
+    /// defaults to the range's fraction of height (the
+    /// pre-normalisation behaviour).
     static func pixelOffset(horizontal: Double,
                             vertical: Double,
                             in size: CGSize) -> CGSize {
-        CGSize(
-            width: clampHorizontal(horizontal) * size.width,
-            height: -clampVertical(vertical) * size.height)
+        pixelOffset(
+            horizontal: horizontal, vertical: vertical,
+            in: size,
+            bottomInset: abs(verticalRange.lowerBound)
+                * size.height + minBottomMargin)
+    }
+
+    static func horizontalLabel(_ value: Double)
+        -> String {
+        if value == 0 { return "水平 居中" }
+        return String(format: "水平 %@ %.0f%%",
+                      value > 0 ? "右移" : "左移",
+                      abs(value) * 100)
+    }
+
+    static func verticalLabel(_ value: Double) -> String {
+        if value == 0 { return "垂直 默认底部" }
+        if value <= verticalRange.lowerBound {
+            return "垂直 贴底"
+        }
+        if value > 0 {
+            return String(format: "垂直 上移 %.0f%%",
+                          value * 100)
+        }
+        // Downward percent is the fraction of the way
+        // from the default bottom spot to 贴底.
+        return String(
+            format: "垂直 下移 %.0f%%",
+            -value / abs(verticalRange.lowerBound) * 100)
     }
 }
 
@@ -817,14 +887,23 @@ struct SubtitleOverlay: View {
     @ObservedObject private var store = SubtitleStore.shared
     var currentTime: Double
     var bottomPadding: Double = 36
+    /// While the subtitle settings / position panel is
+    /// open, PlayerView passes a sample line here: it is
+    /// shown at the live position (even with no cue at
+    /// the current time, or subtitles toggled off) so
+    /// dragging the position sliders moves the sample on
+    /// the picture in real time.
+    var previewText: String?
 
     var body: some View {
         GeometryReader { geo in
             let offset = SubtitlePosition.pixelOffset(
                 horizontal: store.offsetX,
-                vertical: store.offsetY, in: geo.size)
+                vertical: store.offsetY, in: geo.size,
+                bottomInset: bottomPadding)
             ZStack(alignment: .bottom) {
-                if let text = store.cue(at: currentTime) {
+                if let text = previewText
+                    ?? store.cue(at: currentTime) {
                     styledText(text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
@@ -835,11 +914,23 @@ struct SubtitleOverlay: View {
                         .offset(x: offset.width,
                                 y: offset.height)
                         .accessibilityIdentifier(
-                            "player-subtitle-text")
+                            previewText == nil
+                                ? "player-subtitle-text"
+                                : "player-subtitle-preview")
                 }
             }
+            // alignment: .bottom is load-bearing. The
+            // ZStack's only child is the subtitle text, so
+            // it sizes to the text; a plain .frame centred
+            // that text-height stack in the picture —
+            // subtitles sat in the middle by default and
+            // the small downward range could never reach
+            // the bottom (真机报告）. Anchoring the frame
+            // to .bottom puts the default spot at
+            // bottomPadding above the bottom edge.
             .frame(width: geo.size.width,
-                   height: geo.size.height)
+                   height: geo.size.height,
+                   alignment: .bottom)
         }
         // Full-size geometry probe must never swallow
         // taps meant for the gesture layer / bars below.
@@ -880,5 +971,82 @@ struct SubtitleOverlay: View {
             .shadow(color: store.shadowRadius > 0
                         ? .black.opacity(0.8) : .clear,
                     radius: store.shadowRadius, y: 1)
+    }
+}
+
+/// On-picture subtitle position panel: a compact card
+/// pinned to the top of the player (opened from the
+/// subtitle sheet's 「在画面上调节位置」), so the sample
+/// subtitle PlayerView overlays on the picture stays
+/// visible and follows the sliders live — the sheet
+/// itself covers the bottom of the picture on iPhone,
+/// which is exactly where the subtitle sits. Sliders
+/// bind straight to SubtitleStore (persisted on write,
+/// same values the sheet edits).
+struct SubtitlePositionPanel: View {
+    @ObservedObject private var store = SubtitleStore.shared
+    var onDone: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("字幕位置")
+                    .font(.subheadline.bold())
+                Text("示例字幕在画面上实时跟随")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.65))
+                Spacer()
+                Button("完成") { onDone() }
+                    .font(.subheadline.bold())
+                    .accessibilityIdentifier(
+                        "subtitle-panel-done")
+            }
+            HStack(spacing: 10) {
+                Text(SubtitlePosition
+                    .horizontalLabel(store.offsetX))
+                    .font(.caption)
+                    .frame(width: 92, alignment: .leading)
+                Slider(value: $store.offsetX,
+                       in: SubtitlePosition
+                           .horizontalRange,
+                       step: 0.01)
+                    .accessibilityIdentifier(
+                        "subtitle-panel-offset-x")
+            }
+            HStack(spacing: 10) {
+                Text(SubtitlePosition
+                    .verticalLabel(store.offsetY))
+                    .font(.caption)
+                    .frame(width: 92, alignment: .leading)
+                Slider(value: $store.offsetY,
+                       in: SubtitlePosition.verticalRange,
+                       step: 0.01)
+                    .accessibilityIdentifier(
+                        "subtitle-panel-offset-y")
+            }
+            Button {
+                store.resetPosition()
+            } label: {
+                Label("重置到默认底部",
+                      systemImage:
+                        "arrow.counterclockwise")
+                    .font(.caption)
+            }
+            .disabled(store.isPositionDefault)
+            .accessibilityIdentifier(
+                "subtitle-panel-position-reset")
+        }
+        .foregroundStyle(.white)
+        .padding(14)
+        .frame(maxWidth: 560)
+        .background(.ultraThinMaterial,
+                    in: RoundedRectangle(cornerRadius: 18))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18)
+                .stroke(.white.opacity(0.18)))
+        .shadow(color: .black.opacity(0.35),
+                radius: 16, y: 6)
+        .padding(.horizontal, 16)
+        .accessibilityIdentifier("subtitle-position-panel")
     }
 }

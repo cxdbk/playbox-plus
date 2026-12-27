@@ -28,6 +28,14 @@ import SwiftUI
 ///    validated against the server on restore: a folder
 ///    that no longer exists truncates the chain at its
 ///    parent instead of restoring into a dead folder.
+/// 4. Presented sheets: 源管理 was a plain @State sheet,
+///    so it was the one level none of the above covered
+///    — 切别的软件复制（进程被回收/场景被丢弃）再回来，
+///    tab 和导航栈都恢复了，源管理却消失了。Its
+///    presentation is now persisted the same way
+///    (PBPresentedRestore) and re-presented on return;
+///    only an explicit dismiss while the app is active
+///    clears it.
 ///
 /// UI tests never read or write the stored paths: CI
 /// launches share one app container, and a path restored
@@ -86,6 +94,11 @@ enum PBNavRestore {
         "pb-nav-sources-category-v1"
     static let meKey = "pb-nav-me-v1"
     static let guangyaKey = "pb-nav-guangya-v1"
+    /// 源管理 sheet presentation ("1" = open). Same
+    /// @SceneStorage + durable-mirror pairing as the
+    /// nav paths, under its own key.
+    static let sourcesManageKey =
+        "pb-sheet-sources-manage-v1"
 
     // MARK: - Durable mirror (UserDefaults)
 
@@ -348,6 +361,10 @@ enum PBNavRestore {
 /// hidden NavigationStacks (CI #129).
 enum PBNavPathCache {
     static var encodedByKey: [String: String] = [:]
+    /// Presented-sheet flags, same in-memory role as
+    /// encodedByKey (section/shell switch recreating
+    /// the presenting view within this process).
+    static var presentedByKey: [String: Bool] = [:]
 }
 
 struct PBNavPathRestore<Route: Codable & Equatable>:
@@ -436,5 +453,108 @@ extension View {
         modifier(PBNavPathRestore(
             path: path, stored: stored,
             storageKey: storageKey, sanitize: sanitize))
+    }
+}
+
+/// Persists a sheet's presentation （源管理） and
+/// re-presents it after 切别的软件复制再回来：
+///
+/// - Process death / scene discard while backgrounded:
+///   the open flag is mirrored into @SceneStorage and
+///   UserDefaults on every change (like nav paths), and
+///   restored once when the presenting view appears
+///   again — relaunch lands back in 源管理， not on the
+///   视频源 root. The selected tab is already durable
+///   (ContentView), so the presenting section is the
+///   one that appears.
+/// - View recreation within the process (iPad section /
+///   shell switch): the in-memory cache hands the flag
+///   back, same as PBNavPathRestore.
+/// - System teardown while backgrounded: a dismissal
+///   that lands while the scene is not active is not
+///   the user closing the sheet, so it does not clear
+///   the stored flag; on return to active the sheet is
+///   re-presented if it was open when backgrounded.
+/// Only an explicit dismiss （完成 / swipe) while active
+/// clears the flag, so a sheet the user closed never
+/// resurrects. UI tests never read/write the stored
+/// flag (shared container determinism, as nav paths);
+/// the in-memory cache still applies within a launch.
+struct PBPresentedRestore: ViewModifier {
+    @Binding var isPresented: Bool
+    @Binding var stored: Bool
+    var storageKey: String
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var didRestore = false
+    @State private var wasPresentedWhenBackgrounded =
+        false
+
+    private func writeStored(_ value: Bool) {
+        PBNavPathCache.presentedByKey[storageKey] = value
+        guard !PBNavRestore.isUITest else { return }
+        stored = value
+        PBNavRestore.setDurableValue(
+            value ? "1" : "", forKey: storageKey)
+    }
+
+    private func represent() {
+        // Next runloop: presenting during the appear /
+        // scene-phase update itself can be dropped by
+        // SwiftUI, and the nav-path restore on the same
+        // view should settle first.
+        DispatchQueue.main.async {
+            if !isPresented { isPresented = true }
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                guard !didRestore else { return }
+                didRestore = true
+                guard !isPresented else { return }
+                let cached = PBNavPathCache
+                    .presentedByKey[storageKey]
+                let shouldRestore = cached
+                    ?? (!PBNavRestore.isUITest
+                        && (stored
+                            || PBNavRestore.durableValue(
+                                forKey: storageKey)
+                                == "1"))
+                if shouldRestore { represent() }
+            }
+            .onChange(of: isPresented) { presented in
+                // Dismissed while not active = system
+                // teardown in the background, not the
+                // user: keep the stored flag so the
+                // foreground / relaunch restore above
+                // brings the sheet back.
+                if !presented, scenePhase != .active {
+                    return
+                }
+                writeStored(presented)
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase != .active {
+                    if isPresented {
+                        wasPresentedWhenBackgrounded = true
+                    }
+                } else if wasPresentedWhenBackgrounded {
+                    wasPresentedWhenBackgrounded = false
+                    if !isPresented { represent() }
+                }
+            }
+    }
+}
+
+extension View {
+    func pbRestorePresented(
+        _ isPresented: Binding<Bool>,
+        stored: Binding<Bool>,
+        storageKey: String
+    ) -> some View {
+        modifier(PBPresentedRestore(
+            isPresented: isPresented, stored: stored,
+            storageKey: storageKey))
     }
 }

@@ -177,11 +177,20 @@ struct PlayBoxPlusApp: App {
                 // (incl. flips landing while backgrounded).
                 // Transparent, non-interactive, behind content.
                 .background { PBAppearanceProbe() }
-                // No preferredColorScheme: .dark -> nil does
-                // not reliably clear the override, so 跟随系统
-                // stayed dark. PBThemeStore drives
-                // window.overrideUserInterfaceStyle instead
-                // (.unspecified = system, live).
+                // Fixed-dark themes pin .dark here so the
+                // SwiftUI environment (system colours,
+                // materials) flips in the same render as the
+                // tap; 跟随系统 passes nil. The dark -> nil
+                // transition alone does not reliably clear
+                // the override, so PBThemeStore ALSO drives
+                // window.overrideUserInterfaceStyle
+                // (.unspecified = system) and re-asserts it
+                // next runloop after this modifier updates —
+                // together the switch applies immediately,
+                // no 切 App needed.
+                .preferredColorScheme(
+                    themeStore.style == .system
+                        ? nil : .dark)
                 .onAppear {
                     themeStore.applyWindowOverride()
                     // 后台热更新：启动拉源配置合并 +

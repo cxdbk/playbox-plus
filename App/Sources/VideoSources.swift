@@ -379,12 +379,16 @@ final class VideoSourceStore: ObservableObject {
             note: "番号库，磁链经 JavDB 取；被验证拦截时到源管理过验证"),
         // JavDB (v1.8.96): search/latest/detail magnet
         // HTML; needs over18 + verification/login
-        // cookie from 源管理「过验证」.
+        // cookie from 源管理「过验证」. Region-blocked
+        // nodes rotate mirror domains / custom domain
+        // (see JavDBClient in MagnetSources).
         VideoSource(
             name: "JavDB",
             apiBase: "https://javdb.com",
             enabled: true, preset: true, kind: "javdb",
-            note: "磁链源，先到源管理过验证/登录一次"),
+            note: "磁链源，先到源管理过验证/登录一次；"
+                + "版权地区禁止时换节点，或在源管理填"
+                + "JavDB 自定义域名"),
         VideoSource(
             name: "TXVlog", apiBase: "",
             enabled: false, preset: true, kind: "txapi",

@@ -27,6 +27,21 @@ import Foundation
 /// latest list, detail /v/{id} magnet section. Needs
 /// over18=1 plus whatever verification/login cookies the
 /// user saved via 过验证.
+///
+/// Region block (device report): from some proxy nodes
+/// JavDB serves a copyright page — "Due to copyright
+/// restrictions, access to this site is prohibited in
+/// the country where your internet is located" (HTTP
+/// 200) — even though the official app still works.
+/// That page is detected explicitly (never parsed as
+/// empty results) and the request rotates through the
+/// known numbered mirror domains (javdb36.com pattern);
+/// a user-filled custom domain in 源管理 is persisted
+/// and tried first. If every domain is region-blocked
+/// the error tells the user to switch node region or
+/// fill a working custom domain. Cookies stay per-host:
+/// a session saved for one domain is never sent to a
+/// mirror.
 enum SiteCookieStore {
     /// Same UA in WKWebView and URLSession: clearance
     /// cookies are bound to the UA that earned them.
@@ -154,8 +169,31 @@ enum GatedSiteFetch {
         _ url: URL, referer: String? = nil,
         defaultCookies: [String: String] = [:])
         async throws -> String {
+        let (status, body) = try await fetchRaw(
+            url, referer: referer,
+            defaultCookies: defaultCookies)
+        if isChallenge(status: status, body: body) {
+            throw verificationError(status: status)
+        }
+        guard status == 200 else {
+            throw NSError(
+                domain: "GatedSite", code: status,
+                userInfo: [NSLocalizedDescriptionKey:
+                              "HTTP \(status)"])
+        }
+        return body
+    }
+
+    /// Raw fetch without challenge/status throwing, for
+    /// callers that rotate domains on 403 / region-block
+    /// pages and need the body to tell them apart.
+    static func fetchRaw(
+        _ url: URL, referer: String? = nil,
+        defaultCookies: [String: String] = [:],
+        timeout: TimeInterval = 20)
+        async throws -> (status: Int, body: String) {
         var req = URLRequest(url: url)
-        req.timeoutInterval = 20
+        req.timeoutInterval = timeout
         req.httpShouldHandleCookies = false
         req.setValue(SiteCookieStore.browserUA,
                      forHTTPHeaderField: "User-Agent")
@@ -187,16 +225,7 @@ enum GatedSiteFetch {
             .statusCode ?? 0
         let body = String(data: data, encoding: .utf8)
             ?? String(decoding: data, as: UTF8.self)
-        if isChallenge(status: status, body: body) {
-            throw verificationError(status: status)
-        }
-        guard status == 200 else {
-            throw NSError(
-                domain: "GatedSite", code: status,
-                userInfo: [NSLocalizedDescriptionKey:
-                              "HTTP \(status)"])
-        }
-        return body
+        return (status, body)
     }
 }
 
@@ -751,30 +780,284 @@ enum JavDBClient {
 
     private static let defaultCookies = ["over18": "1"]
 
+    /// Known mirror domains: javdb.com is the permanent
+    /// domain; the numbered javdbNN.com hosts are the
+    /// documented backup pattern (javdb36.com is the
+    /// published example). Numbers rotate over time, so
+    /// dead ones simply fail over to the next and the
+    /// user-filled custom domain (源管理) outranks all.
+    static let mirrorHosts = [
+        "javdb.com", "javdb36.com", "javdb37.com",
+        "javdb38.com", "javdb39.com", "javdb40.com",
+    ]
+
+    private static let customDomainKey =
+        "pb-javdb-custom-domain"
+    private static let workingHostKey =
+        "pb-javdb-working-host"
+
+    /// User-filled custom domain (源管理 → JavDB 自定义
+    /// 域名), persisted in UserDefaults as a bare host
+    /// and tried before every built-in domain, including
+    /// on the LTX → JavDB magnet path. Not a secret.
+    static var customDomain: String? {
+        get {
+            UserDefaults.standard
+                .string(forKey: customDomainKey)
+                .flatMap(normalizedHost)
+        }
+        set {
+            if let host = newValue.flatMap(normalizedHost) {
+                UserDefaults.standard.set(
+                    host, forKey: customDomainKey)
+            } else {
+                UserDefaults.standard.removeObject(
+                    forKey: customDomainKey)
+            }
+        }
+    }
+
+    /// Last domain that actually served a page, so a
+    /// blocked first domain is not retried on every
+    /// list/search/detail request.
+    private static var workingHost: String? {
+        get {
+            UserDefaults.standard
+                .string(forKey: workingHostKey)
+                .flatMap(normalizedHost)
+        }
+        set {
+            if let host = newValue.flatMap(normalizedHost) {
+                UserDefaults.standard.set(
+                    host, forKey: workingHostKey)
+            } else {
+                UserDefaults.standard.removeObject(
+                    forKey: workingHostKey)
+            }
+        }
+    }
+
+    /// Accept "javdb36.com", "https://javdb36.com/",
+    /// "https://javdb36.com/v/abc" etc. → bare host.
+    static func normalizedHost(_ raw: String) -> String? {
+        var text = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        guard !text.isEmpty else { return nil }
+        if let range = text.range(of: "://") {
+            text = String(text[range.upperBound...])
+        }
+        text = text.split(
+            whereSeparator: { "/?#".contains($0) })
+            .first.map(String.init) ?? ""
+        if let at = text.lastIndex(of: "@") {
+            text = String(text[text.index(after: at)...])
+        }
+        if let colon = text.firstIndex(of: ":") {
+            text = String(text[..<colon])
+        }
+        while text.hasSuffix(".") { text.removeLast() }
+        guard text.contains("."),
+              !text.contains(" "),
+              text.allSatisfy({
+                  $0.isLetter || $0.isNumber
+                      || $0 == "." || $0 == "-"
+              }),
+              !text.hasPrefix("."),
+              !text.hasPrefix("-")
+        else { return nil }
+        return text
+    }
+
+    /// Rotation order: custom domain first, then the
+    /// last working host, then the source's configured
+    /// address (a hand-edited apiBase counts too), then
+    /// the built-in mirrors. Deduped by host.
+    static func candidateHosts(
+        custom: String?, apiBase: String?,
+        working: String?) -> [String] {
+        var out: [String] = []
+        for raw in [custom, working, apiBase]
+            + mirrorHosts.map({ Optional($0) }) {
+            guard let raw,
+                  let host = normalizedHost(raw),
+                  !out.contains(host)
+            else { continue }
+            out.append(host)
+        }
+        return out
+    }
+
+    static func candidateHosts(
+        source: VideoSource?) -> [String] {
+        candidateHosts(
+            custom: customDomain,
+            apiBase: source?.apiBase,
+            working: workingHost)
+    }
+
+    /// The domain 过验证 opens and whose cookie status
+    /// 源管理 shows: custom domain when set, else the
+    /// source address.
+    static func effectiveBaseURL(
+        source: VideoSource) -> URL? {
+        if let customDomain {
+            return URL(string: "https://\(customDomain)")
+        }
+        return SourceClients.baseURL(source.apiBase)
+    }
+
+    /// Copyright region-block page. JavDB serves it
+    /// with HTTP 200, so without this check it parses
+    /// as "no results" / "go pass verification", which
+    /// sends the user in circles: the fix is switching
+    /// node region or domain, not verification.
+    static func isRegionBlocked(html: String) -> Bool {
+        // Strip tags so a sentence split across markup
+        // still matches; collapse whitespace/entities.
+        var text = html.lowercased()
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+        if let regex = try? NSRegularExpression(
+            pattern: "<[^>]+>") {
+            text = regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(
+                    location: 0,
+                    length: (text as NSString).length),
+                withTemplate: " ")
+        }
+        text = text.components(
+            separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if text.contains("copyright restrictions")
+            && (text.contains("prohibited in the country")
+                || text.contains("prohibited in your country")
+                || text.contains("not available in your country")
+                || text.contains("not available in the country")) {
+            return true
+        }
+        // Chinese variants: 版权 + 国家/地区 + 禁止/限制.
+        // Requiring all three keeps a normal page footer
+        // （版权所有） from matching.
+        if text.contains("版权"),
+           text.contains("地区") || text.contains("国家"),
+           text.contains("禁止") || text.contains("限制访问")
+            || text.contains("不提供服务")
+            || text.contains("无法访问") {
+            return true
+        }
+        return text.contains("所在地区禁止")
+            || text.contains("所在国家禁止")
+            || text.contains("地区禁止访问")
+    }
+
+    static func regionBlockedError(
+        triedHosts: [String]) -> NSError {
+        NSError(
+            domain: "JavDB", code: -2,
+            userInfo: [NSLocalizedDescriptionKey:
+                "JavDB 地区封锁：当前代理节点所在地区被"
+                + "版权限制禁止访问（已自动轮换试过 "
+                + "\(triedHosts.count) 个域名仍被封）。"
+                + "请换一个地区的节点后重试，或到源管理"
+                + "给 JavDB 填一个能打开的自定义域名"
+                + "（保存后优先使用）。这不是验证问题，"
+                + "反复过验证没用；官方 App 能进也不代表"
+                + "网页域名对该节点开放。"])
+    }
+
+    /// Fetch `path` ("/", "/search?q=…&f=all", "/v/{id}")
+    /// rotating domains on region-block, 403/challenge,
+    /// other HTTP errors and network failures. The
+    /// first domain serving a normal 200 page wins and
+    /// is remembered. Final error: region-block beats
+    /// verification beats the last raw failure, because
+    /// it is the one with a different fix.
+    static func fetchPage(
+        path: String, source: VideoSource?,
+        preferredHost: String? = nil)
+        async throws -> String {
+        var hosts = candidateHosts(source: source)
+        if let preferredHost,
+           let host = normalizedHost(preferredHost),
+           !hosts.contains(host) {
+            // e.g. an LTX item linking a non-mirror host:
+            // first, but never ahead of the user's
+            // custom domain.
+            hosts.insert(
+                host,
+                at: customDomain == nil ? 0 : 1)
+        }
+        guard !hosts.isEmpty else { throw invalidBase() }
+        var regionTried: [String] = []
+        var challengeStatus: Int?
+        var lastError: Error?
+        for host in hosts {
+            guard let url = URL(
+                string: "https://\(host)\(path)")
+            else { continue }
+            do {
+                let (status, body) = try await GatedSiteFetch
+                    .fetchRaw(
+                        url,
+                        defaultCookies: defaultCookies,
+                        timeout: 15)
+                if isRegionBlocked(html: body) {
+                    regionTried.append(host)
+                    continue
+                }
+                if GatedSiteFetch.isChallenge(
+                    status: status, body: body) {
+                    challengeStatus = status
+                    continue
+                }
+                guard status == 200 else {
+                    lastError = NSError(
+                        domain: "JavDB", code: status,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "JavDB HTTP \(status)"
+                                + "（\(host)）"])
+                    continue
+                }
+                workingHost = host
+                return body
+            } catch {
+                lastError = error
+            }
+        }
+        if !regionTried.isEmpty {
+            throw regionBlockedError(
+                triedHosts: regionTried)
+        }
+        if let challengeStatus {
+            throw NSError(
+                domain: "JavDB", code: challengeStatus,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "JavDB 验证拦截（HTTP "
+                    + "\(challengeStatus)，已自动轮换"
+                    + "备用域名仍被拦）：请到源管理对 JavDB"
+                    + "点「过验证」，在 App 内过一次验证"
+                    + "（或登录）后重试；过验证打开的是"
+                    + "当前优先域名，cookie 按域名保存。"])
+        }
+        throw lastError ?? invalidBase()
+    }
+
     static func list(source: VideoSource,
                      categoryID: String, page: Int)
         async throws
         -> (videos: [SourceVideo], pageCount: Int) {
-        guard let base = SourceClients.baseURL(
-            source.apiBase) else {
-            throw invalidBase()
-        }
-        let path: String
+        let basePath: String
         switch categoryID {
-        case "censored": path = "/censored"
-        case "uncensored": path = "/uncensored"
-        default: path = "/"
+        case "censored": basePath = "/censored"
+        case "uncensored": basePath = "/uncensored"
+        default: basePath = "/"
         }
-        var urlText = base.absoluteString + path
-        if page > 1 {
-            urlText += (path == "/" ? "?" : "?")
-                + "page=\(page)"
-        }
-        guard let url = URL(string: urlText) else {
-            throw invalidBase()
-        }
-        let html = try await GatedSiteFetch.fetchText(
-            url, defaultCookies: defaultCookies)
+        let path = page > 1
+            ? basePath + "?page=\(page)" : basePath
+        let html = try await fetchPage(
+            path: path, source: source)
         let videos = parseCards(html: html, source: source)
         if videos.isEmpty {
             throw emptyError()
@@ -785,42 +1068,30 @@ enum JavDBClient {
     static func search(source: VideoSource,
                        keyword: String) async throws
         -> [SourceVideo] {
-        guard let base = SourceClients.baseURL(
-            source.apiBase) else {
-            throw invalidBase()
-        }
         let query = keyword.addingPercentEncoding(
             withAllowedCharacters: .urlQueryAllowed)
             ?? keyword
-        guard let url = URL(
-            string: base.absoluteString
-                + "/search?q=\(query)&f=all")
-        else { throw invalidBase() }
-        let html = try await GatedSiteFetch.fetchText(
-            url, defaultCookies: defaultCookies)
+        let html = try await fetchPage(
+            path: "/search?q=\(query)&f=all",
+            source: source)
         return parseCards(html: html, source: source)
     }
 
     static func detail(source: VideoSource,
                        video: SourceVideo) async throws
         -> SourceVideo {
-        guard let base = SourceClients.baseURL(
-            source.apiBase) else {
-            throw invalidBase()
-        }
-        let pageURL: URL
+        let path: String
+        var preferredHost: String?
         if video.vodID.hasPrefix("http"),
            let url = URL(string: video.vodID) {
-            pageURL = url
-        } else if let url = URL(
-            string: base.absoluteString
-                + "/v/\(video.vodID)") {
-            pageURL = url
+            path = url.path.isEmpty ? "/" : url.path
+            preferredHost = url.host
         } else {
-            throw invalidBase()
+            path = "/v/\(video.vodID)"
         }
         let magnets = try await magnets(
-            fromDetailURL: pageURL)
+            path: path, source: source,
+            preferredHost: preferredHost)
         var result = video
         if !magnets.isEmpty {
             result.lines = [PlayLine(
@@ -830,11 +1101,29 @@ enum JavDBClient {
     }
 
     /// Fetch a JavDB detail page (over18 + saved
-    /// verification cookies) and parse its magnet list.
+    /// verification cookies for that host) and parse
+    /// its magnet list, rotating domains like list.
+    /// The linked host is tried after the custom domain
+    /// (candidateHosts order) unless it is not a known
+    /// mirror, in which case it goes first.
     static func magnets(fromDetailURL url: URL)
         async throws -> [Episode] {
-        let html = try await GatedSiteFetch.fetchText(
-            url, defaultCookies: defaultCookies)
+        var path = url.path.isEmpty ? "/" : url.path
+        if let query = url.query, !query.isEmpty {
+            path += "?" + query
+        }
+        return try await magnets(
+            path: path, source: nil,
+            preferredHost: url.host)
+    }
+
+    private static func magnets(
+        path: String, source: VideoSource?,
+        preferredHost: String?)
+        async throws -> [Episode] {
+        let html = try await fetchPage(
+            path: path, source: source,
+            preferredHost: preferredHost)
         let episodes = parseMagnets(html: html)
         if episodes.isEmpty {
             throw NSError(

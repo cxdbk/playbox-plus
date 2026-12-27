@@ -18,8 +18,18 @@ struct SiteVerificationView: View {
     @State private var toast: PBToast?
     @State private var saved = false
 
+    /// JavDB opens its effective domain (custom domain
+    /// from 源管理 first, else the source address) so
+    /// verification happens on the domain requests
+    /// actually use; cookies are saved per that host.
+    private var baseURL: URL? {
+        source.kind == "javdb"
+            ? JavDBClient.effectiveBaseURL(source: source)
+            : SourceClients.baseURL(source.apiBase)
+    }
+
     private var host: String {
-        SourceClients.baseURL(source.apiBase)?.host ?? ""
+        baseURL?.host ?? ""
     }
 
     var body: some View {
@@ -27,14 +37,20 @@ struct SiteVerificationView: View {
             VStack(spacing: 0) {
                 Text("在下方网页里自己过验证 / 登录，完成后点"
                      + "「保存验证 cookie」。之后该源请求会"
-                     + "复用这份 cookie（存钥匙串，不回显）。")
+                     + "复用这份 cookie（存钥匙串，不回显）。"
+                     + (source.kind == "javdb"
+                        ? "当前打开域名：\(host)。若页面显示"
+                          + "版权/地区禁止访问，是当前节点地区"
+                          + "被封，不是验证问题：请换一个地区"
+                          + "的节点，或回源管理给 JavDB 填一个"
+                          + "能打开的自定义域名再来过验证。"
+                        : ""))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity,
                            alignment: .leading)
                     .padding(12)
-                if let url = SourceClients.baseURL(
-                    source.apiBase) {
+                if let url = baseURL {
                     SiteWebView(holder: holder, url: url)
                         .accessibilityIdentifier(
                             "site-verify-webview")

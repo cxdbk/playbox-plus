@@ -1,13 +1,25 @@
+import CoreVideo
 import Foundation
 import Libmpv
 import Metal
+import QuartzCore
 import UIKit
 
 /// libmpv backend (MPVKit binary package, LGPL build).
-/// Rendering: mpv gpu-next over Vulkan/MoltenVK into a CAMetalLayer,
-/// hardware decode via VideoToolbox. Control goes through the mpv
-/// client API (properties + commands), polled by PlayerController.
-final class MPVBackend: PlayerBackend {
+/// Normal rendering: mpv gpu-next over Vulkan/MoltenVK into a
+/// CAMetalLayer. Panorama (VR) rendering: the libmpv render
+/// API (MPV_RENDER_API_TYPE_SW, vo=libmpv) renders decoded
+/// frames into BGRA CVPixelBuffers for the Metal panorama
+/// shader — the render API owns the VO, so the two modes are
+/// chosen at init and the controller recreates the backend
+/// when VR toggles. Hardware decode via VideoToolbox (copy
+/// variant, see setup()). Control goes through the mpv
+/// client API (properties + commands), polled by
+/// PlayerController.
+final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
+    /// True: render-API frame tap for VR, no on-screen VO.
+    /// False: gpu-next/MoltenVK into the metal layer.
+    private let panoramaTap: Bool
     private let metalView = MPVMetalView()
     /// Captured on main in init(): setup() runs on the
     /// lifecycle queue and must never touch metalView —
@@ -43,8 +55,25 @@ final class MPVBackend: PlayerBackend {
     private let handleLock = NSLock()
     private var pendingRate: Float = 1
     private var tornDown = false
+    /// Last load, for in-backend recovery reloads (VO never
+    /// configured / frame-upload failure) at the same spot.
+    private var lastLoad: (url: URL, headers: [String: String])?
+    /// One software-decode retry per load after a frame
+    /// upload / hwdec mapping failure in the mpv log.
+    private var retriedSoftwareDecode = false
+    // Render-API tap state (panoramaTap only). renderLock
+    // serialises panoramaPixelBuffer() against teardown's
+    // mpv_render_context_free; renderReady is the
+    // handleLock-guarded flag poll reads via hasVideoOutput.
+    private var renderContext: OpaquePointer?
+    private let renderLock = NSLock()
+    private var renderReady = false
+    private let framePool = BGRAPixelBufferPool()
+    private var lastTapBuffer: CVPixelBuffer?
+    private var lastTapRenderAt: TimeInterval = 0
 
-    init() {
+    init(panoramaTap: Bool = false) {
+        self.panoramaTap = panoramaTap
         metalLayer = metalView.metalLayer
         metalView.frame = UIScreen.main.bounds
         metalView.syncDrawableSize()
@@ -52,7 +81,11 @@ final class MPVBackend: PlayerBackend {
             self?.flushPendingLoad()
         }
         metalView.onLayout = { [weak self] in
-            self?.relayout()
+            guard let self else { return }
+            // First real layout may be what a deferred load
+            // was waiting for (window arrived at zero size).
+            self.flushPendingLoad()
+            self.relayout()
         }
         Self.lifecycleQueue.async { [weak self] in
             self?.setup()
@@ -60,7 +93,25 @@ final class MPVBackend: PlayerBackend {
     }
 
     var hasVideoOutput: Bool {
-        getFlag("vo-configured") && getDouble("dwidth") > 0
+        // vo-configured + a decoded size is not enough: a VO
+        // that failed to initialise (or whose frames fail to
+        // upload) can leave both set while the screen stays
+        // black with audio — the watchdog then counted it as
+        // picture and never recovered. current-vo names the
+        // live VO driver; empty means no output surface.
+        // Tap mode has no VO surface: a created render
+        // context plus a decoded size is the equivalent.
+        guard getDouble("dwidth") > 0,
+              getDouble("dheight") > 0 else { return false }
+        if panoramaTap {
+            handleLock.lock()
+            defer { handleLock.unlock() }
+            return renderReady
+        }
+        guard getFlag("vo-configured"),
+              let vo = getString("current-vo"),
+              !vo.isEmpty else { return false }
+        return true
     }
 
     /// Top-left video parameters for the mpv kernel.
@@ -80,9 +131,27 @@ final class MPVBackend: PlayerBackend {
         return info
     }
 
-    func recoverVideoOutput() { relayout() }
+    func recoverVideoOutput() {
+        // Tap mode has no drawable to re-hang; a missing
+        // frame there is a decode problem, handled by the
+        // log retry / controller fallback.
+        guard !panoramaTap else { return }
+        relayout()
+        // Playing with audio but no configured VO: the VO
+        // died at open (stale/zero drawable, swapchain
+        // failure) and a panscan nudge cannot resurrect it.
+        // Reload the same file at the current position so
+        // mpv opens a fresh VO against the laid-out layer.
+        // The controller watchdog bounds how often this runs.
+        if loaded, !getFlag("vo-configured"),
+           let last = lastLoad {
+            performLoad(url: last.url, headers: last.headers,
+                        startAt: currentTime)
+        }
+    }
 
     func relayout() {
+        guard !panoramaTap else { return }
         // Re-sync the Metal drawable and re-apply panscan /
         // aspect for the FINAL bounds, repeated after the
         // rotation animation settles. Without this, exiting
@@ -105,20 +174,60 @@ final class MPVBackend: PlayerBackend {
             return
         }
         mpv_request_log_messages(handle, "info")
-        // Hand mpv the metal layer to render into (wid option).
-        // The view was framed + drawable-sized on main in
-        // init(): a 0x0 drawable made VO init fail on device.
-        var layerPointer = Unmanaged.passUnretained(metalLayer)
-            .toOpaque()
-        mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &layerPointer)
-        setOption(handle, "vo", "gpu-next")
-        setOption(handle, "gpu-api", "vulkan")
-        setOption(handle, "gpu-context", "moltenvk")
-        setOption(handle, "hwdec", "videotoolbox")
+        if panoramaTap {
+            // Render API owns the VO (vo=libmpv); there is no
+            // window surface. The context is created after
+            // initialize, before any loadfile.
+            setOption(handle, "vo", "libmpv")
+            // Presentation is driven by our render calls at
+            // panorama draw rate, not by a display vsync.
+            setOption(handle, "video-sync", "audio")
+        } else {
+            // Hand mpv the metal layer to render into (wid
+            // option). MPV_FORMAT_INT64 wants an int64_t*: pass
+            // the layer pointer's bit pattern as a real Int64,
+            // not the address of a pointer variable (same bits
+            // on arm64, but the typed form cannot drift).
+            var wid = Int64(Int(bitPattern:
+                Unmanaged.passUnretained(metalLayer)
+                    .toOpaque()))
+            mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &wid)
+            setOption(handle, "vo", "gpu-next")
+            setOption(handle, "gpu-api", "vulkan")
+            setOption(handle, "gpu-context", "moltenvk")
+            // The layer is an 8-bit sRGB surface (see
+            // MPVMetalView). Without an explicit SDR target,
+            // HDR (PQ/BT.2020) frames can be written into it
+            // as raw PQ code values — nearly black picture,
+            // normal audio ("有些视频黑屏只有声音"). Naming
+            // the target makes libplacebo tone-map HDR to
+            // SDR instead. Set before initialize, and never
+            // flip the layer format/colorspace afterwards:
+            // MoltenVK built its swapchain against them.
+            setOption(handle, "target-prim", "bt.709")
+            setOption(handle, "target-trc", "srgb")
+        }
+        // Copy variant, not zero-copy videotoolbox: zero-copy
+        // frames reach gpu-next through mpv's
+        // VideoToolbox-to-Vulkan interop (hwdec_vt_pl), which
+        // only accepts some CVPixelBuffer formats — 10-bit /
+        // HDR HEVC fail the mapping and play audio over a
+        // black screen while 8-bit SDR files work. Copy mode
+        // still decodes in hardware and hands mpv ordinary
+        // frames every format can upload; it is also the
+        // only hwdec the SW render API can consume.
+        setOption(handle, "hwdec", "videotoolbox-copy")
         // iOS has no coreaudio AO; without this mpv can fail
         // audio init and abort playback on some files.
         setOption(handle, "ao", "avfoundation,audiounit")
-        setOption(handle, "force-window", "yes")
+        // No force-window: it opened the VO inside
+        // mpv_initialize, i.e. on the lifecycle queue before
+        // the view had a window or its final bounds, baking
+        // a swapchain against the init-time screen-size
+        // drawable (MoltenVK swapchains do not resize in
+        // place). Without it the VO opens on loadfile, which
+        // load() defers until the layer is in a window with
+        // a real size.
         setOption(handle, "keep-open", "yes")
         setOption(handle, "video-rotate", "no")
         setOption(handle, "subs-match-os-language", "yes")
@@ -129,6 +238,13 @@ final class MPVBackend: PlayerBackend {
             mpv_terminate_destroy(handle)
             DispatchQueue.main.async {
                 self.errorText = "mpv 内核初始化失败"
+            }
+            return
+        }
+        if panoramaTap, !createRenderContext(handle) {
+            mpv_terminate_destroy(handle)
+            DispatchQueue.main.async {
+                self.errorText = "mpv 全景取帧初始化失败"
             }
             return
         }
@@ -144,6 +260,7 @@ final class MPVBackend: PlayerBackend {
         handleLock.unlock()
         if dead {
             mpv_set_wakeup_callback(handle, nil, nil)
+            freeRenderContext()
             mpv_terminate_destroy(handle)
             return
         }
@@ -153,6 +270,137 @@ final class MPVBackend: PlayerBackend {
             self.applyAspect(self.aspect, force: true)
             self.flushPendingLoad()
         }
+    }
+
+    /// MPV_RENDER_API_TYPE_SW context. Must exist before
+    /// playback starts (before a VO is created), so it is
+    /// made in setup() right after mpv_initialize.
+    private func createRenderContext(
+        _ handle: OpaquePointer) -> Bool {
+        // API type is a C string ("sw"); pass a literal
+        // instead of the MPV_RENDER_API_TYPE_SW macro, whose
+        // Swift import form varies.
+        guard let apiType = strdup("sw") else { return false }
+        defer { free(apiType) }
+        var params = [
+            mpv_render_param(
+                type: MPV_RENDER_PARAM_API_TYPE,
+                data: UnsafeMutableRawPointer(apiType)),
+            mpv_render_param(
+                type: MPV_RENDER_PARAM_INVALID, data: nil),
+        ]
+        var context: OpaquePointer?
+        guard mpv_render_context_create(
+            &context, handle, &params) >= 0,
+            let context else { return false }
+        renderLock.lock()
+        renderContext = context
+        renderLock.unlock()
+        handleLock.lock()
+        renderReady = true
+        handleLock.unlock()
+        return true
+    }
+
+    /// Free the render context. Must run before
+    /// mpv_terminate_destroy and never concurrently with a
+    /// render call — renderLock is the same lock
+    /// panoramaPixelBuffer() renders under.
+    private func freeRenderContext() {
+        renderLock.lock()
+        let context = renderContext
+        renderContext = nil
+        lastTapBuffer = nil
+        framePool.reset()
+        if let context {
+            mpv_render_context_free(context)
+        }
+        renderLock.unlock()
+        handleLock.lock()
+        renderReady = false
+        handleLock.unlock()
+    }
+
+    /// Latest decoded frame for the panorama shader, via
+    /// the render API into a BGRA pixel buffer (bgr0 memory
+    /// layout; the 4th byte is undefined, the shader forces
+    /// alpha to 1). Called on the main thread at draw rate;
+    /// rendering is CPU work (scale + colour conversion,
+    /// capped at 2048 wide) so it is throttled to ~20 fps
+    /// and the previous buffer is re-vended between frames
+    /// and while paused. Subtitles/OSD are part of the
+    /// rendered frame, as with any mpv VO.
+    func panoramaPixelBuffer() -> CVPixelBuffer? {
+        guard panoramaTap else { return nil }
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        guard let context = renderContext, handle != nil
+        else { return nil }
+        let size = panoramaTapSize(
+            videoWidth: Int(getDouble("dwidth")),
+            videoHeight: Int(getDouble("dheight")))
+        guard size.width > 0, size.height > 0 else {
+            return lastTapBuffer
+        }
+        let now = CACurrentMediaTime()
+        let flags = mpv_render_context_update(context)
+        let hasNewFrame = flags
+            & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue) != 0
+        if let last = lastTapBuffer,
+           CVPixelBufferGetWidth(last) == size.width,
+           CVPixelBufferGetHeight(last) == size.height,
+           !hasNewFrame || now - lastTapRenderAt < 1.0 / 20.0 {
+            return last
+        }
+        guard let buffer = framePool.makeBuffer(
+            width: size.width, height: size.height)
+        else { return lastTapBuffer }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer)
+        else { return lastTapBuffer }
+        var dimensions: [Int32] = [Int32(size.width),
+                                   Int32(size.height)]
+        var stride = UInt(CVPixelBufferGetBytesPerRow(buffer))
+        guard let format = strdup("bgr0") else {
+            return lastTapBuffer
+        }
+        defer { free(format) }
+        // Target size matches the video aspect exactly, so
+        // mpv adds no letterbox bars into the equirect
+        // frame. Panscan/aspect override are never applied
+        // in tap mode for the same reason (applyAspect).
+        let rendered = dimensions
+            .withUnsafeMutableBufferPointer { dimensionBuffer in
+                withUnsafeMutablePointer(to: &stride) {
+                    stridePointer in
+                    var params = [
+                        mpv_render_param(
+                            type: MPV_RENDER_PARAM_SW_SIZE,
+                            data: UnsafeMutableRawPointer(
+                                dimensionBuffer.baseAddress)),
+                        mpv_render_param(
+                            type: MPV_RENDER_PARAM_SW_FORMAT,
+                            data: UnsafeMutableRawPointer(format)),
+                        mpv_render_param(
+                            type: MPV_RENDER_PARAM_SW_STRIDE,
+                            data: UnsafeMutableRawPointer(
+                                stridePointer)),
+                        mpv_render_param(
+                            type: MPV_RENDER_PARAM_SW_POINTER,
+                            data: base),
+                        mpv_render_param(
+                            type: MPV_RENDER_PARAM_INVALID,
+                            data: nil),
+                    ]
+                    return mpv_render_context_render(
+                        context, &params) >= 0
+                }
+            }
+        guard rendered else { return lastTapBuffer }
+        lastTapBuffer = buffer
+        lastTapRenderAt = now
+        return buffer
     }
 
     private func setOption(_ handle: OpaquePointer,
@@ -166,13 +414,29 @@ final class MPVBackend: PlayerBackend {
         return mpv
     }
 
+    /// Layer is usable as a VO surface only in a window
+    /// with a real laid-out size. didMoveToWindow can fire
+    /// at zero/stale bounds (mid-presentation, incoming
+    /// kernel underneath), and opening the VO then baked a
+    /// wrong-size MoltenVK swapchain: black or top-strip
+    /// picture with normal audio.
+    private var surfaceReady: Bool {
+        panoramaTap
+            || (metalView.window != nil
+                && metalView.bounds.width > 1
+                && metalView.bounds.height > 1)
+    }
+
     func load(url: URL, headers: [String: String], startAt: Double) {
         // Same window guard as VLC: activate() loads before
         // SwiftUI swaps this view into the hierarchy, and mpv
         // opening its VO against a layer with no window /
         // stale drawable is the leading suspect for the
-        // on-device mpv failures. Defer loadfile to didMoveToWindow.
-        if metalView.window == nil || handle == nil {
+        // on-device mpv failures. Defer loadfile until the
+        // surface is ready (didMoveToWindow / first layout /
+        // setup completion, whichever completes the set).
+        // Tap mode has no surface and only waits for setup.
+        if !surfaceReady || handle == nil {
             pendingLoad = (url, headers, startAt)
             return
         }
@@ -180,7 +444,7 @@ final class MPVBackend: PlayerBackend {
     }
 
     private func flushPendingLoad() {
-        guard handle != nil, metalView.window != nil,
+        guard handle != nil, surfaceReady,
               let pending = pendingLoad else { return }
         pendingLoad = nil
         metalView.syncDrawableSize()
@@ -192,6 +456,9 @@ final class MPVBackend: PlayerBackend {
                              startAt: Double) {
         pendingStart = startAt
         errorText = nil
+        lastLoad = (url, headers)
+        retriedSoftwareDecode = false
+        metalView.syncDrawableSize()
         // Runtime options must go through properties:
         // mpv_set_option_string after mpv_initialize silently
         // fails for these, so cloud direct links were fetched
@@ -237,6 +504,8 @@ final class MPVBackend: PlayerBackend {
                                 if self.recentLog.count > 6 {
                                     self.recentLog.removeFirst()
                                 }
+                                self.retrySoftwareDecodeIfNeeded(
+                                    logLine: line)
                             }
                         }
                     }
@@ -268,6 +537,44 @@ final class MPVBackend: PlayerBackend {
                     break
                 }
             }
+        }
+    }
+
+    /// Frame-upload / hwdec-mapping failures are the
+    /// black-screen-with-audio signature: mpv keeps playing
+    /// (no END_FILE error for the controller to fall back
+    /// on) but no frame reaches the VO. One retry per load
+    /// with software decode at the same position; if that
+    /// also produces no picture, the controller's
+    /// no-picture watchdog switches kernel.
+    private func retrySoftwareDecodeIfNeeded(logLine: String) {
+        guard loaded, !retriedSoftwareDecode,
+              let last = lastLoad else { return }
+        let lowered = logLine.lowercased()
+        let markers = [
+            "failed uploading", "failed to upload",
+            "error mapping", "failed to map",
+            "could not initialize video chain",
+            "video output initialization failed",
+            "failed to initialize video",
+            "hwdec", // only with a failure word, below
+        ]
+        let isFailure = lowered.contains("fail")
+            || lowered.contains("error")
+        guard isFailure,
+              markers.contains(where: { lowered.contains($0) })
+        else { return }
+        retriedSoftwareDecode = true
+        let position = currentTime
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.loaded else { return }
+            self.setPropertyString("hwdec", "no")
+            // performLoad resets retriedSoftwareDecode; set
+            // it again so the retry cannot loop.
+            self.performLoad(url: last.url,
+                             headers: last.headers,
+                             startAt: position)
+            self.retriedSoftwareDecode = true
         }
     }
 
@@ -305,6 +612,10 @@ final class MPVBackend: PlayerBackend {
     }
 
     private func applyAspect(_ aspect: PlayerAspect, force: Bool) {
+        // Tap mode must vend the whole equirect frame:
+        // panscan/aspect override would crop it before the
+        // panorama shader ever sees it.
+        guard !panoramaTap else { return }
         // Properties, not options: set_option after initialize
         // is a no-op for these (same bug as http headers).
         switch aspect {
@@ -383,6 +694,9 @@ final class MPVBackend: PlayerBackend {
         // exist"). Retain self until destroy completes.
         Self.lifecycleQueue.async { [self] in
             command(on: handle, ["quit"])
+            // Render context must be freed before the mpv
+            // handle is destroyed.
+            freeRenderContext()
             mpv_terminate_destroy(handle)
         }
     }
@@ -438,21 +752,52 @@ final class MPVBackend: PlayerBackend {
     }
 }
 
+/// CAMetalLayer that refuses degenerate drawable sizes:
+/// MoltenVK can set the drawable to 1x1 to force a
+/// presentation through, which flickers and can stick as a
+/// black surface (MPVKit demo carries the same guard,
+/// mpv-player/mpv#13651).
+final class MPVMetalLayer: CAMetalLayer {
+    override var drawableSize: CGSize {
+        get { super.drawableSize }
+        set {
+            if newValue.width > 1, newValue.height > 1 {
+                super.drawableSize = newValue
+            }
+        }
+    }
+}
+
 /// UIView backed by a CAMetalLayer for mpv's MoltenVK rendering.
 final class MPVMetalView: UIView {
-    override class var layerClass: AnyClass { CAMetalLayer.self }
+    override class var layerClass: AnyClass { MPVMetalLayer.self }
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
     var onWindow: (() -> Void)?
     var onLayout: (() -> Void)?
     private var lastSize: CGSize = .zero
 
     func syncDrawableSize() {
-        let scale = UIScreen.main.nativeScale
-        metalLayer.contentsScale = scale
-        let size = bounds.size.width > 0
-            ? bounds.size : UIScreen.main.bounds.size
-        metalLayer.drawableSize = CGSize(
-            width: size.width * scale, height: size.height * scale)
+        // No bounds yet: keep the previous drawable instead
+        // of guessing UIScreen.main.bounds, which is the
+        // portrait full-screen size even in landscape /
+        // iPad split view and baked a transposed swapchain.
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        let scale = window?.screen.nativeScale
+            ?? UIScreen.main.nativeScale
+        if metalLayer.contentsScale != scale {
+            metalLayer.contentsScale = scale
+        }
+        let target = CGSize(width: bounds.width * scale,
+                            height: bounds.height * scale)
+        // Only write on a real change: every drawableSize
+        // write can force MoltenVK to recreate its
+        // swapchain, and layoutSubviews fires far more
+        // often than the size actually changes.
+        if abs(metalLayer.drawableSize.width - target.width) > 1
+            || abs(metalLayer.drawableSize.height
+                   - target.height) > 1 {
+            metalLayer.drawableSize = target
+        }
     }
 
     override func didMoveToWindow() {
@@ -466,8 +811,17 @@ final class MPVMetalView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
+        isOpaque = true
         metalLayer.device = MTLCreateSystemDefaultDevice()
+        // Fixed for the layer's whole life and matched by
+        // mpv's target-prim/target-trc in setup(): flipping
+        // pixelFormat/colorspace after MoltenVK created its
+        // swapchain produces black screens or garbage
+        // colours. Explicit sRGB (not nil) so the
+        // compositor interprets the 8-bit SDR output mpv
+        // tone-mapped to, instead of guessing.
         metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         metalLayer.framebufferOnly = true
         metalLayer.contentsScale = UIScreen.main.nativeScale
     }

@@ -217,6 +217,97 @@ final class MagnetSourcesTests: XCTestCase {
             .contains("过验证"))
     }
 
+    // MARK: JavDB region block / mirror rotation
+
+    func testJavDBRegionBlockedDetection() {
+        // The real copyright page (HTTP 200).
+        XCTAssertTrue(JavDBClient.isRegionBlocked(html: """
+        <html><body><p>Due to copyright restrictions,
+        access to this site is prohibited in the country
+        where your internet is located.</p></body></html>
+        """))
+        // Sentence split across markup still matches.
+        XCTAssertTrue(JavDBClient.isRegionBlocked(html:
+            "<p>Due to <b>copyright restrictions</b>, "
+            + "access is prohibited in the country</p>"))
+        XCTAssertTrue(JavDBClient.isRegionBlocked(html:
+            "<p>因版权限制，您所在国家/地区禁止访问本站</p>"))
+        // Normal page footer must not match.
+        XCTAssertFalse(JavDBClient.isRegionBlocked(html:
+            "<footer>© JavDB 版权所有</footer>"
+            + "<a href=\"/v/abc123\">SNIS-614</a>"))
+        XCTAssertFalse(JavDBClient.isRegionBlocked(html:
+            "<div class=\"movie-list\"></div>"))
+        let error = JavDBClient.regionBlockedError(
+            triedHosts: ["javdb.com", "javdb36.com"])
+        XCTAssertTrue(error.localizedDescription
+            .contains("地区封锁"))
+        XCTAssertTrue(error.localizedDescription
+            .contains("换一个地区的节点"))
+        XCTAssertTrue(error.localizedDescription
+            .contains("自定义域名"))
+    }
+
+    func testJavDBNormalizedHost() {
+        XCTAssertEqual(
+            JavDBClient.normalizedHost("javdb36.com"),
+            "javdb36.com")
+        XCTAssertEqual(
+            JavDBClient.normalizedHost(
+                " https://JavDB36.com/v/abc123 "),
+            "javdb36.com")
+        XCTAssertEqual(
+            JavDBClient.normalizedHost(
+                "https://javdb36.com:443/"),
+            "javdb36.com")
+        XCTAssertNil(JavDBClient.normalizedHost(""))
+        XCTAssertNil(JavDBClient.normalizedHost("没域名"))
+        XCTAssertNil(JavDBClient.normalizedHost(
+            "javdb 36.com"))
+    }
+
+    func testJavDBCandidateHostsOrder() {
+        // Custom first, then last working, then the
+        // configured address, then built-in mirrors;
+        // duplicates removed.
+        let hosts = JavDBClient.candidateHosts(
+            custom: "https://mirror.example.com/",
+            apiBase: "https://javdb.com",
+            working: "javdb37.com")
+        XCTAssertEqual(hosts.first, "mirror.example.com")
+        XCTAssertEqual(hosts[1], "javdb37.com")
+        XCTAssertEqual(hosts[2], "javdb.com")
+        XCTAssertTrue(hosts.contains("javdb36.com"))
+        XCTAssertEqual(
+            hosts.filter { $0 == "javdb37.com" }.count, 1)
+        XCTAssertEqual(
+            hosts.filter { $0 == "javdb.com" }.count, 1)
+        // No custom/working: source address, then mirrors.
+        let plain = JavDBClient.candidateHosts(
+            custom: nil, apiBase: "https://javdb.com",
+            working: nil)
+        XCTAssertEqual(plain.first, "javdb.com")
+        XCTAssertTrue(plain.count > 2)
+    }
+
+    func testJavDBCustomDomainPersists() {
+        let saved = JavDBClient.customDomain
+        defer { JavDBClient.customDomain = saved }
+        JavDBClient.customDomain = "https://javdb36.com/"
+        XCTAssertEqual(
+            JavDBClient.customDomain, "javdb36.com")
+        XCTAssertEqual(
+            JavDBClient.effectiveBaseURL(
+                source: javdbSource)?.host,
+            "javdb36.com")
+        JavDBClient.customDomain = nil
+        XCTAssertNil(JavDBClient.customDomain)
+        XCTAssertEqual(
+            JavDBClient.effectiveBaseURL(
+                source: javdbSource)?.host,
+            "javdb.com")
+    }
+
     func testAdminNormalizedKindNewSources() {
         XCTAssertEqual(
             AdminBackend.normalizedKind("ltx"), "ltx")

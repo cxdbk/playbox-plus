@@ -1173,9 +1173,6 @@ struct SourceManageView: View {
     @State private var tokenInputs: [UUID: String] = [:]
     @State private var verifySource: VideoSource?
     @State private var verifyRefresh = 0
-    // JavDB custom domain input (persisted value lives
-    // in JavDBClient.customDomain / UserDefaults).
-    @State private var javdbDomainInput = ""
 
     // Sections split out of body (CI #139): one giant
     // List expression timed out the type checker.
@@ -1241,217 +1238,322 @@ struct SourceManageView: View {
         }
     }
 
+    // CI #142: line 1357 (javdbRow) timed out the type
+    // checker again — @ViewBuilder funcs on this struct
+    // still merge into one huge expression with the
+    // section. Each row is now its own small View struct
+    // below, and every computed string / colour is a
+    // plain non-View helper, so no single expression
+    // carries the whole list.
     @ViewBuilder
     private var sourcesSection: some View {
         Section {
             ForEach($store.sources) { $source in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("\(((store.sources.firstIndex(where: { $0.id == source.id }) ?? 0) + 1)). \(source.name)")
-                            .font(.headline)
-                        if source.preset
-                            && source.apiBase.isEmpty {
-                            Text("待配置")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.orange.opacity(0.2),
-                                            in: Capsule())
-                                .foregroundStyle(.orange)
-                        }
-                        Spacer()
-                        Toggle("", isOn: $source.enabled)
-                            .labelsHidden()
-                            .disabled(!VideoSourceStore.isConfigured(source))
-                            .accessibilityIdentifier(
-                                "source-toggle-\(source.name)")
-                    }
-                    if !source.note.isEmpty {
-                        Text(source.note)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    TextField(
-                            VideoSourceStore.isTokenKind(source.kind)
-                                ? "接口域名，如 https://example.com"
-                                : ["html", "ltx", "javdb"]
-                                    .contains(source.kind)
-                                ? "站点地址，如 https://example.com"
-                                : "采集接口地址，如 https://example.com/api.php/provide/vod/",
-                            text: $source.apiBase)
-                            .font(.caption)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        .accessibilityIdentifier(
-                            "source-api-\(source.name)")
-                    tokenRow(source)
-                    javdbRow(source)
-                    verifyRow(source)
-                }
-                .padding(.vertical, 4)
+                SourceManageRow(
+                    source: $source,
+                    title: sourceTitle(source),
+                    apiPlaceholder: apiPlaceholder(source),
+                    tokenInput: tokenBinding(source.id),
+                    toast: $toast,
+                    verifyRefresh: $verifyRefresh,
+                    onVerify: { verifySource = source })
             }
             .onMove { store.move(from: $0, to: $1) }
             .onDelete { store.delete(at: $0) }
         } header: {
-            Text("视频源（共 \(store.sources.count) 个，拖动排序，左滑删除）")
+            Text(sourcesHeader)
         } footer: {
             Text("支持苹果CMS采集接口与 TVBox/影视仓配置导入，不预置资源站。ONE/TXVlog 在此填接口域名并粘贴 token（只存钥匙串）。")
         }
     }
 
-    @ViewBuilder
-    private func tokenRow(_ source: VideoSource) -> some View {
+    private var sourcesHeader: String {
+        "视频源（共 \(store.sources.count) 个，拖动排序，左滑删除）"
+    }
+
+    private func sourceTitle(_ source: VideoSource) -> String {
+        let index = store.sources.firstIndex {
+            $0.id == source.id
+        } ?? 0
+        return "\(index + 1). \(source.name)"
+    }
+
+    private func apiPlaceholder(
+        _ source: VideoSource) -> String {
         if VideoSourceStore.isTokenKind(source.kind) {
-            let saved = VideoSourceStore
-                .manualToken(kind: source.kind) != nil
-            HStack(spacing: 8) {
-                SecureField(
-                    saved ? "token 已保存（粘贴新 token 可替换）"
-                          : "粘贴 token（存钥匙串）",
-                    text: Binding(
-                        get: { tokenInputs[source.id] ?? "" },
-                        set: { tokenInputs[source.id] = $0 }))
-                    .font(.caption)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .accessibilityIdentifier(
-                        "source-token-\(source.name)")
-                Button("保存") {
-                    let raw = tokenInputs[source.id] ?? ""
-                    guard !raw.trimmingCharacters(
-                        in: .whitespaces).isEmpty
-                    else {
-                        toast = .warn("先粘贴 token")
-                        return
-                    }
-                    store.setManualToken(raw, for: source)
-                    tokenInputs[source.id] = ""
-                    toast = .ok(source.apiBase.isEmpty
-                        ? "token 已存钥匙串，再填接口域名即可启用"
-                        : "\(source.name) 已配置并启用")
-                }
+            return "接口域名，如 https://example.com"
+        }
+        if source.kind == "html" || source.kind == "ltx"
+            || source.kind == "javdb" {
+            return "站点地址，如 https://example.com"
+        }
+        return "采集接口地址，如 https://example.com/api.php/provide/vod/"
+    }
+
+    private func tokenBinding(
+        _ id: UUID) -> Binding<String> {
+        Binding(get: { tokenInputs[id] ?? "" },
+                set: { tokenInputs[id] = $0 })
+    }
+}
+
+/// One 源管理 row. Separate struct (CI #142) so the
+/// type checker sees a small body, not the whole list.
+private struct SourceManageRow: View {
+    @Binding var source: VideoSource
+    let title: String
+    let apiPlaceholder: String
+    @Binding var tokenInput: String
+    @Binding var toast: PBToast?
+    @Binding var verifyRefresh: Int
+    let onVerify: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerRow
+            if !source.note.isEmpty {
+                Text(source.note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            apiField
+            SourceTokenRow(source: source,
+                           tokenInput: $tokenInput,
+                           toast: $toast)
+            JavDBDomainRow(source: source,
+                           toast: $toast,
+                           verifyRefresh: $verifyRefresh)
+            SourceVerifyRow(source: source,
+                            verifyRefresh: verifyRefresh,
+                            onVerify: onVerify)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var headerRow: some View {
+        HStack {
+            Text(title)
+                .font(.headline)
+            if source.preset && source.apiBase.isEmpty {
+                pendingBadge
+            }
+            Spacer()
+            Toggle("", isOn: $source.enabled)
+                .labelsHidden()
+                .disabled(
+                    !VideoSourceStore.isConfigured(source))
+                .accessibilityIdentifier(
+                    "source-toggle-\(source.name)")
+        }
+    }
+
+    private var pendingBadge: some View {
+        Text("待配置")
+            .font(.caption2.bold())
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.orange.opacity(0.2),
+                        in: Capsule())
+            .foregroundStyle(.orange)
+    }
+
+    private var apiField: some View {
+        TextField(apiPlaceholder, text: $source.apiBase)
+            .font(.caption)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .accessibilityIdentifier(
+                "source-api-\(source.name)")
+    }
+}
+
+/// ONE/TXVlog token entry (钥匙串 only, never echoed).
+private struct SourceTokenRow: View {
+    let source: VideoSource
+    @Binding var tokenInput: String
+    @Binding var toast: PBToast?
+    @ObservedObject private var store =
+        VideoSourceStore.shared
+
+    var body: some View {
+        if VideoSourceStore.isTokenKind(source.kind) {
+            VStack(alignment: .leading, spacing: 6) {
+                fieldRow
+                statusText
+            }
+        }
+    }
+
+    private var hasSavedToken: Bool {
+        VideoSourceStore.manualToken(
+            kind: source.kind) != nil
+    }
+
+    private var fieldPlaceholder: String {
+        hasSavedToken
+            ? "token 已保存（粘贴新 token 可替换）"
+            : "粘贴 token（存钥匙串）"
+    }
+
+    private var fieldRow: some View {
+        HStack(spacing: 8) {
+            SecureField(fieldPlaceholder,
+                        text: $tokenInput)
+                .font(.caption)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .accessibilityIdentifier(
+                    "source-token-\(source.name)")
+            Button("保存") { saveToken() }
                 .accessibilityIdentifier(
                     "source-token-save-\(source.name)")
-                if saved {
-                    Button("清除") {
-                        store.clearManualToken(for: source)
-                        toast = .ok("token 已清除")
-                    }
-                    .accessibilityIdentifier(
-                        "source-token-clear-\(source.name)")
+            if hasSavedToken {
+                Button("清除") {
+                    store.clearManualToken(for: source)
+                    toast = .ok("token 已清除")
                 }
-            }
-            Text(VideoSourceStore.isConfigured(source)
-                 ? "已配置：列表/搜索/详情/播放走该 token"
-                 : "未配置：填接口域名并粘贴 token 后启用")
-                .font(.caption2)
-                .foregroundStyle(
-                    VideoSourceStore.isConfigured(source)
-                    ? .green : .orange)
                 .accessibilityIdentifier(
-                    "source-token-status-\(source.name)")
+                    "source-token-clear-\(source.name)")
+            }
         }
     }
 
-    @ViewBuilder
-    private func javdbRow(_ source: VideoSource) -> some View {
+    private var statusText: some View {
+        let configured =
+            VideoSourceStore.isConfigured(source)
+        let text = configured
+            ? "已配置：列表/搜索/详情/播放走该 token"
+            : "未配置：填接口域名并粘贴 token 后启用"
+        let color: Color = configured ? .green : .orange
+        return Text(text)
+            .font(.caption2)
+            .foregroundStyle(color)
+            .accessibilityIdentifier(
+                "source-token-status-\(source.name)")
+    }
+
+    private func saveToken() {
+        let raw = tokenInput
+        let trimmed = raw.trimmingCharacters(
+            in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            toast = .warn("先粘贴 token")
+            return
+        }
+        store.setManualToken(raw, for: source)
+        tokenInput = ""
+        if source.apiBase.isEmpty {
+            toast = .ok(
+                "token 已存钥匙串，再填接口域名即可启用")
+        } else {
+            toast = .ok("\(source.name) 已配置并启用")
+        }
+    }
+}
+
+/// JavDB custom-domain entry. This was the CI #142
+/// type-check timeout (SourcesView.swift:1357): the
+/// status line was one .map { } ?? concatenation
+/// expression inside a @ViewBuilder func. It is now a
+/// small struct; the status string is built with plain
+/// statements in a non-View computed property.
+private struct JavDBDomainRow: View {
+    let source: VideoSource
+    @Binding var toast: PBToast?
+    @Binding var verifyRefresh: Int
+    @State private var domainInput = ""
+
+    var body: some View {
         if source.kind == "javdb" {
-            // Region block （版权地区禁止）:
-            // custom domain persisted and
-            // tried first; built-in mirrors
-            // rotate automatically on
-            // 403 / region-block.
-            HStack(spacing: 8) {
-                TextField(
-                    "JavDB 自定义域名，如 javdb36.com（优先使用）",
-                    text: $javdbDomainInput)
-                    .font(.caption)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
+            VStack(alignment: .leading, spacing: 6) {
+                fieldRow
+                Text(statusMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                     .accessibilityIdentifier(
-                        "source-javdb-domain")
-                Button("保存") {
-                    let raw = javdbDomainInput
-                        .trimmingCharacters(
-                            in: .whitespacesAndNewlines)
-                    if raw.isEmpty {
-                        JavDBClient.customDomain = nil
-                        toast = .ok(
-                            "JavDB 自定义域名已清除，"
-                            + "用内置备用域名轮换")
-                    } else if let host = JavDBClient
-                        .normalizedHost(raw) {
-                        JavDBClient.customDomain = host
-                        javdbDomainInput = host
-                        toast = .ok(
-                            "JavDB 自定义域名已保存："
-                            + "\(host)（优先使用，"
-                            + "过验证也打开它）")
-                    } else {
-                        toast = .warn(
-                            "域名格式不对，填如 "
-                            + "javdb36.com")
-                        return
-                    }
-                    verifyRefresh += 1
-                }
-                .accessibilityIdentifier(
-                    "source-javdb-domain-save")
-                if JavDBClient.customDomain != nil {
-                    Button("清除") {
-                        JavDBClient.customDomain = nil
-                        javdbDomainInput = ""
-                        verifyRefresh += 1
-                        toast = .ok(
-                            "JavDB 自定义域名已清除")
-                    }
-                    .accessibilityIdentifier(
-                        "source-javdb-domain-clear")
-                }
+                        "source-javdb-domain-status")
             }
             .onAppear {
-                javdbDomainInput =
+                domainInput =
                     JavDBClient.customDomain ?? ""
             }
-            Text(JavDBClient.customDomain.map {
-                "当前优先域名：\($0)（自定义）；"
-                + "被封/403 时自动轮换内置备用域名。"
-                + "若显示版权地区禁止，是节点地区被封："
-                + "换节点地区，或换一个能打开的域名填这里。"
-            } ?? "未填自定义域名：默认 javdb.com，"
-                + "地区封锁/403 时自动轮换内置备用域名"
-                + "（javdb36.com 等）。若仍显示版权地区"
-                + "禁止，请换节点地区，或填一个能打开的"
-                + "JavDB 域名到上面（优先使用）。")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier(
-                    "source-javdb-domain-status")
         }
     }
 
-    @ViewBuilder
-    private func verifyRow(_ source: VideoSource) -> some View {
-        if ["ltx", "javdb", "jable"]
-            .contains(source.kind) {
-            // JavDB 过验证 opens the
-            // effective (custom-first)
-            // domain, so cookie status
-            // checks that host too.
-            let host = (source.kind == "javdb"
-                ? JavDBClient
-                    .effectiveBaseURL(
-                        source: source)
-                : SourceClients
-                    .baseURL(source.apiBase))?
-                .host ?? ""
-            let saved = verifyRefresh >= 0
-                && SiteCookieStore.hasSaved(
-                    host: host)
+    private var statusMessage: String {
+        var text: String
+        if let custom = JavDBClient.customDomain {
+            text = "当前优先域名：\(custom)（自定义）；"
+            text += "被封/403 时自动轮换内置备用域名。"
+            text += "若显示版权地区禁止，是节点地区被封："
+            text += "换节点地区，或换一个能打开的域名填这里。"
+        } else {
+            text = "未填自定义域名：默认 javdb.com，"
+            text += "地区封锁/403 时自动轮换内置备用域名"
+            text += "（javdb36.com 等）。若仍显示版权地区"
+            text += "禁止，请换节点地区，或填一个能打开的"
+            text += "JavDB 域名到上面（优先使用）。"
+        }
+        return text
+    }
+
+    private var fieldRow: some View {
+        HStack(spacing: 8) {
+            TextField(
+                "JavDB 自定义域名，如 javdb36.com（优先使用）",
+                text: $domainInput)
+                .font(.caption)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .accessibilityIdentifier(
+                    "source-javdb-domain")
+            Button("保存") { saveDomain() }
+                .accessibilityIdentifier(
+                    "source-javdb-domain-save")
+            if JavDBClient.customDomain != nil {
+                Button("清除") {
+                    JavDBClient.customDomain = nil
+                    domainInput = ""
+                    verifyRefresh += 1
+                    toast = .ok("JavDB 自定义域名已清除")
+                }
+                .accessibilityIdentifier(
+                    "source-javdb-domain-clear")
+            }
+        }
+    }
+
+    private func saveDomain() {
+        let raw = domainInput.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if raw.isEmpty {
+            JavDBClient.customDomain = nil
+            toast = .ok("JavDB 自定义域名已清除，"
+                        + "用内置备用域名轮换")
+        } else if let host =
+                    JavDBClient.normalizedHost(raw) {
+            JavDBClient.customDomain = host
+            domainInput = host
+            toast = .ok("JavDB 自定义域名已保存：\(host)"
+                        + "（优先使用，过验证也打开它）")
+        } else {
+            toast = .warn("域名格式不对，填如 javdb36.com")
+            return
+        }
+        verifyRefresh += 1
+    }
+}
+
+/// 过验证 entry for gated sources (ltx / javdb / jable).
+private struct SourceVerifyRow: View {
+    let source: VideoSource
+    let verifyRefresh: Int
+    let onVerify: () -> Void
+
+    var body: some View {
+        if isVerifiable {
             HStack(spacing: 8) {
-                Button {
-                    verifySource = source
-                } label: {
+                Button(action: onVerify) {
                     Label("过验证",
                           systemImage:
                             "shield.lefthalf.filled")
@@ -1459,16 +1561,46 @@ struct SourceManageView: View {
                 .buttonStyle(.pbBordered())
                 .accessibilityIdentifier(
                     "source-verify-\(source.name)")
-                Text(saved
-                     ? "验证 cookie 已保存（钥匙串）"
-                     : "未保存验证 cookie，被拦截时点过验证")
-                    .font(.caption2)
-                    .foregroundStyle(saved
-                        ? .green : .orange)
-                    .accessibilityIdentifier(
-                        "source-verify-status-\(source.name)")
+                statusText
             }
         }
+    }
+
+    private var isVerifiable: Bool {
+        source.kind == "ltx" || source.kind == "javdb"
+            || source.kind == "jable"
+    }
+
+    private var host: String {
+        // JavDB 过验证 opens the effective
+        // (custom-first) domain, so cookie status
+        // checks that host too.
+        let url: URL?
+        if source.kind == "javdb" {
+            url = JavDBClient.effectiveBaseURL(
+                source: source)
+        } else {
+            url = SourceClients.baseURL(source.apiBase)
+        }
+        return url?.host ?? ""
+    }
+
+    private var hasSavedCookie: Bool {
+        verifyRefresh >= 0
+            && SiteCookieStore.hasSaved(host: host)
+    }
+
+    private var statusText: some View {
+        let saved = hasSavedCookie
+        let text = saved
+            ? "验证 cookie 已保存（钥匙串）"
+            : "未保存验证 cookie，被拦截时点过验证"
+        let color: Color = saved ? .green : .orange
+        return Text(text)
+            .font(.caption2)
+            .foregroundStyle(color)
+            .accessibilityIdentifier(
+                "source-verify-status-\(source.name)")
     }
 }
 

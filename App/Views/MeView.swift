@@ -55,6 +55,8 @@ struct MeView: View {
                     .accessibilityIdentifier("me-favorites")
                 }
 
+                povSection
+
                 meSection(id: "cloud-accounts", title: "云下载账号",
                           rowCount: 2) {
                     NavigationLink(value: MeRoute.guangyaLogin) {
@@ -386,6 +388,27 @@ struct MeView: View {
         }
     }
 
+    /// 主观视角片单 entry (bundled offline page).
+    /// Split out of body: MeView's List expression is
+    /// already near the type-checker limit (CI #142
+    /// class of timeout), new sections stay separate.
+    @ViewBuilder
+    private var povSection: some View {
+        meSection(id: "pov-list", title: "主观视角片单",
+                  rowCount: 1) {
+            NavigationLink(value: MeRoute.povList) {
+                HStack {
+                    Label("主观视角片单",
+                          systemImage: "list.bullet.rectangle")
+                    Spacer()
+                    Text("离线")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("me-pov-list")
+        }
+    }
+
     /// One 我的 group. Groups with more than 3 rows fold
     /// into a single first-level entry row (title + 条数 +
     /// chevron); tapping expands/collapses in place and
@@ -471,6 +494,8 @@ struct MeView: View {
             FeedbackView()
         case .logExport:
             LogExportView()
+        case .povList:
+            POVListView()
         case .source(let video):
             SourceDetailView(video: video)
         case .mountedFolder(let id):

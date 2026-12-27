@@ -1731,4 +1731,38 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(reveal(app, element(app, "theme-glass")),
                       "theme rows flat and reachable")
     }
+
+    /// 主观视角片单内嵌:我的 -> 片单入口 -> 本地
+    /// WKWebView 打开(离线资源),重载按钮在。
+    func testPOVListEntry() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-tabs"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "我的"),
+                      "me section tappable")
+        let entry = element(app, "me-pov-list")
+        XCTAssertTrue(reveal(app, entry),
+                      "pov list entry should exist")
+        var shown = false
+        for _ in 0..<3 where !shown {
+            scrollUntilHittable(app, entry)
+            if entry.exists, entry.frame.width > 0,
+               app.frame.contains(entry.frame) {
+                app.coordinate(withNormalizedOffset: CGVector(
+                    dx: entry.frame.midX / app.frame.width,
+                    dy: entry.frame.midY / app.frame.height)).tap()
+            } else if entry.exists {
+                entry.tap()
+            }
+            shown = element(app, "pov-webview")
+                .waitForExistence(timeout: 10)
+        }
+        if !shown {
+            screenshot(app, "44-pov-missing")
+        }
+        XCTAssertTrue(shown, "bundled pov webview should appear")
+        XCTAssertTrue(element(app, "pov-reload").exists,
+                      "pov reload button should exist")
+        screenshot(app, "44-pov-list")
+    }
 }

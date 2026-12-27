@@ -65,6 +65,7 @@ enum MeRoute: Hashable, Codable {
     case localFiles
     case feedback
     case logExport
+    case povList
     case source(SourceVideo)
     case mountedFolder(UUID)
 }
@@ -206,7 +207,8 @@ enum PBNavRestore {
             case .source(let video):
                 return isValidSourceVideo(video)
             case .favorites, .guangyaLogin, .pan115Login,
-                 .localFiles, .feedback, .logExport:
+                 .localFiles, .feedback, .logExport,
+                 .povList:
                 return true
             }
         })

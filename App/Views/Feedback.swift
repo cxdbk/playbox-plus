@@ -42,6 +42,12 @@ struct PBFeedbackButtonStyle: ButtonStyle {
         let kind: Kind
         let color: Color
         @Environment(\.isEnabled) private var isEnabled
+        // Button chrome is theme-dependent; without observing
+        // the store a theme switch left every bordered/
+        // prominent button in the old theme (the button's own
+        // inputs don't change on a switch).
+        @ObservedObject private var themeStore =
+            PBThemeStore.shared
 
         var body: some View {
             // Plain kind must not override the label's own color
@@ -81,13 +87,13 @@ struct PBFeedbackButtonStyle: ButtonStyle {
         @ViewBuilder
         private var buttonBackground: some View {
             let shape = RoundedRectangle(
-                cornerRadius: PBTheme.isGlass ? 18 : 10,
+                cornerRadius: themeStore.isGlass ? 18 : 10,
                 style: .continuous)
             switch kind {
             case .plain:
                 Color.clear
             case .bordered:
-                if PBTheme.isGlass {
+                if themeStore.isGlass {
                     shape.fill(color.opacity(
                         configuration.isPressed ? 0.26 : 0.10))
                         .overlay(shape.fill(PBTheme.glassSheen))
@@ -98,7 +104,7 @@ struct PBFeedbackButtonStyle: ButtonStyle {
                         configuration.isPressed ? 0.35 : 0.16))
                 }
             case .prominent:
-                if PBTheme.isGlass {
+                if themeStore.isGlass {
                     shape.fill(LinearGradient(
                         colors: [color.opacity(
                                     configuration.isPressed ? 0.75 : 0.95),
@@ -173,6 +179,7 @@ struct PBToast: Equatable {
 
 private struct PBToastModifier: ViewModifier {
     @Binding var toast: PBToast?
+    @ObservedObject private var themeStore = PBThemeStore.shared
 
     func body(content: Content) -> some View {
         content
@@ -180,12 +187,12 @@ private struct PBToastModifier: ViewModifier {
                 if let toast {
                     Label(toast.text, systemImage: toast.systemImage)
                         .font(.subheadline.bold())
-                        .foregroundStyle(PBTheme.isGlass
+                        .foregroundStyle(themeStore.isGlass
                                          ? Color.primary : .white)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
                         .background {
-                            if PBTheme.isGlass {
+                            if themeStore.isGlass {
                                 Capsule().fill(.ultraThinMaterial)
                                     .overlay(Capsule().fill(
                                         PBTheme.glassSheen))

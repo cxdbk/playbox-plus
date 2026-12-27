@@ -270,6 +270,9 @@ struct FavoritesView<Route: Hashable>: View {
     @EnvironmentObject private var taskStore: TaskStore
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var favorites = FavoritesStore.shared
+    // Theme-dependent row fill: observe the store so a
+    // switch restyles in place (see Theme.swift).
+    @ObservedObject private var themeStore = PBThemeStore.shared
     @State private var toast: PBToast?
     @State private var playing: FavoritePlayback?
     @State private var resolvingID: String?
@@ -348,8 +351,10 @@ struct FavoritesView<Route: Hashable>: View {
         .safeAreaInset(edge: .bottom) {
             Color.clear.frame(height: PBLayout.tabClearance)
         }
-        .listRowBackground(PBTheme.rowFill)
-        .listRowSeparatorTint(Color.white.opacity(0.12))
+        .listRowBackground(themeStore.rowFill)
+        .listRowSeparatorTint(themeStore.isLight
+                ? Color.black.opacity(0.12)
+                : Color.white.opacity(0.12))
         .pbContentWidth(PBLayout.column)
         .accessibilityIdentifier("favorites-list")
     }

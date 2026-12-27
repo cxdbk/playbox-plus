@@ -101,4 +101,72 @@ final class PanoramaVRTests: XCTestCase {
                 videoSize: nil, aspect: .fit),
             CGRect(x: 0, y: 100, width: 400, height: 200))
     }
+
+    // MARK: - Frame-capture failure fallback
+
+    func testFallbackAutoSwitchesOnceFromVLCMpv() {
+        for kernel in [PlayerKernel.vlc, .mpv] {
+            XCTAssertEqual(
+                VRFrameFallback.action(
+                    kernel: kernel,
+                    alreadyAutoSwitched: false,
+                    isSwitchingKernel: false),
+                .autoSwitchToSystem)
+            // Second failure must not loop kernels.
+            XCTAssertEqual(
+                VRFrameFallback.action(
+                    kernel: kernel,
+                    alreadyAutoSwitched: true,
+                    isSwitchingKernel: false),
+                .showOriginal)
+            // Never pile onto an in-flight switch.
+            XCTAssertEqual(
+                VRFrameFallback.action(
+                    kernel: kernel,
+                    alreadyAutoSwitched: false,
+                    isSwitchingKernel: true),
+                .showOriginal)
+        }
+        // System kernel already vends frames; failure
+        // there keeps the original picture + prompt.
+        XCTAssertEqual(
+            VRFrameFallback.action(
+                kernel: .system,
+                alreadyAutoSwitched: false,
+                isSwitchingKernel: false),
+            .showOriginal)
+    }
+
+    func testNearlyBlackDetection() {
+        let pixels = 10_000
+        // Uniform black = failed GPU-surface capture.
+        XCTAssertTrue(VRMath.isNearlyBlack(
+            bgra: [UInt8](repeating: 0, count: pixels * 4),
+            pixelCount: pixels))
+        // Faint uniform capture noise still counts black
+        // (the old any-pixel->1 test called this "live").
+        var noisy = [UInt8](repeating: 2, count: pixels * 4)
+        for i in stride(from: 3, to: noisy.count, by: 4) {
+            noisy[i] = 255
+        }
+        XCTAssertTrue(VRMath.isNearlyBlack(
+            bgra: noisy, pixelCount: pixels))
+        // A real dark scene with highlights is not black.
+        var scene = [UInt8](repeating: 0, count: pixels * 4)
+        for i in stride(from: 0, to: pixels / 10, by: 1) {
+            scene[i * 4] = 200
+            scene[i * 4 + 1] = 180
+            scene[i * 4 + 2] = 160
+            scene[i * 4 + 3] = 255
+        }
+        XCTAssertFalse(VRMath.isNearlyBlack(
+            bgra: scene, pixelCount: pixels))
+        // Normal bright frame.
+        XCTAssertFalse(VRMath.isNearlyBlack(
+            bgra: [UInt8](repeating: 128, count: pixels * 4),
+            pixelCount: pixels))
+        // Degenerate input never reports black.
+        XCTAssertFalse(VRMath.isNearlyBlack(
+            bgra: [], pixelCount: 0))
+    }
 }

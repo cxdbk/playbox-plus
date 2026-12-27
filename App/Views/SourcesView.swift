@@ -15,7 +15,7 @@ struct SourcesView: View {
     @State private var searching = false
     @State private var searched = false
     @State private var toast: PBToast?
-    @State private var showPicker = false
+    @State private var showSourcePopup = false
     @State private var showManage = false
     @State private var categories: [SourceCategory] = []
     @State private var categoryID = ""
@@ -27,6 +27,11 @@ struct SourcesView: View {
     /// after process death (see NavigationRestoration).
     @SceneStorage("pb-nav-sources-v1")
     private var storedNavPath = ""
+    /// Category level context ("sourceID|categoryID"),
+    /// restored in reload() so popping back from a
+    /// restored detail lands on the same category list.
+    @SceneStorage("pb-nav-sources-category-v1")
+    private var storedCategory = ""
     @State private var longPressedAt: Date?
 
     var body: some View {
@@ -72,6 +77,11 @@ struct SourcesView: View {
             .refreshable { await reload() }
             .pbToast($toast)
             .pbGlassBackground()
+            .overlay(alignment: .topLeading) {
+                if showSourcePopup {
+                    sourcePopupOverlay
+                }
+            }
             .navigationTitle("视频源")
             .pbGlassBar(.navigationBar)
             .toolbar {
@@ -92,13 +102,22 @@ struct SourcesView: View {
                             longPressedAt = nil
                             return
                         }
-                        showPicker = true
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            showSourcePopup.toggle()
+                        }
                     } label: {
-                        Label(store.currentSource?.name
-                              ?? "选择源",
-                              systemImage: "server.rack")
-                            .lineLimit(1)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 5) {
+                            Image(systemName: "server.rack")
+                            Text(store.currentSource?.name
+                                 ?? "选择源")
+                                .lineLimit(1)
+                            Image(systemName: showSourcePopup
+                                  ? "chevron.up"
+                                  : "chevron.down")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
                     }
                     .simultaneousGesture(
                         LongPressGesture(
@@ -106,6 +125,7 @@ struct SourcesView: View {
                             .onEnded { _ in
                                 longPressedAt = Date()
                                 PBHaptics.tap()
+                                showSourcePopup = false
                                 showManage = true
                             })
                     .accessibilityIdentifier(
@@ -113,11 +133,6 @@ struct SourcesView: View {
                     .accessibilityHint(
                         "点按快捷选源，长按进入源管理")
                 }
-            }
-            .sheet(isPresented: $showPicker) {
-                SourcePickerView()
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $showManage) {
                 NavigationStack {
@@ -134,7 +149,11 @@ struct SourcesView: View {
                         }
                 }
             }
-            .task(id: store.currentSource?.id) {
+            // id+地址+类型:后台热更新改了当前源地址时
+            // id 不变,也要重新拉分类/列表。
+            .task(id: store.currentSource.map {
+                "\($0.id)|\($0.apiBase)|\($0.kind)"
+            }) {
                 await reload()
             }
             .navigationDestination(
@@ -158,20 +177,154 @@ struct SourcesView: View {
                     }
                 }
             }
-            .pbRestoreNavPath($navPath, stored: $storedNavPath)
+            .pbRestoreNavPath(
+                $navPath, stored: $storedNavPath,
+                storageKey: PBNavRestore.sourcesKey) {
+                PBNavRestore.sanitizedSourcePath($0)
+            }
+        }
+    }
+
+    /// 左上角点按小弹窗：按钮下方浮出源图标+名称
+    /// 列表（可滑动，约露 6 行），当前源右侧对勾，
+    /// 点选即切并关闭，不开大窗口；点弹窗外关闭。
+    /// 自定义添加只在长按进的源管理里，这里不放。
+    private var sourcePopupOverlay: some View {
+        ZStack(alignment: .topLeading) {
+            Color.black.opacity(0.18)
+                .ignoresSafeArea()
+                .onTapGesture { closeSourcePopup() }
+                .accessibilityIdentifier(
+                    "sources-picker-backdrop")
+            sourcePopup
+                .padding(.leading, 12)
+                .padding(.top, 6)
+                .transition(.scale(scale: 0.92,
+                                   anchor: .topLeading)
+                    .combined(with: .opacity))
+        }
+    }
+
+    private var sourcePopup: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("选择源")
+                    .font(.subheadline.bold())
+                Spacer()
+                Text("\(store.sources.count) 个")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+            Divider().padding(.horizontal, 14)
+            if store.sources.isEmpty {
+                Text("暂无源，长按左上角进源管理添加。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(14)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(store.sources) { source in
+                            sourcePopupRow(source)
+                        }
+                    }
+                }
+                .frame(height: min(
+                    CGFloat(store.sources.count), 6) * 52)
+            }
+        }
+        .frame(width: 300)
+        .pbGlassSurface(cornerRadius: 20)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sources-picker-popup")
+    }
+
+    private func sourcePopupRow(
+        _ source: VideoSource) -> some View {
+        let isCurrent = store.currentSource?.id == source.id
+        let configured = VideoSourceStore.isConfigured(source)
+        return Button {
+            store.selectedID = source.id
+            if !source.enabled, configured,
+               let index = store.sources.firstIndex(
+                   where: { $0.id == source.id }) {
+                store.sources[index].enabled = true
+            }
+            PBHaptics.tap()
+            closeSourcePopup()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: Self.sourceIcon(source))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(PBTheme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(PBTheme.accent.opacity(0.14),
+                                in: RoundedRectangle(
+                                    cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(source.name)
+                        .font(.subheadline)
+                        .lineLimit(1)
+                    if !configured {
+                        Text("待配置（长按进源管理）")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    } else if !source.enabled {
+                        Text("已关闭，点选启用")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                if isCurrent {
+                    Image(systemName: "checkmark")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(PBTheme.accent)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 52)
+            .background(isCurrent
+                        ? PBTheme.accent.opacity(0.10)
+                        : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("source-pick-\(source.name)")
+        .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
+    }
+
+    private func closeSourcePopup() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            showSourcePopup = false
+        }
+    }
+
+    private static func sourceIcon(
+        _ source: VideoSource) -> String {
+        switch source.kind {
+        case "html": return "globe"
+        case "huangguo": return "play.rectangle.fill"
+        case "jable": return "play.tv.fill"
+        case "one", "txapi": return "key.fill"
+        default: return "server.rack"
         }
     }
 
     private var emptyGuide: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("还没有视频源").font(.headline)
-            Text("点左上角「选择源」添加采集接口（苹果CMS 格式，如 https://example.com/api.php/provide/vod/），或导入 TVBox/影视仓配置。")
+            Text("长按左上角源按钮进源管理，添加采集接口（苹果CMS 格式，如 https://example.com/api.php/provide/vod/），或导入 TVBox/影视仓配置。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Button {
-                showPicker = true
+                showManage = true
             } label: {
-                Label("选择源", systemImage: "plus.circle")
+                Label("添加源（源管理）", systemImage: "plus.circle")
             }
             .buttonStyle(.pbProminent())
             .accessibilityIdentifier("sources-add-guide")
@@ -197,6 +350,9 @@ struct SourcesView: View {
         Button {
             guard categoryID != id else { return }
             categoryID = id
+            if let source = store.currentSource {
+                persistCategory(for: source)
+            }
             searched = false
             Task { await loadList(reset: true) }
         } label: {
@@ -311,15 +467,55 @@ struct SourcesView: View {
         .pbCard()
     }
 
+    /// Restore the persisted category for this source
+    /// (durable mirror first, scene value fallback).
+    /// A stored category for a different source never
+    /// applies.
+    private func applyStoredCategory(
+        for source: VideoSource) {
+        guard !PBNavRestore.isUITest else { return }
+        let candidate = PBNavRestore.restoreCandidate(
+            sceneValue: storedCategory,
+            storageKey: PBNavRestore.sourcesCategoryKey)
+        if let restored = PBNavRestore
+            .decodeSourcesCategory(
+                candidate, sourceID: source.id) {
+            categoryID = restored
+        }
+    }
+
+    private func persistCategory(for source: VideoSource) {
+        guard !PBNavRestore.isUITest else { return }
+        let value = PBNavRestore.encodeSourcesCategory(
+            sourceID: source.id, categoryID: categoryID)
+        storedCategory = value
+        PBNavRestore.setDurableValue(
+            value,
+            forKey: PBNavRestore.sourcesCategoryKey)
+    }
+
     private func reload() async {
         guard let source = store.currentSource else {
             categories = []
             results = []
             return
         }
+        applyStoredCategory(for: source)
         categories = await store.categories(for: source)
-        if !categories.contains(where: { $0.id == categoryID }) {
-            categoryID = categories.first?.id ?? ""
+        if categories.isEmpty {
+            // Fetch failed (or source offers none): show
+            // 全部 for now but keep the stored category,
+            // so a transient failure does not erase the
+            // level the user was on.
+            categoryID = ""
+        } else {
+            if !categories.contains(
+                where: { $0.id == categoryID }) {
+                // Stored category no longer offered by
+                // this source: truncate to its first.
+                categoryID = categories.first?.id ?? ""
+            }
+            persistCategory(for: source)
         }
         searched = false
         await loadList(reset: true)
@@ -364,193 +560,6 @@ struct SourcesView: View {
             if outcome.results.isEmpty && outcome.errors.isEmpty {
                 toast = .warn("没有搜到结果")
             }
-        }
-    }
-}
-
-/// Left-top source picker: switch / add / import / manage.
-struct SourcePickerView: View {
-    @ObservedObject private var store = VideoSourceStore.shared
-    @Environment(\.dismiss) private var dismiss
-    @State private var newName = ""
-    @State private var newAPI = ""
-    @State private var importURL = ""
-    @State private var importing = false
-    @State private var toast: PBToast?
-    @State private var showCustomAdd = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                customAddSection
-                Section("选择源（共 \(store.sources.count) 个）") {
-                    if store.sources.isEmpty {
-                        Text("暂无源，在下面添加采集接口或导入配置。")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(Array(store.sources.enumerated()),
-                            id: \.element.id) { index, source in
-                        Button {
-                            store.selectedID = source.id
-                            if !source.enabled {
-                                if let index = store.sources
-                                    .firstIndex(where: {
-                                        $0.id == source.id
-                                    }) {
-                                    store.sources[index]
-                                        .enabled = true
-                                }
-                            }
-                            dismiss()
-                        } label: {
-                            HStack {
-                                Text("\(index + 1)")
-                                    .font(.caption.bold()
-                                        .monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 26)
-                                VStack(alignment: .leading,
-                                       spacing: 2) {
-                                    Text(source.name)
-                                    Text(VideoSourceStore.isTokenKind(source.kind)
-                                         && !VideoSourceStore.isConfigured(source)
-                                         ? "待填 token 与接口域名（源管理）"
-                                         : source.apiBase.isEmpty
-                                         ? "待配置"
-                                         : source.apiBase)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                if store.currentSource?.id
-                                    == source.id {
-                                    Image(systemName:
-                                        "checkmark.circle.fill")
-                                        .foregroundStyle(
-                                            PBTheme.accent)
-                                }
-                            }
-                        }
-                        .accessibilityIdentifier(
-                            "source-pick-\(source.name)")
-                    }
-                }
-                Section {
-                    NavigationLink {
-                        SourceManageView()
-                    } label: {
-                        Label("源管理（排序/删除/开关）",
-                              systemImage: "slider.horizontal.3")
-                    }
-                    .accessibilityIdentifier("sources-manage")
-                }
-            }
-            .pbToast($toast)
-            .scrollContentBackground(.hidden)
-            .pbGlassBackground()
-            .navigationTitle("选择源")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .accessibilityIdentifier("sources-picker-done")
-                }
-            }
-        }
-    }
-
-    /// 自定义添加模块置顶 (v1.8.56): collapsed row so
-    /// the quick source list stays one-thumb scrollable;
-    /// expands to add-by-address + config import.
-    @ViewBuilder
-    private var customAddSection: some View {
-        Section {
-            Button {
-                withAnimation { showCustomAdd.toggle() }
-            } label: {
-                HStack {
-                    Label("自定义添加",
-                          systemImage: "plus.circle.fill")
-                    Spacer()
-                    Image(systemName: showCustomAdd
-                          ? "chevron.up" : "chevron.down")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .accessibilityIdentifier("source-custom-add")
-            if showCustomAdd {
-                TextField("源名称", text: $newName)
-                    .accessibilityIdentifier("source-new-name")
-                TextField("采集接口地址，如 https://example.com/api.php/provide/vod/",
-                          text: $newAPI)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .accessibilityIdentifier("source-new-api")
-                Button {
-                    store.add(name: newName, apiBase: newAPI)
-                    store.selectedID = store.sources.last?.id
-                    newName = ""
-                    newAPI = ""
-                    dismiss()
-                } label: {
-                    Label("添加并使用", systemImage: "plus.circle")
-                }
-                .disabled(newAPI.trimmingCharacters(
-                    in: .whitespaces).isEmpty)
-                .accessibilityIdentifier("source-add-button")
-                TextField("TVBox/影视仓配置地址（支持MD5加密配置）",
-                          text: $importURL)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .accessibilityIdentifier("source-import-url")
-                Button {
-                    importConfig()
-                } label: {
-                    if importing {
-                        HStack {
-                            ProgressView()
-                            Text("导入中…")
-                        }
-                    } else {
-                        Label("导入配置", systemImage:
-                            "square.and.arrow.down")
-                    }
-                }
-                .disabled(importing || importURL.isEmpty)
-                .accessibilityIdentifier("source-import-button")
-            }
-        }
-    }
-
-    private func importConfig() {
-        let fetchText = importURL.split(separator: ";")
-            .first.map(String.init) ?? importURL
-        guard let url = URL(string: fetchText) else {
-            toast = .warn("配置地址无效"); return
-        }
-        importing = true
-        Task {
-            do {
-                let (data, _) = try await URLSession.shared
-                    .data(from: url)
-                let imported = try SourceConfigImport
-                    .parse(data: data, sourceURL: importURL)
-                guard !imported.isEmpty else {
-                    toast = .warn("配置里没有可用采集源")
-                    importing = false; return
-                }
-                store.sources.append(contentsOf: imported)
-                store.selectedID = imported.first?.id
-                toast = .ok("已导入 \(imported.count) 个源")
-                importURL = ""
-                dismiss()
-            } catch {
-                toast = .warn(
-                    "导入失败：\(error.localizedDescription)")
-            }
-            importing = false
         }
     }
 }
@@ -1084,8 +1093,7 @@ struct SourceManageView: View {
             }
         }
         .pbToast($toast)
-        .scrollContentBackground(.hidden)
-        .pbGlassBackground()
+        .pbGlassList()
         .navigationTitle("源管理")
         .toolbar { EditButton() }
     }
@@ -1224,9 +1232,66 @@ struct SubtitleSheetView: View {
                             .accessibilityIdentifier(
                                 "subtitle-shadow")
                     }
-                    // Live preview in the chosen style.
-                    ZStack {
+                    // Position: fractions of the player
+                    // size, applied live by the shared
+                    // overlay on every kernel and mirrored
+                    // in the preview below.
+                    HStack {
+                        Text(store.offsetX == 0
+                             ? "水平 居中"
+                             : String(
+                                format: "水平 %@ %.0f%%",
+                                store.offsetX > 0
+                                    ? "右移" : "左移",
+                                abs(store.offsetX) * 100))
+                        Slider(
+                            value: $store.offsetX,
+                            in: SubtitlePosition
+                                .horizontalRange,
+                            step: 0.01)
+                            .accessibilityIdentifier(
+                                "subtitle-offset-x")
+                    }
+                    HStack {
+                        Text(store.offsetY == 0
+                             ? "垂直 默认"
+                             : String(
+                                format: "垂直 %@ %.0f%%",
+                                store.offsetY > 0
+                                    ? "上移" : "下移",
+                                abs(store.offsetY) * 100))
+                        Slider(
+                            value: $store.offsetY,
+                            in: SubtitlePosition
+                                .verticalRange,
+                            step: 0.01)
+                            .accessibilityIdentifier(
+                                "subtitle-offset-y")
+                    }
+                    Button {
+                        store.resetPosition()
+                    } label: {
+                        Label("重置字幕位置",
+                              systemImage:
+                                "arrow.counterclockwise")
+                    }
+                    .disabled(store.isPositionDefault)
+                    .accessibilityIdentifier(
+                        "subtitle-position-reset")
+                    // Live preview in the chosen style and
+                    // position: same fractional offset as
+                    // the player overlay, scaled to this
+                    // stage (default = bottom-centre).
+                    GeometryReader { geo in
+                      ZStack(alignment: .bottom) {
                         Color.black.opacity(0.85)
+                        // Centre guide, so horizontal
+                        // shift is visible at a glance.
+                        Rectangle()
+                            .fill(.white.opacity(0.18))
+                            .frame(width: 1)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .center)
                         Text("字幕预览 Preview")
                             .font(store.fontStyle.font(
                                 size: store.fontSize))
@@ -1249,8 +1314,25 @@ struct SubtitleSheetView: View {
                                         store.backgroundOpacity),
                                 in: RoundedRectangle(
                                     cornerRadius: 8))
+                            .padding(.bottom, 12)
+                            .offset(
+                                x: SubtitlePosition
+                                    .pixelOffset(
+                                        horizontal:
+                                            store.offsetX,
+                                        vertical:
+                                            store.offsetY,
+                                        in: geo.size).width,
+                                y: SubtitlePosition
+                                    .pixelOffset(
+                                        horizontal:
+                                            store.offsetX,
+                                        vertical:
+                                            store.offsetY,
+                                        in: geo.size).height)
+                      }
                     }
-                    .frame(height: 64)
+                    .frame(height: 220)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .accessibilityIdentifier("subtitle-preview")
                 }
@@ -1309,6 +1391,7 @@ struct SubtitleSheetView: View {
                     .accessibilityIdentifier("subtitle-save-key")
                 }
             }
+            .pbGlassList()
             .navigationTitle("字幕")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

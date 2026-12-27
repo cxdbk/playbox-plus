@@ -219,6 +219,24 @@ final class SmokeUITests: XCTestCase {
         return element.exists && element.isHittable
     }
 
+    /// 我的 groups with >3 rows fold into one entry
+    /// (me-section-<id>); expand it if currently folded.
+    /// Expanded state persists across launches/tests
+    /// (AppStorage), so check the value instead of
+    /// assuming a starting state.
+    private func expandMeSection(_ app: XCUIApplication,
+                                 _ id: String) {
+        let header = element(app, "me-section-\(id)")
+        XCTAssertTrue(reveal(app, header),
+                      "me section \(id) entry should exist")
+        if (header.value as? String) != "已展开" {
+            scrollUntilHittable(app, header)
+            header.tap()
+        }
+        XCTAssertEqual(header.value as? String, "已展开",
+                       "me section \(id) should expand")
+    }
+
     /// Sidebar rows carry section-<id> identifiers; label-only
     /// lookup is unreliable on iPad (CI run #20: sidebar hidden in
     /// portrait, and the detail navigation title shares the label,
@@ -271,9 +289,29 @@ final class SmokeUITests: XCTestCase {
         // parse lives on 首页 (paste entry + input section).
         XCTAssertFalse(element(app, "tab-1").exists,
                        "解析 tab should be removed")
-        XCTAssertTrue(element(app, "home-paste-parse")
+        // ONE paste/import group only (in the parse input
+        // card); the old quickActions duplicate is gone.
+        XCTAssertTrue(element(app, "parse-paste")
                         .waitForExistence(timeout: 5),
-                      "home paste-parse entry should exist")
+                      "parse paste entry should exist")
+        XCTAssertTrue(element(app, "parse-import-torrent")
+                        .exists,
+                      "parse import entry should exist")
+        XCTAssertFalse(element(app, "home-paste-parse").exists,
+                       "duplicate home paste group removed")
+        XCTAssertFalse(element(app, "home-import-torrent")
+                        .exists,
+                       "duplicate home import group removed")
+        XCTAssertEqual(
+            app.buttons.matching(NSPredicate(
+                format: "identifier == 'parse-paste'"))
+                .count, 1,
+            "exactly one paste button on 首页")
+        // Empty preview placeholder card (equal-height
+        // column on iPad, centred hint on iPhone).
+        XCTAssertTrue(element(app, "parse-preview-empty")
+                        .exists,
+                      "empty preview placeholder should exist")
         if UIDevice.current.userInterfaceIdiom != .pad {
             let xs = ["tab-0", "tab-2", "tab-4", "tab-3"].map {
                 element(app, $0).frame.minX
@@ -638,6 +676,14 @@ final class SmokeUITests: XCTestCase {
             XCTAssertEqual(surface.frame.height, app.frame.height,
                            accuracy: 4,
                            "surface height fills window round \(round)")
+            // Centred, not just sized: iPad rotation left the
+            // picture 偏上/错位 with a stale-orientation frame.
+            XCTAssertEqual(surface.frame.midX, app.frame.midX,
+                           accuracy: 4,
+                           "surface centred horizontally round \(round)")
+            XCTAssertEqual(surface.frame.midY, app.frame.midY,
+                           accuracy: 4,
+                           "surface centred vertically round \(round)")
             XCTAssertEqual(surface.value as? String, "picture",
                            "picture survives rotation round \(round)")
         }
@@ -937,6 +983,8 @@ final class SmokeUITests: XCTestCase {
 
         // Settings: reannounce-all and pickers toast.
         XCTAssertTrue(tapSection(app, "我的"), "me section tappable")
+        // 本地下载 has >3 rows: folded into one entry.
+        expandMeSection(app, "local-download")
         let meReannounce = element(app, "me-reannounce")
         scrollUntilHittable(app, meReannounce)
         XCTAssertTrue(meReannounce.isHittable, "me reannounce tappable")
@@ -1445,19 +1493,22 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(waitHittable(picker),
                       "left-top source picker should exist")
         picker.tap()
+        XCTAssertTrue(element(app, "sources-picker-popup")
+            .waitForExistence(timeout: 10),
+            "tap should open the small source popup")
         XCTAssertTrue(element(app, "source-pick-演示源")
             .waitForExistence(timeout: 10),
-            "quick picker should list sources")
-        // 自定义添加模块置顶 (v1.8.56).
-        let customAdd = element(app, "source-custom-add")
-        XCTAssertTrue(customAdd.exists,
-                      "custom add should be on top")
-        XCTAssertLessThan(customAdd.frame.minY,
-                          element(app, "source-pick-演示源")
-                              .frame.minY,
-                          "custom add above source list")
+            "popup should list sources")
+        // 小弹窗只有源列表:自定义添加只在源管理里。
+        XCTAssertFalse(element(app, "source-custom-add")
+            .exists,
+            "custom add should not be in the popup")
         screenshot(app, "37-source-picker")
-        element(app, "sources-picker-done").tap()
+        // 点选即切并关闭,不开大窗口。
+        element(app, "source-pick-演示源").tap()
+        XCTAssertFalse(element(app, "sources-picker-popup")
+            .waitForExistence(timeout: 2),
+            "popup should close after picking")
         // Long-press left-top goes straight to management.
         XCTAssertTrue(waitHittable(picker))
         picker.press(forDuration: 1.0)
@@ -1567,6 +1618,8 @@ final class SmokeUITests: XCTestCase {
         app.launchArguments = ["--uitest-tabs"]
         app.launch()
         XCTAssertTrue(tapSection(app, "我的"), "me section tappable")
+        // 关于 has >3 rows: folded into one entry.
+        expandMeSection(app, "about")
         let entry = element(app, "me-feedback")
         XCTAssertTrue(reveal(app, entry), "feedback entry should exist")
         // CI #117: reveal() only checks isHittable, which
@@ -1607,14 +1660,60 @@ final class SmokeUITests: XCTestCase {
                       "category picker should exist")
         XCTAssertTrue(element(app, "feedback-include-log").exists,
                       "include-log toggle should exist")
-        XCTAssertTrue(reveal(app, element(app, "feedback-token")),
-                      "token field should exist")
-        XCTAssertTrue(element(app, "feedback-chat-id").exists,
-                      "chat id field should exist")
-        XCTAssertTrue(element(app, "feedback-share").exists,
-                      "share fallback should exist")
-        XCTAssertTrue(element(app, "feedback-copy").exists,
-                      "copy fallback should exist")
+        XCTAssertTrue(element(app, "feedback-send").exists,
+                      "send button should exist")
+        // 中转已内置:地址与 TG 机器人填写区不再展示,
+        // 用户只看到类别/文字/图片/日志/发送。
+        XCTAssertFalse(element(app, "feedback-relay-url")
+            .exists, "relay url field should be hidden")
+        XCTAssertFalse(element(app, "feedback-token").exists,
+                       "token field should be hidden")
+        XCTAssertFalse(element(app, "feedback-chat-id").exists,
+                       "chat id field should be hidden")
+        XCTAssertFalse(element(app, "feedback-share").exists,
+                       "share fallback should be hidden")
+        XCTAssertFalse(element(app, "feedback-copy").exists,
+                       "copy fallback should be hidden")
         screenshot(app, "41-feedback")
+    }
+
+    /// 我的分组折叠: >3-row groups show one entry row,
+    /// tapping expands to the real rows, tapping again
+    /// collapses; <=3-row groups （主题 3) stay flat.
+    /// Expanded state persists in AppStorage, so this
+    /// test normalises to folded first.
+    func testMeSectionFolding() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-tabs"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "我的"),
+                      "me section tappable")
+        let header = element(app, "me-section-local-download")
+        XCTAssertTrue(reveal(app, header),
+                      "folded 本地下载 entry should exist")
+        if (header.value as? String) == "已展开" {
+            scrollUntilHittable(app, header)
+            header.tap()
+        }
+        XCTAssertEqual(header.value as? String, "已收起",
+                       "本地下载 should start folded")
+        XCTAssertFalse(element(app, "me-reannounce").exists,
+                       "folded group hides its rows")
+        screenshot(app, "42-me-folded")
+        scrollUntilHittable(app, header)
+        header.tap()
+        XCTAssertEqual(header.value as? String, "已展开",
+                       "tap expands the group")
+        XCTAssertTrue(element(app, "me-reannounce")
+                        .waitForExistence(timeout: 5),
+                      "expanded group shows its rows")
+        screenshot(app, "43-me-expanded")
+        // 主题 is exactly 3 rows: flat, no fold entry,
+        // style rows reachable without expanding.
+        XCTAssertFalse(element(app, "me-section-theme")
+                        .exists,
+                       "3-row 主题 group must not fold")
+        XCTAssertTrue(reveal(app, element(app, "theme-glass")),
+                      "theme rows flat and reachable")
     }
 }

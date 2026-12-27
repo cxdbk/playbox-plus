@@ -2,16 +2,17 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-/// 反馈入口:文字 + 一张图片。
+/// 反馈入口:类别 + 文字 + 一张图片 + 可选日志。
 ///
-/// 主通道是免费中转(Cloudflare Worker,代码在
-/// `server/feedback-relay/`):机器人钥匙只存在服务器的密钥
-/// 变量里,App 只知道中转的公开地址,逆向也拿不到钥匙,
-/// 所以装了 App 的人不用填任何东西就能反馈。
-/// 兜底通道是自己填 Telegram 机器人:Bot Token 与 Chat ID
-/// 只存 Keychain,绝不硬编码、不进仓库、不回显、不写日志
-/// (请求 URL 里含 token,所以任何日志都不能带 URL)。
-/// 两条都没有时仍可用系统分享 / 复制把文字和图片发出去。
+/// 双通道同时提交,任一成功即成功:
+///  - 后台 `/api/feedback`(AdminBackend);
+///  - 内置免费中转(Cloudflare Worker,代码在
+///    `server/feedback-relay/`):机器人钥匙只存在服务器的
+///    密钥变量里,App 只知道中转的公开地址。
+/// 中转地址与 TG 机器人填写区已内置、不再展示:
+/// 用户只看到类别/文字/图片/日志勾选/发送,不用填
+/// 任何东西。机器人钥匙绝不硬编码、不进仓库、不回显、
+/// 不写日志(请求 URL 里含 token,日志不能带 URL)。
 
 /// 反馈类别,随反馈一起发送,中转转发时在开头标明。
 enum FeedbackCategory: String, CaseIterable {
@@ -26,10 +27,11 @@ enum FeedbackCategory: String, CaseIterable {
     }
 }
 
-/// 中转地址已预置(已部署的 Worker 公开地址),所有人
-/// 开箱即用,不用填任何东西;App 内手动填的地址优先于
-/// 预置,存 UserDefaults(只是公开地址,不是秘密)。
-/// 机器人钥匙只在 Worker 的密钥变量里,绝不进 App/仓库。
+/// 中转地址已内置(已部署的 Worker 公开地址),所有人
+/// 开箱即用,界面上不再展示也不用填;旧版本手动填过
+/// 的地址不再生效,统一走内置地址,免得残留的坏地址
+/// 让 TG 通道静默失效。机器人钥匙只在 Worker 的
+/// 密钥变量里,绝不进 App/仓库。
 enum FeedbackRelay {
     static let presetURLString =
         "https://playbox-feedback.3586661.workers.dev/feedback"
@@ -40,9 +42,7 @@ enum FeedbackRelay {
     }
 
     static var resolvedURL: URL? {
-        if let custom = customURLString,
-           let url = validatedURL(custom) { return url }
-        return validatedURL(presetURLString)
+        validatedURL(presetURLString)
     }
 
     static var isConfigured: Bool { resolvedURL != nil }
@@ -292,17 +292,9 @@ struct FeedbackView: View {
     @State private var text = ""
     @State private var pickerItem: PhotosPickerItem?
     @State private var image: UIImage?
-    @State private var tokenInput = ""
-    @State private var chatIDInput = ""
-    @State private var relayInput =
-        FeedbackRelay.customURLString ?? ""
-    @State private var relayConfigured = FeedbackRelay.isConfigured
-    @State private var configured = TelegramFeedback.isConfigured
     @State private var sending = false
     @State private var status: String?
     @State private var statusIsError = false
-    @State private var showShare = false
-    @State private var showClearConfirm = false
     @State private var category: FeedbackCategory = .bug
     /// 默认关:只有用户主动打开才附带脱敏日志。
     @State private var includeLog = false
@@ -330,9 +322,8 @@ struct FeedbackView: View {
         List {
             contentSection
             sendSection
-            relaySection
-            credentialsSection
         }
+        .pbGlassList()
         .navigationTitle("反馈")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: pickerItem) { item in
@@ -346,20 +337,6 @@ struct FeedbackView: View {
                     setStatus("图片读取失败,换一张试试", isError: true)
                 }
             }
-        }
-        .sheet(isPresented: $showShare) {
-            FeedbackShareSheet(items: shareItems)
-        }
-        .confirmationDialog("清除机器人凭据?",
-                            isPresented: $showClearConfirm,
-                            titleVisibility: .visible) {
-            Button("清除", role: .destructive) {
-                KeychainStore.set(nil, forKey: TelegramFeedback.tokenKey)
-                KeychainStore.set(nil, forKey: TelegramFeedback.chatIDKey)
-                configured = false
-                setStatus("已清除", isError: false)
-            }
-            Button("取消", role: .cancel) {}
         }
     }
 
@@ -423,32 +400,12 @@ struct FeedbackView: View {
                             Text("发送中…")
                         }
                     } else {
-                        Label(relayConfigured
-                                  ? "发送反馈"
-                                  : "发送到我的 Telegram 机器人",
+                        Label("发送反馈",
                               systemImage: "paperplane.fill")
                     }
                 }
-                .disabled(sending || !hasContent
-                          || (!relayConfigured && !configured))
+                .disabled(sending || !hasContent)
                 .accessibilityIdentifier("feedback-send")
-                Button {
-                    showShare = true
-                } label: {
-                    Label("分享反馈(文字+图片)",
-                          systemImage: "square.and.arrow.up")
-                }
-                .disabled(!hasContent)
-                .accessibilityIdentifier("feedback-share")
-                Button {
-                    UIPasteboard.general.string = composedText
-                    if let image { UIPasteboard.general.image = image }
-                    setStatus("已复制,粘贴发给我就行", isError: false)
-                } label: {
-                    Label("复制反馈", systemImage: "doc.on.doc")
-                }
-                .disabled(!hasContent)
-                .accessibilityIdentifier("feedback-copy")
                 if let status {
                     Label(status,
                           systemImage: statusIsError
@@ -458,139 +415,12 @@ struct FeedbackView: View {
                         .foregroundStyle(statusIsError ? .red : .green)
                         .accessibilityIdentifier("feedback-status")
                 }
-            } footer: {
-                Text(relayConfigured
-                     ? "走免费中转直达,不用填任何钥匙。"
-                     : configured
-                       ? "已配置机器人,发送后到 Telegram 查收。"
-                       : "中转地址无效:可改下面的中转地址,"
-                         + "或填自己的机器人;也能分享或复制。")
             }
-    }
-
-    @ViewBuilder
-    private var relaySection: some View {
-            Section {
-                TextField("中转地址 https://…/feedback",
-                          text: $relayInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .accessibilityIdentifier("feedback-relay-url")
-                Button {
-                    if FeedbackRelay.saveCustomURL(relayInput) {
-                        relayConfigured = FeedbackRelay.isConfigured
-                        setStatus(relayInput.trimmingCharacters(
-                                      in: .whitespacesAndNewlines)
-                                      .isEmpty
-                                  ? "已清空,用预置中转地址"
-                                  : "中转地址已保存",
-                                  isError: false)
-                    } else {
-                        setStatus("地址不对,要 https 开头",
-                                  isError: true)
-                    }
-                } label: {
-                    Label("保存中转地址",
-                          systemImage:
-                            "antenna.radiowaves.left.and.right")
-                }
-                .accessibilityIdentifier("feedback-save-relay")
-            } header: {
-                Text("免费中转(推荐)")
-            } footer: {
-                Text("反馈先发到中转服务器,再转到 Telegram;"
-                     + "机器人钥匙只在服务器上,App 里没有。"
-                     + "地址已预置,不用手填;这里填的会优先"
-                     + "于预置地址,清空则恢复预置。")
-            }
-    }
-
-    @ViewBuilder
-    private var credentialsSection: some View {
-            Section {
-                SecureField(
-                    KeychainStore.get(TelegramFeedback.tokenKey) != nil
-                        ? "Bot Token(已保存,不显示)"
-                        : "Bot Token",
-                    text: $tokenInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("feedback-token")
-                TextField(
-                    KeychainStore.get(TelegramFeedback.chatIDKey) != nil
-                        ? "Chat ID(已保存,不显示)"
-                        : "Chat ID(数字或 @频道名)",
-                    text: $chatIDInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.numbersAndPunctuation)
-                    .accessibilityIdentifier("feedback-chat-id")
-                Button {
-                    saveCredentials()
-                } label: {
-                    Label("保存到钥匙串", systemImage: "key.fill")
-                }
-                .disabled(tokenInput.isEmpty && chatIDInput.isEmpty)
-                .accessibilityIdentifier("feedback-save-credentials")
-                if configured {
-                    Button(role: .destructive) {
-                        showClearConfirm = true
-                    } label: {
-                        Label("清除已保存的机器人凭据",
-                              systemImage: "trash")
-                    }
-                    .accessibilityIdentifier("feedback-clear-credentials")
-                }
-            } header: {
-                Text("Telegram 机器人(自己填,兜底)")
-            } footer: {
-                Text("Token 和 Chat ID 只存在本机钥匙串,"
-                     + "不进安装包、不上传到别处。先在 Telegram "
-                     + "里给机器人发一句话,它才能给你发消息。")
-            }
-    }
-
-
-    private var shareItems: [Any] {
-        var items: [Any] = [composedText]
-        if let image { items.append(image) }
-        return items
     }
 
     private func setStatus(_ message: String, isError: Bool) {
         status = message
         statusIsError = isError
-    }
-
-    private func saveCredentials() {
-        let token = tokenInput.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        let chatID = chatIDInput.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        if !token.isEmpty {
-            guard TelegramFeedback.isPlausibleToken(token) else {
-                setStatus("Token 格式不对,应为 数字:一串字符",
-                          isError: true)
-                return
-            }
-            KeychainStore.set(token, forKey: TelegramFeedback.tokenKey)
-        }
-        if !chatID.isEmpty {
-            guard TelegramFeedback.isPlausibleChatID(chatID) else {
-                setStatus("Chat ID 格式不对,应为数字或 @频道名",
-                          isError: true)
-                return
-            }
-            KeychainStore.set(chatID, forKey: TelegramFeedback.chatIDKey)
-        }
-        // 输入框立即清空,凭据不留在界面上回显。
-        tokenInput = ""
-        chatIDInput = ""
-        configured = TelegramFeedback.isConfigured
-        setStatus(configured ? "已保存,可以发送了"
-                             : "已保存一项,还差一项",
-                  isError: false)
     }
 
     private func send() {
@@ -604,29 +434,69 @@ struct FeedbackView: View {
         let logData: Data? = includeLog
             ? Data(AppLog.shared.exportText().utf8.suffix(512 * 1024))
             : nil
-        let useRelay = relayConfigured
         let chosenCategory = category
         Task {
-            do {
-                if useRelay {
-                    try await FeedbackRelay.send(
-                        text: payload, photoJPEG: jpeg,
-                        logText: logData, category: chosenCategory)
-                } else {
-                    try await TelegramFeedback.send(
-                        text: payload, photoJPEG: jpeg,
-                        logText: logData)
+            // 后台 + TG 中转同时提交,任一成功即成功;
+            // 两条都等结果(各自有超时),免得一条刚成功
+            // 就取消另一条、反馈只到一边。
+            let outcomes = await withTaskGroup(
+                of: (channel: String, error: String?).self
+            ) { group in
+                group.addTask {
+                    do {
+                        try await AdminBackend.submitFeedback(
+                            text: payload, photoJPEG: jpeg,
+                            logText: logData,
+                            category: chosenCategory.rawValue)
+                        return ("后台", nil)
+                    } catch {
+                        return ("后台",
+                                error.localizedDescription)
+                    }
                 }
-                AppLog.log("feedback sent", category: "feedback")
-                setStatus("已发送,到 Telegram 查收", isError: false)
+                group.addTask {
+                    do {
+                        try await FeedbackRelay.send(
+                            text: payload, photoJPEG: jpeg,
+                            logText: logData,
+                            category: chosenCategory)
+                        return ("中转", nil)
+                    } catch {
+                        return ("中转",
+                                error.localizedDescription)
+                    }
+                }
+                var results: [(channel: String,
+                               error: String?)] = []
+                for await outcome in group {
+                    results.append(outcome)
+                }
+                return results
+            }
+            let succeeded = outcomes.filter { $0.error == nil }
+            if !succeeded.isEmpty {
+                AppLog.log(
+                    "feedback sent via "
+                    + succeeded.map(\.channel)
+                        .joined(separator: "+"),
+                    category: "feedback")
+                setStatus("已发送,谢谢反馈", isError: false)
                 text = ""
                 image = nil
                 pickerItem = nil
                 includeLog = false
-            } catch {
-                AppLog.log("feedback send failed", category: "feedback",
+            } else {
+                AppLog.log("feedback send failed (all channels)",
+                           category: "feedback",
                            level: .warning)
-                setStatus(error.localizedDescription, isError: true)
+                setStatus(
+                    "发送失败:"
+                    + outcomes.compactMap { outcome in
+                        outcome.error.map {
+                            "\(outcome.channel) \($0)"
+                        }
+                    }.joined(separator: ";"),
+                    isError: true)
             }
             sending = false
         }
@@ -646,15 +516,3 @@ struct FeedbackView: View {
     }
 }
 
-private struct FeedbackShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(
-        context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items,
-                                 applicationActivities: nil)
-    }
-
-    func updateUIViewController(
-        _ controller: UIActivityViewController, context: Context) {}
-}

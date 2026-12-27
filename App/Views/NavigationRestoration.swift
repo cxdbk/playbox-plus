@@ -16,6 +16,18 @@ import SwiftUI
 ///    path is mirrored into @SceneStorage as JSON and
 ///    restored on relaunch, so the user lands back on
 ///    the same 二级界面 instead of the tab root.
+/// 3. Scene discard + in-page stacks: @SceneStorage is
+///    gone when the system discards the scene, and the
+///    光鸭 drive's folder breadcrumb was plain @State,
+///    so returning from another app inside a folder
+///    landed one level up (the drive root). Every path
+///    is therefore also mirrored into UserDefaults
+///    (durable across scene discard / process kill),
+///    and the GuangYa breadcrumb chain （面包屑 /
+///    当前文件夹 id 链） is persisted the same way and
+///    validated against the server on restore: a folder
+///    that no longer exists truncates the chain at its
+///    parent instead of restoring into a dead folder.
 ///
 /// UI tests never read or write the stored paths: CI
 /// launches share one app container, and a path restored
@@ -49,8 +61,71 @@ enum MeRoute: Hashable, Codable {
     case mountedFolder(UUID)
 }
 
+/// One level of the 光鸭云盘 breadcrumb chain. `id` is
+/// the folder's fileID ("" = drive root); the whole
+/// chain is the drive's internal navigation stack, so
+/// it is persisted exactly like a tab's route path.
+struct GuangYaCrumb: Identifiable, Hashable, Codable {
+    let id: String
+    let name: String
+
+    static let root = GuangYaCrumb(id: "", name: "光鸭云盘")
+}
+
 enum PBNavRestore {
     static var isUITest: Bool { TaskStore.isUITest }
+
+    /// Storage keys, shared by @SceneStorage and the
+    /// UserDefaults durable mirror so both layers hold
+    /// the same value under the same name.
+    static let tabKey = "pb-selected-tab-v1"
+    static let homeKey = "pb-nav-home-v1"
+    static let tasksKey = "pb-nav-tasks-v1"
+    static let sourcesKey = "pb-nav-sources-v1"
+    static let sourcesCategoryKey =
+        "pb-nav-sources-category-v1"
+    static let meKey = "pb-nav-me-v1"
+    static let guangyaKey = "pb-nav-guangya-v1"
+
+    // MARK: - Durable mirror (UserDefaults)
+
+    /// @SceneStorage survives process death only while
+    /// the system keeps the scene; a discarded scene
+    /// (swipe-kill, memory pressure reclaiming the
+    /// scene) loses it. The durable mirror is the
+    /// fallback that still restores the exact level.
+    /// Empty value removes the key, so pop-to-root
+    /// leaves nothing stale to resurrect.
+    static func durableValue(
+        forKey key: String,
+        defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: key) ?? ""
+    }
+
+    static func setDurableValue(
+        _ value: String, forKey key: String,
+        defaults: UserDefaults = .standard) {
+        if value.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(value, forKey: key)
+        }
+    }
+
+    /// Restore candidate: durable mirror first (it is
+    /// written on every change, so it is never older
+    /// than the scene copy), scene value as fallback
+    /// for paths stored by builds without the mirror.
+    static func restoreCandidate(
+        sceneValue: String, storageKey: String?,
+        defaults: UserDefaults = .standard) -> String {
+        if let storageKey {
+            let durable = durableValue(
+                forKey: storageKey, defaults: defaults)
+            if !durable.isEmpty { return durable }
+        }
+        return sceneValue
+    }
 
     /// Dock ids in use: 0 首页 / 2 任务 / 4 视频源 / 3 我的.
     /// Id 1 was the removed 解析 tab; anything else
@@ -100,8 +175,9 @@ enum PBNavRestore {
             case .task(let id): return taskIDs.contains(id)
             case .mountedFolder(let id):
                 return mountedIDs.contains(id)
-            case .favorites, .guangyaDrive, .localFiles,
-                 .source:
+            case .source(let video):
+                return isValidSourceVideo(video)
+            case .favorites, .guangyaDrive, .localFiles:
                 return true
             }
         })
@@ -114,8 +190,10 @@ enum PBNavRestore {
             switch route {
             case .mountedFolder(let id):
                 return mountedIDs.contains(id)
+            case .source(let video):
+                return isValidSourceVideo(video)
             case .favorites, .guangyaLogin, .pan115Login,
-                 .localFiles, .feedback, .logExport, .source:
+                 .localFiles, .feedback, .logExport:
                 return true
             }
         })
@@ -124,6 +202,130 @@ enum PBNavRestore {
     static func sanitizedTaskPath(
         _ path: [UUID], taskIDs: Set<UUID>) -> [UUID] {
         Array(path.prefix { taskIDs.contains($0) })
+    }
+
+    /// A restored 视频源详情 carries its full snapshot
+    /// (lines/episodes), so it stays valid even if the
+    /// source was later removed/disabled or the detail
+    /// came from 收藏； only a structurally empty entry
+    /// (corrupt/hand-edited storage) is dead and
+    /// truncates the stack at that level.
+    static func isValidSourceVideo(
+        _ video: SourceVideo) -> Bool {
+        !video.vodID.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty
+            && !video.title.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func sanitizedSourcePath(
+        _ path: [SourceVideo]) -> [SourceVideo] {
+        Array(path.prefix { isValidSourceVideo($0) })
+    }
+
+    // MARK: - 视频源 category (root-level context)
+
+    /// The category row is the 视频源 root's level
+    /// context: popping back from a restored detail
+    /// should land on the same category list, not the
+    /// default one. Stored as "sourceID|categoryID" so
+    /// a category from another source never applies;
+    /// reload() additionally drops ids the source no
+    /// longer offers （失效截断 to the first category).
+    static func encodeSourcesCategory(
+        sourceID: UUID, categoryID: String) -> String {
+        "\(sourceID.uuidString)|\(categoryID)"
+    }
+
+    static func decodeSourcesCategory(
+        _ stored: String, sourceID: UUID) -> String? {
+        let parts = stored.split(
+            separator: "|", maxSplits: 1,
+            omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              String(parts[0]) == sourceID.uuidString
+        else { return nil }
+        return String(parts[1])
+    }
+
+    // MARK: - 光鸭 breadcrumb chain
+
+    /// Canonical chain: root first, no empty-id levels,
+    /// no repeated folder id (a repeat means corrupt
+    /// storage or a cycle — truncate there), depth
+    /// capped like route paths.
+    static func normalizedGuangYaPath(
+        _ crumbs: [GuangYaCrumb]) -> [GuangYaCrumb] {
+        var result: [GuangYaCrumb] = [.root]
+        for crumb in crumbs {
+            if crumb.id.isEmpty { continue }
+            if result.contains(where: { $0.id == crumb.id }) {
+                break
+            }
+            result.append(GuangYaCrumb(
+                id: crumb.id,
+                name: crumb.name.isEmpty
+                    ? "文件夹" : crumb.name))
+            if result.count >= 20 { break }
+        }
+        return result
+    }
+
+    /// Root-only encodes to "" so returning to the
+    /// drive root clears storage instead of leaving a
+    /// stale chain to resurrect.
+    static func encodeGuangYaPath(
+        _ crumbs: [GuangYaCrumb]) -> String {
+        let normalized = normalizedGuangYaPath(crumbs)
+        guard normalized.count > 1 else { return "" }
+        return encodePath(normalized)
+    }
+
+    static func decodeGuangYaPath(
+        _ stored: String) -> [GuangYaCrumb]? {
+        guard let decoded: [GuangYaCrumb] =
+                decodePath(stored) else { return nil }
+        let normalized = normalizedGuangYaPath(decoded)
+        return normalized.count > 1 ? normalized : nil
+    }
+
+    /// Validate a restored chain against the folders
+    /// actually present under each parent.
+    /// `childrenByParent` holds only parents that were
+    /// successfully listed: a crumb missing from its
+    /// parent's listing is dead (deleted/moved while
+    /// the app was gone) and truncates the chain at
+    /// that parent; a parent that could not be listed
+    /// (network/auth failure) is unknown, so the rest
+    /// of the chain is kept as-is rather than thrown
+    /// away on a transient error. Surviving crumbs get
+    /// their current server-side names (renames while
+    /// away show correctly in the breadcrumb).
+    static func sanitizedGuangYaPath(
+        _ crumbs: [GuangYaCrumb],
+        childrenByParent: [String: [GuangYaCrumb]]
+    ) -> [GuangYaCrumb] {
+        let normalized = normalizedGuangYaPath(crumbs)
+        var result: [GuangYaCrumb] = [.root]
+        for (index, crumb) in normalized.enumerated()
+        where index > 0 {
+            guard let children =
+                    childrenByParent[result[index - 1].id]
+            else {
+                result.append(
+                    contentsOf: normalized[index...])
+                return result
+            }
+            guard let match = children.first(
+                where: { $0.id == crumb.id }) else {
+                return result
+            }
+            result.append(GuangYaCrumb(
+                id: match.id,
+                name: match.name.isEmpty
+                    ? crumb.name : match.name))
+        }
+        return result
     }
 }
 
@@ -141,8 +343,19 @@ struct PBNavPathRestore<Route: Codable & Equatable>:
     ViewModifier {
     @Binding var path: [Route]
     @Binding var stored: String
+    /// UserDefaults mirror key (same name as the
+    /// @SceneStorage key); nil keeps scene-only.
+    var storageKey: String?
     var sanitize: ([Route]) -> [Route]
     @State private var didRestore = false
+
+    private func writeStored(_ value: String) {
+        stored = value
+        if let storageKey {
+            PBNavRestore.setDurableValue(
+                value, forKey: storageKey)
+        }
+    }
 
     func body(content: Content) -> some View {
         content
@@ -150,22 +363,42 @@ struct PBNavPathRestore<Route: Codable & Equatable>:
                 guard !didRestore else { return }
                 didRestore = true
                 guard !PBNavRestore.isUITest,
-                      path.isEmpty,
-                      let restored: [Route] =
-                          PBNavRestore.decodePath(stored)
-                else { return }
+                      path.isEmpty else { return }
+                let candidate = PBNavRestore
+                    .restoreCandidate(
+                        sceneValue: stored,
+                        storageKey: storageKey)
+                guard let restored: [Route] =
+                        PBNavRestore.decodePath(candidate)
+                else {
+                    // Corrupt/foreign stored value: clear
+                    // both layers so it is not retried on
+                    // every launch.
+                    if !candidate.isEmpty {
+                        writeStored("")
+                    }
+                    return
+                }
                 let clean = sanitize(restored)
-                if !clean.isEmpty {
-                    path = clean
-                } else if clean.count != restored.count {
+                if clean.isEmpty {
                     // Everything stored is dead; clear it
                     // so it is not retried every launch.
-                    stored = ""
+                    writeStored("")
+                } else {
+                    path = clean
+                    if clean != restored {
+                        // Truncated at a dead level: write
+                        // the surviving stack back so the
+                        // dead level stays gone.
+                        writeStored(
+                            PBNavRestore.encodePath(clean))
+                    }
                 }
             }
             .onChange(of: path) { newPath in
                 guard !PBNavRestore.isUITest else { return }
-                stored = PBNavRestore.encodePath(newPath)
+                writeStored(
+                    PBNavRestore.encodePath(newPath))
             }
     }
 }
@@ -174,9 +407,11 @@ extension View {
     func pbRestoreNavPath<Route: Codable & Equatable>(
         _ path: Binding<[Route]>,
         stored: Binding<String>,
+        storageKey: String? = nil,
         sanitize: @escaping ([Route]) -> [Route] = { $0 }
     ) -> some View {
         modifier(PBNavPathRestore(
-            path: path, stored: stored, sanitize: sanitize))
+            path: path, stored: stored,
+            storageKey: storageKey, sanitize: sanitize))
     }
 }

@@ -106,14 +106,25 @@ enum SubtitleParser {
 }
 
 enum SubtitleFontStyle: String, CaseIterable, Identifiable {
-    case system, rounded, serif, monospaced
+    // Raw values are persisted (pb-subtitle-font); never
+    // rename an existing case. `songti` appended so old
+    // stored values keep decoding to the same style.
+    case system, rounded, serif, monospaced, songti
     var id: String { rawValue }
+    /// iOS-bundled Songti SC (宋体), bold cut to match
+    /// the semibold weight of the other styles. This is
+    /// the PostScript name Font.custom/UIFont look up;
+    /// the family display name "Songti SC" is not.
+    /// One font() path feeds the settings preview and
+    /// the shared overlay, so all kernels match.
+    static let songtiFontName = "STSongti-SC-Bold"
     var label: String {
         switch self {
         case .system: return "系统"
         case .rounded: return "圆体"
         case .serif: return "衬线"
         case .monospaced: return "等宽"
+        case .songti: return "宋体"
         }
     }
     func font(size: Double) -> Font {
@@ -129,6 +140,8 @@ enum SubtitleFontStyle: String, CaseIterable, Identifiable {
         case .monospaced:
             return .system(size: size, weight: .semibold,
                            design: .monospaced)
+        case .songti:
+            return .custom(Self.songtiFontName, size: size)
         }
     }
 }
@@ -142,6 +155,50 @@ enum SubtitleBackgroundStyle: String, CaseIterable, Identifiable {
         case .dark: return "半透明黑"
         case .glass: return "玻璃"
         }
+    }
+}
+
+/// User-adjustable subtitle position, as fractions of the
+/// player size (not points) so the same setting lands in
+/// the same relative spot on iPhone/iPad and after
+/// rotation, on every kernel (one shared overlay).
+/// Horizontal: 0 = centred, positive = right.
+/// Vertical: 0 = default bottom spot, positive = up.
+/// The vertical range is asymmetric on purpose: down
+/// from the default bottom spot runs out of screen (and
+/// into the bottom bar) almost immediately, while up has
+/// most of the picture height to travel.
+enum SubtitlePosition {
+    static let horizontalRange: ClosedRange<Double> =
+        -0.35...0.35
+    static let verticalRange: ClosedRange<Double> =
+        -0.10...0.75
+
+    static func clampHorizontal(_ value: Double) -> Double {
+        min(max(value, horizontalRange.lowerBound),
+            horizontalRange.upperBound)
+    }
+
+    static func clampVertical(_ value: Double) -> Double {
+        min(max(value, verticalRange.lowerBound),
+            verticalRange.upperBound)
+    }
+
+    static func isDefault(horizontal: Double,
+                          vertical: Double) -> Bool {
+        horizontal == 0 && vertical == 0
+    }
+
+    /// Pixel offset for a container of `size`, ready for
+    /// SwiftUI `.offset`: right is +x, up is -y. Inputs
+    /// are clamped, so a stale/hand-edited persisted
+    /// value can never push subtitles off-screen.
+    static func pixelOffset(horizontal: Double,
+                            vertical: Double,
+                            in size: CGSize) -> CGSize {
+        CGSize(
+            width: clampHorizontal(horizontal) * size.width,
+            height: -clampVertical(vertical) * size.height)
     }
 }
 
@@ -195,6 +252,32 @@ final class SubtitleStore: ObservableObject {
         didSet { UserDefaults.standard.set(
             shadowRadius, forKey: "pb-subtitle-shadow") }
     }
+    /// Position offset, fractions of the player size
+    /// (see SubtitlePosition): horizontal positive =
+    /// right, vertical positive = up, 0/0 = default
+    /// bottom-centre. Clamped on write and on load.
+    @Published var offsetX: Double {
+        didSet {
+            let clamped =
+                SubtitlePosition.clampHorizontal(offsetX)
+            if clamped != offsetX { offsetX = clamped }
+            UserDefaults.standard.set(
+                clamped, forKey: "pb-subtitle-offset-x")
+        }
+    }
+    @Published var offsetY: Double {
+        didSet {
+            let clamped =
+                SubtitlePosition.clampVertical(offsetY)
+            if clamped != offsetY { offsetY = clamped }
+            UserDefaults.standard.set(
+                clamped, forKey: "pb-subtitle-offset-y")
+        }
+    }
+    var isPositionDefault: Bool {
+        SubtitlePosition.isDefault(horizontal: offsetX,
+                                   vertical: offsetY)
+    }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -221,6 +304,21 @@ final class SubtitleStore: ObservableObject {
         _shadowRadius = Published(initialValue:
             defaults.object(forKey: "pb-subtitle-shadow")
                 as? Double ?? 2)
+        _offsetX = Published(initialValue:
+            SubtitlePosition.clampHorizontal(
+                defaults.double(
+                    forKey: "pb-subtitle-offset-x")))
+        _offsetY = Published(initialValue:
+            SubtitlePosition.clampVertical(
+                defaults.double(
+                    forKey: "pb-subtitle-offset-y")))
+    }
+
+    /// Back to default bottom-centre (persisted via the
+    /// properties' didSet).
+    func resetPosition() {
+        offsetX = 0
+        offsetY = 0
     }
 
     func load(data: Data, filename: String,
@@ -670,23 +768,46 @@ enum AutoSubtitle {
     }
 }
 
-/// Bottom-centre subtitle overlay, all kernels.
-/// Style from SubtitleStore: font, background （无背景 /
-/// 半透明黑 / 玻璃 + opacity), outline width, shadow.
+/// Subtitle overlay, all kernels (system/VLC/mpv share
+/// this one view, so position/style apply uniformly).
+/// Default spot is bottom-centre, `bottomPadding` above
+/// the bottom edge (PlayerView raises it while the
+/// controls show); the user's offsetX/offsetY shift it
+/// left/right/up/down from there as fractions of the
+/// player size. Style from SubtitleStore: font,
+/// background （无背景 / 半透明黑 / 玻璃 + opacity),
+/// outline width, shadow.
 struct SubtitleOverlay: View {
     @ObservedObject private var store = SubtitleStore.shared
     var currentTime: Double
+    var bottomPadding: Double = 36
 
     var body: some View {
-        if let text = store.cue(at: currentTime) {
-            styledText(text)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(background)
-                .padding(.horizontal, 24)
-                .accessibilityIdentifier("player-subtitle-text")
-                .allowsHitTesting(false)
+        GeometryReader { geo in
+            let offset = SubtitlePosition.pixelOffset(
+                horizontal: store.offsetX,
+                vertical: store.offsetY, in: geo.size)
+            ZStack(alignment: .bottom) {
+                if let text = store.cue(at: currentTime) {
+                    styledText(text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(background)
+                        .frame(maxWidth: max(
+                            0, geo.size.width - 48))
+                        .padding(.bottom, bottomPadding)
+                        .offset(x: offset.width,
+                                y: offset.height)
+                        .accessibilityIdentifier(
+                            "player-subtitle-text")
+                }
+            }
+            .frame(width: geo.size.width,
+                   height: geo.size.height)
         }
+        // Full-size geometry probe must never swallow
+        // taps meant for the gesture layer / bars below.
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder

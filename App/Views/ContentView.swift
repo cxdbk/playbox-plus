@@ -19,7 +19,9 @@ extension Notification.Name {
 struct ContentView: View {
     @EnvironmentObject private var store: TaskStore
     @ObservedObject private var themeStore = PBThemeStore.shared
+    @ObservedObject private var adminBackend = AdminBackend.shared
     @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
     // SceneStorage, not @State: if iOS reclaims the app
     // while the user is in another app, relaunch lands
@@ -75,12 +77,37 @@ struct ContentView: View {
         // light/dark flip landing while backgrounded —
         // popped 二级界面 back to the root on return
         // (device report: 切别的软件复制再回来自己退出).
-        // Theme restyle does not need it: this view
-        // observes PBThemeStore + the environment scheme,
-        // so a switch re-runs body and every surface
-        // re-reads the PBTheme tokens in place, stacks
-        // and presented covers intact.
+        // Theme restyle does not need it: every themed
+        // surface observes PBThemeStore itself (see
+        // Theme.swift — this view observing it alone left
+        // pages stale until 切后台, because unchanged child
+        // bodies are skipped), so a switch restyles in
+        // place, stacks and presented covers intact.
         .tint(PBTheme.accent)
+        // 后台未读公告横幅：顶部浮层逐条展示，
+        // 「知道了」记已读不再重复（AdminBackend）。
+        .overlay(alignment: .top) {
+            if let announcement =
+                adminBackend.pendingAnnouncements.first {
+                AdminAnnouncementBanner(
+                    announcement: announcement,
+                    remainingCount:
+                        adminBackend.pendingAnnouncements.count,
+                    onDismiss: {
+                        withAnimation {
+                            adminBackend.markAnnouncementRead(
+                                announcement)
+                        }
+                    })
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top)
+                        .combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.25),
+                   value: adminBackend
+                       .pendingAnnouncements.first?.id)
         // Feed the real system scheme to the theme store:
         // with the window override unspecified (跟随系统) the
         // environment scheme IS the system appearance and
@@ -100,8 +127,14 @@ struct ContentView: View {
                 if PBNavRestore.isUITest {
                     if selectedTab != 0 { selectedTab = 0 }
                 } else {
+                    // Durable mirror first: @SceneStorage
+                    // is lost when the system discards
+                    // the scene, the mirror is not.
+                    let durable = Int(PBNavRestore
+                        .durableValue(
+                            forKey: PBNavRestore.tabKey))
                     let valid = PBNavRestore
-                        .validatedTab(selectedTab)
+                        .validatedTab(durable ?? selectedTab)
                     if valid != selectedTab {
                         selectedTab = valid
                     }
@@ -111,10 +144,7 @@ struct ContentView: View {
             // player exit left the scene landscape, force
             // it back without waiting for a tab switch.
             OrientationLock.enforcePortrait()
-            if themeStore.style == .system {
-                themeStore.syncSystemScheme(
-                    isLight: systemScheme == .light)
-            }
+            themeStore.syncSystemSchemeFromWindow()
         }
         .onChange(of: systemScheme) { scheme in
             if themeStore.style == .system {
@@ -122,16 +152,30 @@ struct ContentView: View {
                     isLight: scheme == .light)
             }
         }
-        .onChange(of: themeStore.style) { style in
-            if style == .system {
-                themeStore.syncSystemScheme(
-                    isLight: systemScheme == .light)
+        .onChange(of: themeStore.style) { _ in
+            themeStore.syncSystemSchemeFromWindow()
+        }
+        // A system light/dark flip can land while the app is
+        // backgrounded, where colorScheme onChange delivery
+        // on return is not guaranteed: re-assert the window
+        // override and re-read the system appearance on
+        // foreground. Surfaces observing PBThemeStore then
+        // restyle in place — no shell rebuild, stacks intact.
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                themeStore.applyWindowOverride()
             }
         }
         // v1.5.1: every button/link/menu in the app gets pressed
         // scale/opacity + haptic unless it opts into a variant.
         .buttonStyle(.pbPlain)
-        .onChange(of: selectedTab) { _ in PBHaptics.tap() }
+        .onChange(of: selectedTab) { tab in
+            PBHaptics.tap()
+            if !PBNavRestore.isUITest {
+                PBNavRestore.setDurableValue(
+                    String(tab), forKey: PBNavRestore.tabKey)
+            }
+        }
         .onChange(of: store.requestedTab) { tab in
             if let tab {
                 selectedTab = tab

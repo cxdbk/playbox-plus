@@ -26,6 +26,9 @@ struct TaskDetailView: View {
     @State private var cloudLoginDone: CloudProvider?
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var networkMonitor = NetworkMonitor.shared
+    // Theme-dependent row fill: observe the store so a
+    // switch restyles in place (see Theme.swift).
+    @ObservedObject private var themeStore = PBThemeStore.shared
 
     /// Always read the freshest copy from the store so status updates show.
     private var current: DownloadTask {
@@ -295,8 +298,10 @@ struct TaskDetailView: View {
         .onChange(of: diagnosticsExpanded) { _ in PBHaptics.tap() }
         .onChange(of: moreInfoExpanded) { _ in PBHaptics.tap() }
         .scrollContentBackground(.hidden)
-            .listRowBackground(PBTheme.rowFill)
-            .listRowSeparatorTint(Color.white.opacity(0.12))
+            .listRowBackground(themeStore.rowFill)
+            .listRowSeparatorTint(themeStore.isLight
+                ? Color.black.opacity(0.12)
+                : Color.white.opacity(0.12))
         .pbContentWidth(sizeClass == .regular ? PBLayout.column : .infinity)
         .pbGlassBackground()
         .navigationTitle(current.title)

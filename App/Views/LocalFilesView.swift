@@ -19,6 +19,9 @@ struct LocalFilesView<Route: Hashable>: View {
     }
 
     @EnvironmentObject private var store: TaskStore
+    // Theme-dependent row fill: observe the store so a
+    // switch restyles in place (see Theme.swift).
+    @ObservedObject private var themeStore = PBThemeStore.shared
     @State private var files: [URL] = []
     @State private var history: [PlayHistoryEntry] = []
     @State private var selecting = false
@@ -106,8 +109,10 @@ struct LocalFilesView<Route: Hashable>: View {
         .pbGlassBar(.navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .scrollContentBackground(.hidden)
-            .listRowBackground(PBTheme.rowFill)
-            .listRowSeparatorTint(Color.white.opacity(0.12))
+            .listRowBackground(themeStore.rowFill)
+            .listRowSeparatorTint(themeStore.isLight
+                ? Color.black.opacity(0.12)
+                : Color.white.opacity(0.12))
         .pbGlassBackground()
         .toolbar { toolbarContent }
         .safeAreaInset(edge: .bottom) {
@@ -263,8 +268,8 @@ struct LocalFilesView<Route: Hashable>: View {
             .background {
                 // Opaque base so the delete button behind does
                 // not show through the translucent glass fill.
-                (PBTheme.isLight ? Color.white : PBTheme.background)
-                PBTheme.rowFill
+                (themeStore.isLight ? Color.white : PBTheme.background)
+                themeStore.rowFill
             }
             .offset(x: offset)
             .simultaneousGesture(

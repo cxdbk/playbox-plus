@@ -15,6 +15,9 @@ import SwiftUI
 struct GuangYaDriveView: View {
     @EnvironmentObject private var store: TaskStore
     @ObservedObject private var client = GuangYaClient.shared
+    // Theme-dependent row fill: observe the store so a
+    // switch restyles in place (see Theme.swift).
+    @ObservedObject private var themeStore = PBThemeStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     static var isMock: Bool {
@@ -34,10 +37,13 @@ struct GuangYaDriveView: View {
         return 0
     }
 
-    private struct Crumb: Identifiable, Equatable {
-        let id: String   // parentId, "" = root
-        let name: String
-    }
+    /// Breadcrumb level (id = parentId, "" = root).
+    /// Shared Codable type so the chain persists and
+    /// restores like a tab navigation stack — it used
+    /// to be plain @State, so process death / view
+    /// recreation inside a folder dropped the user
+    /// back at the drive root （切后台返回上一级）.
+    private typealias Crumb = GuangYaCrumb
 
     enum SortMode: String, CaseIterable {
         case name = "名称"
@@ -45,7 +51,16 @@ struct GuangYaDriveView: View {
         case time = "时间"
     }
 
-    @State private var path: [Crumb] = [Crumb(id: "", name: "光鸭云盘")]
+    @State private var path: [Crumb] = [.root]
+    /// Persisted breadcrumb chain (scene + durable
+    /// mirror, see NavigationRestoration). Restored
+    /// once per view instance before the first load,
+    /// then validated against the server so a folder
+    /// deleted/moved while away truncates the chain.
+    @SceneStorage("pb-nav-guangya-v1")
+    private var storedPath = ""
+    @State private var didRestorePath = false
+    @State private var needsRestoredPathValidation = false
     @State private var files: [GuangYaClient.CloudFile] = []
     @State private var loading = false
     @State private var loadError: String?
@@ -179,7 +194,85 @@ struct GuangYaDriveView: View {
             Text("将从光鸭云盘删除：\(deleteTargets.map(\.name).joined(separator: "、"))。本地文件不受影响。")
         }
         .task {
+            // Restore the folder chain before the first
+            // load so it lists the restored folder, not
+            // the root. A fresh instance (relaunch after
+            // process kill, iPad shell switch recreating
+            // the detail) restores; in-process background
+            // return keeps @State as-is.
+            restorePathIfNeeded()
             if Self.isMock || client.isLoggedIn { await reload() }
+        }
+        .onChange(of: path) { newPath in
+            guard !PBNavRestore.isUITest else { return }
+            let encoded =
+                PBNavRestore.encodeGuangYaPath(newPath)
+            storedPath = encoded
+            PBNavRestore.setDurableValue(
+                encoded, forKey: PBNavRestore.guangyaKey)
+        }
+    }
+
+    private func restorePathIfNeeded() {
+        guard !didRestorePath else { return }
+        didRestorePath = true
+        guard !PBNavRestore.isUITest,
+              path.count <= 1 else { return }
+        let candidate = PBNavRestore.restoreCandidate(
+            sceneValue: storedPath,
+            storageKey: PBNavRestore.guangyaKey)
+        guard let restored =
+                PBNavRestore.decodeGuangYaPath(candidate)
+        else {
+            if !candidate.isEmpty {
+                storedPath = ""
+                PBNavRestore.setDurableValue(
+                    "", forKey: PBNavRestore.guangyaKey)
+            }
+            return
+        }
+        path = restored
+        needsRestoredPathValidation = true
+    }
+
+    /// Check each restored level still exists under its
+    /// parent; truncate at the first dead folder. A
+    /// listing failure (network/auth) is unknown, not
+    /// dead: the chain is kept and reload()'s own
+    /// error/retry path handles it. Runs inside the
+    /// first reload() so login-gated restores validate
+    /// after login, not before.
+    private func validateRestoredPath() async {
+        let snapshot = path
+        guard snapshot.count > 1 else { return }
+        var childrenByParent: [String: [Crumb]] = [:]
+        for index in 1..<snapshot.count {
+            let parentID = snapshot[index - 1].id
+            do {
+                let children =
+                    try await loadFolderList(parentID: parentID)
+                        .map { Crumb(id: $0.fileID, name: $0.name) }
+                childrenByParent[parentID] = children
+                if !children.contains(
+                    where: { $0.id == snapshot[index].id }) {
+                    break
+                }
+            } catch {
+                break
+            }
+        }
+        // The user navigated while validation was in
+        // flight; their chain wins.
+        guard path == snapshot else { return }
+        let clean = PBNavRestore.sanitizedGuangYaPath(
+            snapshot, childrenByParent: childrenByParent)
+        if clean != snapshot {
+            path = clean
+            selected.removeAll()
+            if clean.count < snapshot.count {
+                toast = .warn(
+                    "原文件夹已不存在，已回到「\(clean.last?.name ?? "光鸭云盘")」")
+            }
         }
     }
 
@@ -330,10 +423,10 @@ struct GuangYaDriveView: View {
                 ForEach(0..<12, id: \.self) { _ in
                     VStack(spacing: 6) {
                         RoundedRectangle(cornerRadius: 14)
-                            .fill(PBTheme.rowFill)
+                            .fill(themeStore.rowFill)
                             .aspectRatio(4 / 3, contentMode: .fit)
                         RoundedRectangle(cornerRadius: 4)
-                            .fill(PBTheme.rowFill)
+                            .fill(themeStore.rowFill)
                             .frame(height: 12)
                             .padding(.horizontal, 10)
                     }
@@ -436,13 +529,13 @@ struct GuangYaDriveView: View {
                 cover(file)
                     .aspectRatio(4 / 3, contentMode: .fit)
                     .frame(maxWidth: .infinity)
-                    .background(PBTheme.rowFill)
+                    .background(themeStore.rowFill)
                     .clipShape(RoundedRectangle(cornerRadius: 16,
                                                 style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 16,
                                          style: .continuous)
-                            .stroke(PBTheme.isLight
+                            .stroke(themeStore.isLight
                                     ? Color.black.opacity(0.08)
                                     : Color.white.opacity(0.14),
                                     lineWidth: 1))
@@ -701,6 +794,11 @@ struct GuangYaDriveView: View {
     /// Transient failures and token expiry (handled in the
     /// client) must not land the user on a dead error page.
     private func reload() async {
+        if needsRestoredPathValidation {
+            needsRestoredPathValidation = false
+            loading = true
+            await validateRestoredPath()
+        }
         loadGeneration += 1
         let generation = loadGeneration
         let parentID = currentParentID
@@ -1019,6 +1117,9 @@ struct GuangYaDriveView: View {
 /// Folder picker for move: browse folders from root, pick the
 /// current level as destination.
 private struct MovePickerView: View {
+    // Theme-dependent row fill: observe the store so a
+    // switch restyles in place (see Theme.swift).
+    @ObservedObject private var themeStore = PBThemeStore.shared
     let loadFolders: (String) async throws -> [GuangYaClient.CloudFile]
     let onPick: ((id: String, name: String)) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -1062,7 +1163,7 @@ private struct MovePickerView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .listRowBackground(PBTheme.rowFill)
+            .listRowBackground(themeStore.rowFill)
             .pbGlassBackground()
             .navigationTitle("移动到「\(stack.last?.name ?? "")」")
         .pbGlassBar(.navigationBar)

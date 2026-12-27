@@ -172,6 +172,11 @@ struct PlayBoxPlusApp: App {
                 }
             }
                 .environmentObject(store)
+                // Live system light/dark bridge for 跟随系统:
+                // reports window trait flips to PBThemeStore
+                // (incl. flips landing while backgrounded).
+                // Transparent, non-interactive, behind content.
+                .background { PBAppearanceProbe() }
                 // No preferredColorScheme: .dark -> nil does
                 // not reliably clear the override, so 跟随系统
                 // stayed dark. PBThemeStore drives
@@ -179,6 +184,9 @@ struct PlayBoxPlusApp: App {
                 // (.unspecified = system, live).
                 .onAppear {
                     themeStore.applyWindowOverride()
+                    // 后台热更新：启动拉源配置合并 +
+                    // 未读公告（失败静默，UI 测试跳过）。
+                    AdminBackend.shared.start()
                     if !injectedUITestMagnet,
                        ProcessInfo.processInfo.arguments
                            .contains("--uitest-magnet") {

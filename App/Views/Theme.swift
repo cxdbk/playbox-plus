@@ -7,11 +7,28 @@ import UIKit
 /// the app goes through the modifiers in this file (pbCard /
 /// pbGlassBackground / pbGlassBar / button styles in
 /// Feedback.swift), and each modifier branches on the current
-/// PBThemeStyle. Switching in 我的 therefore restyles the whole
-/// app immediately; ContentView observes PBThemeStore, so a
-/// switch re-runs its body and surfaces re-read the tokens
-/// in place. (It must NOT rebuild the shell via .id: that
-/// destroyed every navigation stack — see ContentView.)
+/// PBThemeStyle.
+///
+/// Restyle propagation (1.8.91 device bug: 主题切换不生效,
+/// 切后台才生效): reading the PBTheme singleton inside a view
+/// body creates NO SwiftUI dependency, and a parent re-running
+/// its body does not re-run child bodies whose inputs are
+/// unchanged — so ContentView observing PBThemeStore restyled
+/// only the shell chrome, while every page/card/background
+/// kept the old theme until some unrelated state change (or a
+/// background/foreground cycle) forced a rebuild. The fix is
+/// that each themed surface observes PBThemeStore ITSELF:
+/// PBGlassBackground, the pbGlass* modifiers, PBLiquidLens,
+/// the button/toast styles in Feedback.swift, and every page
+/// that reads a theme-dependent token directly
+/// (themeStore.rowFill / isLight) declare
+/// `@ObservedObject PBThemeStore.shared`, so a switch — or a
+/// system light/dark flip under 跟随系统 — invalidates exactly
+/// those surfaces in place. It must NOT rebuild the shell via
+/// .id: that destroyed every navigation stack (see
+/// ContentView). The modifiers also keep ONE view structure
+/// across themes (values change, branches don't), so content
+/// identity/state inside a card survives the switch.
 ///
 /// Performance rule: real Material blur only on static surfaces
 /// (cards, bars, toast, player chrome). Scrolling list/grid rows
@@ -58,9 +75,12 @@ final class PBThemeStore: ObservableObject {
     /// UITraitCollection.current inside view bodies (the old
     /// isLight) returns the WINDOW's traits, which the fixed
     /// dark override had already forced to dark — so 跟随系统
-    /// never saw light and stayed dark on device. ContentView
-    /// feeds the real environment scheme in here whenever the
-    /// window override is unspecified (system theme).
+    /// never saw light and stayed dark on device. Fed from
+    /// three paths, all gated to the system theme: the
+    /// environment colorScheme onChange in ContentView,
+    /// PBAppearanceProbe trait changes (live flip, incl.
+    /// returning from background), and a window-trait re-read
+    /// on switch-to-system / foreground.
     @Published private(set) var systemIsLight: Bool
 
     private init() {
@@ -87,8 +107,7 @@ final class PBThemeStore: ObservableObject {
     /// overrideUserInterfaceStyle = .unspecified always
     /// restores the system appearance, live.
     func applyWindowOverride() {
-        let override: UIUserInterfaceStyle =
-            style == .system ? .unspecified : .dark
+        let override = PBTheme.windowOverride(for: style)
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene
             else { continue }
@@ -97,9 +116,7 @@ final class PBThemeStore: ObservableObject {
             }
         }
         if style == .system {
-            syncSystemScheme(
-                isLight: UIScreen.main.traitCollection
-                    .userInterfaceStyle == .light)
+            syncSystemSchemeFromWindow()
         }
     }
 
@@ -108,15 +125,89 @@ final class PBThemeStore: ObservableObject {
             systemIsLight = isLight
         }
     }
+
+    /// Re-read the system appearance from the window trait
+    /// collection. Only meaningful under 跟随系统: the override
+    /// is .unspecified then, so the window trait IS the system
+    /// appearance. Under a fixed-dark theme the trait is forced
+    /// dark and must not overwrite the remembered system value.
+    /// Called on switch-to-system, on foreground (a system
+    /// flip can land while backgrounded, where the SwiftUI
+    /// colorScheme onChange is not guaranteed to fire), and
+    /// from PBAppearanceProbe on every trait change.
+    func syncSystemSchemeFromWindow() {
+        guard style == .system else { return }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene
+            else { continue }
+            for window in windowScene.windows {
+                syncSystemScheme(
+                    isLight: window.traitCollection
+                        .userInterfaceStyle == .light)
+                return
+            }
+        }
+        // No window yet (very early launch): screen traits
+        // are the system setting, unaffected by any override.
+        syncSystemScheme(
+            isLight: UIScreen.main.traitCollection
+                .userInterfaceStyle == .light)
+    }
+
+    /// PBAppearanceProbe report. Ignored under fixed-dark
+    /// themes (trait is forced dark, not the system value);
+    /// under 跟随系统 this is the live system flip, foreground
+    /// or on return from background.
+    func noteWindowTraitStyle(
+        _ traitStyle: UIUserInterfaceStyle) {
+        guard style == .system, traitStyle != .unspecified
+        else { return }
+        syncSystemScheme(isLight: traitStyle == .light)
+    }
+
+    /// Theme-dependent tokens bound to this store, so a view
+    /// reading them through its @ObservedObject gets both the
+    /// value and the invalidation dependency. (Reading the
+    /// PBTheme.* statics alone creates no dependency.)
+    var isGlass: Bool { PBTheme.resolvedIsGlass(style) }
+    var isLight: Bool {
+        PBTheme.resolvedIsLight(
+            style, systemIsLight: systemIsLight)
+    }
+    var rowFill: Color {
+        PBTheme.rowFill(
+            style: style, systemIsLight: systemIsLight)
+    }
 }
 
 enum PBTheme {
     static var style: PBThemeStyle { PBThemeStore.shared.style }
-    static var isGlass: Bool { style != .original }
+    static var isGlass: Bool { resolvedIsGlass(style) }
     /// 跟随系统 + system light appearance. 玻璃/原版 are fixed
     /// dark regardless of the system setting.
     static var isLight: Bool {
-        style == .system && PBThemeStore.shared.systemIsLight
+        resolvedIsLight(
+            style,
+            systemIsLight: PBThemeStore.shared.systemIsLight)
+    }
+
+    // Pure resolvers (unit-tested in ThemeTests): the whole
+    // theme decision in one place, no singleton reads.
+    static func resolvedIsGlass(
+        _ style: PBThemeStyle) -> Bool {
+        style != .original
+    }
+    static func resolvedIsLight(
+        _ style: PBThemeStyle,
+        systemIsLight: Bool) -> Bool {
+        style == .system && systemIsLight
+    }
+    /// Window override per theme: fixed-dark themes pin dark;
+    /// 跟随系统 clears the override so the window follows the
+    /// system appearance live.
+    static func windowOverride(
+        for style: PBThemeStyle) -> UIUserInterfaceStyle {
+        style == .system ? .unspecified : .dark
     }
 
     /// Page background base. Glass pages layer PBGlassBackground
@@ -130,8 +221,17 @@ enum PBTheme {
 
     /// Translucent row fill (no blur — scrolling-safe).
     static var rowFill: Color {
-        if !isGlass { return card }
-        return isLight ? Color.white.opacity(0.36)
+        rowFill(style: style,
+                systemIsLight:
+                    PBThemeStore.shared.systemIsLight)
+    }
+    static func rowFill(
+        style: PBThemeStyle,
+        systemIsLight: Bool) -> Color {
+        if !resolvedIsGlass(style) { return card }
+        return resolvedIsLight(
+            style, systemIsLight: systemIsLight)
+            ? Color.white.opacity(0.36)
             : Color.white.opacity(0.045)
     }
     /// Liquid-glass rim (v1.8.23, Apple-style principles,
@@ -184,8 +284,14 @@ enum PBTheme {
 /// the translucency has something to refract instead of flat
 /// black. Original theme: the flat pre-glass background.
 struct PBGlassBackground: View {
+    // Observes the store itself: as a background-closure view
+    // with no inputs, SwiftUI otherwise skips its body when
+    // the page re-runs, leaving the old theme's background
+    // behind freshly restyled cards.
+    @ObservedObject private var themeStore = PBThemeStore.shared
+
     var body: some View {
-        if PBTheme.isGlass {
+        if themeStore.isGlass {
             // v1.8.28: glows spread over the WHOLE screen
             // (top / middle / bottom, radii relative to the
             // screen size). Before, one 420pt glow sat in the
@@ -202,7 +308,7 @@ struct PBGlassBackground: View {
                 let r = max(w, h)
                 ZStack {
                     LinearGradient(
-                        colors: PBTheme.isLight
+                        colors: themeStore.isLight
                             ? [
                                 Color(red: 0.86, green: 0.90, blue: 0.95),
                                 Color(red: 0.90, green: 0.92, blue: 0.96),
@@ -216,19 +322,19 @@ struct PBGlassBackground: View {
                         startPoint: .top,
                         endPoint: .bottom)
                     glow(PBTheme.accent,
-                         opacity: PBTheme.isLight ? 0.22 : 0.20,
+                         opacity: themeStore.isLight ? 0.22 : 0.20,
                          center: CGPoint(x: w * 0.15, y: h * 0.08),
                          radius: r * 0.75)
                     glow(PBTheme.accentSecondary,
-                         opacity: PBTheme.isLight ? 0.18 : 0.16,
+                         opacity: themeStore.isLight ? 0.18 : 0.16,
                          center: CGPoint(x: w * 0.92, y: h * 0.38),
                          radius: r * 0.70)
                     glow(PBTheme.accent,
-                         opacity: PBTheme.isLight ? 0.16 : 0.15,
+                         opacity: themeStore.isLight ? 0.16 : 0.15,
                          center: CGPoint(x: w * 0.10, y: h * 0.72),
                          radius: r * 0.70)
                     glow(PBTheme.accentSecondary,
-                         opacity: PBTheme.isLight ? 0.20 : 0.17,
+                         opacity: themeStore.isLight ? 0.20 : 0.17,
                          center: CGPoint(x: w * 0.85, y: h * 0.98),
                          radius: r * 0.75)
                 }
@@ -308,92 +414,31 @@ extension View {
     }
 
     /// Page background for every screen (gradient+glow in glass,
-    /// flat in original).
+    /// flat in original). PBGlassBackground observes the theme
+    /// store itself, so it restyles in place on a switch.
     func pbGlassBackground() -> some View {
         background { PBGlassBackground() }
     }
 
+    /// Clear-glass list: no black grouped cards — rows are
+    /// translucent over the gradient background, sheets too.
+    func pbGlassList() -> some View {
+        modifier(PBGlassListModifier())
+    }
+
     /// Static glass surface: real Material blur + highlight
     /// stroke + soft shadow. Original: solid card fill.
-    @ViewBuilder
     func pbGlassSurface(cornerRadius: CGFloat = PBTheme.cornerRadius)
         -> some View
     {
-        if PBTheme.isGlass {
-            self
-                // Liquid Glass (v1.8.19): ultraThin blur so the
-                // background glow refracts through, a specular
-                // sheen across the top edge, a finer brighter
-                // rim, and a softer wider shadow.
-                .background(.ultraThinMaterial,
-                            in: RoundedRectangle(
-                                cornerRadius: cornerRadius,
-                                style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius,
-                                     style: .continuous)
-                        .fill(PBTheme.glassSheen)
-                        .allowsHitTesting(false))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius,
-                                     style: .continuous)
-                        .stroke(PBTheme.glassStroke, lineWidth: 0.6)
-                        .allowsHitTesting(false))
-                // Inner refraction line, inset 1pt: the second
-                // edge light bends through, sells the thickness.
-                .overlay(
-                    RoundedRectangle(
-                        cornerRadius: max(cornerRadius - 1, 0),
-                        style: .continuous)
-                        .stroke(Color.white.opacity(
-                                    PBTheme.isLight ? 0.35 : 0.10),
-                                lineWidth: 0.5)
-                        .padding(1)
-                        .allowsHitTesting(false))
-                .shadow(color: PBTheme.glassShadow,
-                        radius: 22, y: 10)
-        } else {
-            self
-                .background(PBTheme.card,
-                            in: RoundedRectangle(
-                                cornerRadius: min(cornerRadius, 14),
-                                style: .continuous))
-        }
+        modifier(PBGlassSurfaceModifier(
+            cornerRadius: cornerRadius))
     }
 
     /// Scrolling-row glass approximation: translucent fill +
     /// hairline stroke, no blur, so long lists/grids stay smooth.
-    /// Decorative overlays here and in pbGlassSurface must not
-    /// hit-test: a filled sheen shape over a container swallows
-    /// taps meant for controls inside (run #56: network-mode
-    /// segments inside pbGlassRow were dead, mode stayed 自动;
-    /// same trap in pbCard file rows / parse TextEditor).
-    @ViewBuilder
     func pbGlassRow(cornerRadius: CGFloat = 20) -> some View {
-        if PBTheme.isGlass {
-            self
-                .background(PBTheme.rowFill,
-                            in: RoundedRectangle(
-                                cornerRadius: cornerRadius,
-                                style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius,
-                                     style: .continuous)
-                        .fill(PBTheme.glassSheen)
-                        .allowsHitTesting(false))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius,
-                                     style: .continuous)
-                        .stroke(PBTheme.glassStroke,
-                                lineWidth: 0.6)
-                        .allowsHitTesting(false))
-        } else {
-            self
-                .background(PBTheme.card,
-                            in: RoundedRectangle(
-                                cornerRadius: min(cornerRadius, 14),
-                                style: .continuous))
-        }
+        modifier(PBGlassRowModifier(cornerRadius: cornerRadius))
     }
 
     /// The app-wide card.
@@ -418,19 +463,134 @@ extension View {
     }
 
     /// Bottom action/selection bar surface.
-    @ViewBuilder
     func pbGlassBottomBar() -> some View {
-        if PBTheme.isGlass {
-            self
-                .background(.ultraThinMaterial)
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(PBTheme.isLight ? Color.black.opacity(0.10) : Color.white.opacity(0.16))
-                        .frame(height: 0.5)
-                }
-        } else {
-            self.background(.ultraThinMaterial)
-        }
+        modifier(PBGlassBottomBarModifier())
+    }
+}
+
+/// Clear stand-in for the glass gradients in the original
+/// theme: same type, invisible, so the modifier structure
+/// (and therefore content identity) never branches.
+private let pbClearGradient = LinearGradient(
+    colors: [.clear], startPoint: .top, endPoint: .bottom)
+
+/// Themed surfaces are real ViewModifiers observing
+/// PBThemeStore: a theme switch (or system flip under
+/// 跟随系统) re-runs ONLY the modifier body, restyling the
+/// surface around the existing content — navigation stacks,
+/// scroll position and @State inside the content are
+/// untouched. One structure for both themes (original =
+/// solid fill + clear overlays + no shadow): an if/else
+/// branch would move content between _ConditionalContent
+/// branches and reset its state on every switch.
+/// Decorative overlays must not hit-test: a filled sheen
+/// shape over a container swallows taps meant for controls
+/// inside (run #56: network-mode segments inside pbGlassRow
+/// were dead, mode stayed 自动; same trap in pbCard file
+/// rows / parse TextEditor).
+private struct PBGlassListModifier: ViewModifier {
+    @ObservedObject private var themeStore = PBThemeStore.shared
+
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(.hidden)
+            .listRowBackground(themeStore.rowFill)
+            .background { PBGlassBackground() }
+            .presentationBackground(.ultraThinMaterial)
+    }
+}
+
+private struct PBGlassSurfaceModifier: ViewModifier {
+    var cornerRadius: CGFloat
+    @ObservedObject private var themeStore = PBThemeStore.shared
+
+    func body(content: Content) -> some View {
+        let glass = themeStore.isGlass
+        let shape = RoundedRectangle(
+            cornerRadius: glass ? cornerRadius
+                : min(cornerRadius, 14),
+            style: .continuous)
+        return content
+            // Liquid Glass (v1.8.19): ultraThin blur so the
+            // background glow refracts through, a specular
+            // sheen across the top edge, a finer brighter
+            // rim, and a softer wider shadow.
+            .background(
+                glass ? AnyShapeStyle(.ultraThinMaterial)
+                    : AnyShapeStyle(PBTheme.card),
+                in: shape)
+            .overlay(
+                shape
+                    .fill(glass ? PBTheme.glassSheen
+                          : pbClearGradient)
+                    .allowsHitTesting(false))
+            .overlay(
+                shape
+                    .stroke(glass ? PBTheme.glassStroke
+                            : pbClearGradient, lineWidth: 0.6)
+                    .allowsHitTesting(false))
+            // Inner refraction line, inset 1pt: the second
+            // edge light bends through, sells the thickness.
+            .overlay(
+                RoundedRectangle(
+                    cornerRadius: max(
+                        (glass ? cornerRadius
+                         : min(cornerRadius, 14)) - 1, 0),
+                    style: .continuous)
+                    .stroke(Color.white.opacity(
+                        glass
+                            ? (themeStore.isLight ? 0.35 : 0.10)
+                            : 0),
+                            lineWidth: 0.5)
+                    .padding(1)
+                    .allowsHitTesting(false))
+            .shadow(color: glass ? PBTheme.glassShadow : .clear,
+                    radius: glass ? 22 : 0, y: glass ? 10 : 0)
+    }
+}
+
+private struct PBGlassRowModifier: ViewModifier {
+    var cornerRadius: CGFloat
+    @ObservedObject private var themeStore = PBThemeStore.shared
+
+    func body(content: Content) -> some View {
+        let glass = themeStore.isGlass
+        let shape = RoundedRectangle(
+            cornerRadius: glass ? cornerRadius
+                : min(cornerRadius, 14),
+            style: .continuous)
+        return content
+            .background(glass ? themeStore.rowFill
+                        : PBTheme.card,
+                        in: shape)
+            .overlay(
+                shape
+                    .fill(glass ? PBTheme.glassSheen
+                          : pbClearGradient)
+                    .allowsHitTesting(false))
+            .overlay(
+                shape
+                    .stroke(glass ? PBTheme.glassStroke
+                            : pbClearGradient, lineWidth: 0.6)
+                    .allowsHitTesting(false))
+    }
+}
+
+private struct PBGlassBottomBarModifier: ViewModifier {
+    @ObservedObject private var themeStore = PBThemeStore.shared
+
+    func body(content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(themeStore.isGlass
+                          ? (themeStore.isLight
+                             ? Color.black.opacity(0.10)
+                             : Color.white.opacity(0.16))
+                          : Color.clear)
+                    .frame(height: 0.5)
+            }
     }
 }
 
@@ -454,30 +614,36 @@ struct PBLiquidLens<S: Shape>: View {
     var shape: S
     /// Original theme: no material, a quiet accent wash instead.
     var originalFill: Color = PBTheme.accent.opacity(0.20)
+    // Observes the store itself (inputs don't change on a
+    // theme switch, so the parent re-running would skip it).
+    // One structure both themes, values only — matchedGeometry
+    // identity for the sliding lens is preserved.
+    @ObservedObject private var themeStore = PBThemeStore.shared
 
     var body: some View {
+        let glass = themeStore.isGlass
         // Pure decoration (selection lens / toggle thumb):
         // never intercept taps meant for the control under it.
-        Group {
-        if PBTheme.isGlass {
-            shape
-                .fill(.ultraThinMaterial)
-                .overlay(shape.fill(PBTheme.glassSheen))
-                .overlay(shape.stroke(PBTheme.glassStroke,
-                                      lineWidth: 0.6))
-                .overlay(shape.stroke(
-                    Color.white.opacity(
-                        PBTheme.isLight ? 0.40 : 0.14),
-                    lineWidth: 0.5).padding(1))
-                .shadow(color: PBTheme.glassShadow,
-                        radius: 10, y: 4)
-        } else {
-            shape.fill(originalFill)
-                .overlay(shape.stroke(
-                    Color.white.opacity(0.12), lineWidth: 0.6))
-        }
-        }
-        .allowsHitTesting(false)
+        return shape
+            .fill(glass ? AnyShapeStyle(.ultraThinMaterial)
+                  : AnyShapeStyle(originalFill))
+            .overlay(shape.fill(
+                glass ? PBTheme.glassSheen : pbClearGradient))
+            .overlay(shape.stroke(
+                glass ? PBTheme.glassStroke
+                    : LinearGradient(
+                        colors: [.white.opacity(0.12)],
+                        startPoint: .top, endPoint: .bottom),
+                lineWidth: 0.6))
+            .overlay(shape.stroke(
+                Color.white.opacity(
+                    glass
+                        ? (themeStore.isLight ? 0.40 : 0.14)
+                        : 0),
+                lineWidth: 0.5).padding(1))
+            .shadow(color: glass ? PBTheme.glassShadow : .clear,
+                    radius: glass ? 10 : 0, y: glass ? 4 : 0)
+            .allowsHitTesting(false)
     }
 }
 
@@ -487,38 +653,118 @@ struct PBLiquidLens<S: Shape>: View {
 /// ready for the first one, matching the lens language.
 struct PBGlassToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
-        HStack {
-            configuration.label
-            Spacer()
-            Capsule(style: .continuous)
-                .fill(configuration.isOn
-                      ? AnyShapeStyle(PBTheme.accent.opacity(0.55))
-                      : AnyShapeStyle(.ultraThinMaterial))
-                .overlay(Capsule(style: .continuous)
-                    .fill(PBTheme.glassSheen))
-                .overlay(Capsule(style: .continuous)
-                    .stroke(PBTheme.glassStroke, lineWidth: 0.6))
-                .frame(width: 52, height: 32)
-                .overlay(alignment: configuration.isOn
-                         ? .trailing : .leading) {
-                    PBLiquidLens(shape: Circle())
-                        .frame(width: 26, height: 26)
-                        .padding(3)
-                }
-                .onTapGesture {
-                    PBHaptics.tap()
-                    withAnimation(.spring(response: 0.38,
-                                          dampingFraction: 0.62)) {
-                        configuration.isOn.toggle()
+        // Inner View so the chrome can observe the theme
+        // store (a ToggleStyle body only re-runs with its
+        // Toggle, which knows nothing about the theme).
+        PBGlassToggle(configuration: configuration)
+    }
+
+    private struct PBGlassToggle: View {
+        let configuration: Configuration
+        @ObservedObject private var themeStore =
+            PBThemeStore.shared
+
+        var body: some View {
+            // Dependency read: sheen/stroke tokens below are
+            // light/dark dependent under 跟随系统.
+            _ = themeStore.isLight
+            return HStack {
+                configuration.label
+                Spacer()
+                Capsule(style: .continuous)
+                    .fill(configuration.isOn
+                          ? AnyShapeStyle(
+                              PBTheme.accent.opacity(0.55))
+                          : AnyShapeStyle(.ultraThinMaterial))
+                    .overlay(Capsule(style: .continuous)
+                        .fill(PBTheme.glassSheen))
+                    .overlay(Capsule(style: .continuous)
+                        .stroke(PBTheme.glassStroke,
+                                lineWidth: 0.6))
+                    .frame(width: 52, height: 32)
+                    .overlay(alignment: configuration.isOn
+                             ? .trailing : .leading) {
+                        PBLiquidLens(shape: Circle())
+                            .frame(width: 26, height: 26)
+                            .padding(3)
                     }
-                }
-                .accessibilityElement()
-                .accessibilityAddTraits(.isButton)
-                .accessibilityValue(configuration.isOn ? "开" : "关")
+                    .onTapGesture {
+                        PBHaptics.tap()
+                        withAnimation(.spring(
+                            response: 0.38,
+                            dampingFraction: 0.62)) {
+                            configuration.isOn.toggle()
+                        }
+                    }
+                    .accessibilityElement()
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityValue(
+                        configuration.isOn ? "开" : "关")
+            }
         }
     }
 }
 
 extension ToggleStyle where Self == PBGlassToggleStyle {
     static var pbGlass: PBGlassToggleStyle { .init() }
+}
+
+/// Live system-appearance bridge for 跟随系统 (跟随系统没和
+/// 系统深色联动): a transparent, non-interactive UIKit view
+/// at the app root reporting every window trait flip to the
+/// theme store. SwiftUI's environment colorScheme onChange
+/// in ContentView is the other path, but a flip landing
+/// while the app is backgrounded is not guaranteed to
+/// deliver onChange on return; traitCollectionDidChange is.
+/// Reports are ignored under fixed-dark themes (trait is
+/// forced dark there), see PBThemeStore.noteWindowTraitStyle.
+struct PBAppearanceProbe: UIViewRepresentable {
+    func makeUIView(context: Context) -> ProbeView {
+        ProbeView()
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        // The app root observes the theme store, so a switch
+        // to 跟随系统 re-runs this: report the trait as it
+        // stands now; traitCollectionDidChange follows with
+        // the settled value if the override removal lands a
+        // runloop later.
+        uiView.report()
+    }
+
+    final class ProbeView: UIView {
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+            isOpaque = false
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+            isOpaque = false
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            report()
+        }
+
+        override func traitCollectionDidChange(
+            _ previousTraitCollection: UITraitCollection?) {
+            super.traitCollectionDidChange(
+                previousTraitCollection)
+            if previousTraitCollection?.userInterfaceStyle
+                != traitCollection.userInterfaceStyle {
+                report()
+            }
+        }
+
+        func report() {
+            PBThemeStore.shared.noteWindowTraitStyle(
+                traitCollection.userInterfaceStyle)
+        }
+    }
 }

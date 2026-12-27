@@ -6,6 +6,9 @@ import CoreImage.CIFilterBuiltins
 struct GuangYaLoginView: View {
     var onLoggedIn: (() -> Void)? = nil
     @ObservedObject private var client = GuangYaClient.shared
+    // Theme-dependent row fill: observe the store so a
+    // switch restyles in place (see Theme.swift).
+    @ObservedObject private var themeStore = PBThemeStore.shared
     @State private var phone = ""
     @State private var code = ""
     @State private var accessTokenInput = ""
@@ -104,8 +107,10 @@ struct GuangYaLoginView: View {
         }
         .pbToast($toast)
         .scrollContentBackground(.hidden)
-            .listRowBackground(PBTheme.rowFill)
-            .listRowSeparatorTint(Color.white.opacity(0.12))
+            .listRowBackground(themeStore.rowFill)
+            .listRowSeparatorTint(themeStore.isLight
+                ? Color.black.opacity(0.12)
+                : Color.white.opacity(0.12))
         .pbGlassBackground()
         .navigationTitle("光鸭云盘")
         .pbGlassBar(.navigationBar)
@@ -167,6 +172,9 @@ struct GuangYaLoginView: View {
 struct Pan115LoginView: View {
     var onLoggedIn: (() -> Void)? = nil
     @ObservedObject private var client = Pan115Client.shared
+    // Theme-dependent row fill: observe the store so a
+    // switch restyles in place (see Theme.swift).
+    @ObservedObject private var themeStore = PBThemeStore.shared
     @State private var cookieInput = ""
     @State private var uidInput = ""
     @State private var cidInput = ""
@@ -273,8 +281,10 @@ struct Pan115LoginView: View {
         }
         .pbToast($toast)
         .scrollContentBackground(.hidden)
-            .listRowBackground(PBTheme.rowFill)
-            .listRowSeparatorTint(Color.white.opacity(0.12))
+            .listRowBackground(themeStore.rowFill)
+            .listRowSeparatorTint(themeStore.isLight
+                ? Color.black.opacity(0.12)
+                : Color.white.opacity(0.12))
         .pbGlassBackground()
         .navigationTitle("115 网盘")
         .pbGlassBar(.navigationBar)

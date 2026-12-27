@@ -70,12 +70,27 @@ struct ParseSectionView: View {
         // title or background — just input + preview + actions.
         Group {
             if sizeClass == .regular {
-                HStack(alignment: .top, spacing: 20) {
+                // iPad wide: two EQUAL columns filling the
+                // content width, tops aligned, same height
+                // (fixedSize vertical pins the row to the
+                // taller column's ideal height and the
+                // maxHeight:.infinity children stretch to
+                // it — the empty-preview placeholder card
+                // included). The old 460pt input cap left
+                // the input in the left half with a lone
+                // hint card floating top-right
+                // (2026-12-27 iPad screenshot).
+                HStack(alignment: .top, spacing: 16) {
                     inputSection
-                        .frame(maxWidth: 460)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .topLeading)
                     previewColumn
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .topLeading)
                 }
+                .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(alignment: .leading, spacing: 16) {
                     inputSection
@@ -143,12 +158,32 @@ struct ParseSectionView: View {
                     .pbCard()
             }
             if !hasPreview && inputError == nil {
-                Text("粘贴链接后，这里显示预览和下载选项。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .pbCard()
+                // Equal-height placeholder on iPad: fills
+                // the preview column so its card bottom
+                // lines up with the input card instead of
+                // a lone hint strip over blank space.
+                VStack(spacing: 8) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text("粘贴链接后，这里显示预览和下载选项。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity,
+                       minHeight: sizeClass == .regular
+                           ? 0 : 96,
+                       maxHeight: sizeClass == .regular
+                           ? .infinity : nil)
+                .pbCard()
+                .accessibilityIdentifier("parse-preview-empty")
             }
         }
+        .frame(maxWidth: .infinity,
+               maxHeight: sizeClass == .regular
+                   ? .infinity : nil,
+               alignment: .topLeading)
     }
 
     // MARK: - Sections
@@ -158,7 +193,9 @@ struct ParseSectionView: View {
             Text("链接").font(.headline)
             TextEditor(text: $text)
                 .accessibilityIdentifier("parse-input")
-                .frame(minHeight: sizeClass == .regular ? 160 : 72)
+                .frame(minHeight: sizeClass == .regular ? 160 : 72,
+                       maxHeight: sizeClass == .regular
+                           ? .infinity : nil)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .font(.callout.monospaced())
@@ -181,7 +218,7 @@ struct ParseSectionView: View {
                         toast = .warn("剪贴板里没有文本")
                     }
                 } label: {
-                    Label("粘贴", systemImage: "doc.on.clipboard")
+                    Label("粘贴链接解析", systemImage: "doc.on.clipboard")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.pbProminent())
@@ -194,6 +231,7 @@ struct ParseSectionView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.pbBordered())
+                .accessibilityIdentifier("parse-import-torrent")
 
                 if !text.isEmpty || torrentPreview != nil {
                     Button(role: .destructive) {
@@ -206,9 +244,18 @@ struct ParseSectionView: View {
                         Label("清空", systemImage: "trash")
                     }
                     .buttonStyle(.pbBordered(.red))
+                    .accessibilityIdentifier("parse-clear")
                 }
             }
         }
+        // Card surface so the input column reads as one
+        // block level with the preview cards beside it
+        // (and full-width on iPhone).
+        .frame(maxWidth: .infinity,
+               maxHeight: sizeClass == .regular
+                   ? .infinity : nil,
+               alignment: .topLeading)
+        .pbCard()
     }
 
     private func magnetPreview(_ magnet: MagnetLink) -> some View {

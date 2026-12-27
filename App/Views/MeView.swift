@@ -30,11 +30,19 @@ struct MeView: View {
     @State private var navPath: [MeRoute] = []
     @SceneStorage("pb-nav-me-v1")
     private var storedNavPath = ""
+    /// Expanded >3-row groups (comma-joined ids, see
+    /// MeSectionFolding). AppStorage/UserDefaults, not
+    /// @State: the expanded state must survive 切后台
+    /// (scene recycle) and process death, same as the
+    /// navigation restoration beside it.
+    @AppStorage("pb-me-expanded-sections-v1")
+    private var expandedSectionsRaw = ""
 
     var body: some View {
         NavigationStack(path: $navPath) {
             List {
-                Section("我的收藏") {
+                meSection(id: "favorites", title: "我的收藏",
+                          rowCount: 1) {
                     NavigationLink(value: MeRoute.favorites) {
                         HStack {
                             Label("我的收藏", systemImage: "star.fill")
@@ -46,7 +54,8 @@ struct MeView: View {
                     .accessibilityIdentifier("me-favorites")
                 }
 
-                Section("云下载账号") {
+                meSection(id: "cloud-accounts", title: "云下载账号",
+                          rowCount: 2) {
                     NavigationLink(value: MeRoute.guangyaLogin) {
                         HStack {
                             Label("光鸭云盘", systemImage: CloudProvider.guangya.systemImage)
@@ -70,7 +79,8 @@ struct MeView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("本地下载") {
+                meSection(id: "local-download", title: "本地下载",
+                          rowCount: 7) {
                     // Custom segmented control, not Picker: tapping
                     // the already-selected segment of a Picker
                     // fires no onChange, so the tap produced zero
@@ -195,7 +205,8 @@ struct MeView: View {
                     engineRow(EngineRegistry.shared.ed2k)
                 }
 
-                Section("存储与清理") {
+                meSection(id: "storage", title: "存储与清理",
+                          rowCount: 5) {
                     LabeledContent("下载占用", value: ByteCountFormatter.string(
                         fromByteCount: downloadsBytes, countStyle: .file))
                     LabeledContent("任务数", value: "\(store.tasks.count)")
@@ -213,7 +224,8 @@ struct MeView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("主题") {
+                meSection(id: "theme", title: "主题",
+                          rowCount: PBThemeStyle.allCases.count) {
                     ForEach(PBThemeStyle.allCases) { style in
                         Button {
                             // No toast: the whole UI restyling
@@ -256,22 +268,16 @@ struct MeView: View {
                             themeStore.style == style
                                 ? .isSelected : [])
                     }
-                    Text("清透玻璃和原版深色固定深色；跟随系统按系统外观自动切换浅色/深色玻璃。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("当前生效：\(themeStore.style.label)"
-                         + (themeStore.style == .system
-                            ? (PBTheme.isLight ? "（浅色）" : "（深色）")
-                            : "（深色）"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Color.clear
+                        .frame(height: 0)
                         .accessibilityIdentifier("theme-effective")
                         .accessibilityValue(
                             "\(themeStore.style.rawValue)-"
                             + (PBTheme.isLight ? "light" : "dark"))
                 }
 
-                Section("关于") {
+                meSection(id: "about", title: "关于",
+                          rowCount: 5) {
                     NavigationLink(value: MeRoute.feedback) {
                         Label("反馈(文字+图片)",
                               systemImage: "paperplane")
@@ -293,7 +299,9 @@ struct MeView: View {
                 Color.clear.frame(height: PBLayout.tabClearance)
             }
             .listRowBackground(PBTheme.rowFill)
-            .listRowSeparatorTint(Color.white.opacity(0.12))
+            .listRowSeparatorTint(themeStore.isLight
+                ? Color.black.opacity(0.12)
+                : Color.white.opacity(0.12))
             .pbContentWidth(sizeClass == .regular
                             ? PBLayout.column : .infinity)
             .pbGlassBackground()
@@ -311,7 +319,9 @@ struct MeView: View {
                     }
                 }
             }
-            .pbRestoreNavPath($navPath, stored: $storedNavPath) {
+            .pbRestoreNavPath(
+                $navPath, stored: $storedNavPath,
+                storageKey: PBNavRestore.meKey) {
                 PBNavRestore.sanitizedMePath(
                     $0,
                     mountedIDs: Set(mounts.folders.map(\.id)))
@@ -344,6 +354,58 @@ struct MeView: View {
                         : .warn("没有已下载文件可清空")
                 }
                 Button("取消", role: .cancel) {}
+            }
+        }
+    }
+
+    /// One 我的 group. Groups with more than 3 rows fold
+    /// into a single first-level entry row (title + 条数 +
+    /// chevron); tapping expands/collapses in place and
+    /// the state persists (expandedSectionsRaw). Groups
+    /// of 3 or fewer render flat exactly as before.
+    /// rowCount counts real rows, not caption footnotes.
+    @ViewBuilder
+    private func meSection<Content: View>(
+        id: String, title: String, rowCount: Int,
+        @ViewBuilder content: () -> Content) -> some View {
+        if MeSectionFolding.shouldFold(rowCount: rowCount) {
+            let expanded = MeSectionFolding
+                .decode(expandedSectionsRaw).contains(id)
+            Section {
+                Button {
+                    PBHaptics.tap()
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        expandedSectionsRaw =
+                            MeSectionFolding.toggled(
+                                id, in: expandedSectionsRaw)
+                    }
+                } label: {
+                    HStack {
+                        Text(title)
+                            .foregroundStyle(Color.primary)
+                        Spacer()
+                        Text("\(rowCount) 条")
+                            .foregroundStyle(.secondary)
+                        Image(systemName: expanded
+                              ? "chevron.down"
+                              : "chevron.right")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityIdentifier("me-section-\(id)")
+                .accessibilityValue(expanded ? "已展开" : "已收起")
+                .accessibilityAddTraits(
+                    expanded ? .isSelected : [])
+                if expanded {
+                    content()
+                }
+            }
+        } else {
+            Section(title) {
+                content()
             }
         }
     }
@@ -422,5 +484,37 @@ extension MeView {
             ?? "-"
         let build = info?["CFBundleVersion"] as? String ?? "-"
         return "\(version) (\(build))"
+    }
+}
+
+/// Pure folding rules for the 我的 groups (unit-tested):
+/// >3 rows fold into one entry, <=3 stay flat; the
+/// expanded set persists as a comma-joined id list.
+enum MeSectionFolding {
+    static let threshold = 3
+
+    static func shouldFold(rowCount: Int) -> Bool {
+        rowCount > threshold
+    }
+
+    static func decode(_ raw: String) -> Set<String> {
+        Set(raw.split(separator: ",")
+            .map(String.init)
+            .filter { !$0.isEmpty })
+    }
+
+    static func encode(_ ids: Set<String>) -> String {
+        ids.sorted().joined(separator: ",")
+    }
+
+    static func toggled(_ id: String,
+                        in raw: String) -> String {
+        var ids = decode(raw)
+        if ids.contains(id) {
+            ids.remove(id)
+        } else {
+            ids.insert(id)
+        }
+        return encode(ids)
     }
 }

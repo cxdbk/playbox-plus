@@ -15,6 +15,9 @@ import SwiftUI
 struct TaskListView: View {
     @EnvironmentObject private var store: TaskStore
     @ObservedObject private var queue = DownloadQueue.shared
+    // Theme-dependent row fill: observe the store so a
+    // switch restyles in place (see Theme.swift).
+    @ObservedObject private var themeStore = PBThemeStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var toast: PBToast?
     @State private var playItem: CloudPlayItem?
@@ -49,7 +52,7 @@ struct TaskListView: View {
                                 ForEach(queue.items) { item in
                                     queueRowView(item)
                                         .listRowBackground(
-                                            PBTheme.rowFill)
+                                            themeStore.rowFill)
                                 }
                                 .onDelete { offsets in
                                     for index in offsets {
@@ -72,7 +75,7 @@ struct TaskListView: View {
                                     .accessibilityIdentifier(
                                         "queue-clear-finished")
                                     .listRowBackground(
-                                        PBTheme.rowFill)
+                                        themeStore.rowFill)
                                 }
                             } header: {
                                 Text("下载队列")
@@ -86,7 +89,7 @@ struct TaskListView: View {
                             Section("云下载") {
                                 ForEach(cloudTasks) { task in
                                     taskRowView(task)
-                                        .listRowBackground(PBTheme.rowFill)
+                                        .listRowBackground(themeStore.rowFill)
                                 }
                                 .onDelete { offsets in
                                     deleteTasks(cloudTasks, at: offsets)
@@ -98,7 +101,7 @@ struct TaskListView: View {
                             Section("本地下载") {
                                 ForEach(localTasks) { task in
                                     taskRowView(task)
-                                        .listRowBackground(PBTheme.rowFill)
+                                        .listRowBackground(themeStore.rowFill)
                                 }
                                 .onDelete { offsets in
                                     deleteTasks(localTasks, at: offsets)
@@ -114,8 +117,10 @@ struct TaskListView: View {
                             Color.clear.frame(height: PBLayout.tabClearance)
                         }
                     }
-            .listRowBackground(PBTheme.rowFill)
-            .listRowSeparatorTint(Color.white.opacity(0.12))
+            .listRowBackground(themeStore.rowFill)
+            .listRowSeparatorTint(themeStore.isLight
+                ? Color.black.opacity(0.12)
+                : Color.white.opacity(0.12))
                     // iPad: readable column, centered, not stretched.
                     .pbContentWidth(sizeClass == .regular
                                     ? PBLayout.column : .infinity)
@@ -166,7 +171,9 @@ struct TaskListView: View {
             // Restore the detail stack after process
             // death; drop ids whose task was deleted
             // meanwhile instead of landing on a blank page.
-            .pbRestoreNavPath($navPath, stored: $storedNavPath) {
+            .pbRestoreNavPath(
+                $navPath, stored: $storedNavPath,
+                storageKey: PBNavRestore.tasksKey) {
                 PBNavRestore.sanitizedTaskPath(
                     $0, taskIDs: Set(store.tasks.map(\.id)))
             }
@@ -525,6 +532,9 @@ struct TaskTitleIcon: View {
 
 struct TaskRow: View {
     @EnvironmentObject private var store: TaskStore
+    // Theme-dependent row fill: observe the store so a
+    // switch restyles in place (see Theme.swift).
+    @ObservedObject private var themeStore = PBThemeStore.shared
     let task: DownloadTask
 
     private var live: DownloadTask {
@@ -574,7 +584,7 @@ struct TaskRow: View {
                     .font(.caption2.bold())
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(live.isCloudTask ? PBTheme.accent : PBTheme.rowFill)
+                    .background(live.isCloudTask ? PBTheme.accent : themeStore.rowFill)
                     .foregroundStyle(live.isCloudTask ? .black : .secondary)
                     .clipShape(Capsule())
                 Text(live.kind.label)

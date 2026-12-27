@@ -226,10 +226,17 @@ protocol PanoramaFrameProviding: AnyObject {
 /// animation settles; each new size cancels the pending runs.
 final class DelayedRelayout {
     private var items: [DispatchWorkItem] = []
-    func schedule(_ action: @escaping () -> Void) {
+    /// `settled` runs once, after the last (0.9s) pass —
+    /// for work that must only happen against the final
+    /// bounds, not every intermediate animation size.
+    func schedule(_ action: @escaping () -> Void,
+                  settled: (() -> Void)? = nil) {
         items.forEach { $0.cancel() }
-        items = [0, 0.45, 0.9].map { delay in
-            let item = DispatchWorkItem(block: action)
+        items = [0, 0.45, 0.9].enumerated().map { index, delay in
+            let item = DispatchWorkItem {
+                action()
+                if index == 2 { settled?() }
+            }
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + delay, execute: item)
             return item
@@ -1067,16 +1074,45 @@ final class VLCBackend: NSObject, PlayerBackend, VLCMediaPlayerDelegate {
         if !player.isPlaying { player.play() }
     }
 
+    /// Orientation family at the last settled relayout, to
+    /// detect a portrait<->landscape flip once bounds are
+    /// final (intermediate animation sizes must not count).
+    private var settledLandscape: Bool?
+
     func relayout() {
         // Force past the applied-size cache and repeat after
         // the rotation animation: the drawable frame computed
         // from an intermediate size left the picture squeezed
         // and off-centre in landscape (v1.8.28 screenshot).
-        relayouts.schedule { [weak self] in
+        relayouts.schedule({ [weak self] in
             guard let self else { return }
             self.appliedAspect = nil
             self.applyAspect()
-        }
+        }, settled: { [weak self] in
+            guard let self else { return }
+            let size = self.videoView.bounds.size
+            guard size.width > 0, size.height > 0 else { return }
+            let landscape = size.width > size.height
+            let flipped = self.settledLandscape != nil
+                && self.settledLandscape != landscape
+            self.settledLandscape = landscape
+            // libVLC's vout can keep rendering into the
+            // pre-rotation viewport inside the resized
+            // drawable (iPad 横屏转竖屏画面偏上): re-hang the
+            // drawable once, against the final bounds, so
+            // the vout is recreated centred. Playing only —
+            // re-hanging while paused can drop the held
+            // frame, and recoverVideoOutput would resume.
+            guard flipped, self.drawableReady,
+                  self.player.isPlaying,
+                  self.hasVideoOutput else { return }
+            self.player.drawable = nil
+            self.drawableView.frame = self.videoView.bounds
+            self.player.drawable = self.drawableView
+            self.appliedAspect = nil
+            self.appliedSize = .zero
+            self.applyAspect()
+        })
     }
 
     var currentTime: Double {

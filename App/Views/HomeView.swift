@@ -1,6 +1,4 @@
 import SwiftUI
-import UIKit
-import UniformTypeIdentifiers
 
 /// 首页: quick parse entry, recent tasks, local videos.
 /// v1 intentionally has no built-in video sources (original PlayBox
@@ -11,22 +9,28 @@ struct HomeView: View {
     @ObservedObject private var mounts =
         MountedFolderStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var showingTorrentImporter = false
-    @State private var importError: String?
-    @State private var toast: PBToast?
     @State private var navPath: [HomeRoute] = []
     @SceneStorage("pb-nav-home-v1")
     private var storedNavPath = ""
+    /// The drive's breadcrumb chain lives under its own
+    /// key; Home clears it when the user pops out of
+    /// the drive (intentional exit = sub-stack popped),
+    /// but not on tab/shell switches or process death,
+    /// where the chain must restore.
+    @SceneStorage("pb-nav-guangya-v1")
+    private var storedGuangyaPath = ""
+    @State private var previousNavPath: [HomeRoute] = []
 
     var body: some View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     header
-                    quickActions
-                    // v1.8.58: 解析 merged into 首页 — paste above
-                    // (or type/import here), preview + cloud/local
-                    // download actions render right below.
+                    // 解析 merged into 首页: the ONE paste/import
+                    // button group lives in ParseSectionView's
+                    // input card (the old quickActions duplicate
+                    // above it was removed — iPad screenshot
+                    // 2026-12-27 showed both groups at once).
                     ParseSectionView()
                     recentSection
                     localSection
@@ -37,7 +41,6 @@ struct HomeView: View {
                          + PBLayout.tabClearance)
                 .pbContentWidth(PBLayout.wide)
             }
-            .pbToast($toast)
             .pbGlassBackground()
             .navigationTitle("PlayBox+")
         .pbGlassBar(.navigationBar)
@@ -53,34 +56,23 @@ struct HomeView: View {
                     }
                 }
             }
-            .pbRestoreNavPath($navPath, stored: $storedNavPath) {
+            .pbRestoreNavPath(
+                $navPath, stored: $storedNavPath,
+                storageKey: PBNavRestore.homeKey) {
                 PBNavRestore.sanitizedHomePath(
                     $0,
                     taskIDs: Set(store.tasks.map(\.id)),
                     mountedIDs: Set(mounts.folders.map(\.id)))
             }
-            .fileImporter(
-                isPresented: $showingTorrentImporter,
-                allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data]
-            ) { result in
-                switch result {
-                case .success(let url):
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    do {
-                        let data = try Data(contentsOf: url)
-                        store.pendingTorrent = (name: url.lastPathComponent, data: data)
-                    } catch {
-                        importError = error.localizedDescription
-                    }
-                case .failure(let error):
-                    importError = error.localizedDescription
+            .onChange(of: navPath) { newPath in
+                if previousNavPath.contains(.guangyaDrive),
+                   !newPath.contains(.guangyaDrive),
+                   !PBNavRestore.isUITest {
+                    storedGuangyaPath = ""
+                    PBNavRestore.setDurableValue(
+                        "", forKey: PBNavRestore.guangyaKey)
                 }
-            }
-            .alert("导入失败", isPresented: .constant(importError != nil)) {
-                Button("好") { importError = nil }
-            } message: {
-                Text(importError ?? "")
+                previousNavPath = newPath
             }
         }
     }
@@ -122,41 +114,6 @@ struct HomeView: View {
                 .foregroundStyle(.secondary)
         }
         .pbCard()
-    }
-
-    private var quickActions: some View {
-        // iPad: the two entries sit side by side instead of stacking
-        // full-width bars across a wide canvas.
-        let layout = sizeClass == .regular
-            ? AnyLayout(HStackLayout(spacing: 12))
-            : AnyLayout(VStackLayout(spacing: 10))
-        return layout {
-            Button {
-                if let pasted = UIPasteboard.general.string,
-                   !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    store.pendingParseText = pasted
-                } else {
-                    PBHaptics.warning()
-                    toast = .warn("剪贴板里没有链接，先复制 magnet/ed2k 链接再点")
-                }
-            } label: {
-                Label("粘贴链接解析", systemImage: "doc.on.clipboard")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-            }
-            .buttonStyle(.pbProminent())
-            .accessibilityIdentifier("home-paste-parse")
-
-            Button {
-                showingTorrentImporter = true
-            } label: {
-                Label("导入 .torrent", systemImage: "doc.badge.plus")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-            }
-            .buttonStyle(.pbBordered())
-            .accessibilityIdentifier("home-import-torrent")
-        }
     }
 
     private var recentSection: some View {

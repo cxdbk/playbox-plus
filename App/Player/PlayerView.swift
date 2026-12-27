@@ -100,9 +100,17 @@ struct PlayerView: View {
     /// Fullscreen state machine (v1.8 freeze fix): `isLandscape`
     /// is synced from the *scene's* interface orientation, never
     /// blindly toggled; `rotating` debounces taps while a geometry
-    /// update is in flight; iPad uses `immersive` (hide bars)
-    /// instead of rotating at all.
+    /// update is in flight. iPad fullscreen now rotates like
+    /// iPhone (enter = landscape + `immersive`, exit = back to
+    /// portrait): immersive-only meant 退出全屏 never restored
+    /// portrait on iPad, and physical rotation was ignored
+    /// entirely (see the orientation handler), leaving the
+    /// picture off-centre (偏上 / 位置错) after rotating.
     @State private var rotating = false
+    /// Last root size seen by the geometry probe below; a
+    /// change means rotation / resize, which must re-centre
+    /// every kernel surface against the final bounds.
+    @State private var lastSurfaceSize: CGSize = .zero
     /// Bumped per fullscreen tap; a stale geometry-update
     /// completion (or the debounce fallback) from an earlier tap
     /// must not clear a newer tap's state.
@@ -140,6 +148,11 @@ struct PlayerView: View {
     @State private var showSubtitles = false
     @State private var showDanmaku = false
     @State private var danmakuTask: Task<Void, Never>?
+    /// Count from a manual mount inside the danmaku
+    /// sheet; flashed as 「已挂载 N 条弹幕」 on the video
+    /// when the sheet closes (flashing immediately
+    /// would expire underneath the sheet).
+    @State private var danmakuMountNoticeCount: Int?
     @State private var dragAnchor: DragAnchor?
     @State private var episodeIndex = 0
     @State private var episodeTitle = ""
@@ -163,6 +176,12 @@ struct PlayerView: View {
     /// snapshot black screen), instead of covering the
     /// picture with black.
     @State private var vrFrameState: VRFrameState = .waiting
+    /// One automatic switch to the system kernel per VR
+    /// session when frame capture fails on VLC/mpv; a
+    /// second failure (system kernel, or the switch rolled
+    /// back) keeps the original picture + prompt instead
+    /// of looping between kernels.
+    @State private var vrAutoSwitchedToSystem = false
     /// FOV captured when the pinch began (scale is relative
     /// to pinch start); non-nil also marks "pinching" so taps
     /// and long-press boost stay out of the way.
@@ -214,7 +233,12 @@ struct PlayerView: View {
     }
 
     private var effectiveFullscreen: Bool {
-        isRegular ? immersive : isLandscape
+        // iPad: landscape (however reached — button or
+        // physical rotation) or immersive counts as
+        // fullscreen, so the button always offers
+        // 退出全屏 back to portrait instead of toggling
+        // immersive while stuck landscape.
+        isRegular ? (immersive || isLandscape) : isLandscape
     }
 
     var body: some View {
@@ -251,12 +275,7 @@ struct PlayerView: View {
                         isPlaying: controller.isPlaying,
                         frameState: vrFrameState,
                         onFrameState: { state in
-                            guard vrFrameState != state
-                            else { return }
-                            vrFrameState = state
-                            if state == .failed {
-                                flashHUD("全景取帧失败，已显示原画面，可切系统内核再试")
-                            }
+                            handleVRFrameState(state)
                         })
                         .frame(maxWidth: .infinity,
                                maxHeight: .infinity)
@@ -364,6 +383,25 @@ struct PlayerView: View {
                 levelIndicator(levelHUD)
             }
         }
+        // VR frame-capture failure stays visible (not just
+        // a transient HUD): the panorama layer is
+        // transparent and the original picture shows, and
+        // this badge says why dragging does nothing.
+        .overlay(alignment: .top) {
+            if vrEnabled, vrFrameState == .failed {
+                Label("全景取帧失败 · 已显示原画面",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.55),
+                                in: Capsule())
+                    .padding(.top, isRegular ? 76 : 64)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("player-vr-failed")
+            }
+        }
         // v1.8.65: net speed is not resident — it shows and
         // hides together with the controls (tap screen).
         .overlay(alignment: .topLeading) {
@@ -390,14 +428,24 @@ struct PlayerView: View {
             }
         }
         // v1.8.31 external subtitle overlay (all kernels),
-        // sits above the bottom bar when controls show.
-        .overlay(alignment: .bottom) {
-            SubtitleOverlay(currentTime: controller.currentTime)
-                .padding(.bottom, controlsVisible ? 118 : 36)
+        // sits above the bottom bar when controls show;
+        // user position offset applies inside the overlay.
+        .overlay {
+            SubtitleOverlay(
+                currentTime: controller.currentTime,
+                bottomPadding: controlsVisible ? 118 : 36)
         }
+        // Danmaku above backend/gesture/bars/subtitle on
+        // every kernel (system/VLC/mpv share this one
+        // overlay); only the panel + lock sit above it.
+        // isPlaying/rate drive its smooth clock between
+        // the controller's 0.5s polls; paused freezes it
+        // with the picture.
         .overlay {
             DanmakuOverlay(
-                currentTime: controller.currentTime)
+                currentTime: controller.currentTime,
+                isPlaying: controller.isPlaying,
+                rate: Double(controller.rate))
         }
         .overlay {
             if let openPanel, !locked {
@@ -511,6 +559,14 @@ struct PlayerView: View {
             controller.stop()
             if !isRegular {
                 OrientationLock.restorePortrait()
+            } else if immersive,
+                      UIDevice.current.orientation.isPortrait {
+                // Fullscreen forced landscape while the iPad
+                // itself is held portrait; leaving the player
+                // must not strand the shell sideways (the
+                // pad mask is .all, so nothing else rotates
+                // it back). Device held landscape: leave it.
+                requestOrientation(.portrait) { _ in }
             }
         }
         // No orientation-notification resync: the notification
@@ -532,7 +588,35 @@ struct PlayerView: View {
         // (the run #39 resync bug).
         .onReceive(NotificationCenter.default.publisher(
             for: UIDevice.orientationDidChangeNotification)) { _ in
-            guard !isRegular, !locked else { return }
+            // Any rotation re-centres the kernel surfaces
+            // against the final bounds (each backend's
+            // relayout repeats after the animation settles).
+            // This was missing on iPad — the handler returned
+            // before doing anything — so a surface laid out
+            // for the old orientation stayed 偏上/错位.
+            relayoutSurfaces()
+            if isRegular {
+                // Sync the fullscreen button with physical
+                // rotation, guarded like iPhone so the
+                // notification for a button-requested rotation
+                // cannot undo the tap's intent (run #39).
+                guard !rotating,
+                      Date().timeIntervalSince(
+                        lastFullscreenTap) > 1.5
+                else { return }
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.4) {
+                    guard !rotating,
+                          Date().timeIntervalSince(
+                            lastFullscreenTap) > 1.5
+                    else { return }
+                    isLandscape =
+                        currentInterfaceOrientation.isLandscape
+                    if !isLandscape { immersive = false }
+                }
+                return
+            }
+            guard !locked else { return }
             // Manual pin active: only release it once the
             // device itself has been rotated to the pinned
             // family; rotations away from the pin are ignored
@@ -610,6 +694,20 @@ struct PlayerView: View {
             }
         }
         .background { keyboardShortcuts }
+        // Root-size probe: rotation/resize changes this size
+        // even when no @State flips (iPad portrait<->landscape
+        // keeps the regular size class, so SwiftUI may not
+        // re-render at all) — the missing trigger behind the
+        // iPad picture staying off-centre after rotating.
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { noteSurfaceSize(geo.size) }
+                    .onChange(of: geo.size) { size in
+                        noteSurfaceSize(size)
+                    }
+            }
+        }
         .sheet(isPresented: $showShare) {
             if let screenshot {
                 ShareSheet(items: [screenshot])
@@ -618,11 +716,22 @@ struct PlayerView: View {
         .sheet(isPresented: $showSubtitles) {
             SubtitleSheetView(videoTitle: displayTitle)
         }
-        .sheet(isPresented: $showDanmaku) {
+        .sheet(isPresented: $showDanmaku, onDismiss: {
+            if let count = danmakuMountNoticeCount {
+                danmakuMountNoticeCount = nil
+                flashHUD(
+                    DanmakuStore.mountNoticeText(count: count),
+                    hold: 2.5)
+            }
+        }) {
             DanmakuSheetView(
                 videoTitle: episodeTitle.isEmpty
                     ? displayTitle
-                    : "\(DanmakuStore.splitTitle(title).0) \(episodeTitle)")
+                    : "\(DanmakuStore.splitTitle(title).0) \(episodeTitle)",
+                ownerTitle: displayTitle,
+                onMounted: { count in
+                    danmakuMountNoticeCount = count
+                })
         }
     }
 
@@ -1166,26 +1275,14 @@ struct PlayerView: View {
     /// silently dropped mid-transition. Now: one source of truth
     /// (scene orientation), taps debounced while rotating, mask
     /// pinned to the target during the transition then released,
-    /// errors revert state. iPad never rotates: fullscreen =
-    /// immersive (bars hidden).
+    /// errors revert state. iPad runs the same rotation
+    /// path (plus immersive): immersive-only fullscreen
+    /// never rotated, so 退出全屏 could not restore portrait
+    /// once the iPad was landscape. The pad orientation
+    /// mask is .all, so the geometry request is honoured
+    /// without OrientationLock pinning.
     private func toggleFullscreen() {
         PBHaptics.tap()
-        if isRegular {
-            immersive.toggle()
-            // Keep the bars up after entering immersive so the
-            // button visibly flips to 退出全屏 (and stays
-            // tappable to exit); scheduleHideControls fades
-            // them out while playing. Hiding them instantly
-            // (run #46 iPad) removed the button from the
-            // hierarchy the moment it was tapped, so neither
-            // the user nor the UI test could see the flip —
-            // exiting then depended on knowing to tap centre
-            // first.
-            controlsVisible = true
-            flashHUD(immersive ? "全屏" : "退出全屏")
-            scheduleHideControls()
-            return
-        }
         guard !rotating else { return }
         // Toggle the *intended* state, not the scene's current
         // orientation: on a slow device/simulator the scene can
@@ -1197,19 +1294,34 @@ struct PlayerView: View {
         // button icon/label always matches the last tap; the
         // orientation notification re-syncs it when the user
         // physically rotates while not debouncing.
-        let targetLandscape = !isLandscape
+        // iPad toggles against effectiveFullscreen so a
+        // physically-rotated landscape (immersive off) also
+        // exits back to portrait; iPhone against isLandscape
+        // exactly as before.
+        let targetLandscape = isRegular
+            ? !effectiveFullscreen : !isLandscape
         lastFullscreenTap = Date()
         isLandscape = targetLandscape
+        if isRegular { immersive = targetLandscape }
         rotating = true
         rotationGeneration += 1
         let generation = rotationGeneration
         // Pin and KEEP pinned (see manualPinLandscape): the
         // old 1.2s release back to auto-rotate is what made
         // 退出全屏 snap back to landscape in the user's hand.
-        manualPinLandscape = targetLandscape
-        OrientationLock.pin(targetLandscape ? .landscape : .portrait)
+        // iPad has no pin (mask is .all; a pin would only
+        // make the orientation handler ignore real physical
+        // rotation and leave isLandscape stale).
+        manualPinLandscape = isRegular ? nil : targetLandscape
+        if !isRegular {
+            OrientationLock.pin(
+                targetLandscape ? .landscape : .portrait)
+        }
         flashHUD(targetLandscape ? "全屏" : "退出全屏")
+        // Keep bars up so the button visibly flips (run #46
+        // iPad), then auto-hide while playing.
         controlsVisible = true
+        scheduleHideControls()
         // Debounce fallback: requestGeometryUpdate's completion
         // is not guaranteed to fire promptly (or at all when
         // the requested orientation is already in effect), and
@@ -1220,6 +1332,7 @@ struct PlayerView: View {
             guard rotationGeneration == generation, rotating
             else { return }
             rotating = false
+            relayoutSurfaces()
             scheduleHideControls()
         }
         requestOrientation(targetLandscape ? .landscape : .portrait) { error in
@@ -1229,6 +1342,7 @@ struct PlayerView: View {
                     || currentInterfaceOrientation.isLandscape
                         == targetLandscape {
                     rotating = false
+                    relayoutSurfaces()
                     return
                 }
                 retryOrientation(targetLandscape: targetLandscape,
@@ -1245,10 +1359,13 @@ struct PlayerView: View {
             if currentInterfaceOrientation.isLandscape
                 == targetLandscape {
                 rotating = false
+                relayoutSurfaces()
                 return
             }
-            OrientationLock.pin(
-                targetLandscape ? .landscape : .portrait)
+            if !isRegular {
+                OrientationLock.pin(
+                    targetLandscape ? .landscape : .portrait)
+            }
             requestOrientation(
                 targetLandscape ? .landscape : .portrait
             ) { retryError in
@@ -1259,6 +1376,7 @@ struct PlayerView: View {
                         || currentInterfaceOrientation.isLandscape
                             == targetLandscape {
                         rotating = false
+                        relayoutSurfaces()
                         return
                     }
                     if attempt < 3 {
@@ -1273,10 +1391,16 @@ struct PlayerView: View {
                         // and HUD tell the truth, and drop the
                         // pin back to auto-rotate.
                         manualPinLandscape = nil
-                        OrientationLock.release()
+                        if !isRegular {
+                            OrientationLock.release()
+                        }
                         isLandscape =
                             currentInterfaceOrientation.isLandscape
+                        if isRegular {
+                            immersive = isLandscape
+                        }
                         rotating = false
+                        relayoutSurfaces()
                         flashHUD("旋转失败，请再试一次")
                     }
                 }
@@ -1288,6 +1412,38 @@ struct PlayerView: View {
         UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .first?.interfaceOrientation ?? .portrait
+    }
+
+    /// Re-centre the active (and incoming, mid kernel-switch)
+    /// surfaces. Each backend repeats its relayout after the
+    /// rotation animation settles, and repeat calls collapse
+    /// into the latest schedule, so calling this on every
+    /// intermediate size is safe.
+    private func relayoutSurfaces() {
+        controller.backend?.relayout()
+        controller.incomingBackend?.relayout()
+    }
+
+    private func noteSurfaceSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0,
+              size != lastSurfaceSize else { return }
+        lastSurfaceSize = size
+        relayoutSurfaces()
+        // iPad only: keep isLandscape truthful across
+        // physical rotation / window resize. iPhone keeps
+        // its intent+pin semantics untouched — syncing from
+        // intermediate animation sizes there is the run #39
+        // undo-the-toggle bug. The tap-recency guard covers
+        // the same race for button-requested iPad rotation,
+        // whose intent toggleFullscreen already set.
+        guard isRegular, !rotating,
+              Date().timeIntervalSince(lastFullscreenTap) > 1.5
+        else { return }
+        let landscape = size.width > size.height
+        if isLandscape != landscape {
+            isLandscape = landscape
+            if !landscape { immersive = false }
+        }
     }
 
     /// Fetch the cloud signed URL inside the already-open player.
@@ -1800,7 +1956,8 @@ struct PlayerView: View {
 
     // MARK: Actions
 
-    private func flashHUD(_ text: String) {
+    private func flashHUD(_ text: String,
+                          hold requestedHold: TimeInterval? = nil) {
         hudText = text
         hudGeneration += 1
         let generation = hudGeneration
@@ -1810,7 +1967,7 @@ struct PlayerView: View {
         // first accessibility snapshot landed). Same rationale
         // as scheduleHideControls keeping controls up.
         let hold: TimeInterval =
-            TaskStore.isUITest ? 10 : 1.6
+            TaskStore.isUITest ? 10 : (requestedHold ?? 1.6)
         DispatchQueue.main.asyncAfter(deadline: .now() + hold) {
             // Generation, not text equality: flashing 全屏,
             // 退出全屏, 全屏 in quick succession must not let
@@ -1931,9 +2088,13 @@ struct PlayerView: View {
         guard title.count >= 2 else { return }
         danmakuTask = Task {
             if let name = await DanmakuStore.shared
-                .autoMount(videoTitle: title),
+                .autoMount(videoTitle: title,
+                           owner: displayTitle),
                !Task.isCancelled {
-                flashHUD("已自动挂载弹幕：\(name)")
+                let count = DanmakuStore.shared
+                    .comments.count
+                flashHUD("已自动挂载弹幕：\(name)"
+                         + "（\(count) 条）", hold: 2.5)
             }
         }
     }
@@ -1986,12 +2147,42 @@ struct PlayerView: View {
         // the picture is exactly as before VR.
         resetVRViewpoint()
         vrFrameState = .waiting
+        vrAutoSwitchedToSystem = false
         vrPinchAnchorFOV = nil
         vrSuppressDrag = false
         dragAnchor = nil
         flashHUD(vrEnabled
             ? "VR全景360：上拖看四周·下拖进度·双指缩放"
             : "VR全景360已关")
+        scheduleHideControls()
+    }
+
+    /// Panorama frame state changes. On failure the
+    /// layer is already transparent (original picture,
+    /// never a black cover): VLC/mpv get ONE automatic
+    /// switch to the system kernel, whose
+    /// AVPlayerItemVideoOutput always vends frames when
+    /// it can play the format at all (a format it cannot
+    /// play rolls back to the old kernel via the existing
+    /// switch machinery, state stays .failed + badge).
+    /// Already-system / already-switched: prompt only.
+    private func handleVRFrameState(_ state: VRFrameState) {
+        guard vrFrameState != state else { return }
+        vrFrameState = state
+        guard state == .failed, vrEnabled else { return }
+        switch VRFrameFallback.action(
+            kernel: controller.kernel,
+            alreadyAutoSwitched: vrAutoSwitchedToSystem,
+            isSwitchingKernel: controller.isSwitchingKernel) {
+        case .autoSwitchToSystem:
+            vrAutoSwitchedToSystem = true
+            flashHUD("全景取帧失败，自动切系统内核…")
+            controller.switchKernel(.system)
+        case .showOriginal:
+            flashHUD(controller.kernel == .system
+                ? "全景取帧失败，已显示原画面"
+                : "全景取帧失败，已显示原画面，可手动切系统内核再试")
+        }
         scheduleHideControls()
     }
 
@@ -2058,6 +2249,29 @@ private struct DragAnchor {
 /// Panorama texture state (see PlayerView.vrFrameState).
 enum VRFrameState: Equatable {
     case waiting, live, failed
+}
+
+/// What to do when panorama frame capture fails
+/// (unit-tested): one automatic switch to the system
+/// kernel from VLC/mpv, otherwise keep the original
+/// picture with a prompt. Never switch twice, never
+/// pile onto an in-flight kernel switch.
+enum VRFrameFallback {
+    enum Action: Equatable {
+        case autoSwitchToSystem
+        case showOriginal
+    }
+
+    static func action(kernel: PlayerKernel,
+                       alreadyAutoSwitched: Bool,
+                       isSwitchingKernel: Bool) -> Action {
+        guard kernel != .system,
+              !alreadyAutoSwitched,
+              !isSwitchingKernel else {
+            return .showOriginal
+        }
+        return .autoSwitchToSystem
+    }
 }
 
 /// Which region of the frame is the equirectangular
@@ -2154,6 +2368,41 @@ enum VRMath {
                 pitch + Double(dy) * radiansPerPoint))
     }
 
+    /// Is a BGRA snapshot (premultipliedFirst +
+    /// byteOrder32Little, so bytes are B,G,R,A) a failed
+    /// GPU-surface capture rather than a real picture?
+    /// A failed capture is uniformly (near) black; a real
+    /// dark scene still carries highlights / noise
+    /// somewhere. Sampled: mean of the brightest channel
+    /// <= 3 AND under 0.1% of samples brighter than 16.
+    /// (The old any-pixel->1 test let faint capture noise
+    /// count as "live" and pinned a black panorama.)
+    static func isNearlyBlack(bgra: [UInt8],
+                              pixelCount: Int) -> Bool {
+        guard pixelCount > 0,
+              bgra.count >= pixelCount * 4 else {
+            return false
+        }
+        let step = max(1, pixelCount / 1024)
+        var samples = 0
+        var bright = 0
+        var sum = 0
+        var index = 0
+        while index < pixelCount {
+            let offset = index * 4
+            let peak = max(bgra[offset],
+                           bgra[offset + 1],
+                           bgra[offset + 2])
+            sum += Int(peak)
+            if peak > 16 { bright += 1 }
+            samples += 1
+            index += step
+        }
+        guard samples > 0 else { return false }
+        return Double(sum) / Double(samples) <= 3
+            && Double(bright) / Double(samples) < 0.001
+    }
+
     /// Where the video actually sits inside the backend
     /// view (fit letterbox / fill cover), for cropping
     /// VLC/mpv snapshot textures: the snapshot includes
@@ -2238,12 +2487,19 @@ private struct BackendView: UIViewRepresentable {
     /// screen shipped through green tests).
     var hasPicture: Bool
     func makeUIView(context: Context) -> UIView {
-        let container = UIView()
+        let container = BackendContainerView()
         container.backgroundColor = .black
         container.isAccessibilityElement = true
         container.accessibilityIdentifier = "player-video-surface"
         container.accessibilityValue = hasPicture
             ? "picture" : "no-picture"
+        // Container bounds are the ground truth for the
+        // surface size: on iPad rotation SwiftUI may not
+        // re-render (regular size class both ways), so
+        // updateUIView alone never re-centred the picture.
+        container.onLayout = { [weak backend] in
+            backend?.relayout()
+        }
         embed(backend.view, in: container)
         return container
     }
@@ -2265,6 +2521,9 @@ private struct BackendView: UIViewRepresentable {
         }
         guard uiView.subviews.first !== backend.view else { return }
         uiView.subviews.forEach { $0.removeFromSuperview() }
+        // Point the layout trigger at the incoming kernel.
+        (uiView as? BackendContainerView)?.onLayout =
+            { [weak backend] in backend?.relayout() }
         embed(backend.view, in: uiView)
     }
     private func embed(_ view: UIView, in container: UIView) {
@@ -2280,6 +2539,23 @@ private struct BackendView: UIViewRepresentable {
             view.bottomAnchor.constraint(
                 equalTo: container.bottomAnchor),
         ])
+    }
+}
+
+/// Video-surface container that reports real bounds changes
+/// (rotation / resize / presentation) so the backend can
+/// re-centre against the final size. Backend relayouts are
+/// delayed+collapsed, so the stream of intermediate sizes
+/// during a rotation animation is safe.
+private final class BackendContainerView: UIView {
+    var onLayout: (() -> Void)?
+    private var lastSize: CGSize = .zero
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != lastSize {
+            lastSize = bounds.size
+            onLayout?()
+        }
     }
 }
 
@@ -2303,9 +2579,11 @@ private struct BackendView: UIViewRepresentable {
 ///   drawHierarchy cannot always capture GPU surfaces
 ///   (mpv's CAMetalLayer, VLC's GL/Metal drawable) and
 ///   may return pure black; a run of near-black
-///   snapshots while playing is reported as .failed and
-///   PlayerView drops this layer back to the original
-///   picture instead of showing a black panorama.
+///   snapshots while playing (or no first frame at all
+///   within 5s of playing) is reported as .failed;
+///   PlayerView keeps this layer transparent over the
+///   original picture, prompts, and auto-switches once
+///   to the system kernel instead of showing black.
 private struct PanoramaView: UIViewRepresentable {
     let backend: PlayerBackend
     var layout: VRLayout
@@ -2329,9 +2607,13 @@ private struct PanoramaView: UIViewRepresentable {
         let view = MTKView(frame: .zero,
                            device: coordinator.device)
         view.delegate = coordinator
-        view.backgroundColor = .black
+        // Transparent until a real frame is drawn: even
+        // if the SwiftUI opacity gate races, this layer
+        // can never cover the picture with black.
+        view.isOpaque = false
+        view.backgroundColor = .clear
         view.clearColor = MTLClearColor(
-            red: 0, green: 0, blue: 0, alpha: 1)
+            red: 0, green: 0, blue: 0, alpha: 0)
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .invalid
         view.framebufferOnly = true
@@ -2370,6 +2652,17 @@ private struct PanoramaView: UIViewRepresentable {
         private var blackStreak = 0
         private var reportedState: VRFrameState = .waiting
         private var failed = false
+        /// Once a real frame has landed the capture
+        /// channel is proven: later black frames are
+        /// content (fade to black), not capture failure.
+        private var hasBeenLive = false
+        /// When the current backend started owing us a
+        /// first frame; no live frame within the timeout
+        /// while playing = capture failure (covers
+        /// snapshot-impossible and pixel-buffer-nil,
+        /// which previously waited silently forever).
+        private var waitingSince: TimeInterval?
+        private static let firstFrameTimeout: TimeInterval = 5
 
         private weak var backend: PlayerBackend?
         private var backendID: ObjectIdentifier?
@@ -2417,6 +2710,8 @@ private struct PanoramaView: UIViewRepresentable {
                 texture = nil
                 blackStreak = 0
                 failed = false
+                hasBeenLive = false
+                waitingSince = nil
                 reportedState = .waiting
                 lastSnapshotAt = 0
             }
@@ -2435,6 +2730,8 @@ private struct PanoramaView: UIViewRepresentable {
                 // switch): clear the failure verdict.
                 failed = false
                 blackStreak = 0
+                hasBeenLive = false
+                waitingSince = nil
                 reportedState = .waiting
             } else if reportedState == .live,
                       parent.frameState != .live {
@@ -2462,9 +2759,16 @@ private struct PanoramaView: UIViewRepresentable {
         }
 
         private func report(_ state: VRFrameState) {
+            if state == .live { hasBeenLive = true }
             guard reportedState != state else { return }
             reportedState = state
             onFrameState(state)
+        }
+
+        private func failCapture() {
+            guard !failed else { return }
+            failed = true
+            report(.failed)
         }
 
         func mtkView(_ view: MTKView,
@@ -2531,6 +2835,25 @@ private struct PanoramaView: UIViewRepresentable {
         /// system-kernel path, nil otherwise.
         private func acquireFrame() -> CVMetalTexture? {
             guard let backend else { return nil }
+            if !hasBeenLive {
+                // First-frame deadline, only while playing
+                // (a paused/buffering start owes no frame
+                // yet; the layer is transparent meanwhile).
+                if isPlaying {
+                    let now = CACurrentMediaTime()
+                    if let since = waitingSince {
+                        if now - since
+                            > Self.firstFrameTimeout {
+                            failCapture()
+                            return nil
+                        }
+                    } else {
+                        waitingSince = now
+                    }
+                } else {
+                    waitingSince = nil
+                }
+            }
             if let provider =
                 backend as? PanoramaFrameProviding {
                 guard let pixelBuffer =
@@ -2590,13 +2913,19 @@ private struct PanoramaView: UIViewRepresentable {
             }
             guard let cgImage = image.cgImage,
                   upload(cgImage) else { return }
-            if isNearlyBlack(cgImage), isPlaying {
-                blackStreak += 1
-                // ~3s of black while playing: capture is
-                // not working on this kernel/surface.
-                if blackStreak >= 45 {
-                    failed = true
-                    report(.failed)
+            if !hasBeenLive,
+               VRMath.isNearlyBlack(
+                   bgra: snapshotBytes,
+                   pixelCount: cgImage.width
+                       * cgImage.height) {
+                if isPlaying {
+                    blackStreak += 1
+                    // ~2s of black while playing, before
+                    // any real frame: the GPU surface is
+                    // not capturing on this kernel.
+                    if blackStreak >= 30 {
+                        failCapture()
+                    }
                 }
             } else {
                 blackStreak = 0
@@ -2658,29 +2987,6 @@ private struct PanoramaView: UIViewRepresentable {
                         0, 0, width, height),
                     mipmapLevel: 0, withBytes: base,
                     bytesPerRow: bytesPerRow)
-            }
-            return true
-        }
-
-        /// Sample the uploaded BGRA bytes: a captured GPU
-        /// surface that failed is uniformly (near) black,
-        /// unlike a real dark scene, which still carries
-        /// compression noise / highlights somewhere.
-        private func isNearlyBlack(_ cgImage: CGImage) -> Bool {
-            let pixelCount = cgImage.width * cgImage.height
-            guard pixelCount > 0,
-                  snapshotBytes.count >= pixelCount * 4
-            else { return false }
-            let step = max(1, pixelCount / 512)
-            var index = 0
-            while index < pixelCount {
-                let offset = index * 4
-                if snapshotBytes[offset] > 1
-                    || snapshotBytes[offset + 1] > 1
-                    || snapshotBytes[offset + 2] > 1 {
-                    return false
-                }
-                index += step
             }
             return true
         }

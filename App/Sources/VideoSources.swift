@@ -24,7 +24,11 @@ struct VideoSource: Identifiable, Codable, Equatable, Sendable {
     var enabled: Bool = true
     /// True for the preset family slots (needs user config).
     var preset: Bool = false
-    /// maccms | html | txapi | private
+    /// maccms | html | txapi | private | js | py
+    /// js = CatPaw/TVBox JS spider (index.js URL,
+    /// run in JavaScriptCore, see SpiderSources);
+    /// py = TVBox .py spider executed by the admin
+    /// server. apiBase fragment carries site/ext/md5.
     /// Reverse (same 1.5.2/12 IPA): html families expose
     /// search paths (/?s=, /search?keyword=, /zh/search?q=,
     /// /index.php?search=) + detail pages with m3u8/mp4;
@@ -403,10 +407,26 @@ final class VideoSourceStore: ObservableObject {
     }
 
     func add(name: String, apiBase: String) {
+        let trimmed = apiBase.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        // Script URLs added by address become spider
+        // sources (.md5 -> sibling index.js, .js -> JS
+        // spider, .py -> server-executed spider).
+        if let spider = SpiderSources.normalize(trimmed) {
+            sources.append(VideoSource(
+                name: name.isEmpty
+                    ? (spider.kind == "py"
+                        ? "py 源" : "JS 源") : name,
+                apiBase: spider.apiBase, enabled: true,
+                kind: spider.kind,
+                note: spider.kind == "py"
+                    ? "py 源在服务器后台执行"
+                    : "JS 源本地运行，首次加载下载脚本"))
+            return
+        }
         sources.append(VideoSource(
             name: name.isEmpty ? "自定义源" : name,
-            apiBase: apiBase.trimmingCharacters(
-                in: .whitespacesAndNewlines),
+            apiBase: trimmed,
             enabled: true))
     }
 
@@ -424,6 +444,13 @@ final class VideoSourceStore: ObservableObject {
         -> (results: [SourceVideo], errors: [String]) {
         if Self.isMock {
             return ([Self.mockVideo], [])
+        }
+        // Expand CatPaw bundle parents first so their
+        // child sites are searched (and detail lookup
+        // by sourceID works for results).
+        for source in activeSources
+        where source.kind == "js" {
+            _ = await expandBundleIfNeeded(source)
         }
         let active = activeSources
         guard !active.isEmpty else {
@@ -474,9 +501,91 @@ final class VideoSourceStore: ObservableObject {
         return activeSources.first
     }
 
+    /// A bare CatPaw bundle source expands into one
+    /// child source per site in its /config on first
+    /// browse (like 猫爪 importing index.js.md5); the
+    /// parent is disabled so aggregate search runs the
+    /// children instead of duplicating them. Returns
+    /// the first child to browse, or nil when the
+    /// script is a single spider / expansion failed.
+    private var nonBundleScripts = Set<String>()
+
+    private func expandBundleIfNeeded(
+        _ source: VideoSource) async -> VideoSource? {
+        guard source.kind == "js",
+              let ref = SpiderSources.ref(for: source),
+              ref.site == nil,
+              !nonBundleScripts.contains(
+                  ref.scriptURL.absoluteString)
+        else { return nil }
+        // Children from an earlier expansion: reuse
+        // without another /config dispatch.
+        let childPrefix = ref.scriptURL.absoluteString
+            + "#site="
+        if let existing = sources.first(where: {
+            $0.kind == "js"
+                && $0.apiBase.hasPrefix(childPrefix)
+        }) {
+            if let index = sources.firstIndex(where: {
+                $0.id == source.id
+            }) {
+                sources[index].enabled = false
+            }
+            if selectedID == nil || selectedID == source.id {
+                selectedID = existing.id
+            }
+            return existing
+        }
+        guard let sites = try? await SpiderSources
+                  .sites(source: source),
+              !sites.isEmpty
+        else {
+            nonBundleScripts.insert(
+                ref.scriptURL.absoluteString)
+            return nil
+        }
+        var firstChild: VideoSource?
+        for site in sites {
+            let apiBase = SpiderSources.makeAPIBase(
+                scriptURL: ref.scriptURL.absoluteString,
+                site: site.api, ext: site.ext,
+                md5URL: ref.md5URL?.absoluteString)
+            if let existing = sources.first(where: {
+                $0.apiBase == apiBase && $0.kind == "js"
+            }) {
+                if firstChild == nil { firstChild = existing }
+                continue
+            }
+            let child = VideoSource(
+                name: site.name, apiBase: apiBase,
+                enabled: true, kind: "js",
+                note: "CatPaw 站源（\(source.name)）")
+            sources.append(child)
+            if firstChild == nil { firstChild = child }
+        }
+        if let index = sources.firstIndex(where: {
+            $0.id == source.id
+        }) {
+            sources[index].enabled = false
+            sources[index].note =
+                "已展开 \(sites.count) 个站源，选子源浏览"
+        }
+        if let firstChild,
+           selectedID == nil || selectedID == source.id {
+            selectedID = firstChild.id
+        }
+        return firstChild
+    }
+
     func categories(for source: VideoSource) async
         -> [SourceCategory] {
         if Self.isMock { return Self.mockCategories }
+        if SpiderSources.isSpiderKind(source.kind) {
+            let effective = await expandBundleIfNeeded(
+                source) ?? source
+            return await SpiderSources.categories(
+                source: effective)
+        }
         if Self.isTokenKind(source.kind) {
             return await TokenAPIClient.categories(source: source)
         }
@@ -500,6 +609,13 @@ final class VideoSourceStore: ObservableObject {
         if Self.isMock {
             return (Self.mockVideos(categoryID: categoryID),
                     1)
+        }
+        if SpiderSources.isSpiderKind(source.kind) {
+            let effective = await expandBundleIfNeeded(
+                source) ?? source
+            return try await SpiderSources.list(
+                source: effective, categoryID: categoryID,
+                page: page)
         }
         if Self.isTokenKind(source.kind) {
             return try await TokenAPIClient.list(
@@ -527,8 +643,33 @@ final class VideoSourceStore: ObservableObject {
     }
 
     func detail(for video: SourceVideo) async throws -> SourceVideo {
+        // Spider detail must also work when the source
+        // row was deleted (favorites): the placeholder
+        // episode payload carries the script apiBase.
+        if SpiderSources.isSpiderKind(video.sourceKind),
+           sources.first(where: {
+               $0.id == video.sourceID
+           }) == nil,
+           let placeholder = video.lines
+               .flatMap({ $0.episodes })
+               .compactMap({
+                   SpiderSources.decodePlaceholder(
+                       String($0.url.dropFirst(
+                           "htmlpage://".count)))
+               }).first {
+            let source = VideoSource(
+                name: placeholder.sourceName,
+                apiBase: placeholder.apiBase,
+                kind: placeholder.kind)
+            return try await SpiderSources.detail(
+                source: source, video: video)
+        }
         guard let source = sources.first(where: { $0.id == video.sourceID })
         else { return video }
+        if SpiderSources.isSpiderKind(source.kind) {
+            return try await SpiderSources.detail(
+                source: source, video: video)
+        }
         if Self.isTokenKind(source.kind) {
             return try await TokenAPIClient.detail(
                 source: source, video: video)
@@ -821,6 +962,9 @@ enum SourceClients {
                        keyword: String) async throws
         -> [SourceVideo] {
         switch source.kind {
+        case "js", "py":
+            return try await SpiderSources.search(
+                source: source, keyword: keyword)
         case "huangguo":
             return try await HuangguoClient
                 .search(source: source, keyword: keyword)
@@ -1710,7 +1854,14 @@ enum HTMLSourceClient {
     }
 
     /// Detail page -> direct stream (m3u8 preferred).
+    /// Spider episode placeholders ride this same
+    /// htmlpage:// path (Views unchanged) and dispatch
+    /// to spider play() resolution.
     static func resolveStream(page: String) async throws -> URL {
+        if page.hasPrefix(SpiderSources.placeholderPrefix) {
+            return try await SpiderSources
+                .resolvePlaceholder(page)
+        }
         guard let url = URL(string: page) else {
             throw NSError(domain: "Source", code: -1,
                           userInfo: [NSLocalizedDescriptionKey:
@@ -2466,54 +2617,265 @@ enum SourceConfigImport {
         return out.prefix(moved)
     }
 
+    /// Import a config (or a direct script URL).
+    ///
+    /// Recognised shapes:
+    /// - sourceURL itself is .md5/.js/.py: one spider
+    ///   source (.md5 -> sibling index.js). The fetched
+    ///   data is md5 text / script code, not config.
+    /// - TVBox/影视仓 {sites:[...], spider:"..."}:
+    ///   type 0/1/4 collection sites (MacCMS); type 3
+    ///   spider sites whose api or ext is a .js/.md5/.py
+    ///   script (drpy engine+rule, hipy csp_+ext .py,
+    ///   direct script api); csp_ jar spiders without a
+    ///   script ext still cannot run and are skipped.
+    /// - CatPaw {spider:".../index.js.md5",
+    ///   video:{sites:[{api:"/spider/<key>/3"}]}}: one
+    ///   child JS source per site route; a bare bundle
+    ///   with no site routes imports as one JS source
+    ///   that expands from its /config on first browse.
+    /// - [{name,api|apiBase|url,kind,ext}] /
+    ///   {sources:[...]}: kind inferred from script
+    ///   extension when not given.
     static func parse(data: Data,
                       sourceURL: String = "") throws
         -> [VideoSource] {
+        if let spider = SpiderSources.normalize(sourceURL) {
+            return [VideoSource(
+                name: spider.kind == "py"
+                    ? "py 源" : "CatPaw JS源",
+                apiBase: spider.apiBase, enabled: true,
+                kind: spider.kind,
+                note: spider.kind == "py"
+                    ? "py 源在服务器后台执行"
+                    : "JS 源本地运行，首次加载下载脚本")]
+        }
         let plain = decrypt(data: data, sourceURL: sourceURL)
         let json = try JSONSerialization.jsonObject(with: plain)
-        let list: [[String: Any]]
+        var result: [VideoSource] = []
+        func appendUnique(_ source: VideoSource?) {
+            guard let source,
+                  !result.contains(where: {
+                      $0.kind == source.kind
+                          && $0.apiBase == source.apiBase
+                  })
+            else { return }
+            result.append(source)
+        }
         if let array = json as? [[String: Any]] {
-            list = array
-        } else if let dict = json as? [String: Any],
-                  let array = dict["sources"] as? [[String: Any]] {
-            list = array
-        } else if let dict = json as? [String: Any],
-                  let sites = dict["sites"] as? [[String: Any]] {
-            // TVBox / 影视仓 config: keep collection sites
-            // (type 0 XML / 1 JSON / 4 JSON+filter) whose api
-            // is a real http(s) endpoint; spider sites
-            // (type 3, api = class name) cannot run here.
-            list = sites.filter { site in
-                let type = (site["type"] as? Int) ?? 1
-                let api = (site["api"] as? String) ?? ""
-                return [0, 1, 4].contains(type)
-                    && api.hasPrefix("http")
+            for item in array {
+                appendUnique(genericSource(
+                    item, sourceURL: sourceURL))
             }
-        } else {
+            return result
+        }
+        guard let dict = json as? [String: Any] else {
             throw NSError(domain: "Source", code: -5,
                           userInfo: [NSLocalizedDescriptionKey:
                                         "配置格式不对（需源数组）"])
         }
-        if let dict = json as? [String: Any],
-           let template = dict["danmaku"] as? String,
+        if let template = dict["danmaku"] as? String,
            !template.isEmpty {
             Task { @MainActor in
                 DanmakuStore.shared
                     .registerConfigTemplate(template)
             }
         }
-        return list.compactMap { item in
-            let rawAPI = (item["api"] as? String)
-                ?? (item["apiBase"] as? String)
-                ?? (item["url"] as? String) ?? ""
-            // Strip spider-style ;md5;<hash> suffixes.
-            let api = rawAPI.split(separator: ";")
-                .first.map(String.init) ?? rawAPI
-            guard !api.isEmpty else { return nil }
-            return VideoSource(
-                name: (item["name"] as? String) ?? "导入源",
-                apiBase: api, enabled: true,
-                kind: (item["kind"] as? String) ?? "maccms")
+        // CatPaw/TVBox bundle script, if present.
+        var bundle: (kind: String, apiBase: String)?
+        if let spiderRaw = dict["spider"] as? String {
+            let resolved = SpiderSources.resolveRelative(
+                spiderRaw, base: sourceURL)
+            if let normalized = SpiderSources.normalize(
+                resolved), normalized.kind == "js" {
+                bundle = normalized
+            }
         }
+        let video = dict["video"] as? [String: Any]
+        let sites = (dict["sites"] as? [[String: Any]])
+            ?? (video?["sites"] as? [[String: Any]])
+        var bundleChildren = 0
+        if let sites {
+            for site in sites {
+                let converted = siteSource(
+                    site, bundle: bundle,
+                    sourceURL: sourceURL)
+                if let converted,
+                   converted.kind == "js",
+                   SpiderSources.ref(for: converted)?
+                       .site != nil {
+                    bundleChildren += 1
+                }
+                appendUnique(converted)
+            }
+        }
+        if let bundle, bundleChildren == 0 {
+            appendUnique(VideoSource(
+                name: (dict["name"] as? String)
+                    ?? (dict["title"] as? String)
+                    ?? "CatPaw JS源",
+                apiBase: bundle.apiBase, enabled: true,
+                kind: "js",
+                note: "JS 源本地运行，首次加载下载脚本"))
+        }
+        if let sources = dict["sources"]
+            as? [[String: Any]] {
+            for item in sources {
+                appendUnique(genericSource(
+                    item, sourceURL: sourceURL))
+            }
+        }
+        if result.isEmpty,
+           dict["api"] != nil || dict["url"] != nil
+            || dict["apiBase"] != nil {
+            appendUnique(genericSource(
+                dict, sourceURL: sourceURL))
+        }
+        if result.isEmpty, sites == nil,
+           dict["sources"] == nil, bundle == nil {
+            throw NSError(domain: "Source", code: -5,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "配置格式不对（需源数组）"])
+        }
+        return result
+    }
+
+    private static func extString(
+        _ item: [String: Any]) -> String? {
+        guard let value = item["ext"], !(value is NSNull)
+        else { return nil }
+        if let text = value as? String {
+            let trimmed = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let data = try? JSONSerialization.data(
+            withJSONObject: value) {
+            return String(data: data, encoding: .utf8)
+        }
+        return nil
+    }
+
+    /// ext resolved against the config URL when it
+    /// looks like a relative path; inline JSON/text
+    /// ext values pass through untouched.
+    private static func resolvedExt(
+        _ item: [String: Any],
+        sourceURL: String) -> String? {
+        guard let ext = extString(item) else { return nil }
+        if ext.hasPrefix("{") || ext.hasPrefix("[")
+            || ext.hasPrefix("http://")
+            || ext.hasPrefix("https://") {
+            return ext
+        }
+        if ext.contains("/") || ext.hasSuffix(".js")
+            || ext.hasSuffix(".py") || ext.hasSuffix(".json") {
+            return SpiderSources.resolveRelative(
+                ext, base: sourceURL)
+        }
+        return ext
+    }
+
+    private static func spiderSource(
+        name: String, script: String, ext: String?,
+        sourceURL: String) -> VideoSource? {
+        let resolved = SpiderSources.resolveRelative(
+            script, base: sourceURL)
+        guard let spider = SpiderSources.normalize(
+            resolved, ext: ext)
+        else { return nil }
+        return VideoSource(
+            name: name, apiBase: spider.apiBase,
+            enabled: true, kind: spider.kind,
+            note: spider.kind == "py"
+                ? "py 源在服务器后台执行"
+                : "JS 源本地运行，首次加载下载脚本")
+    }
+
+    private static func siteSource(
+        _ site: [String: Any],
+        bundle: (kind: String, apiBase: String)?,
+        sourceURL: String) -> VideoSource? {
+        let name = (site["name"] as? String)
+            ?? (site["key"] as? String) ?? "导入源"
+        let type = (site["type"] as? NSNumber)?.intValue
+            ?? Int(site["type"] as? String ?? "") ?? 1
+        let api = (site["api"] as? String) ?? ""
+        let ext = resolvedExt(site, sourceURL: sourceURL)
+        // CatPaw in-bundle route: /spider/<key>/3
+        if api.hasPrefix("/") {
+            guard type != 4, let bundle,
+                  let ref = SpiderSources.ref(
+                      kind: "js", apiBase: bundle.apiBase)
+            else { return nil }
+            return VideoSource(
+                name: name,
+                apiBase: SpiderSources.makeAPIBase(
+                    scriptURL: ref.scriptURL.absoluteString,
+                    site: api, ext: ext,
+                    md5URL: ref.md5URL?.absoluteString),
+                enabled: true, kind: "js",
+                note: "CatPaw 站源")
+        }
+        // Script api (drpy engine, direct .js/.py/.md5).
+        if let source = spiderSource(
+            name: name, script: api, ext: ext,
+            sourceURL: sourceURL) {
+            return source
+        }
+        // csp_ class + script ext (hipy .py, JS rule).
+        if let ext,
+           type == 3 || api.hasPrefix("csp_") || api.isEmpty,
+           let source = spiderSource(
+               name: name, script: ext, ext: nil,
+               sourceURL: sourceURL) {
+            return source
+        }
+        // Collection site (MacCMS).
+        let cleaned = SpiderSources.stripSpiderSuffix(api)
+        if [0, 1, 4].contains(type),
+           cleaned.hasPrefix("http") {
+            return VideoSource(
+                name: name, apiBase: cleaned,
+                enabled: true, kind: "maccms")
+        }
+        if let kind = site["kind"] as? String,
+           !cleaned.isEmpty {
+            return VideoSource(
+                name: name, apiBase: cleaned,
+                enabled: true, kind: kind)
+        }
+        return nil
+    }
+
+    private static func genericSource(
+        _ item: [String: Any],
+        sourceURL: String) -> VideoSource? {
+        let rawAPI = (item["api"] as? String)
+            ?? (item["apiBase"] as? String)
+            ?? (item["url"] as? String) ?? ""
+        guard !rawAPI.isEmpty else { return nil }
+        let name = (item["name"] as? String)
+            ?? (item["title"] as? String) ?? "导入源"
+        let ext = resolvedExt(item, sourceURL: sourceURL)
+        if let source = spiderSource(
+            name: name, script: rawAPI, ext: ext,
+            sourceURL: sourceURL) {
+            return source
+        }
+        if let ext,
+           let source = spiderSource(
+               name: name, script: ext, ext: nil,
+               sourceURL: sourceURL),
+           SpiderSources.isSpiderKind(
+               (item["kind"] as? String) ?? "")
+               || rawAPI.hasPrefix("csp_") {
+            return source
+        }
+        let api = SpiderSources.stripSpiderSuffix(rawAPI)
+        return VideoSource(
+            name: name, apiBase: api, enabled: true,
+            kind: (item["kind"] as? String) ?? "maccms")
     }
 }
+

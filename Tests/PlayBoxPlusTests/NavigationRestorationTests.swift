@@ -164,4 +164,191 @@ final class NavigationRestorationTests: XCTestCase {
                 [UUID()], taskIDs: [alive]),
             [])
     }
+
+    // MARK: - 光鸭 breadcrumb chain
+
+    private func crumb(_ id: String, _ name: String)
+        -> GuangYaCrumb {
+        GuangYaCrumb(id: id, name: name)
+    }
+
+    func testGuangYaPathRoundTrip() {
+        let path = [GuangYaCrumb.root,
+                    crumb("dir-a", "电影"),
+                    crumb("dir-b", "2026")]
+        let stored = PBNavRestore.encodeGuangYaPath(path)
+        XCTAssertFalse(stored.isEmpty)
+        XCTAssertEqual(
+            PBNavRestore.decodeGuangYaPath(stored), path)
+    }
+
+    func testGuangYaRootOnlyEncodesEmpty() {
+        XCTAssertEqual(
+            PBNavRestore.encodeGuangYaPath([.root]), "")
+        XCTAssertEqual(
+            PBNavRestore.encodeGuangYaPath([]), "")
+        XCTAssertNil(PBNavRestore.decodeGuangYaPath(""))
+        XCTAssertNil(
+            PBNavRestore.decodeGuangYaPath("not json"))
+        // A stored root-only chain restores to nothing.
+        XCTAssertNil(PBNavRestore.decodeGuangYaPath(
+            PBNavRestore.encodePath([GuangYaCrumb.root])))
+    }
+
+    func testGuangYaNormalizedPath() {
+        // Missing root is re-added; empty names fall back.
+        XCTAssertEqual(
+            PBNavRestore.normalizedGuangYaPath(
+                [crumb("a", "")]),
+            [.root, crumb("a", "文件夹")])
+        // Repeated folder id (corrupt/cycle) truncates.
+        XCTAssertEqual(
+            PBNavRestore.normalizedGuangYaPath(
+                [.root, crumb("a", "甲"), crumb("b", "乙"),
+                 crumb("a", "甲"), crumb("c", "丙")]),
+            [.root, crumb("a", "甲"), crumb("b", "乙")])
+        // Depth capped at 20 like route paths.
+        let deep = (0..<30).map {
+            crumb("d\($0)", "层\($0)")
+        }
+        XCTAssertEqual(
+            PBNavRestore.normalizedGuangYaPath(deep).count,
+            20)
+    }
+
+    func testSanitizedGuangYaPathTruncatesAtDeadFolder() {
+        let path = [GuangYaCrumb.root,
+                    crumb("a", "电影"), crumb("b", "2026"),
+                    crumb("c", "动作")]
+        // b deleted while away: chain stops at a, c goes too.
+        XCTAssertEqual(
+            PBNavRestore.sanitizedGuangYaPath(
+                path,
+                childrenByParent: [
+                    "": [crumb("a", "电影")],
+                    "a": [crumb("x", "剧集")],
+                ]),
+            [.root, crumb("a", "电影")])
+        // Root folder itself dead: back to drive root.
+        XCTAssertEqual(
+            PBNavRestore.sanitizedGuangYaPath(
+                path, childrenByParent: ["": []]),
+            [.root])
+    }
+
+    func testSanitizedGuangYaPathUnknownParentKeepsChain() {
+        let path = [GuangYaCrumb.root,
+                    crumb("a", "电影"), crumb("b", "2026")]
+        // a's listing failed (network): unknown, not dead,
+        // so b survives; a's renamed name is refreshed.
+        XCTAssertEqual(
+            PBNavRestore.sanitizedGuangYaPath(
+                path,
+                childrenByParent: [
+                    "": [crumb("a", "影片")],
+                ]),
+            [.root, crumb("a", "影片"), crumb("b", "2026")])
+        // Nothing listed at all: chain kept verbatim.
+        XCTAssertEqual(
+            PBNavRestore.sanitizedGuangYaPath(
+                path, childrenByParent: [:]),
+            path)
+    }
+
+    // MARK: - Durable mirror
+
+    func testDurableMirrorRoundTripAndClear() {
+        let suite = "pb-nav-restore-tests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(
+            forName: suite) }
+        XCTAssertEqual(
+            PBNavRestore.durableValue(
+                forKey: PBNavRestore.guangyaKey,
+                defaults: defaults),
+            "")
+        PBNavRestore.setDurableValue(
+            "stored", forKey: PBNavRestore.guangyaKey,
+            defaults: defaults)
+        XCTAssertEqual(
+            PBNavRestore.durableValue(
+                forKey: PBNavRestore.guangyaKey,
+                defaults: defaults),
+            "stored")
+        // Durable wins over the scene copy; empty durable
+        // falls back to the scene copy (older builds).
+        XCTAssertEqual(
+            PBNavRestore.restoreCandidate(
+                sceneValue: "scene",
+                storageKey: PBNavRestore.guangyaKey,
+                defaults: defaults),
+            "stored")
+        PBNavRestore.setDurableValue(
+            "", forKey: PBNavRestore.guangyaKey,
+            defaults: defaults)
+        XCTAssertEqual(
+            PBNavRestore.durableValue(
+                forKey: PBNavRestore.guangyaKey,
+                defaults: defaults),
+            "")
+        XCTAssertEqual(
+            PBNavRestore.restoreCandidate(
+                sceneValue: "scene",
+                storageKey: PBNavRestore.guangyaKey,
+                defaults: defaults),
+            "scene")
+        XCTAssertEqual(
+            PBNavRestore.restoreCandidate(
+                sceneValue: "scene", storageKey: nil,
+                defaults: defaults),
+            "scene")
+    }
+
+    // MARK: - 视频源 detail / category
+
+    func testSanitizedSourcePathTruncatesAtInvalid() {
+        var invalid = sampleVideo()
+        invalid.vodID = "  "
+        XCTAssertEqual(
+            PBNavRestore.sanitizedSourcePath(
+                [sampleVideo(), invalid]),
+            [sampleVideo()])
+        XCTAssertEqual(
+            PBNavRestore.sanitizedSourcePath([invalid]), [])
+        // Same truncation inside home/me stacks.
+        XCTAssertEqual(
+            PBNavRestore.sanitizedHomePath(
+                [.favorites, .source(invalid)],
+                taskIDs: [], mountedIDs: []),
+            [.favorites])
+        XCTAssertEqual(
+            PBNavRestore.sanitizedMePath(
+                [.favorites, .source(invalid)],
+                mountedIDs: []),
+            [.favorites])
+    }
+
+    func testSourcesCategoryRoundTrip() {
+        let sourceID = UUID()
+        let stored = PBNavRestore.encodeSourcesCategory(
+            sourceID: sourceID, categoryID: "12")
+        XCTAssertEqual(
+            PBNavRestore.decodeSourcesCategory(
+                stored, sourceID: sourceID),
+            "12")
+        // Another source's category never applies.
+        XCTAssertNil(PBNavRestore.decodeSourcesCategory(
+            stored, sourceID: UUID()))
+        XCTAssertNil(PBNavRestore.decodeSourcesCategory(
+            "", sourceID: sourceID))
+        XCTAssertNil(PBNavRestore.decodeSourcesCategory(
+            "garbage", sourceID: sourceID))
+        // 全部 category is the empty id and round-trips.
+        XCTAssertEqual(
+            PBNavRestore.decodeSourcesCategory(
+                PBNavRestore.encodeSourcesCategory(
+                    sourceID: sourceID, categoryID: ""),
+                sourceID: sourceID),
+            "")
+    }
 }

@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import PlayBoxPlus
 
@@ -280,5 +281,149 @@ final class AutoSubtitleTests: XCTestCase {
         store.clearIfOwner("庆余年 第3集")
         XCTAssertNil(store.loadedName)
         XCTAssertTrue(store.cues.isEmpty)
+    }
+}
+
+final class SubtitlePositionTests: XCTestCase {
+    func testClampRanges() {
+        XCTAssertEqual(
+            SubtitlePosition.clampHorizontal(0.2), 0.2)
+        XCTAssertEqual(
+            SubtitlePosition.clampHorizontal(9),
+            SubtitlePosition.horizontalRange.upperBound)
+        XCTAssertEqual(
+            SubtitlePosition.clampHorizontal(-9),
+            SubtitlePosition.horizontalRange.lowerBound)
+        XCTAssertEqual(
+            SubtitlePosition.clampVertical(9),
+            SubtitlePosition.verticalRange.upperBound)
+        XCTAssertEqual(
+            SubtitlePosition.clampVertical(-9),
+            SubtitlePosition.verticalRange.lowerBound)
+        // Default is inside both ranges.
+        XCTAssertTrue(SubtitlePosition.horizontalRange
+            .contains(0))
+        XCTAssertTrue(SubtitlePosition.verticalRange
+            .contains(0))
+    }
+
+    func testPixelOffsetSignAndScale() {
+        let size = CGSize(width: 400, height: 800)
+        // Default: no shift.
+        XCTAssertEqual(
+            SubtitlePosition.pixelOffset(
+                horizontal: 0, vertical: 0, in: size),
+            .zero)
+        // Right + up: +x, -y (SwiftUI offset space).
+        let rightUp = SubtitlePosition.pixelOffset(
+            horizontal: 0.25, vertical: 0.5, in: size)
+        XCTAssertEqual(rightUp.width, 100, accuracy: 0.001)
+        XCTAssertEqual(rightUp.height, -400, accuracy: 0.001)
+        // Left + down: -x, +y.
+        let leftDown = SubtitlePosition.pixelOffset(
+            horizontal: -0.25, vertical: -0.05, in: size)
+        XCTAssertEqual(leftDown.width, -100, accuracy: 0.001)
+        XCTAssertEqual(leftDown.height, 40, accuracy: 0.001)
+        // Out-of-range inputs clamp instead of leaving
+        // the screen.
+        let clamped = SubtitlePosition.pixelOffset(
+            horizontal: 9, vertical: 9, in: size)
+        XCTAssertEqual(
+            clamped.width,
+            SubtitlePosition.horizontalRange.upperBound
+                * 400, accuracy: 0.001)
+        XCTAssertEqual(
+            clamped.height,
+            -SubtitlePosition.verticalRange.upperBound
+                * 800, accuracy: 0.001)
+        XCTAssertTrue(SubtitlePosition.isDefault(
+            horizontal: 0, vertical: 0))
+        XCTAssertFalse(SubtitlePosition.isDefault(
+            horizontal: 0.01, vertical: 0))
+    }
+
+    @MainActor
+    func testStorePersistsClampsAndResets() {
+        let store = SubtitleStore.shared
+        let oldX = store.offsetX, oldY = store.offsetY
+        defer { store.offsetX = oldX; store.offsetY = oldY }
+        let defaults = UserDefaults.standard
+
+        store.offsetX = 0.2
+        store.offsetY = 0.6
+        XCTAssertFalse(store.isPositionDefault)
+        XCTAssertEqual(
+            defaults.double(
+                forKey: "pb-subtitle-offset-x"),
+            0.2, accuracy: 0.001)
+        XCTAssertEqual(
+            defaults.double(
+                forKey: "pb-subtitle-offset-y"),
+            0.6, accuracy: 0.001)
+
+        // Writes beyond the slider range clamp, in the
+        // property and in what gets persisted.
+        store.offsetX = 9
+        store.offsetY = -9
+        XCTAssertEqual(
+            store.offsetX,
+            SubtitlePosition.horizontalRange.upperBound)
+        XCTAssertEqual(
+            store.offsetY,
+            SubtitlePosition.verticalRange.lowerBound)
+        XCTAssertEqual(
+            defaults.double(
+                forKey: "pb-subtitle-offset-x"),
+            store.offsetX, accuracy: 0.001)
+
+        store.resetPosition()
+        XCTAssertEqual(store.offsetX, 0)
+        XCTAssertEqual(store.offsetY, 0)
+        XCTAssertTrue(store.isPositionDefault)
+        XCTAssertEqual(
+            defaults.double(
+                forKey: "pb-subtitle-offset-x"), 0)
+        XCTAssertEqual(
+            defaults.double(
+                forKey: "pb-subtitle-offset-y"), 0)
+    }
+}
+
+final class SubtitleFontStyleTests: XCTestCase {
+    func testSongtiOptionAndPersistenceValue() {
+        XCTAssertTrue(
+            SubtitleFontStyle.allCases.contains(.songti))
+        XCTAssertEqual(SubtitleFontStyle.songti.label, "宋体")
+        // Persisted raw value round-trips; existing
+        // styles keep their stored values.
+        XCTAssertEqual(
+            SubtitleFontStyle(
+                rawValue: SubtitleFontStyle.songti.rawValue),
+            .songti)
+        XCTAssertEqual(
+            SubtitleFontStyle(rawValue: "serif"), .serif)
+        XCTAssertEqual(
+            SubtitleFontStyle(rawValue: "system"), .system)
+    }
+
+    func testSongtiFontExistsOnIOS() {
+        // The exact PostScript name font() hands to
+        // Font.custom must resolve to a bundled font,
+        // not silently fall back to the system font.
+        XCTAssertNotNil(UIFont(
+            name: SubtitleFontStyle.songtiFontName,
+            size: 18))
+    }
+
+    @MainActor
+    func testStorePersistsSongti() {
+        let store = SubtitleStore.shared
+        let old = store.fontStyle
+        defer { store.fontStyle = old }
+        store.fontStyle = .songti
+        XCTAssertEqual(
+            UserDefaults.standard.string(
+                forKey: "pb-subtitle-font"),
+            SubtitleFontStyle.songti.rawValue)
     }
 }

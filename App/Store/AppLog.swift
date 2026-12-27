@@ -606,6 +606,7 @@ struct LogExportView: View {
                 }
             }
         }
+        .pbGlassList()
         .navigationTitle("日志")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { prepareExport(force: true) }

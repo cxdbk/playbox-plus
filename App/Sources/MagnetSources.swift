@@ -74,8 +74,14 @@ enum SiteCookieStore {
     }
 
     /// Build a Cookie header from web-view cookies whose
-    /// domain covers `host` (exact or parent domain).
-    /// Later duplicates win; order is first-seen.
+    /// domain covers `host` (exact, parent, or a
+    /// subdomain of it — verification cookies are
+    /// sometimes set on www.<host> while requests go to
+    /// <host>, and dropping those made a saved session
+    /// look unsaved). Duplicate names: a non-empty value
+    /// always beats an empty one (the store can hold a
+    /// stale empty entry for another path), otherwise
+    /// later wins; order is first-seen.
     static func header(
         cookies: [(name: String, value: String,
                    domain: String)],
@@ -91,15 +97,41 @@ enum SiteCookieStore {
             guard !domain.isEmpty,
                   host == domain
                     || host.hasSuffix("." + domain)
+                    || domain.hasSuffix("." + host)
             else { continue }
             if values[cookie.name] == nil {
                 order.append(cookie.name)
+                values[cookie.name] = cookie.value
+            } else if !cookie.value.isEmpty {
+                values[cookie.name] = cookie.value
             }
-            values[cookie.name] = cookie.value
         }
         return order
             .map { "\($0)=\(values[$0] ?? "")" }
             .joined(separator: "; ")
+    }
+
+    /// Fold Set-Cookie values a gated site returns on a
+    /// normal response back into the saved header:
+    /// verification sessions rotate, and reusing the
+    /// pre-rotation value reads as "not verified".
+    static func absorbResponseCookies(
+        _ cookies: [HTTPCookie], host: String) {
+        let fresh = header(
+            cookies: cookies.map {
+                (name: $0.name, value: $0.value,
+                 domain: $0.domain)
+            },
+            host: host)
+        guard !fresh.isEmpty else { return }
+        let merged = mergedHeader(
+            defaults: [:],
+            saved: [savedHeader(host: host), fresh]
+                .compactMap { $0 }
+                .joined(separator: "; "))
+        if let merged, !merged.isEmpty {
+            save(header: merged, host: host)
+        }
     }
 
     /// Merge default cookies (e.g. over18=1) under the
@@ -203,6 +235,19 @@ enum GatedSiteFetch {
             forHTTPHeaderField: "Accept")
         req.setValue("zh-CN,zh;q=0.9,en;q=0.8",
                      forHTTPHeaderField: "Accept-Language")
+        // Navigation-shaped headers: clearance cookies
+        // earned in the web view can be rejected when
+        // the replay looks like a bare API call.
+        req.setValue("document",
+                     forHTTPHeaderField: "Sec-Fetch-Dest")
+        req.setValue("navigate",
+                     forHTTPHeaderField: "Sec-Fetch-Mode")
+        req.setValue("same-origin",
+                     forHTTPHeaderField: "Sec-Fetch-Site")
+        req.setValue("?1", forHTTPHeaderField:
+                        "Sec-Fetch-User")
+        req.setValue("1", forHTTPHeaderField:
+                        "Upgrade-Insecure-Requests")
         let origin = referer
             ?? url.scheme.map { scheme in
                 "\(scheme)://\(url.host ?? "")/"
@@ -223,6 +268,21 @@ enum GatedSiteFetch {
             .data(for: req)
         let status = (response as? HTTPURLResponse)?
             .statusCode ?? 0
+        if let http = response as? HTTPURLResponse,
+           let host = url.host {
+            let fields = http.allHeaderFields.reduce(
+                into: [String: String]()) { out, pair in
+                if let key = pair.key as? String,
+                   let value = pair.value as? String {
+                    out[key] = value
+                }
+            }
+            SiteCookieStore.absorbResponseCookies(
+                HTTPCookie.cookies(
+                    withResponseHeaderFields: fields,
+                    for: url),
+                host: host)
+        }
         let body = String(data: data, encoding: .utf8)
             ?? String(decoding: data, as: UTF8.self)
         return (status, body)
@@ -266,6 +326,10 @@ enum LTXClient {
     struct InitData {
         var items: [[String: Any]] = []
         var genreNames: [String: String] = [:]
+        /// SSR says the session is not verified: item
+        /// links are withheld (empty) even though the
+        /// page itself loads.
+        var gated = false
     }
 
     static func categories(source: VideoSource) async
@@ -398,16 +462,22 @@ enum LTXClient {
         let code = normalizedCode(video.vodID)
             ?? video.vodID
         var result = video
+        var gated = false
         if let url = URL(string: base.absoluteString
                             + "/movie/\(code)"),
            let data = try? await fetchInit(url),
            let item = findItem(in: data, code: code) {
+            gated = data.gated
             result = self.video(
                 from: item, source: source,
                 genreNames: data.genreNames)
             // Keep list poster/title if detail is sparse.
             if result.poster.isEmpty {
                 result.poster = video.poster
+            }
+            if result.posterFallback.isEmpty {
+                result.posterFallback =
+                    video.posterFallback
             }
         }
         let placeholder = result.lines
@@ -419,12 +489,42 @@ enum LTXClient {
             guard let pageURL = URL(string: page) else {
                 return result
             }
-            let magnets = try await JavDBClient
-                .magnets(fromDetailURL: pageURL)
-            if !magnets.isEmpty {
-                result.lines = [PlayLine(
-                    name: "磁链（JavDB）",
-                    episodes: magnets)]
+            do {
+                let magnets = try await JavDBClient
+                    .magnets(fromDetailURL: pageURL)
+                if !magnets.isEmpty {
+                    result.lines = [PlayLine(
+                        name: "磁链（JavDB）",
+                        episodes: magnets)]
+                }
+            } catch {
+                // Name the real blocker: LTX withheld
+                // the link (its verification did not
+                // carry), so the JavDB fallback was
+                // needed at all. A bare JavDB prompt
+                // after the user verified LTX reads
+                // as "saved cookie ignored".
+                let host = base.host ?? ""
+                let saved = SiteCookieStore.hasSaved(
+                    host: host)
+                let ltxNote = gated
+                    ? (saved
+                        ? "LTX 仍判定未验证（已保存的"
+                          + " cookie 没生效，可能已失效"
+                          + "或换了节点）：请到源管理对"
+                          + " LTX 重新「过验证」并保存，"
+                          + "保存后马上点开试。转 JavDB"
+                          + "取磁链也失败："
+                        : "LTX 未验证、磁链被扣下：请到"
+                          + "源管理对 LTX 点「过验证」"
+                          + "保存 cookie。转 JavDB 取"
+                          + "磁链也失败：")
+                    : ""
+                throw NSError(
+                    domain: "LTX", code: -2,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        ltxNote
+                        + error.localizedDescription])
             }
         }
         return result
@@ -472,6 +572,9 @@ enum LTXClient {
         }
         data.genreNames = genreNames(
             from: firstPage?["genres"] ?? root["genres"])
+        data.gated = (root["gated"] as? Bool)
+            ?? (root["gated"] as? NSNumber)?.boolValue
+            ?? false
         return data
     }
 
@@ -648,7 +751,7 @@ enum LTXClient {
                         url: "ltxdetail://" + code),
             ])]
         }
-        return SourceVideo(
+        var video = SourceVideo(
             sourceID: source.id, sourceName: source.name,
             vodID: code.isEmpty ? title : code,
             title: title,
@@ -660,6 +763,9 @@ enum LTXClient {
                 ? "LTX" : genres.joined(separator: "/"),
             intro: intro, lines: lines,
             sourceKind: "ltx")
+        video.posterFallback =
+            stringValue(item["shot"])
+        return video
     }
 
     static func normalizedCode(_ raw: String)

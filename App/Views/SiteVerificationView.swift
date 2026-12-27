@@ -94,7 +94,13 @@ struct SiteVerificationView: View {
             .toolbar {
                 ToolbarItem(
                     placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
+                    Button("完成") {
+                        // Auto-save on the way out too:
+                        // verifying then tapping 完成
+                        // without 保存 was a silent
+                        // no-op session.
+                        saveCookies { dismiss() }
+                    }
                         .accessibilityIdentifier(
                             "site-verify-done")
                 }
@@ -106,38 +112,59 @@ struct SiteVerificationView: View {
         }
     }
 
-    private func saveCookies() {
+    private func saveCookies(
+        then done: (() -> Void)? = nil) {
         guard !host.isEmpty,
               let webView = holder.webView else {
             toast = .warn("网页还没加载好，稍等再保存")
+            done?()
             return
         }
         let host = self.host
-        webView.configuration.websiteDataStore
-            .httpCookieStore.getAllCookies { cookies in
-                let header = SiteCookieStore.header(
-                    cookies: cookies.map {
-                        (name: $0.name, value: $0.value,
-                         domain: $0.domain)
-                    },
-                    host: host)
-                DispatchQueue.main.async {
-                    guard !header.isEmpty else {
-                        toast = .warn(
-                            "没拿到该站点的 cookie，"
-                            + "先在网页里过完验证再保存")
-                        return
+        // document.cookie catches cookies the HTTP
+        // cookie store has not flushed yet right after
+        // verification; store cookies (incl. HttpOnly)
+        // merge over it.
+        webView.evaluateJavaScript("document.cookie") {
+            value, _ in
+            let docCookie = value as? String ?? ""
+            webView.configuration.websiteDataStore
+                .httpCookieStore.getAllCookies { cookies in
+                    let storeHeader = SiteCookieStore
+                        .header(
+                            cookies: cookies.map {
+                                (name: $0.name,
+                                 value: $0.value,
+                                 domain: $0.domain)
+                            },
+                            host: host)
+                    let header = SiteCookieStore
+                        .mergedHeader(
+                            defaults: [:],
+                            saved: [docCookie, storeHeader]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: "; "))
+                        ?? ""
+                    DispatchQueue.main.async {
+                        guard !header.isEmpty else {
+                            toast = .warn(
+                                "没拿到该站点的 cookie，"
+                                + "先在网页里过完验证再保存")
+                            done?()
+                            return
+                        }
+                        SiteCookieStore.save(
+                            header: header, host: host)
+                        saved = true
+                        PBHaptics.success()
+                        toast = .ok(
+                            "验证 cookie 已保存到钥匙串，"
+                            + "回视频源刷新试试")
+                        onSaved()
+                        done?()
                     }
-                    SiteCookieStore.save(
-                        header: header, host: host)
-                    saved = true
-                    PBHaptics.success()
-                    toast = .ok(
-                        "验证 cookie 已保存到钥匙串，"
-                        + "回视频源刷新试试")
-                    onSaved()
                 }
-            }
+        }
     }
 }
 
@@ -150,7 +177,10 @@ private struct SiteWebView: UIViewRepresentable {
     let url: URL
 
     func makeUIView(context: Context) -> WKWebView {
-        let webView = WKWebView()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        let webView = WKWebView(
+            frame: .zero, configuration: config)
         // Same UA as source requests: clearance cookies
         // are bound to the UA that earned them.
         webView.customUserAgent =

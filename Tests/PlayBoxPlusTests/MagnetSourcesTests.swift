@@ -315,6 +315,64 @@ final class MagnetSourcesTests: XCTestCase {
             AdminBackend.normalizedKind("JavDB"), "javdb")
     }
 
+    func testCookieHeaderSubdomainAndEmptyDuplicate() {
+        // Verification cookie set on www.<host> must
+        // not be dropped; a stale empty duplicate must
+        // not overwrite the real value.
+        let header = SiteCookieStore.header(
+            cookies: [
+                (name: "verify", value: "real",
+                 domain: "www.ltxlib.dpdns.org"),
+                (name: "verify", value: "",
+                 domain: "ltxlib.dpdns.org"),
+                (name: "other", value: "x",
+                 domain: ".example.com"),
+            ],
+            host: "ltxlib.dpdns.org")
+        XCTAssertEqual(header, "verify=real")
+    }
+
+    func testLTXGatedFlagAndPosterFallback() throws {
+        let html = """
+        <script id=__LTX_INIT__>
+        {"gated":true,"mode":"movie","firstPage":
+         {"items":[{"code":"SNIS-614","title":"T",
+          "cover":"https://c0.example.com/c.jpg",
+          "shot":"https://shot.example.com/s.jpg",
+          "url":"https://javdb.com/v/abc","link":""}],
+          "genres":{}}}
+        </script>
+        """
+        let data = try XCTUnwrap(
+            LTXClient.parseInit(html: html))
+        XCTAssertTrue(data.gated)
+        let video = LTXClient.video(
+            from: data.items[0], source: ltxSource,
+            genreNames: [:])
+        XCTAssertEqual(video.poster,
+                       "https://c0.example.com/c.jpg")
+        XCTAssertEqual(video.posterFallback,
+                       "https://shot.example.com/s.jpg")
+    }
+
+    func testJableCandidateBases() {
+        let source = VideoSource(
+            name: "Jable", apiBase: "https://jable.tv",
+            preset: true, kind: "jable")
+        let hosts = JableClient.candidateBases(
+            source: source).compactMap(\.host)
+        XCTAssertEqual(hosts, ["jable.tv", "www.jable.tv"])
+        let custom = VideoSource(
+            name: "Jable",
+            apiBase: "https://mirror.example.com",
+            preset: false, kind: "jable")
+        let customHosts = JableClient.candidateBases(
+            source: custom).compactMap(\.host)
+        XCTAssertEqual(customHosts.first,
+                       "mirror.example.com")
+        XCTAssertTrue(customHosts.contains("jable.tv"))
+    }
+
     func testPresetsContainLTXAndJavDB() {
         let kinds = VideoSourceStore.presets.map(\.kind)
         XCTAssertTrue(kinds.contains("ltx"))

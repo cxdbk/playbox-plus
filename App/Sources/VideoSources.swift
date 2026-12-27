@@ -76,6 +76,10 @@ struct SourceVideo: Identifiable, Equatable, Hashable,
     var vodID: String
     var title: String
     var poster: String
+    /// Second cover URL tried when `poster` fails
+    /// (LTX covers live on a static host some nodes
+    /// cannot reach; the item's shot image can).
+    var posterFallback: String = ""
     var remarks: String
     var year: String
     var area: String
@@ -87,6 +91,7 @@ struct SourceVideo: Identifiable, Equatable, Hashable,
 
     enum CodingKeys: String, CodingKey {
         case sourceID, sourceName, vodID, title, poster
+        case posterFallback
         case remarks, year, area, typeName, intro, lines
         case sourceKind
     }
@@ -123,6 +128,8 @@ struct SourceVideo: Identifiable, Equatable, Hashable,
         title = try c.decode(String.self, forKey: .title)
         poster = try c.decodeIfPresent(
             String.self, forKey: .poster) ?? ""
+        posterFallback = try c.decodeIfPresent(
+            String.self, forKey: .posterFallback) ?? ""
         remarks = try c.decodeIfPresent(
             String.self, forKey: .remarks) ?? ""
         year = try c.decodeIfPresent(
@@ -1061,7 +1068,7 @@ enum SourceClients {
                           referer: String? = nil)
         async throws -> String {
         var lastError: Error?
-        for attempt in 0..<3 {
+        for attempt in 0..<4 {
             if attempt > 0 {
                 try? await Task.sleep(
                     nanoseconds: UInt64(attempt) * 800_000_000)
@@ -1076,6 +1083,26 @@ enum SourceClients {
                 forHTTPHeaderField: "Accept")
             req.setValue("zh-CN,zh;q=0.9,en;q=0.8",
                          forHTTPHeaderField: "Accept-Language")
+            req.setValue("document", forHTTPHeaderField:
+                            "Sec-Fetch-Dest")
+            req.setValue("navigate", forHTTPHeaderField:
+                            "Sec-Fetch-Mode")
+            req.setValue("same-origin",
+                         forHTTPHeaderField: "Sec-Fetch-Site")
+            req.setValue("?1", forHTTPHeaderField:
+                            "Sec-Fetch-User")
+            req.setValue("1", forHTTPHeaderField:
+                            "Upgrade-Insecure-Requests")
+            // Reuse verification cookies saved via
+            // 源管理 → 过验证 (Jable 403s in bursts;
+            // a cleared session rides through).
+            if let host = url.host,
+               let cookie = SiteCookieStore
+                   .savedHeader(host: host) {
+                req.httpShouldHandleCookies = false
+                req.setValue(cookie,
+                             forHTTPHeaderField: "Cookie")
+            }
             let origin = referer
                 ?? url.scheme.map { scheme in
                     "\(scheme)://\(url.host ?? "")/"
@@ -1088,6 +1115,23 @@ enum SourceClients {
                 let (data, response) = try await URLSession
                     .shared.data(for: req)
                 if let http = response as? HTTPURLResponse,
+                   let host = url.host {
+                    let fields = http.allHeaderFields
+                        .reduce(into: [String: String]()) {
+                            out, pair in
+                            if let key = pair.key as? String,
+                               let value = pair.value
+                                   as? String {
+                                out[key] = value
+                            }
+                        }
+                    SiteCookieStore.absorbResponseCookies(
+                        HTTPCookie.cookies(
+                            withResponseHeaderFields: fields,
+                            for: url),
+                        host: host)
+                }
+                if let http = response as? HTTPURLResponse,
                    http.statusCode != 200 {
                     let error = NSError(
                         domain: "Source",
@@ -1097,7 +1141,7 @@ enum SourceClients {
                     // Only transient blocks are retried.
                     if [403, 429, 500, 502, 503]
                         .contains(http.statusCode),
-                       attempt < 2 {
+                       attempt < 3 {
                         lastError = error
                         continue
                     }
@@ -1107,7 +1151,7 @@ enum SourceClients {
                     ?? String(decoding: data, as: UTF8.self)
             } catch {
                 lastError = error
-                if attempt == 2 { throw error }
+                if attempt == 3 { throw error }
             }
         }
         throw lastError ?? NSError(
@@ -1607,29 +1651,81 @@ enum JableClient {
                        name: "全新上市"),
     ]
 
+    /// Hosts tried in order: the configured address
+    /// first (user may fill a working mirror in 源管理
+    /// by editing the source), then www/apex variants.
+    /// 403s come in bursts per host, so rotation plus
+    /// fetchText retry + saved verification cookies
+    /// clears most of them.
+    static func candidateBases(
+        source: VideoSource) -> [URL] {
+        var hosts: [String] = []
+        if let host = SourceClients
+            .baseURL(source.apiBase)?.host {
+            hosts.append(host)
+            hosts.append(host.hasPrefix("www.")
+                ? String(host.dropFirst(4))
+                : "www." + host)
+        }
+        hosts += ["jable.tv", "www.jable.tv"]
+        var seen = Set<String>()
+        return hosts.compactMap { host in
+            guard seen.insert(host).inserted else {
+                return nil
+            }
+            return URL(string: "https://\(host)")
+        }
+    }
+
+    static func fetchPage(
+        source: VideoSource, path: String)
+        async throws -> (html: String, base: URL) {
+        var lastError: Error?
+        for base in candidateBases(source: source) {
+            guard let url = URL(
+                string: base.absoluteString + path)
+            else { continue }
+            do {
+                let html = try await SourceClients
+                    .fetchText(
+                        url,
+                        referer: base.absoluteString + "/")
+                // A lander/challenge shell is not a
+                // listing; rotate instead of parsing
+                // it as empty.
+                if html.contains("video-img-box")
+                    || html.contains("/videos/") {
+                    return (html, base)
+                }
+                lastError = NSError(
+                    domain: "Jable", code: 403,
+                    userInfo: [NSLocalizedDescriptionKey:
+                                  "HTTP 403"])
+            } catch {
+                lastError = error
+            }
+        }
+        throw NSError(
+            domain: "Jable", code: 403,
+            userInfo: [NSLocalizedDescriptionKey:
+                "Jable 被拦截（403，已重试并轮换域名"
+                + "仍失败）：请到源管理对 Jable 点"
+                + "「过验证」保存 cookie 后重试，"
+                + "或换一个节点再试。原始错误："
+                + (lastError?.localizedDescription
+                   ?? "未知")])
+    }
+
     static func list(source: VideoSource,
                      categoryID: String, page: Int)
         async throws
         -> (videos: [SourceVideo], pageCount: Int) {
-        guard let base = SourceClients.baseURL(
-            source.apiBase) else {
-            throw NSError(domain: "Jable", code: -1,
-                userInfo: [NSLocalizedDescriptionKey:
-                            "Jable 站点地址无效"])
-        }
         let slug = categories.contains {
             $0.id == categoryID
         } ? categoryID : "latest-updates"
-        guard let url = URL(
-            string: base.absoluteString
-                + "/\(slug)/\(max(page, 1))/")
-        else {
-            throw NSError(domain: "Jable", code: -1,
-                userInfo: [NSLocalizedDescriptionKey:
-                            "Jable 列表地址无效"])
-        }
-        let html = try await SourceClients.fetchText(
-            url, referer: base.absoluteString + "/")
+        let (html, base) = try await fetchPage(
+            source: source,
+            path: "/\(slug)/\(max(page, 1))/")
         let videos = parseCards(html: html, base: base,
                                 source: source)
         return (videos, videos.isEmpty ? page : page + 1)
@@ -1638,12 +1734,6 @@ enum JableClient {
     static func search(source: VideoSource,
                        keyword: String) async throws
         -> [SourceVideo] {
-        guard let base = SourceClients.baseURL(
-            source.apiBase) else {
-            throw NSError(domain: "Jable", code: -1,
-                userInfo: [NSLocalizedDescriptionKey:
-                            "Jable 站点地址无效"])
-        }
         let wd = keyword.addingPercentEncoding(
             withAllowedCharacters: .urlPathAllowed)
             ?? keyword
@@ -1652,15 +1742,8 @@ enum JableClient {
             + "&block_id=list_videos_videos_list_search_result"
             + "&q=\(wd)&sort_by=&from_videos=01"
             + "&from_albums=01"
-        guard let url = URL(
-            string: base.absoluteString + path)
-        else {
-            throw NSError(domain: "Jable", code: -1,
-                userInfo: [NSLocalizedDescriptionKey:
-                            "Jable 搜索地址无效"])
-        }
-        let html = try await SourceClients.fetchText(
-            url, referer: base.absoluteString + "/")
+        let (html, base) = try await fetchPage(
+            source: source, path: path)
         return parseCards(html: html, base: base,
                           source: source)
     }

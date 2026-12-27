@@ -1355,7 +1355,7 @@ struct SourceManageView: View {
                                 .accessibilityIdentifier(
                                     "source-javdb-domain-status")
                         }
-                        if ["ltx", "javdb"]
+                        if ["ltx", "javdb", "jable"]
                             .contains(source.kind) {
                             // JavDB 过验证 opens the
                             // effective (custom-first)
@@ -1836,6 +1836,8 @@ struct PosterImage: View {
         switch video.sourceKind {
         case "huangguo": return "https://huangguoai.io/"
         case "jable": return "https://jable.tv/"
+        case "ltx": return "https://ltxlib.dpdns.org/"
+        case "javdb": return "https://javdb.com/"
         default:
             switch video.sourceName {
             case "SupJav": return "https://supjav.blog/"
@@ -1874,17 +1876,46 @@ struct PosterImage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
-        .task(id: video.poster) {
-            guard let url = posterURL else { return }
-            let key = url.absoluteString as NSString
-            if let cached = Self.cache.object(forKey: key) {
-                image = cached
-                return
+        .task(id: video.poster + video.posterFallback) {
+            // Cover host unreachable / hotlink-blocked
+            // on some nodes (LTX device report): try the
+            // source referer, the cover owner's referer,
+            // no referer, then the fallback image.
+            var candidates: [(URL, String?)] = []
+            if let url = posterURL {
+                candidates.append(
+                    (url, Self.referer(for: video)))
+                if video.sourceKind == "ltx"
+                    || video.sourceKind == "javdb" {
+                    candidates.append(
+                        (url, "https://javdb.com/"))
+                    candidates.append((url, nil))
+                }
             }
-            if let loaded = await Self.load(
-                url, referer: Self.referer(for: video)) {
-                Self.cache.setObject(loaded, forKey: key)
-                image = loaded
+            let fallbackText = video.posterFallback
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            if !fallbackText.isEmpty,
+               let fallback = URL(string: fallbackText),
+               fallback != posterURL {
+                candidates.append(
+                    (fallback, Self.referer(for: video)))
+                candidates.append((fallback, nil))
+            }
+            for (url, referer) in candidates {
+                let key = url.absoluteString as NSString
+                if let cached = Self.cache
+                    .object(forKey: key) {
+                    image = cached
+                    return
+                }
+                if let loaded = await Self.load(
+                    url, referer: referer) {
+                    Self.cache.setObject(
+                        loaded, forKey: key)
+                    image = loaded
+                    return
+                }
             }
         }
     }
@@ -1895,11 +1926,20 @@ struct PosterImage: View {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.setValue(
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 "
-            + "like Mac OS X) AppleWebKit/605.1.15",
+            SiteCookieStore.browserUA,
             forHTTPHeaderField: "User-Agent")
-        request.setValue("image/*",
-                         forHTTPHeaderField: "Accept")
+        request.setValue(
+            "image/avif,image/webp,image/*,*/*;q=0.8",
+            forHTTPHeaderField: "Accept")
+        request.setValue("zh-CN,zh;q=0.9,en;q=0.8",
+                         forHTTPHeaderField:
+                            "Accept-Language")
+        if let host = url.host,
+           let cookie = SiteCookieStore
+               .savedHeader(host: host) {
+            request.setValue(cookie,
+                             forHTTPHeaderField: "Cookie")
+        }
         if let referer {
             request.setValue(referer,
                              forHTTPHeaderField: "Referer")

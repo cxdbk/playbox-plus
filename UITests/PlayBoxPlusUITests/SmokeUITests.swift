@@ -1576,10 +1576,13 @@ final class SmokeUITests: XCTestCase {
         // visible), retry once, and accept the restore HUD
         // the player now flashes on release.
         var boostOK = false
-        for _ in 0..<2 where !boostOK {
+        for _ in 0..<3 where !boostOK {
+            // Upper third, not dead centre: the centred
+            // buffering/error cards can cover the gesture
+            // layer there (CI #128 iPad).
             app.coordinate(withNormalizedOffset:
-                CGVector(dx: 0.5, dy: 0.5))
-                .press(forDuration: 1.2)
+                CGVector(dx: 0.5, dy: 0.3))
+                .press(forDuration: 1.4)
             boostOK = element(app, "player-boost")
                 .waitForExistence(timeout: 3)
                 || hudExists(app, containing: "倍速", timeout: 3)

@@ -43,6 +43,16 @@ struct ContentView: View {
     /// stack of every tab the user switched TO (二级界面
     /// survives tab switch, CI #127).
     @State private var dockStartTab: Int?
+    /// iPad split detail keep-alive: sections already
+    /// visited stay in the hierarchy (hidden) so their
+    /// NavigationStack survives switching away and back,
+    /// like TabView tabs do on iPhone. Rendering only
+    /// sectionView(selectedTab) recreated the section on
+    /// every switch and dropped 二级界面 to its root
+    /// (CI #128 iPad: 我的收藏 did not survive 首页->我的;
+    /// nav-path restore is disabled under UI tests and
+    /// only a fallback on device).
+    @State private var visitedSections: Set<Int> = [0]
 
     private struct Section: Identifiable {
         let id: Int
@@ -383,7 +393,25 @@ struct ContentView: View {
             .pbGlassBackground()
             .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 300)
         } detail: {
-            sectionView(selectedTab)
+            ZStack {
+                ForEach(sections) { section in
+                    if visitedSections.contains(section.id) {
+                        sectionView(section.id)
+                            .opacity(selectedTab == section.id
+                                     ? 1 : 0)
+                            .allowsHitTesting(
+                                selectedTab == section.id)
+                            .accessibilityHidden(
+                                selectedTab != section.id)
+                    }
+                }
+            }
+            .onAppear {
+                visitedSections.insert(selectedTab)
+            }
+            .onChange(of: selectedTab) { tab in
+                visitedSections.insert(tab)
+            }
         }
         .navigationSplitViewStyle(.balanced)
     }

@@ -291,6 +291,11 @@ struct PlayerView: View {
                 .frame(width: 1, height: 1)
                 .opacity(0.01)
                 .allowsHitTesting(false)
+            // Centre indicators are display-only: without
+            // allowsHitTesting(false) the buffering/loading
+            // card sits over the gesture layer and eats the
+            // long-press boost (CI #128 iPad, where buffering
+            // outlasted the next-episode tap).
             if resolving {
                 VStack(spacing: 14) {
                     ProgressView()
@@ -303,6 +308,7 @@ struct PlayerView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("正在获取播放地址")
                 .accessibilityIdentifier("player-loading")
+                .allowsHitTesting(false)
             } else if controller.isSwitchingKernel {
                 VStack(spacing: 14) {
                     ProgressView()
@@ -317,6 +323,7 @@ struct PlayerView: View {
                             in: RoundedRectangle(cornerRadius: 18))
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("player-switching")
+                .allowsHitTesting(false)
             } else if controller.isBuffering,
                       controller.errorText == nil {
                 VStack(spacing: 14) {
@@ -329,6 +336,7 @@ struct PlayerView: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("player-buffering")
+                .allowsHitTesting(false)
             }
             if let seekFlash {
                 seekRipple(seekFlash)
@@ -348,6 +356,7 @@ struct PlayerView: View {
                                 in: Capsule())
                     .accessibilityLabel("2x 倍速播放中")
                     .accessibilityIdentifier("player-boost")
+                    .allowsHitTesting(false)
             }
             if let error = resolveError ?? controller.errorText {
                 errorOverlay(error)
@@ -3091,6 +3100,7 @@ private struct GestureLayer: UIViewRepresentable {
             target: coordinator,
             action: #selector(Coordinator.longPress(_:)))
         longPress.minimumPressDuration = 0.45
+        longPress.allowableMovement = 24
         let pinch = UIPinchGestureRecognizer(
             target: coordinator,
             action: #selector(Coordinator.pinch(_:)))

@@ -1327,6 +1327,65 @@ struct SourceDetailView: View {
     }
 }
 
+/// Local config file picker (json/txt) presented from
+/// the topmost VC — fileImporter inside keep-alive
+/// stacks may silently not present (same as folder).
+final class ConfigFilePickerPresenter: NSObject,
+    UIDocumentPickerDelegate {
+    static let shared = ConfigFilePickerPresenter()
+    enum Result {
+        case picked(URL)
+        case cancelled
+        case failed(String)
+    }
+    private var completion: ((Result) -> Void)?
+    func present(completion: @escaping (Result) -> Void) {
+        guard self.completion == nil else {
+            completion(.failed("文件选择器已打开，请先完成选择。"))
+            return
+        }
+        self.completion = completion
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.json, .text, .data],
+            asCopy: true)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        picker.modalPresentationStyle = .formSheet
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap(\.windows)
+            .first { $0.isKeyWindow }
+            ?? scenes.flatMap(\.windows).first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        guard let top,
+              !(top is UIDocumentPickerViewController) else {
+            self.completion = nil
+            completion(.failed(
+                "文件选择器没能打开，请回到本页再点一次。"))
+            return
+        }
+        top.present(picker, animated: true)
+    }
+    func documentPicker(
+        _ controller: UIDocumentPickerViewController,
+        didPickDocumentsAt urls: [URL]) {
+        let done = completion; completion = nil
+        if let url = urls.first {
+            done?(.picked(url))
+        } else {
+            done?(.failed("没选到文件，请再点一次。"))
+        }
+    }
+    func documentPickerWasCancelled(
+        _ controller: UIDocumentPickerViewController) {
+        let done = completion; completion = nil
+        done?(.cancelled)
+    }
+}
+
 struct SourceManageView: View {
     @ObservedObject private var store = VideoSourceStore.shared
     // SceneStorage for the half-typed custom-add fields:
@@ -1407,6 +1466,14 @@ struct SourceManageView: View {
             }
             .disabled(importing || importURL.isEmpty)
             .accessibilityIdentifier("source-import-button")
+            Button {
+                importConfigFile()
+            } label: {
+                Label("从文件导入（本地配置）",
+                      systemImage: "folder")
+            }
+            .disabled(importing)
+            .accessibilityIdentifier("source-import-file")
         }
     }
 
@@ -1777,6 +1844,46 @@ private struct SourceVerifyRow: View {
 }
 
 extension SourceManageView {
+    func importConfigFile() {
+        ConfigFilePickerPresenter.shared.present { result in
+            switch result {
+            case .cancelled:
+                break
+            case .failed(let message):
+                toast = .warn(message)
+            case .picked(let url):
+                importing = true
+                Task {
+                    defer { importing = false }
+                    let scoped = url
+                        .startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                    }
+                    do {
+                        let data = try Data(contentsOf: url)
+                        let imported = try SourceConfigImport
+                            .parse(data: data,
+                                   sourceURL: url.lastPathComponent)
+                        guard !imported.isEmpty else {
+                            toast = .warn("配置里没有可用源")
+                            return
+                        }
+                        store.sources.append(
+                            contentsOf: imported)
+                        toast = .ok(
+                            "已从文件导入 \(imported.count) 个源")
+                    } catch {
+                        toast = .warn(
+                            "导入失败：\(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+    }
+
     func importConfig() {
         let fetchText = importURL.split(separator: ";")
             .first.map(String.init) ?? importURL

@@ -217,8 +217,22 @@ struct PlayBoxPlusApp: App {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             if let data = try? Data(contentsOf: url) {
-                store.pendingTorrent = (name: url.lastPathComponent, data: data)
-                store.requestedTab = 0
+                if url.pathExtension.lowercased() == "torrent" {
+                    store.pendingTorrent = (name: url.lastPathComponent, data: data)
+                    store.requestedTab = 0
+                } else if let imported = try? SourceConfigImport
+                    .parse(data: data,
+                           sourceURL: url.lastPathComponent),
+                    !imported.isEmpty {
+                    // Shared-in source config (Files / share
+                    // sheet): import and land on 视频源.
+                    VideoSourceStore.shared.sources
+                        .append(contentsOf: imported)
+                    store.requestedTab = 2
+                } else {
+                    store.pendingTorrent = (name: url.lastPathComponent, data: data)
+                    store.requestedTab = 0
+                }
             }
             return
         }

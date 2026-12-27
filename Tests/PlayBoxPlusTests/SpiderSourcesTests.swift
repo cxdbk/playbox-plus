@@ -350,6 +350,11 @@ final class JSSpiderRuntimeTests: XCTestCase {
 
     func testCatPawBundleDispatch() async throws {
         let script = #"""
+        // CatPaw bundle calls this at load (v1.8.121).
+        const __t0 = process.hrtime.bigint();
+        if (typeof __t0 !== 'bigint') {
+          throw new Error('hrtime.bigint missing');
+        }
         globalThis.websiteBundle = function () {
           return '<html>config</html>';
         };

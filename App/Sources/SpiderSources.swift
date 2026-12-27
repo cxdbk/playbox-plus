@@ -2097,13 +2097,23 @@ extension JSSpiderRuntime.Runtime {
     removeListener: function () { return G.process; },
     emit: function () { return false; },
     exit: function () { throw new Error('process.exit 不支持'); },
-    hrtime: function (prev) {
-      var now = Date.now();
-      var sec = Math.floor(now / 1000);
-      var nano = (now % 1000) * 1e6;
-      if (prev) { sec -= prev[0]; nano -= prev[1]; }
-      return [sec, nano];
-    },
+    hrtime: (function () {
+      function hrtime(prev) {
+        var now = Date.now();
+        var sec = Math.floor(now / 1000);
+        var nano = (now % 1000) * 1e6;
+        if (prev) { sec -= prev[0]; nano -= prev[1]; }
+        if (nano < 0) { sec -= 1; nano += 1e9; }
+        return [sec, nano];
+      }
+      // Node >=10.7: process.hrtime.bigint() (CatPaw
+      // bundle calls it at load; missing = whole JS
+      // source fails with "is not a function").
+      hrtime.bigint = function () {
+        return BigInt(Date.now()) * 1000000n;
+      };
+      return hrtime;
+    })(),
     uptime: function () { return 0; },
     memoryUsage: function () {
       return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0 };
@@ -2153,7 +2163,7 @@ extension JSSpiderRuntime.Runtime {
     addEventListener: function () {}, removeEventListener: function () {},
   };
   if (typeof G.performance === 'undefined') {
-    G.performance = { now: function () { return Date.now(); } };
+    G.performance = { now: function () { return Date.now(); }, timeOrigin: Date.now(), eventLoopUtilization: function () { return { idle: 0, active: 0, utilization: 0 }; } };
   }
   if (typeof G.queueMicrotask === 'undefined') {
     G.queueMicrotask = function (fn) { Promise.resolve().then(fn); };

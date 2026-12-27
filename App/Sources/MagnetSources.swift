@@ -961,7 +961,21 @@ enum JavDBClient {
                     .trimmingCharacters(
                         in: CharacterSet(
                             charactersIn: "\"'<>"))
-                let hashKey = link.lowercased()
+                // Dedupe magnets by btih hash: the same
+                // torrent may repeat with a different dn.
+                let lower = link.lowercased()
+                let hashKey: String
+                if lower.hasPrefix("magnet:"),
+                   let range = lower.range(
+                       of: "urn:btih:") {
+                    let rest = lower[range.upperBound...]
+                    let hash = rest.prefix {
+                        $0.isLetter || $0.isNumber
+                    }
+                    hashKey = "btih:" + String(hash)
+                } else {
+                    hashKey = lower
+                }
                 guard seen.insert(hashKey).inserted
                 else { continue }
                 // Size/subtitle tags follow the link in

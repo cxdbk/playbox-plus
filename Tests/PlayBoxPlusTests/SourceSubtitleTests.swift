@@ -114,7 +114,8 @@ final class ReverseSourceTests: XCTestCase {
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
             ["黄果", "采集源2",
-             "Perverzija", "SupJav", "Jable"])
+             "Perverzija", "SupJav", "Jable",
+             "LTX", "JavDB"])
         // Dead slots deleted v1.8.67; ONE/TXVlog token
         // slots kept for the user's own token.
         XCTAssertFalse(VideoSourceStore.presets.contains {

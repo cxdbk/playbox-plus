@@ -104,11 +104,11 @@ final class PanoramaVRTests: XCTestCase {
 
     // MARK: - Performance caps
 
-    func testTapSizeCappedAt1920() {
+    func testTapSizeCappedAt2560() {
         let big = panoramaTapSize(videoWidth: 3840,
                                   videoHeight: 1920)
-        XCTAssertEqual(big.width, 1920)
-        XCTAssertEqual(big.height, 960)
+        XCTAssertEqual(big.width, 2560)
+        XCTAssertEqual(big.height, 1280)
         let small = panoramaTapSize(videoWidth: 1280,
                                     videoHeight: 640)
         XCTAssertEqual(small.width, 1280)

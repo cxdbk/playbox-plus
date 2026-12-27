@@ -303,10 +303,16 @@ final class VideoSourceStore: ObservableObject {
             // v1.8.96: seed LTX + JavDB magnet sources
             // once (verification cookies live in
             // Keychain, see MagnetSources).
+            // v1.8.111: new flag — the seeded list was
+            // never persisted (initial-value assignment
+            // skips didSet), so on installs where no
+            // source change happened before relaunch the
+            // flag was set but LTX/JavDB vanished, verify
+            // entry included. Re-seed once and persist.
             if !UserDefaults.standard.bool(
-                forKey: "pb-ltx-javdb-v1896") {
+                forKey: "pb-ltx-javdb-v18111") {
                 UserDefaults.standard.set(
-                    true, forKey: "pb-ltx-javdb-v1896")
+                    true, forKey: "pb-ltx-javdb-v18111")
                 for preset in Self.presets where
                     ["ltx", "javdb"].contains(preset.kind)
                     && !seeded.contains(where: {
@@ -317,6 +323,16 @@ final class VideoSourceStore: ObservableObject {
                 }
             }
             _sources = Published(initialValue: seeded)
+            // Persist migrations/seeds immediately:
+            // initial-value assignment does not fire
+            // didSet, so without this the seeded presets
+            // (LTX/JavDB included) existed only for one
+            // launch while their one-time flags stayed set.
+            if let data = try? JSONEncoder()
+                .encode(seeded) {
+                UserDefaults.standard.set(
+                    data, forKey: Self.key)
+            }
         } else {
             _sources = Published(initialValue: Self.presets)
         }

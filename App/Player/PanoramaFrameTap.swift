@@ -134,7 +134,7 @@ func panoramaTapSize(videoWidth: Int,
     // conversion is CPU work per pixel, and a 90° FOV
     // slice of a 1920-wide equirect is ~480px across —
     // already past the capped drawable's needs.
-    let maxWidth = 1920
+    let maxWidth = 2560
     guard videoWidth > 0, videoHeight > 0 else { return (0, 0) }
     var width = videoWidth
     var height = videoHeight
@@ -271,14 +271,13 @@ final class VLCVMemTap {
         let picture = Unmanaged.passRetained(buffer).toOpaque()
         lock.lock()
         inFlight.append(picture)
-        // Prune dropped frames (locked, never displayed):
-        // keep the newest few, release the rest so their
-        // pool buffers recycle.
-        while inFlight.count > 12 {
-            let dropped = inFlight.removeFirst()
-            Unmanaged<CVPixelBuffer>.fromOpaque(dropped)
-                .release()
-        }
+        // Never prune-release here: a frame libvlc has not
+        // displayed yet may still be queued in its vout and
+        // displayed later — releasing its retain recycled
+        // the pool buffer under libvlc (device: VLC VR
+        // crashed after a while). The negotiated queue is
+        // 3 pictures, so inFlight stays bounded; stranded
+        // entries are released in cleanup()/invalidate().
         lock.unlock()
         return picture
     }
@@ -312,9 +311,15 @@ final class VLCVMemTap {
     /// keep `latest` so a paused panorama does not blank.
     func cleanup() {
         lock.lock()
+        let stranded = inFlight
+        inFlight = []
         pool.reset()
         negotiatedSize = .zero
         lock.unlock()
+        for picture in stranded {
+            Unmanaged<CVPixelBuffer>.fromOpaque(picture)
+                .release()
+        }
     }
 
     /// Player stopped for good: release everything libvlc

@@ -634,8 +634,18 @@ final class PlayerController: ObservableObject {
             if isPlaying { stallHintShown = false }
         }
         if let error = backend.errorText, errorText == nil {
-            errorText = error
-            if autoMode { fallback() }
+            // System decode failure (unsupported codec /
+            // profile): switch to mpv automatically even in
+            // manual mode (device request) instead of
+            // parking on the error overlay.
+            if kernel == .system,
+               !triedKernels.contains(.mpv) {
+                fallback()
+                stallHint = "系统内核解码失败，已自动切 mpv 内核"
+            } else {
+                errorText = error
+                if autoMode { fallback() }
+            }
         } else if !sawFirstFrame, errorText == nil,
                   Date().timeIntervalSince(activatedAt)
                     > Self.firstFrameDeadline {
@@ -675,7 +685,7 @@ final class PlayerController: ObservableObject {
         switch kernel {
         case .mpv: order = [.vlc, .system]
         case .vlc: order = [.mpv, .system]
-        default: order = [.vlc, .mpv]
+        default: order = [.mpv, .vlc]
         }
         guard let next = order.first(where: { !triedKernels.contains($0) })
         else { return }
@@ -1203,7 +1213,7 @@ final class VLCBackend: NSObject, PlayerBackend,
         }
         let now = CACurrentMediaTime()
         if player.isPlaying,
-           now - snapshotRequestedAt >= 0.1 {
+           now - snapshotRequestedAt >= 1.0 / 30.0 {
             snapshotRequestedAt = now
             let size = panoramaTapSize(
                 videoWidth: Int(player.videoSize.width),

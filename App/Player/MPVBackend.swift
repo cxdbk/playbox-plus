@@ -348,7 +348,7 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// alpha to 1). Called on the main thread at draw rate:
     /// never renders here — vends the last completed buffer
     /// and schedules the next SW render (scale + colour
-    /// conversion, CPU) on tapRenderQueue at ~30 fps.
+    /// conversion, CPU) on tapRenderQueue at up to 60 fps (source frame rate).
     /// Subtitles/OSD are part of the rendered frame, as
     /// with any mpv VO.
     func panoramaPixelBuffer() -> CVPixelBuffer? {
@@ -358,7 +358,7 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         let latest = lastTapBuffer
         let due = !tapRenderScheduled
             && (latest == nil
-                || now - lastTapRenderAt >= 1.0 / 30.0)
+                || now - lastTapRenderAt >= 1.0 / 60.0)
         if due { tapRenderScheduled = true }
         tapStateLock.unlock()
         if due {

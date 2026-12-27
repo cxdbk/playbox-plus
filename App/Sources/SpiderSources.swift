@@ -892,18 +892,43 @@ enum SpiderResultParser {
 /// detailContent/searchContent/playerContent).
 enum PySpiderClient {
     static let endpoint = URL(
-        string: "https://admin.cxdbks.cc.cd/api/spider/py")!
+        string: "https://admin.cxdbks.cc.cd/api/py-spider")!
 
     static func requestBody(ref: SpiderSources.Ref,
                             action: String,
                             args: [String: Any]) -> [String: Any] {
-        [
-            "v": 1,
-            "scriptURL": ref.scriptURL.absoluteString,
-            "ext": ref.ext.map { $0 as Any } ?? NSNull(),
+        // Server protocol: {url, action, extend, args}
+        // with TVBox arg names (tid/pg/ids/key/flag/id).
+        var mapped: [String: Any] = [:]
+        switch action {
+        case "category":
+            mapped["tid"] = args["id"] ?? ""
+            mapped["pg"] = String(
+                (args["page"] as? Int) ?? 1)
+            mapped["filter"] = args["filter"] ?? false
+            mapped["extend"] = args["filters"]
+                ?? [String: Any]()
+        case "detail":
+            mapped["ids"] = [args["id"] ?? ""]
+        case "search":
+            mapped["key"] = args["wd"] ?? ""
+            mapped["quick"] = false
+            mapped["pg"] = String(
+                (args["page"] as? Int) ?? 1)
+        case "play":
+            mapped["flag"] = args["flag"] ?? ""
+            mapped["id"] = args["id"] ?? ""
+            mapped["vipFlags"] = [String]()
+        default:
+            mapped["filter"] = false
+        }
+        var body: [String: Any] = [
+            "url": ref.scriptURL.absoluteString,
             "action": action,
-            "args": args,
+            "args": mapped,
         ]
+        if let ext = ref.ext { body["extend"] = ext }
+        return body
     }
 
     static func parseResponse(data: Data,
@@ -916,7 +941,7 @@ enum PySpiderClient {
         if let dict = json as? [String: Any] {
             if let ok = dict["ok"] as? Bool {
                 if ok {
-                    return dict["result"] ?? [:]
+                    return dict["data"] ?? dict["result"] ?? [:]
                 }
                 let message = SpiderResultParser.string(
                     dict["error"] ?? dict["message"])

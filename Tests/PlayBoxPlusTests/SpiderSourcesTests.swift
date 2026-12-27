@@ -266,20 +266,22 @@ final class PySpiderClientTests: XCTestCase {
         let body = PySpiderClient.requestBody(
             ref: ref, action: "search",
             args: ["wd": "演示", "page": 1])
-        XCTAssertEqual(body["v"] as? Int, 1)
-        XCTAssertEqual(body["scriptURL"] as? String,
+        XCTAssertEqual(body["url"] as? String,
                        "https://example.com/demo.py")
-        XCTAssertEqual(body["ext"] as? String,
+        XCTAssertEqual(body["extend"] as? String,
                        "https://host.example")
+        XCTAssertEqual(
+            (body["args"] as? [String: Any])?["key"]
+                as? String, "演示")
         XCTAssertEqual(body["action"] as? String, "search")
         XCTAssertEqual(
             PySpiderClient.endpoint.absoluteString,
-            "https://admin.cxdbks.cc.cd/api/spider/py")
+            "https://admin.cxdbks.cc.cd/api/py-spider")
     }
 
     func testParseResponseShapes() throws {
         let wrapped = try PySpiderClient.parseResponse(
-            data: Data(#"{"ok":true,"result":{"list":[]}}"#.utf8),
+            data: Data(#"{"ok":true,"data":{"list":[]}}"#.utf8),
             statusCode: 200) as? [String: Any]
         XCTAssertNotNil(wrapped?["list"])
 

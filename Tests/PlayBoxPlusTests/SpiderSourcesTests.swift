@@ -447,6 +447,101 @@ final class JSSpiderRuntimeTests: XCTestCase {
         XCTAssertEqual(videos.first?.title, "pg3")
     }
 
+    /// Host shims a real CatPaw bundle needed at
+    /// load/boot/home (2026-12-27 user bundle):
+    /// fs.promises.rm, structuredClone,
+    /// async_hooks.AsyncResource, Buffer BigInt,
+    /// crypto.randomInt, RSA pkcs8 privateDecrypt,
+    /// EC keypair + diffieHellman.
+    func testHostCompatShims() async throws {
+        let script = #"""
+        const fs = require('node:fs');
+        const crypto = require('node:crypto');
+        const { AsyncResource } =
+          require('node:async_hooks');
+        globalThis.__JS_SPIDER__ = {
+          async home() {
+            await fs.promises.rm('/spider/nope',
+              { recursive: true, force: true });
+            const cloned = structuredClone(
+              { a: [1, { b: 2 }] });
+            if (cloned.a[1].b !== 2) {
+              throw new Error('structuredClone');
+            }
+            const resource =
+              new AsyncResource('test', 0);
+            const scoped = resource.runInAsyncScope(
+              () => 42);
+            resource.emitDestroy();
+            if (scoped !== 42) {
+              throw new Error('AsyncResource');
+            }
+            const buf = Buffer.alloc(8);
+            buf.writeBigInt64BE(-2n);
+            if (buf.readBigInt64BE() !== -2n) {
+              throw new Error('Buffer BigInt');
+            }
+            const n = crypto.randomInt(5, 6);
+            if (n !== 5) throw new Error('randomInt');
+            const der = Buffer.from(
+              'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDTgYWntUlu3k81+1zRy376H6NgdTXhdNREeopkQ0Ihl55oAe3g072PoGL8mngwOpoFDm5zwlFCgx1LSfO8YT289b2M4GwjYHTh6GBAves3iEIX0kKV3f5iG8aoO8/BMAHyrNj0UzH52Sb7Omn57aFwtbr9pXc42ChrTd+/8tmIsklJadGm0OVyQ6a2STgeqfxzGPo01P9tT5n7noY2WXV9nfxOphO5y5J1ZBcagINGc8lKMmsbmzA+jBFMSF4vE2DF9/gMoOQDTutFAw/BSwN/+RObJ7dMw698MYudUpQp+raBwZkYeuKQd+c0qzEjaAZeduRCrhz3ZHEBb1D4iNMhAgMBAAECggEAWVRRfmEfaC+Flf+ZltQTR5HYP3ORs6zTwC5fR/RuOGDgmv4BmZzkaYZseFLHY1tE1NDhDowqJOTamQNdaZlKaYYCrj7U/WYOR6GNEZsE/tnSTFxWGhT+DTK9By3n06iykeu14A9JQsSX5bCotNHMBx4CIYHipkQJYjSsRVZM0SHy4nVBOOPzIieHI2ibTO//cQVN7T4cW9sZQX2jSnwkmwimp9qGOEVhNSPV8iJoposrRB6Tk0BhLttv4Z78rW3h+lYIymT23Qu5Kwn/iGUDI/vbA7HLF/wvtwNJ8qZKan3nwu9AZjUBI1egFr62ojtgW9jOGfe9rb08A8lZVMwY9wKBgQD1dxIv8yHvaH/KWekdi9z4SAr1xcna50oqPqKsbAz5ZE6zzFrz9GPYpo8lkGhlzJ65SeJuk9tQaaMnVfQZ0d+BkwzDGDC7oVw2y8AUDnOAVBvVIR10Ea6NApIapwsrWP4veNn33vS/QE/g+gqwn5sTfGPxGgP4jcI2VxFvxq8+4wKBgQDclVdQxjPRmhJHKmla71TgYnwVDHTYaoVDFHa8ZFwmuOc87MW3GcCqlZh/aRUNGfrttEx0zV/ShUSZUnPIr7Iv6RTcp0Aj/6WwWwaqwAoTJ83YTj1rVKcWPxZuWY6g7P0Uftb6n4wqN/yr7Pn9OHJPeYB4FDZoMSvK1GrTqGohKwKBgQCw3/QDCTdSxAIRVWhdGgNIBOGg57zkN/WBK1Ec3V8b9eOgO4jucRPhcWOEteIEOMXGzi6Tb4eBEh22ooEaediMDeIMUsoK6eMAuSDXUvJ3biQAF7SZhoQ4p7mP6v5pZd8DZhnqOoYxqa3ld0dsrhWYnPGHMi/aUou3jFXMLWbp8QKBgGa4aPPliMYH4JEhb/R31We0lSHcLiGF4U7unah3d+5UVuKpRB1TMcR+a4iRr8rtGUxOlPgjl4bapqpbmi2PnAPxn9RtUlIxP8BTc1Ran5ZyB8q+DJ4JytFySYjTzbalBengc048tDII5nJNpdDE036tDyVcDEYS99i5eJHeMKYHAoGAVEYf4B/enED9xfUo1BC4YOv/qGPu+abVgBgSciFLwo/gLWZqRvFXAIdxw32VTAxyDa3jCqe8Qu3Z6Gyz9+GiLAggSnRPHp4kYOua6h0IkfimbCkyEACOQyXIDhidRUa/qTJdAO1m4SB0knU7mI16m22mFwr0GNisx/uw+RB5io8=',
+              'base64');
+            const priv = crypto.createPrivateKey(
+              { key: der, format: 'der', type: 'pkcs8' });
+            const pub = crypto.createPublicKey(priv);
+            if (pub.asymmetricKeyDetails.modulusLength
+                !== 2048) {
+              throw new Error('modulusLength');
+            }
+            const cipher = crypto.publicEncrypt(
+              { key: pub,
+                padding: crypto.constants
+                  .RSA_PKCS1_PADDING },
+              Buffer.from('hello', 'utf8'));
+            const plain = crypto.privateDecrypt(
+              { key: priv,
+                padding: crypto.constants
+                  .RSA_PKCS1_PADDING },
+              cipher).toString('utf8');
+            if (plain !== 'hello') {
+              throw new Error('RSA roundtrip ' + plain);
+            }
+            const a = crypto.generateKeyPairSync('ec',
+              { namedCurve: 'prime256v1' });
+            const b = crypto.generateKeyPairSync('ec',
+              { namedCurve: 'prime256v1' });
+            const spki = a.publicKey.export(
+              { type: 'spki', format: 'der' });
+            const aPub = crypto.createPublicKey(
+              { key: spki, format: 'der', type: 'spki' });
+            const s1 = crypto.diffieHellman(
+              { privateKey: a.privateKey,
+                publicKey: b.publicKey });
+            const s2 = crypto.diffieHellman(
+              { privateKey: b.privateKey,
+                publicKey: aPub });
+            if (!s1.equals(s2) || s1.length !== 32) {
+              throw new Error('ECDH mismatch');
+            }
+            const ecdh = crypto.createECDH('prime256v1');
+            ecdh.generateKeys();
+            if (ecdh.getPublicKey().length !== 65) {
+              throw new Error('createECDH');
+            }
+            return { class: [], list: [
+              { vod_id: '1', vod_name: 'ok' }] };
+          },
+        };
+        """#
+        let home = try await JSSpiderRuntime
+            .evaluateForTesting(script: script,
+                                action: "home")
+        let list = SpiderResultParser.object(
+            from: home)["list"] as? [[String: Any]]
+        XCTAssertEqual(list?.first?["vod_name"] as? String,
+                       "ok")
+    }
+
     func testScriptCacheMD5() {
         XCTAssertEqual(SpiderScriptCache.md5Hex(Data()),
                        "d41d8cd98f00b204e9800998ecf8427e")

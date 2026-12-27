@@ -2,6 +2,7 @@ import Foundation
 import JavaScriptCore
 import CryptoKit
 import CommonCrypto
+import Security
 
 /// Spider sources (CatPaw JS + TVBox .py).
 ///
@@ -1091,6 +1092,7 @@ enum SpiderScriptCache {
             .flatMap { try? JSONDecoder().decode(
                 Meta.self, from: $0) }
         var request = URLRequest(url: ref.scriptURL)
+        applyBasicAuth(&request, url: ref.scriptURL)
         request.timeoutInterval = 60
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
@@ -1178,9 +1180,29 @@ enum SpiderScriptCache {
         return text
     }
 
+    /// Script URLs may carry user:pass@ (private
+    /// CatPaw mirrors); URLSession does not reliably
+    /// turn that into an Authorization header.
+    private static func applyBasicAuth(
+        _ request: inout URLRequest, url: URL) {
+        guard let user = url.user, !user.isEmpty
+        else { return }
+        let password = url.password ?? ""
+        let decodedUser = user.removingPercentEncoding
+            ?? user
+        let decodedPassword =
+            password.removingPercentEncoding ?? password
+        let token = Data(
+            "\(decodedUser):\(decodedPassword)".utf8)
+            .base64EncodedString()
+        request.setValue("Basic \(token)",
+                         forHTTPHeaderField: "Authorization")
+    }
+
     private static func fetchMD5(_ url: URL) async
         -> String? {
         var request = URLRequest(url: url)
+        applyBasicAuth(&request, url: url)
         request.timeoutInterval = 10
         guard let (data, response) = try? await URLSession
             .shared.data(for: request),
@@ -1823,6 +1845,11 @@ final class JSSpiderRuntime: @unchecked Sendable {
                     .base64EncodedString()])
             case "aes":
                 return performAES(spec: spec, bytes: bytes)
+            case "rsa", "sign", "verify", "ecdh",
+                 "ecKeyPair", "ecPublicFromPrivate",
+                 "rsaPublicFromPrivate", "x509PublicKey":
+                return performAsymmetric(
+                    op: op, spec: spec, bytes: bytes)
             default:
                 return jsonString(
                     ["error": "不支持的 crypto op \(op)"])
@@ -1877,6 +1904,195 @@ final class JSSpiderRuntime: @unchecked Sendable {
             }
             return jsonString(["value": out.prefix(moved)
                 .base64EncodedString()])
+        }
+
+        // MARK: Asymmetric crypto backend
+        //
+        // Key bytes are normalized by the JS prelude:
+        // RSA PKCS#1 DER, EC P-256 X9.63. Operations
+        // run through the Security framework.
+
+        private static func secKey(
+            _ data: Data, keyType: String,
+            isPrivate: Bool) -> SecKey? {
+            let type: CFString = keyType == "ec"
+                ? kSecAttrKeyTypeECSECPrimeRandom
+                : kSecAttrKeyTypeRSA
+            let attributes: [String: Any] = [
+                kSecAttrKeyType as String: type,
+                kSecAttrKeyClass as String: isPrivate
+                    ? kSecAttrKeyClassPrivate
+                    : kSecAttrKeyClassPublic,
+            ]
+            var error: Unmanaged<CFError>?
+            return SecKeyCreateWithData(
+                data as CFData, attributes as CFDictionary,
+                &error)
+        }
+
+        private static func performAsymmetric(
+            op: String, spec: [String: Any],
+            bytes: (String) -> Data) -> String {
+            func fail(_ message: String) -> String {
+                jsonString(["error": message])
+            }
+            func ok(_ data: Data,
+                    extra: [String: Any] = [:]) -> String {
+                var dict: [String: Any] = [
+                    "value": data.base64EncodedString()]
+                for (key, value) in extra {
+                    dict[key] = value
+                }
+                return jsonString(dict)
+            }
+            switch op {
+            case "ecKeyPair":
+                let attributes: [String: Any] = [
+                    kSecAttrKeyType as String:
+                        kSecAttrKeyTypeECSECPrimeRandom,
+                    kSecAttrKeySizeInBits as String: 256,
+                ]
+                var error: Unmanaged<CFError>?
+                guard let key = SecKeyCreateRandomKey(
+                    attributes as CFDictionary, &error),
+                      let external = SecKeyCopyExternalRepresentation(
+                        key, &error) as Data?
+                else { return fail("EC 密钥生成失败") }
+                return ok(external)
+            case "ecPublicFromPrivate":
+                // dataBase64 = 32-byte private scalar.
+                // Rebuild X9.63 by importing a synthetic
+                // key is not possible without the point,
+                // so derive with CryptoKit P256.
+                let scalar = bytes("dataBase64")
+                guard let priv = try? P256.KeyAgreement
+                        .PrivateKey(rawRepresentation: scalar)
+                else { return fail("EC 私钥无效") }
+                return ok(priv.publicKey.x963Representation)
+            case "ecdh":
+                guard let priv = secKey(
+                        bytes("keyBase64"), keyType: "ec",
+                        isPrivate: true),
+                      let pub = secKey(
+                        bytes("dataBase64"), keyType: "ec",
+                        isPrivate: false)
+                else { return fail("ECDH 密钥无效") }
+                var error: Unmanaged<CFError>?
+                guard let secret = SecKeyCopyKeyExchangeResult(
+                    priv, .ecdhKeyExchangeStandard, pub,
+                    [:] as CFDictionary, &error) as Data?
+                else { return fail("ECDH 协商失败") }
+                return ok(secret)
+            case "rsaPublicFromPrivate":
+                guard let priv = secKey(
+                        bytes("keyBase64"), keyType: "rsa",
+                        isPrivate: true),
+                      let pub = SecKeyCopyPublicKey(priv)
+                else { return fail("RSA 私钥无效") }
+                var error: Unmanaged<CFError>?
+                guard let external = SecKeyCopyExternalRepresentation(
+                    pub, &error) as Data?
+                else { return fail("RSA 公钥导出失败") }
+                return ok(external)
+            case "x509PublicKey":
+                guard let cert = SecCertificateCreateWithData(
+                        nil, bytes("dataBase64") as CFData),
+                      let pub = SecCertificateCopyKey(cert)
+                else { return fail("证书解析失败") }
+                var error: Unmanaged<CFError>?
+                guard let external = SecKeyCopyExternalRepresentation(
+                    pub, &error) as Data?
+                else { return fail("证书公钥导出失败") }
+                let attrs = SecKeyCopyAttributes(pub)
+                    as? [String: Any]
+                let type = attrs?[kSecAttrKeyType as String]
+                    as? String
+                let isEC = type == (kSecAttrKeyTypeECSECPrimeRandom as String)
+                return ok(external,
+                          extra: ["keyType": isEC ? "ec" : "rsa"])
+            case "rsa":
+                let mode = (spec["mode"] as? String) ?? ""
+                let isPrivate = mode == "privateDecrypt"
+                    || mode == "privateEncrypt"
+                guard let key = secKey(
+                        bytes("keyBase64"), keyType: "rsa",
+                        isPrivate: isPrivate)
+                else { return fail("RSA 密钥无效") }
+                let padding = (spec["padding"] as? NSNumber)?
+                    .intValue ?? 1
+                let oaepHash = (spec["oaepHash"] as? String)
+                    ?? "sha1"
+                let algorithm: SecKeyAlgorithm
+                switch padding {
+                case 3:
+                    algorithm = .rsaEncryptionRaw
+                case 4:
+                    algorithm = oaepHash == "sha256"
+                        ? .rsaEncryptionOAEPSHA256
+                        : .rsaEncryptionOAEPSHA1
+                default:
+                    algorithm = .rsaEncryptionPKCS1
+                }
+                let data = bytes("dataBase64")
+                var error: Unmanaged<CFError>?
+                let encrypting = mode == "publicEncrypt"
+                    || mode == "privateEncrypt"
+                let result = encrypting
+                    ? SecKeyCreateEncryptedData(
+                        key, algorithm, data as CFData,
+                        &error)
+                    : SecKeyCreateDecryptedData(
+                        key, algorithm, data as CFData,
+                        &error)
+                guard let out = result as Data? else {
+                    return fail("RSA \(mode) 失败")
+                }
+                return ok(out)
+            case "sign", "verify":
+                let keyType = (spec["keyType"] as? String)
+                    ?? "rsa"
+                let alg = ((spec["alg"] as? String) ?? "")
+                    .lowercased()
+                let isPrivate = op == "sign"
+                guard let key = secKey(
+                        bytes("keyBase64"), keyType: keyType,
+                        isPrivate: isPrivate)
+                else { return fail("签名密钥无效") }
+                let algorithm: SecKeyAlgorithm
+                if keyType == "ec" {
+                    algorithm = alg.contains("384")
+                        ? .ecdsaSignatureMessageX962SHA384
+                        : alg.contains("512")
+                            ? .ecdsaSignatureMessageX962SHA512
+                            : .ecdsaSignatureMessageX962SHA256
+                } else {
+                    algorithm = alg.contains("384")
+                        ? .rsaSignatureMessagePKCS1v15SHA384
+                        : alg.contains("512")
+                            ? .rsaSignatureMessagePKCS1v15SHA512
+                            : alg.contains("sha1")
+                                ? .rsaSignatureMessagePKCS1v15SHA1
+                                : .rsaSignatureMessagePKCS1v15SHA256
+                }
+                var error: Unmanaged<CFError>?
+                if op == "sign" {
+                    guard let signature =
+                            SecKeyCreateSignature(
+                                key, algorithm,
+                                bytes("dataBase64") as CFData,
+                                &error) as Data?
+                    else { return fail("签名失败") }
+                    return ok(signature)
+                }
+                let valid = SecKeyVerifySignature(
+                    key, algorithm,
+                    bytes("dataBase64") as CFData,
+                    bytes("signatureBase64") as CFData,
+                    &error)
+                return jsonString(["value": valid])
+            default:
+                return fail("不支持的 crypto op \(op)")
+            }
         }
 
         // MARK: FS sandbox backend
@@ -2308,6 +2524,47 @@ extension JSSpiderRuntime.Runtime {
       default: return utf8Decode(bytes);
     }
   }
+  if (typeof G.structuredClone === 'undefined') {
+    G.structuredClone = function clone(value, seen) {
+      if (value === null || typeof value !== 'object') {
+        return value;
+      }
+      seen = seen || new Map();
+      if (seen.has(value)) return seen.get(value);
+      if (value instanceof Date) return new Date(value);
+      if (value instanceof RegExp) {
+        return new RegExp(value.source, value.flags);
+      }
+      if (value instanceof Uint8Array) {
+        return new Uint8Array(value);
+      }
+      if (value instanceof ArrayBuffer) {
+        return value.slice(0);
+      }
+      if (value instanceof Map) {
+        var map = new Map();
+        seen.set(value, map);
+        value.forEach(function (v, k) {
+          map.set(clone(k, seen), clone(v, seen));
+        });
+        return map;
+      }
+      if (value instanceof Set) {
+        var set = new Set();
+        seen.set(value, set);
+        value.forEach(function (v) {
+          set.add(clone(v, seen));
+        });
+        return set;
+      }
+      var out = Array.isArray(value) ? [] : {};
+      seen.set(value, out);
+      Object.keys(value).forEach(function (key) {
+        out[key] = clone(value[key], seen);
+      });
+      return out;
+    };
+  }
   if (typeof G.atob === 'undefined') {
     G.atob = function (s) { return latin1Decode(base64ToBytes(s)); };
   }
@@ -2470,6 +2727,94 @@ extension JSSpiderRuntime.Runtime {
     };
     PbBuffer.prototype['write' + spec[1]] = function (value, offset) {
       return writeInt(this, value, offset || 0, spec[0], spec[2]);
+    };
+  });
+  function readBigInt(buf, offset, little, signed) {
+    var value = 0n;
+    for (var i = 0; i < 8; i++) {
+      var idx = little ? offset + 7 - i : offset + i;
+      value = (value << 8n) | BigInt(buf[idx]);
+    }
+    if (signed && value >= (1n << 63n)) value -= (1n << 64n);
+    return value;
+  }
+  function writeBigInt(buf, value, offset, little) {
+    var v = BigInt(value) & ((1n << 64n) - 1n);
+    for (var i = 0; i < 8; i++) {
+      var idx = little ? offset + i : offset + 7 - i;
+      buf[idx] = Number(v & 0xffn);
+      v >>= 8n;
+    }
+    return offset + 8;
+  }
+  [['BigInt64BE', false, true], ['BigInt64LE', true, true],
+   ['BigUInt64BE', false, false],
+   ['BigUInt64LE', true, false]].forEach(function (spec) {
+    PbBuffer.prototype['read' + spec[0]] = function (offset) {
+      return readBigInt(this, offset || 0, spec[1], spec[2]);
+    };
+    PbBuffer.prototype['write' + spec[0]] =
+      function (value, offset) {
+        return writeBigInt(this, value, offset || 0, spec[1]);
+      };
+  });
+  [['FloatBE', 4, false], ['FloatLE', 4, true],
+   ['DoubleBE', 8, false], ['DoubleLE', 8, true]]
+    .forEach(function (spec) {
+      PbBuffer.prototype['read' + spec[0]] = function (offset) {
+        var view = new DataView(this.buffer,
+          this.byteOffset, this.byteLength);
+        return spec[1] === 4
+          ? view.getFloat32(offset || 0, spec[2])
+          : view.getFloat64(offset || 0, spec[2]);
+      };
+      PbBuffer.prototype['write' + spec[0]] =
+        function (value, offset) {
+          var view = new DataView(this.buffer,
+            this.byteOffset, this.byteLength);
+          if (spec[1] === 4) {
+            view.setFloat32(offset || 0, value, spec[2]);
+          } else {
+            view.setFloat64(offset || 0, value, spec[2]);
+          }
+          return (offset || 0) + spec[1];
+        };
+    });
+  PbBuffer.prototype.readUIntBE = function (offset, bytes) {
+    return readInt(this, offset, bytes, false, false);
+  };
+  PbBuffer.prototype.readUIntLE = function (offset, bytes) {
+    return readInt(this, offset, bytes, true, false);
+  };
+  PbBuffer.prototype.readIntBE = function (offset, bytes) {
+    return readInt(this, offset, bytes, false, true);
+  };
+  PbBuffer.prototype.readIntLE = function (offset, bytes) {
+    return readInt(this, offset, bytes, true, true);
+  };
+  PbBuffer.prototype.writeUIntBE = function (value, offset, bytes) {
+    return writeInt(this, value, offset, bytes, false);
+  };
+  PbBuffer.prototype.writeUIntLE = function (value, offset, bytes) {
+    return writeInt(this, value, offset, bytes, true);
+  };
+  PbBuffer.prototype.writeIntBE = function (value, offset, bytes) {
+    return writeInt(this, value, offset, bytes, false);
+  };
+  PbBuffer.prototype.writeIntLE = function (value, offset, bytes) {
+    return writeInt(this, value, offset, bytes, true);
+  };
+  [16, 32, 64].forEach(function (bits) {
+    PbBuffer.prototype['swap' + bits] = function () {
+      var size = bits / 8;
+      for (var i = 0; i + size <= this.length; i += size) {
+        for (var j = 0; j < size / 2; j++) {
+          var tmp = this[i + j];
+          this[i + j] = this[i + size - 1 - j];
+          this[i + size - 1 - j] = tmp;
+        }
+      }
+      return this;
     };
   });
   G.Buffer = PbBuffer;
@@ -2644,8 +2989,13 @@ extension JSSpiderRuntime.Runtime {
 
   // ---- EventEmitter / streams ----
   function EventEmitter() { this._events = {}; this._maxListeners = 0; }
+  function eeEvents(self) {
+    if (!self._events) self._events = {};
+    return self._events;
+  }
   EventEmitter.prototype.on = function (ev, fn) {
-    (this._events[ev] = this._events[ev] || []).push(fn);
+    var events = eeEvents(this);
+    (events[ev] = events[ev] || []).push(fn);
     return this;
   };
   EventEmitter.prototype.addListener = EventEmitter.prototype.on;
@@ -2659,20 +3009,21 @@ extension JSSpiderRuntime.Runtime {
     return this.on(ev, wrapper);
   };
   EventEmitter.prototype.off = function (ev, fn) {
-    if (!this._events[ev]) return this;
-    if (!fn) { delete this._events[ev]; return this; }
-    this._events[ev] = this._events[ev].filter(function (f) {
+    var events = eeEvents(this);
+    if (!events[ev]) return this;
+    if (!fn) { delete events[ev]; return this; }
+    events[ev] = events[ev].filter(function (f) {
       return f !== fn && f.listener !== fn;
     });
     return this;
   };
   EventEmitter.prototype.removeListener = EventEmitter.prototype.off;
   EventEmitter.prototype.removeAllListeners = function (ev) {
-    if (ev) delete this._events[ev]; else this._events = {};
+    if (ev) delete eeEvents(this)[ev]; else this._events = {};
     return this;
   };
   EventEmitter.prototype.emit = function (ev) {
-    var list = (this._events[ev] || []).slice();
+    var list = (eeEvents(this)[ev] || []).slice();
     if (ev === 'error' && list.length === 0) {
       var err = arguments[1];
       if (err instanceof Error) throw err;
@@ -2684,18 +3035,19 @@ extension JSSpiderRuntime.Runtime {
     return list.length > 0;
   };
   EventEmitter.prototype.listeners = function (ev) {
-    return (this._events[ev] || []).slice();
+    return (eeEvents(this)[ev] || []).slice();
   };
   EventEmitter.prototype.listenerCount = function (ev) {
-    return (this._events[ev] || []).length;
+    return (eeEvents(this)[ev] || []).length;
   };
   EventEmitter.prototype.setMaxListeners = function () { return this; };
   EventEmitter.prototype.getMaxListeners = function () { return 0; };
   EventEmitter.prototype.eventNames = function () {
-    return Object.keys(this._events);
+    return Object.keys(eeEvents(this));
   };
   EventEmitter.prototype.prependListener = function (ev, fn) {
-    (this._events[ev] = this._events[ev] || []).unshift(fn);
+    var events = eeEvents(this);
+    (events[ev] = events[ev] || []).unshift(fn);
     return this;
   };
   EventEmitter.prototype.prependOnceListener =
@@ -2711,6 +3063,9 @@ extension JSSpiderRuntime.Runtime {
   };
 
   function inherits(ctor, superCtor) {
+    if (!superCtor || !superCtor.prototype) {
+      superCtor = EventEmitter;
+    }
     ctor.prototype = Object.create(superCtor.prototype);
     ctor.prototype.constructor = ctor;
     ctor.super_ = superCtor;
@@ -3605,7 +3960,8 @@ extension JSSpiderRuntime.Runtime {
   };
   fsModule.lstatSync = fsModule.statSync;
   ['readFile', 'writeFile', 'mkdir', 'readdir', 'stat', 'lstat',
-   'unlink', 'rmdir', 'rename', 'access', 'appendFile'].forEach(
+   'unlink', 'rmdir', 'rm', 'rename', 'access', 'appendFile',
+   'copyFile', 'realpath'].forEach(
     function (name) {
       fsModule[name] = fsAsync(fsModule[name + 'Sync']);
     });
@@ -3613,8 +3969,9 @@ extension JSSpiderRuntime.Runtime {
     G.setTimeout(function () { cb(fsModule.existsSync(p)); }, 0);
   };
   fsModule.promises = {};
-  ['readFile', 'writeFile', 'mkdir', 'readdir', 'stat', 'unlink',
-   'rmdir', 'rename', 'access', 'appendFile'].forEach(function (name) {
+  ['readFile', 'writeFile', 'mkdir', 'readdir', 'stat', 'lstat',
+   'unlink', 'rmdir', 'rm', 'rename', 'access', 'appendFile',
+   'copyFile', 'realpath'].forEach(function (name) {
     fsModule.promises[name] = function () {
       var args = arguments;
       return Promise.resolve().then(function () {
@@ -3695,6 +4052,282 @@ extension JSSpiderRuntime.Runtime {
     if (result.error) throw new Error(result.error);
     return base64ToBytes(result.value);
   }
+  // ---- asymmetric keys (RSA / EC P-256) ----
+  // KeyObject carries normalized key bytes: RSA in
+  // PKCS#1 DER, EC in X9.63 (04||X||Y[||priv]).
+  // Swift backend does the actual operations.
+  function asn1Read(bytes, offset) {
+    var tag = bytes[offset];
+    var lenByte = bytes[offset + 1];
+    var header = 2;
+    var length = lenByte;
+    if (lenByte & 0x80) {
+      var count = lenByte & 0x7f;
+      length = 0;
+      for (var i = 0; i < count; i++) {
+        length = length * 256 + bytes[offset + 2 + i];
+      }
+      header = 2 + count;
+    }
+    return { tag: tag, start: offset + header,
+      length: length, end: offset + header + length,
+      total: header + length };
+  }
+  function asn1Children(bytes, node) {
+    var children = [];
+    var offset = node.start;
+    while (offset < node.end) {
+      var child = asn1Read(bytes, offset);
+      children.push(child);
+      offset += child.total;
+    }
+    return children;
+  }
+  function asn1OID(bytes, node) {
+    var parts = [Math.floor(bytes[node.start] / 40),
+      bytes[node.start] % 40];
+    var value = 0;
+    for (var i = node.start + 1; i < node.end; i++) {
+      value = value * 128 + (bytes[i] & 0x7f);
+      if (!(bytes[i] & 0x80)) {
+        parts.push(value); value = 0;
+      }
+    }
+    return parts.join('.');
+  }
+  function derLength(length) {
+    if (length < 128) return [length];
+    var bytes = [];
+    while (length > 0) {
+      bytes.unshift(length & 0xff);
+      length = Math.floor(length / 256);
+    }
+    return [0x80 | bytes.length].concat(bytes);
+  }
+  function derWrap(tag, content) {
+    return PbBuffer.from([tag].concat(
+      derLength(content.length),
+      Array.prototype.slice.call(content)));
+  }
+  var OID_RSA = '1.2.840.113549.1.1.1';
+  var OID_EC = '1.2.840.10045.2.1';
+  var OID_P256 = '1.2.840.10045.3.1.7';
+  function oidBytes(oid) {
+    var parts = oid.split('.').map(Number);
+    var bytes = [parts[0] * 40 + parts[1]];
+    for (var i = 2; i < parts.length; i++) {
+      var value = parts[i];
+      var encoded = [value & 0x7f];
+      value = Math.floor(value / 128);
+      while (value > 0) {
+        encoded.unshift(0x80 | (value & 0x7f));
+        value = Math.floor(value / 128);
+      }
+      bytes = bytes.concat(encoded);
+    }
+    return derWrap(0x06, bytes);
+  }
+  function algIdDER(keyType) {
+    if (keyType === 'ec') {
+      return derWrap(0x30, PbBuffer.concat([
+        oidBytes(OID_EC), oidBytes(OID_P256)]));
+    }
+    return derWrap(0x30, PbBuffer.concat([
+      oidBytes(OID_RSA),
+      PbBuffer.from([0x05, 0x00])]));
+  }
+  function pemToDER(text) {
+    var match = /-----BEGIN ([^-]+)-----([\s\S]*?)-----END/.exec(text);
+    if (!match) return null;
+    return { label: match[1].trim(),
+      der: base64ToBytes(match[2].replace(/\s/g, '')) };
+  }
+  function derToPEM(label, der) {
+    var b64 = bytesToBase64(der);
+    var lines = b64.match(/.{1,64}/g) || [];
+    return '-----BEGIN ' + label + '-----\n' +
+      lines.join('\n') + '\n-----END ' + label + '-----\n';
+  }
+  function rsaModulusBits(der, isPrivate) {
+    try {
+      var seq = asn1Read(der, 0);
+      var children = asn1Children(der, seq);
+      var modulus = children[isPrivate ? 1 : 0];
+      var length = modulus.length;
+      if (der[modulus.start] === 0) length -= 1;
+      return length * 8;
+    } catch (e) { return 2048; }
+  }
+  function makeKeyObject(kind, keyType, der) {
+    var obj = {
+      __pbKey: true,
+      type: kind,
+      asymmetricKeyType: keyType,
+      asymmetricKeyDetails: keyType === 'rsa'
+        ? { modulusLength: rsaModulusBits(
+            der, kind === 'private') }
+        : { namedCurve: 'prime256v1' },
+      _der: PbBuffer.from(der),
+      export: function (options) {
+        options = options || {};
+        var type = options.type ||
+          (kind === 'private' ? 'pkcs8' : 'spki');
+        var format = options.format || 'pem';
+        var out;
+        if (type === 'spki') {
+          var point = kind === 'private' && keyType === 'ec'
+            ? der.slice(0, 65) : der;
+          var bitString = derWrap(0x03,
+            PbBuffer.concat([PbBuffer.from([0]), point]));
+          out = derWrap(0x30, PbBuffer.concat([
+            algIdDER(keyType), bitString]));
+        } else if (type === 'pkcs8') {
+          var inner = der;
+          if (keyType === 'ec') {
+            var priv = der.slice(65);
+            var pubBits = derWrap(0xa1, derWrap(0x03,
+              PbBuffer.concat([PbBuffer.from([0]),
+                der.slice(0, 65)])));
+            inner = derWrap(0x30, PbBuffer.concat([
+              PbBuffer.from([0x02, 0x01, 0x01]),
+              derWrap(0x04, priv), pubBits]));
+          }
+          out = derWrap(0x30, PbBuffer.concat([
+            PbBuffer.from([0x02, 0x01, 0x00]),
+            algIdDER(keyType), derWrap(0x04, inner)]));
+        } else {
+          out = der;
+        }
+        if (format === 'der') return PbBuffer.from(out);
+        var label = type === 'spki' ? 'PUBLIC KEY'
+          : type === 'pkcs8' ? 'PRIVATE KEY'
+          : kind === 'private'
+            ? (keyType === 'rsa'
+              ? 'RSA PRIVATE KEY' : 'EC PRIVATE KEY')
+            : 'RSA PUBLIC KEY';
+        return derToPEM(label, out);
+      },
+    };
+    return obj;
+  }
+  function parseKeyInput(input, kind) {
+    if (input && input.__pbKey) return input;
+    var options = {};
+    var key = input;
+    if (input && typeof input === 'object' &&
+        !(input instanceof Uint8Array) &&
+        input.key !== undefined) {
+      options = input;
+      key = input.key;
+    }
+    if (key && key.__pbKey) return key;
+    var der = null;
+    var label = '';
+    if (typeof key === 'string') {
+      var pem = pemToDER(key);
+      if (pem) { der = pem.der; label = pem.label; }
+      else der = base64ToBytes(key.replace(/\s/g, ''));
+    } else if (key instanceof Uint8Array) {
+      der = key;
+      var asText = stringFromBytes(key, 'utf8');
+      var pem2 = pemToDER(asText);
+      if (pem2) { der = pem2.der; label = pem2.label; }
+    }
+    if (!der || !der.length) {
+      throw new Error('无法解析密钥');
+    }
+    var format = options.format ||
+      (label === 'PRIVATE KEY' ? 'pkcs8'
+        : label === 'PUBLIC KEY' ? 'spki'
+        : label.indexOf('RSA') === 0 ? 'pkcs1'
+        : label === 'EC PRIVATE KEY' ? 'sec1' : '');
+    var seq = asn1Read(der, 0);
+    var children = asn1Children(der, seq);
+    if (format === 'pkcs8' || (kind === 'private' &&
+        children.length >= 3 &&
+        children[1].tag === 0x30)) {
+      var algChildren = asn1Children(der, children[1]);
+      var oid = asn1OID(der, algChildren[0]);
+      var inner = der.slice(children[2].start,
+        children[2].end);
+      if (oid === OID_EC) {
+        return makeKeyObject(kind, 'ec',
+          ecPrivateToX963(inner));
+      }
+      return makeKeyObject(kind, 'rsa', inner);
+    }
+    if (format === 'spki' || (kind === 'public' &&
+        children.length === 2 &&
+        children[0].tag === 0x30 &&
+        children[1].tag === 0x03)) {
+      var alg2 = asn1Children(der, children[0]);
+      var oid2 = asn1OID(der, alg2[0]);
+      var bitContent = der.slice(children[1].start + 1,
+        children[1].end);
+      return makeKeyObject(kind,
+        oid2 === OID_EC ? 'ec' : 'rsa', bitContent);
+    }
+    if (format === 'sec1') {
+      return makeKeyObject(kind, 'ec',
+        ecPrivateToX963(der));
+    }
+    // Raw PKCS#1 (RSA) or X9.63 point (EC).
+    if (der[0] === 0x04 && (der.length === 65 ||
+        der.length === 97)) {
+      return makeKeyObject(kind, 'ec', der);
+    }
+    return makeKeyObject(kind, 'rsa', der);
+  }
+  function ecPrivateToX963(sec1) {
+    var seq = asn1Read(sec1, 0);
+    var children = asn1Children(sec1, seq);
+    var priv = sec1.slice(children[1].start,
+      children[1].end);
+    var pub = null;
+    for (var i = 2; i < children.length; i++) {
+      if (children[i].tag === 0xa1) {
+        var bits = asn1Read(sec1, children[i].start);
+        pub = sec1.slice(bits.start + 1, bits.end);
+      }
+    }
+    if (!pub) {
+      // Derive the public point via the backend.
+      var result = hostJSON(host.crypto, {
+        op: 'ecPublicFromPrivate',
+        dataBase64: bytesToBase64(priv),
+      });
+      if (result.error) throw new Error(result.error);
+      pub = base64ToBytes(result.value);
+    }
+    return PbBuffer.concat([pub, priv]);
+  }
+  function keyOpSpec(options, kind) {
+    var keyObject = parseKeyInput(
+      options && options.key !== undefined
+        ? options : options,
+      kind);
+    return { keyObject: keyObject,
+      padding: options && options.padding,
+      oaepHash: options && options.oaepHash };
+  }
+  function rsaOperation(mode, options, data) {
+    var kind = (mode === 'publicEncrypt' ||
+      mode === 'publicDecrypt') ? 'public' : 'private';
+    var spec = keyOpSpec(options, kind);
+    var bytes = typeof data === 'string'
+      ? utf8Encode(data) : data;
+    var result = hostJSON(host.crypto, {
+      op: 'rsa', mode: mode,
+      keyBase64: bytesToBase64(spec.keyObject._der),
+      keyClass: spec.keyObject.type,
+      padding: spec.padding === undefined
+        ? 1 : spec.padding,
+      oaepHash: spec.oaepHash || 'sha1',
+      dataBase64: bytesToBase64(bytes),
+    });
+    if (result.error) throw new Error(result.error);
+    return PbBuffer.from(base64ToBytes(result.value));
+  }
   function digestObject(compute) {
     var chunks = [];
     var obj = {
@@ -3735,6 +4368,31 @@ extension JSSpiderRuntime.Runtime {
       if (cb) { G.setTimeout(function () { cb(null, bytes); }, 0); }
       return bytes;
     },
+    randomInt: function (min, max, cb) {
+      if (max === undefined) { max = min; min = 0; }
+      if (typeof max === 'function') {
+        cb = max; max = min; min = 0;
+      }
+      var range = max - min;
+      var bytes = cryptoCall({ op: 'random', count: 4 });
+      var value = ((bytes[0] << 24) >>> 0) +
+        (bytes[1] << 16) + (bytes[2] << 8) + bytes[3];
+      var result = min + (range > 0 ? value % range : 0);
+      if (cb) {
+        G.setTimeout(function () { cb(null, result); }, 0);
+        return undefined;
+      }
+      return result;
+    },
+    randomFill: function (buf, cb) {
+      var result = cryptoModule.randomFillSync(buf);
+      if (cb) G.setTimeout(function () { cb(null, result); }, 0);
+    },
+    getRandomValues: function (array) {
+      array.set(cryptoCall(
+        { op: 'random', count: array.length }));
+      return array;
+    },
     randomFillSync: function (buf) {
       buf.set(cryptoCall({ op: 'random', count: buf.length }));
       return buf;
@@ -3769,8 +4427,188 @@ extension JSSpiderRuntime.Runtime {
     scryptSync: function () {
       throw new Error('crypto.scryptSync 宿主不支持');
     },
-    constants: {},
+    createPrivateKey: function (input) {
+      return parseKeyInput(input, 'private');
+    },
+    createPublicKey: function (input) {
+      if (input && input.__pbKey &&
+          input.type === 'private') {
+        var der = input.asymmetricKeyType === 'ec'
+          ? input._der.slice(0, 65) : input._der;
+        if (input.asymmetricKeyType === 'rsa') {
+          var result = hostJSON(host.crypto, {
+            op: 'rsaPublicFromPrivate',
+            keyBase64: bytesToBase64(input._der),
+          });
+          if (result.error) throw new Error(result.error);
+          der = base64ToBytes(result.value);
+        }
+        return makeKeyObject('public',
+          input.asymmetricKeyType, der);
+      }
+      return parseKeyInput(input, 'public');
+    },
+    publicEncrypt: function (options, data) {
+      return rsaOperation('publicEncrypt', options, data);
+    },
+    privateDecrypt: function (options, data) {
+      return rsaOperation('privateDecrypt', options, data);
+    },
+    publicDecrypt: function (options, data) {
+      return rsaOperation('publicDecrypt', options, data);
+    },
+    privateEncrypt: function (options, data) {
+      return rsaOperation('privateEncrypt', options, data);
+    },
+    generateKeyPairSync: function (type, options) {
+      if (type !== 'ec') {
+        throw new Error(
+          'crypto.generateKeyPairSync 只支持 ec');
+      }
+      var result = hostJSON(host.crypto,
+        { op: 'ecKeyPair' });
+      if (result.error) throw new Error(result.error);
+      var der = base64ToBytes(result.value);
+      return {
+        privateKey: makeKeyObject('private', 'ec', der),
+        publicKey: makeKeyObject('public', 'ec',
+          der.slice(0, 65)),
+      };
+    },
+    diffieHellman: function (options) {
+      var priv = parseKeyInput(options.privateKey,
+        'private');
+      var pub = parseKeyInput(options.publicKey,
+        'public');
+      var result = hostJSON(host.crypto, {
+        op: 'ecdh',
+        keyBase64: bytesToBase64(priv._der),
+        dataBase64: bytesToBase64(pub._der),
+      });
+      if (result.error) throw new Error(result.error);
+      return PbBuffer.from(base64ToBytes(result.value));
+    },
+    createECDH: function (curve) {
+      if (curve !== 'prime256v1' && curve !== 'P-256') {
+        throw new Error('createECDH 只支持 prime256v1');
+      }
+      var privateDer = null;
+      var ecdh = {
+        generateKeys: function () {
+          var result = hostJSON(host.crypto,
+            { op: 'ecKeyPair' });
+          if (result.error) throw new Error(result.error);
+          privateDer = base64ToBytes(result.value);
+          return ecdh.getPublicKey();
+        },
+        getPublicKey: function (enc) {
+          var point = privateDer.slice(0, 65);
+          return enc ? stringFromBytes(point, enc)
+            : PbBuffer.from(point);
+        },
+        getPrivateKey: function (enc) {
+          var priv = privateDer.slice(65);
+          return enc ? stringFromBytes(priv, enc)
+            : PbBuffer.from(priv);
+        },
+        setPrivateKey: function (key, enc) {
+          var priv = typeof key === 'string'
+            ? bytesFromString(key, enc) : key;
+          var result = hostJSON(host.crypto, {
+            op: 'ecPublicFromPrivate',
+            dataBase64: bytesToBase64(priv),
+          });
+          if (result.error) throw new Error(result.error);
+          privateDer = PbBuffer.concat([
+            base64ToBytes(result.value), priv]);
+        },
+        computeSecret: function (other, enc, outEnc) {
+          var point = typeof other === 'string'
+            ? bytesFromString(other, enc) : other;
+          var result = hostJSON(host.crypto, {
+            op: 'ecdh',
+            keyBase64: bytesToBase64(privateDer),
+            dataBase64: bytesToBase64(point),
+          });
+          if (result.error) throw new Error(result.error);
+          var secret = base64ToBytes(result.value);
+          return outEnc ? stringFromBytes(secret, outEnc)
+            : PbBuffer.from(secret);
+        },
+      };
+      return ecdh;
+    },
+    createSign: function (alg) {
+      return signObject(alg, true);
+    },
+    createVerify: function (alg) {
+      return signObject(alg, false);
+    },
+    X509Certificate: function (input) {
+      var der = typeof input === 'string'
+        ? (pemToDER(input) || {}).der : input;
+      var result = hostJSON(host.crypto, {
+        op: 'x509PublicKey',
+        dataBase64: bytesToBase64(der),
+      });
+      if (result.error) throw new Error(result.error);
+      this.publicKey = makeKeyObject('public',
+        result.keyType || 'rsa',
+        base64ToBytes(result.value));
+      this.raw = PbBuffer.from(der);
+    },
+    constants: {
+      RSA_PKCS1_PADDING: 1,
+      RSA_SSLV23_PADDING: 2,
+      RSA_NO_PADDING: 3,
+      RSA_PKCS1_OAEP_PADDING: 4,
+      RSA_X931_PADDING: 5,
+      RSA_PKCS1_PSS_PADDING: 6,
+    },
   };
+  function signObject(alg, signing) {
+    var chunks = [];
+    var obj = {
+      update: function (data, enc) {
+        chunks.push(typeof data === 'string'
+          ? bytesFromString(data, enc) : data);
+        return obj;
+      },
+      sign: function (options, enc) {
+        var keyObject = parseKeyInput(
+          options && options.key !== undefined
+            ? options : options, 'private');
+        var result = hostJSON(host.crypto, {
+          op: 'sign', alg: alg,
+          keyBase64: bytesToBase64(keyObject._der),
+          keyType: keyObject.asymmetricKeyType,
+          dataBase64: bytesToBase64(
+            PbBuffer.concat(chunks)),
+        });
+        if (result.error) throw new Error(result.error);
+        var signature = base64ToBytes(result.value);
+        return enc ? stringFromBytes(signature, enc)
+          : PbBuffer.from(signature);
+      },
+      verify: function (options, signature) {
+        var keyObject = parseKeyInput(
+          options && options.key !== undefined
+            ? options : options, 'public');
+        var result = hostJSON(host.crypto, {
+          op: 'verify', alg: alg,
+          keyBase64: bytesToBase64(keyObject._der),
+          keyType: keyObject.asymmetricKeyType,
+          dataBase64: bytesToBase64(
+            PbBuffer.concat(chunks)),
+          signatureBase64: bytesToBase64(signature),
+        });
+        if (result.error) throw new Error(result.error);
+        return result.value === true;
+      },
+    };
+    obj.end = function () { return obj; };
+    return obj;
+  }
   function cipherObject(alg, key, iv, encrypt) {
     var match = /^aes-(\d+)-(cbc|ecb)$/i.exec(String(alg));
     if (!match) {
@@ -4301,18 +5139,44 @@ extension JSSpiderRuntime.Runtime {
           this.run = function (value, fn) {
             var previous = store;
             store = value;
-            try { return fn(); }
-            finally { store = previous; }
+            var result;
+            try { result = fn(); }
+            catch (e) { store = previous; throw e; }
+            if (result && typeof result.then === 'function') {
+              return result.then(function (v) {
+                store = previous; return v;
+              }, function (e) {
+                store = previous; throw e;
+              });
+            }
+            store = previous;
+            return result;
           };
           this.getStore = function () { return store; };
           this.enterWith = function (value) { store = value; };
           this.disable = function () {};
+        },
+        AsyncResource: function (type, triggerAsyncId) {
+          this.type = type;
+          this._triggerAsyncId = triggerAsyncId || 0;
+          this.runInAsyncScope = function (fn, thisArg) {
+            var args = [].slice.call(arguments, 2);
+            return fn.apply(thisArg, args);
+          };
+          this.emitDestroy = function () { return this; };
+          this.asyncId = function () { return 0; };
+          this.triggerAsyncId = function () {
+            return this._triggerAsyncId;
+          };
+          this.bind = function (fn) { return fn; };
         },
         createHook: function () {
           return { enable: function () { return this; },
             disable: function () { return this; } };
         },
         executionAsyncId: function () { return 0; },
+        triggerAsyncId: function () { return 0; },
+        executionAsyncResource: function () { return {}; },
       },
       diagnostics_channel: {
         channel: function () {

@@ -199,6 +199,35 @@ final class MagnetSourcesTests: XCTestCase {
             "over18=1")
         XCTAssertNil(SiteCookieStore.mergedHeader(
             defaults: [:], saved: nil))
+        // Empty later value must not wipe saved login.
+        XCTAssertEqual(
+            SiteCookieStore.mergedHeader(
+                defaults: [:],
+                saved: "session=abc; session="),
+            "session=abc")
+    }
+
+    func testJavDBCookieHostPrioritized() {
+        let hosts = JavDBClient.prioritizedHosts(
+            ["javdb36.com", "javdb.com", "javdb37.com"]
+        ) { $0 == "javdb.com" }
+        XCTAssertEqual(
+            hosts,
+            ["javdb36.com", "javdb.com", "javdb37.com"])
+        let rotated = JavDBClient.prioritizedHosts(
+            ["a.com", "b.com", "c.com"]
+        ) { $0 == "c.com" }
+        XCTAssertEqual(rotated, ["a.com", "c.com", "b.com"])
+    }
+
+    func testParseMagnetsPercentEncoded() {
+        let html = "<a data-clipboard-text=\"magnet%3A"
+            + "%3Fxt%3Durn%3Abtih%3A"
+            + "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+            + "%26dn%3Dx\">copy</a>"
+        let episodes = JavDBClient.parseMagnets(html: html)
+        XCTAssertEqual(episodes.count, 1)
+        XCTAssertTrue(episodes[0].url.hasPrefix("magnet:"))
     }
 
     func testChallengeDetection() {

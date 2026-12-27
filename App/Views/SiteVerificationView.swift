@@ -167,6 +167,25 @@ struct SiteVerificationView: View {
                         }
                         SiteCookieStore.save(
                             header: header, host: host)
+                        // Redirects can land on www./a
+                        // mirror: save under the actual
+                        // final host too, and point
+                        // JavDB rotation at it, so the
+                        // saved session is the one
+                        // requests reuse.
+                        if let finalHost = holder.webView?
+                            .url?.host?.lowercased(),
+                           finalHost != host {
+                            SiteCookieStore.save(
+                                header: header,
+                                host: finalHost)
+                            if source.kind == "javdb" {
+                                JavDBClient.workingHost =
+                                    finalHost
+                            }
+                        } else if source.kind == "javdb" {
+                            JavDBClient.workingHost = host
+                        }
                         saved = true
                         PBHaptics.success()
                         toast = .ok(

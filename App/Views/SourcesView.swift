@@ -36,6 +36,11 @@ struct SourcesView: View {
     @State private var page = 1
     @State private var pageCount = 1
     @State private var loadingList = false
+    /// Load generation: a source switch / admin hot
+    /// update cancels the .task mid-flight; the stale
+    /// load must not show "cancelled" nor block the
+    /// fresh load via loadingList (LTX 无内容 report).
+    @State private var loadGeneration = 0
     @State private var navPath: [SourceVideo] = []
     /// JSON mirror of navPath in scene storage, restored
     /// after process death (see NavigationRestoration).
@@ -559,7 +564,16 @@ struct SourcesView: View {
             return
         }
         applyStoredCategory(for: source)
-        categories = await store.categories(for: source)
+        loadGeneration += 1
+        let generation = loadGeneration
+        let fetched = await store.categories(
+            for: source)
+        // A newer reload (source switch / hot update)
+        // superseded this one while fetching.
+        guard generation == loadGeneration,
+              store.currentSource?.id == source.id
+        else { return }
+        categories = fetched
         if categories.isEmpty {
             // Fetch failed (or source offers none): show
             // 全部 for now but keep the stored category,
@@ -579,30 +593,68 @@ struct SourcesView: View {
         await loadList(reset: true)
     }
 
-    private func loadList(reset: Bool) async {
+    private func loadList(reset: Bool,
+                          isRetry: Bool = false) async {
         guard let source = store.currentSource,
-              !loadingList, !searched else { return }
+              !searched else { return }
         if reset {
             page = 1
             pageCount = 1
         } else {
-            guard page < pageCount else { return }
+            guard !loadingList, page < pageCount
+            else { return }
             page += 1
         }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let category = categoryID
+        let requestedPage = page
         loadingList = true
         do {
             let outcome = try await store.list(
-                source: source, categoryID: categoryID,
-                page: page)
+                source: source, categoryID: category,
+                page: requestedPage)
+            guard generation == loadGeneration else {
+                return
+            }
             results = reset ? outcome.videos
                 : results + outcome.videos
             pageCount = outcome.pageCount
             errors = []
         } catch {
+            guard generation == loadGeneration else {
+                return
+            }
+            if Self.isCancellation(error) {
+                // Superseded by a source switch: the
+                // fresh .task reloads; never surface
+                // "cancelled" as a source error. If
+                // nothing superseded us (task cancelled
+                // by view churn), retry once detached.
+                loadingList = false
+                if !isRetry,
+                   store.currentSource?.id == source.id,
+                   results.isEmpty {
+                    Task {
+                        await loadList(
+                            reset: true, isRetry: true)
+                    }
+                }
+                return
+            }
             errors = ["\(source.name)：\(error.localizedDescription)"]
             if reset { results = [] }
         }
-        loadingList = false
+        if generation == loadGeneration {
+            loadingList = false
+        }
+    }
+
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain
+            && ns.code == NSURLErrorCancelled
     }
 
     private func runSearch() {

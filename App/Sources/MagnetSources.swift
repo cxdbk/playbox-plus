@@ -157,8 +157,13 @@ enum SiteCookieStore {
                 guard !name.isEmpty else { continue }
                 if values[name] == nil {
                     order.append(name)
+                    values[name] = value
+                } else if !value.isEmpty {
+                    // An empty Set-Cookie on a later
+                    // response must not wipe the saved
+                    // verification/login value.
+                    values[name] = value
                 }
-                values[name] = value
             }
         }
         guard !order.isEmpty else { return nil }
@@ -926,7 +931,7 @@ enum JavDBClient {
     /// Last domain that actually served a page, so a
     /// blocked first domain is not retried on every
     /// list/search/detail request.
-    private static var workingHost: String? {
+    static var workingHost: String? {
         get {
             UserDefaults.standard
                 .string(forKey: workingHostKey)
@@ -999,6 +1004,22 @@ enum JavDBClient {
             custom: customDomain,
             apiBase: source?.apiBase,
             working: workingHost)
+    }
+
+    /// Hosts holding a saved verification cookie go
+    /// first (custom domain still outranks): rotating
+    /// to a mirror without the login cookie returns a
+    /// 200 login page with no magnets, which used to
+    /// end the rotation as "verified but no magnets".
+    static func prioritizedHosts(
+        _ hosts: [String],
+        hasCookie: (String) -> Bool) -> [String] {
+        guard hosts.count > 1 else { return hosts }
+        let head = Array(hosts.prefix(1))
+        let rest = Array(hosts.dropFirst())
+        return head
+            + rest.filter(hasCookie)
+            + rest.filter { !hasCookie($0) }
     }
 
     /// The domain 过验证 opens and whose cookie status
@@ -1081,9 +1102,13 @@ enum JavDBClient {
     /// it is the one with a different fix.
     static func fetchPage(
         path: String, source: VideoSource?,
-        preferredHost: String? = nil)
+        preferredHost: String? = nil,
+        accept: ((String) -> Bool)? = nil)
         async throws -> String {
-        var hosts = candidateHosts(source: source)
+        var hosts = prioritizedHosts(
+            candidateHosts(source: source)) {
+            SiteCookieStore.hasSaved(host: $0)
+        }
         if let preferredHost,
            let host = normalizedHost(preferredHost),
            !hosts.contains(host) {
@@ -1126,6 +1151,19 @@ enum JavDBClient {
                                 + "（\(host)）"])
                     continue
                 }
+                if let accept, !accept(body) {
+                    // 200 but not the content we need
+                    // (login wall / no magnets on this
+                    // mirror): keep rotating instead of
+                    // reporting empty as final.
+                    lastError = NSError(
+                        domain: "JavDB", code: -1,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "JavDB 该域名没解析到内容"
+                                + "（\(host)），已换域名重试"])
+                    continue
+                }
                 workingHost = host
                 return body
             } catch {
@@ -1163,7 +1201,11 @@ enum JavDBClient {
         let path = page > 1
             ? basePath + "?page=\(page)" : basePath
         let html = try await fetchPage(
-            path: path, source: source)
+            path: path, source: source,
+            accept: {
+                !parseCards(html: $0, source: source)
+                    .isEmpty
+            })
         let videos = parseCards(html: html, source: source)
         if videos.isEmpty {
             throw emptyError()
@@ -1229,7 +1271,8 @@ enum JavDBClient {
         async throws -> [Episode] {
         let html = try await fetchPage(
             path: path, source: source,
-            preferredHost: preferredHost)
+            preferredHost: preferredHost,
+            accept: { !parseMagnets(html: $0).isEmpty })
         let episodes = parseMagnets(html: html)
         if episodes.isEmpty {
             throw NSError(
@@ -1337,8 +1380,17 @@ enum JavDBClient {
     /// Magnet/ed2k links on a detail page, labelled with
     /// size and subtitle markers from nearby markup.
     static func parseMagnets(html: String) -> [Episode] {
-        let decoded = html
+        var decoded = html
             .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&#38;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+        // Some detail markup percent-encodes the whole
+        // magnet (data-clipboard-text / share links).
+        if !decoded.lowercased().contains("magnet:?"),
+           decoded.lowercased().contains("magnet%3a") {
+            decoded = decoded.removingPercentEncoding
+                ?? decoded
+        }
         let ns = decoded as NSString
         var seen = Set<String>()
         var out: [Episode] = []

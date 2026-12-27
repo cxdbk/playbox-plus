@@ -263,6 +263,53 @@ enum SpiderSources {
             from: SpiderResultParser.object(from: config))
     }
 
+    /// Raw HTTP into a CatPaw bundle handler, for the
+    /// 配置中心 local server. Returns status/headers/
+    /// body bytes exactly as the bundle produced them.
+    struct HTTPResult: Sendable {
+        var status: Int
+        var headers: [String: String]
+        var body: Data
+    }
+
+    static func http(source: VideoSource, method: String,
+                     path: String,
+                     headers: [String: String],
+                     body: Data) async throws
+        -> HTTPResult {
+        guard source.kind == "js",
+              let ref = ref(for: source) else {
+            throw error("配置中心只支持 CatPaw JS 源")
+        }
+        let raw = try await JSSpiderRuntime.shared.call(
+            ref: ref, action: "http",
+            args: ["method": method, "path": path,
+                   "headers": headers,
+                   "bodyBase64": body.base64EncodedString()])
+        let object = SpiderResultParser.object(from: raw)
+        var outHeaders: [String: String] = [:]
+        if let dict = object["headers"] as? [String: Any] {
+            for (key, value) in dict {
+                if let text = value as? String {
+                    outHeaders[key] = text
+                } else if let list = value as? [Any] {
+                    outHeaders[key] = list
+                        .map { "\($0)" }
+                        .joined(separator: ", ")
+                } else {
+                    outHeaders[key] = "\(value)"
+                }
+            }
+        }
+        return HTTPResult(
+            status: (object["status"] as? NSNumber)?
+                .intValue ?? 200,
+            headers: outHeaders,
+            body: Data(base64Encoded:
+                object["bodyBase64"] as? String ?? "")
+                ?? Data())
+    }
+
     // MARK: - Source operations (store-facing)
 
     /// Home result is reused for categories + the
@@ -3664,7 +3711,7 @@ extension JSSpiderRuntime.Runtime {
     return new FakeServer(handler);
   };
 
-  function syntheticRequest(method, path, bodyText, headers) {
+  function syntheticRequest(method, path, bodyBytes, headers) {
     var req = new PbStream();
     req.method = method;
     req.url = path;
@@ -3693,7 +3740,7 @@ extension JSSpiderRuntime.Runtime {
       if (emitted) return;
       emitted = true;
       queueMicrotask(function () {
-        if (bodyText) req.emit('data', PbBuffer.from(bodyText));
+        if (bodyBytes && bodyBytes.length) req.emit('data', PbBuffer.from(bodyBytes));
         req.complete = true;
         req.emit('end');
       });
@@ -3716,7 +3763,7 @@ extension JSSpiderRuntime.Runtime {
     req.resume = function () { emitBody(); return req; };
     req.read = function () {
       emitBody();
-      return bodyText ? PbBuffer.from(bodyText) : null;
+      return bodyBytes && bodyBytes.length ? PbBuffer.from(bodyBytes) : null;
     };
     return req;
   }
@@ -3777,12 +3824,14 @@ extension JSSpiderRuntime.Runtime {
         res.writableEnded = true;
         res.finished = true;
         res.headersSent = true;
-        var body = PbBuffer.concat(chunks).toString('utf8');
+        var rawBody = PbBuffer.concat(chunks);
+        var body = rawBody.toString('utf8');
         queueMicrotask(function () {
           res.emit('finish');
           res.emit('close');
           onEnd({
             status: res.statusCode, headers: headers, body: body,
+            bodyBase64: bytesToBase64(rawBody),
           });
           if (cb) cb();
         });
@@ -3801,18 +3850,32 @@ extension JSSpiderRuntime.Runtime {
     res.connection = res.socket;
     return res;
   }
-  function dispatchHTTP(method, path, bodyObject) {
+  // Raw HTTP dispatch for the CatPaw 配置中心 local
+  // server: any method/path/headers/body bytes go to
+  // the bundle handler, response bytes come back.
+  function dispatchRaw(method, path, headers, bodyBytes) {
     if (pbInject) {
+      var payload = undefined;
+      var text = bodyBytes && bodyBytes.length
+        ? stringFromBytes(bodyBytes, 'utf8') : '';
+      if (text) {
+        try { payload = JSON.parse(text); }
+        catch (e) { payload = text; }
+      }
       return Promise.resolve(pbInject({
         method: method, url: path,
-        payload: bodyObject || {},
-        headers: { 'content-type': 'application/json' },
+        payload: payload,
+        headers: headers || {},
       })).then(function (result) {
+        var body = typeof result.body === 'string'
+          ? result.body
+          : result.body === undefined || result.body === null
+            ? '' : JSON.stringify(result.body);
         return {
           status: result.statusCode || result.status || 200,
           headers: result.headers || {},
-          body: typeof result.body === 'string'
-            ? result.body : JSON.stringify(result.body || {}),
+          body: body,
+          bodyBase64: bytesToBase64(utf8Encode(body)),
         };
       });
     }
@@ -3825,19 +3888,14 @@ extension JSSpiderRuntime.Runtime {
         'CatPaw bundle 未注册 HTTP handler' +
         '（catServerFactory 未被调用，无法分发 ' + path + '）'));
     }
-    var bodyText = bodyObject === undefined
-      ? '' : JSON.stringify(bodyObject);
-    var headers = {
-      host: '127.0.0.1:9988',
-      'user-agent': 'PlayBoxPlus-iOS',
-      accept: 'application/json',
-    };
-    if (bodyText) {
-      headers['content-type'] = 'application/json';
-      headers['content-length'] = String(utf8Encode(bodyText).length);
+    headers = headers || {};
+    if (!headers.host) headers.host = '127.0.0.1:9988';
+    if (bodyBytes && bodyBytes.length &&
+        !headers['content-length']) {
+      headers['content-length'] = String(bodyBytes.length);
     }
     return new Promise(function (resolve, reject) {
-      var req = syntheticRequest(method, path, bodyText, headers);
+      var req = syntheticRequest(method, path, bodyBytes, headers);
       var res = syntheticResponse(resolve);
       req.res = res; res.req = req;
       try {
@@ -3847,6 +3905,19 @@ extension JSSpiderRuntime.Runtime {
         }
       } catch (e) { reject(e); }
     });
+  }
+
+  function dispatchHTTP(method, path, bodyObject) {
+    var bodyText = bodyObject === undefined
+      ? '' : JSON.stringify(bodyObject);
+    var headers = {
+      host: '127.0.0.1:9988',
+      'user-agent': 'PlayBoxPlus-iOS',
+      accept: 'application/json',
+    };
+    if (bodyText) headers['content-type'] = 'application/json';
+    return dispatchRaw(method, path, headers,
+      bodyText ? utf8Encode(bodyText) : null);
   }
 
   // ---- node builtin shims ----
@@ -5325,6 +5396,17 @@ extension JSSpiderRuntime.Runtime {
     return result;
   }
   async function catpawCall(action, args, site) {
+    if (action === 'http') {
+      var raw = await dispatchRaw(
+        args.method || 'GET', args.path || '/',
+        args.headers || {},
+        args.bodyBase64 ? base64ToBytes(args.bodyBase64)
+          : null);
+      return {
+        status: raw.status, headers: raw.headers,
+        bodyBase64: raw.bodyBase64,
+      };
+    }
     var path, method = 'POST', body = args || {};
     if (action === 'config') {
       path = '/config'; method = 'GET'; body = undefined;

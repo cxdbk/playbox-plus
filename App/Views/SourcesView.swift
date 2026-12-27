@@ -1403,6 +1403,7 @@ struct SourceManageView: View {
     @State private var toast: PBToast?
     @State private var tokenInputs: [UUID: String] = [:]
     @State private var verifySource: VideoSource?
+    @State private var configSource: VideoSource?
     @State private var verifyRefresh = 0
 
     // Sections split out of body (CI #139): one giant
@@ -1419,6 +1420,9 @@ struct SourceManageView: View {
             SiteVerificationView(source: source) {
                 verifyRefresh += 1
             }
+        }
+        .sheet(item: $configSource) { source in
+            CatPawConfigCenterView(source: source)
         }
         .navigationTitle("源管理")
         .toolbar { EditButton() }
@@ -1495,7 +1499,8 @@ struct SourceManageView: View {
                     tokenInput: tokenBinding(source.id),
                     toast: $toast,
                     verifyRefresh: $verifyRefresh,
-                    onVerify: { verifySource = source })
+                    onVerify: { verifySource = source },
+                    onConfig: { configSource = source })
             }
             .onMove { store.move(from: $0, to: $1) }
             .onDelete { store.delete(at: $0) }
@@ -1546,6 +1551,7 @@ private struct SourceManageRow: View {
     @Binding var toast: PBToast?
     @Binding var verifyRefresh: Int
     let onVerify: () -> Void
+    let onConfig: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1565,6 +1571,17 @@ private struct SourceManageRow: View {
             SourceVerifyRow(source: source,
                             verifyRefresh: verifyRefresh,
                             onVerify: onVerify)
+            if source.kind == "js" {
+                Button {
+                    onConfig()
+                } label: {
+                    Label("配置中心（扫码配置/网盘登录）",
+                          systemImage: "qrcode")
+                        .font(.caption)
+                }
+                .accessibilityIdentifier(
+                    "source-config-center-\(source.name)")
+            }
         }
         .padding(.vertical, 4)
     }

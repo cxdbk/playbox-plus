@@ -548,4 +548,88 @@ final class JSSpiderRuntimeTests: XCTestCase {
         XCTAssertEqual(SpiderSources.maxScriptBytes,
                        24 * 1024 * 1024)
     }
+
+    func testConfigCenterRawHTTPDispatch() async throws {
+        let script = #"""
+        globalThis.websiteBundle = '<html>cfg</html>';
+        function handler(req, res) {
+          let body = '';
+          req.on('data', (c) => { body += c.toString(); });
+          req.on('end', () => {
+            if (req.url === '/') {
+              res.writeHead(200,
+                {'content-type': 'text/html'});
+              res.end('<html>配置中心</html>');
+            } else if (req.url === '/api/qr') {
+              res.writeHead(200,
+                {'content-type': 'application/json'});
+              res.end(JSON.stringify(
+                {echo: JSON.parse(body || '{}').code}));
+            } else {
+              res.writeHead(404, {});
+              res.end('nope');
+            }
+          });
+        }
+        module.exports = { start: async (config) => {
+          const server =
+            config.catServerFactory(handler, {});
+          server.listen(9988, '127.0.0.1');
+          return server;
+        } };
+        """#
+        let page = SpiderResultParser.object(
+            from: try await JSSpiderRuntime
+                .evaluateForTesting(
+                    script: script, action: "http",
+                    args: ["method": "GET", "path": "/",
+                           "headers": [:],
+                           "bodyBase64": ""]))
+        XCTAssertEqual(
+            (page["status"] as? NSNumber)?.intValue, 200)
+        let html = String(
+            decoding: Data(base64Encoded:
+                page["bodyBase64"] as? String ?? "")
+                ?? Data(), as: UTF8.self)
+        XCTAssertTrue(html.contains("配置中心"))
+        let post = SpiderResultParser.object(
+            from: try await JSSpiderRuntime
+                .evaluateForTesting(
+                    script: script, action: "http",
+                    args: ["method": "POST",
+                           "path": "/api/qr",
+                           "headers": ["content-type":
+                               "application/json"],
+                           "bodyBase64": Data(
+                               "{\"code\":7}".utf8)
+                               .base64EncodedString()]))
+        let echoed = String(
+            decoding: Data(base64Encoded:
+                post["bodyBase64"] as? String ?? "")
+                ?? Data(), as: UTF8.self)
+        XCTAssertTrue(echoed.contains("7"))
+    }
+
+    func testConfigServerParseSerialize() {
+        let raw = Data(
+            ("POST /api/qr?x=1 HTTP/1.1\r\n"
+             + "Host: 127.0.0.1:9988\r\n"
+             + "Content-Length: 2\r\n\r\nok").utf8)
+        let request = CatPawConfigServer.parse(raw)
+        XCTAssertEqual(request?.method, "POST")
+        XCTAssertEqual(request?.path, "/api/qr?x=1")
+        XCTAssertEqual(request?.body, Data("ok".utf8))
+        XCTAssertNil(CatPawConfigServer.parse(
+            Data("GET / HTTP/1.1\r\n".utf8)))
+        let response = CatPawConfigServer.serialize(
+            status: 200,
+            headers: ["content-type": "text/html",
+                      "content-length": "999"],
+            body: Data("hi".utf8))
+        let text = String(decoding: response,
+                          as: UTF8.self)
+        XCTAssertTrue(text.hasPrefix("HTTP/1.1 200 OK"))
+        XCTAssertTrue(text.contains("Content-Length: 2"))
+        XCTAssertTrue(text.hasSuffix("hi"))
+    }
 }

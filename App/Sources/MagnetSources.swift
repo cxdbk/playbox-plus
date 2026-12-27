@@ -1200,8 +1200,8 @@ enum JavDBClient {
         // admin server is not (anonymous fetch, no
         // captcha bypass). Direct rotation below is
         // the fallback when the backend is down.
-        if let body = try? await fetchViaBackend(
-            path: path),
+        if let body = try? await LTXClient
+            .fetchViaBackend(path: path),
            !isRegionBlocked(html: body),
            accept?(body) ?? true {
             return body

@@ -1,5 +1,62 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
+
+/// Folder picker presented directly from the topmost view
+/// controller. SwiftUI's fileImporter attached inside the
+/// keep-alive tab stacks could silently never present
+/// (tap 挂载文件夹， nothing happens) because the section
+/// also exists in a hidden stack. UIKit presentation from
+/// the visible window always shows; asCopy=false keeps
+/// the security-scoped authorization for the bookmark.
+final class FolderPickerPresenter: NSObject,
+    UIDocumentPickerDelegate {
+    static let shared = FolderPickerPresenter()
+    private var completion: ((URL?) -> Void)?
+
+    func present(completion: @escaping (URL?) -> Void) {
+        self.completion = completion
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.folder], asCopy: false)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        picker.modalPresentationStyle = .formSheet
+        guard let top = Self.topViewController() else {
+            completion(nil)
+            self.completion = nil
+            return
+        }
+        top.present(picker, animated: true)
+    }
+
+    func documentPicker(
+        _ controller: UIDocumentPickerViewController,
+        didPickDocumentsAt urls: [URL]) {
+        completion?(urls.first)
+        completion = nil
+    }
+
+    func documentPickerWasCancelled(
+        _ controller: UIDocumentPickerViewController) {
+        completion?(nil)
+        completion = nil
+    }
+
+    private static func topViewController()
+        -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let window = scenes
+            .flatMap(\.windows)
+            .first { $0.isKeyWindow }
+            ?? scenes.flatMap(\.windows).first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+}
 
 /// v1.8.73: 挂载文件夹 section (top of 已下载文件 page) +
 /// per-folder video list. Picking a folder authorizes it
@@ -12,7 +69,6 @@ import UniformTypeIdentifiers
 /// carries only the mount id — never the bookmark.
 struct MountedFoldersSection<Route: Hashable>: View {
     @ObservedObject private var mounts = MountedFolderStore.shared
-    @State private var showingPicker = false
     @State private var removeTarget: MountedFolder?
     @State private var showRemoveConfirm = false
     @Binding var toast: PBToast?
@@ -33,7 +89,17 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 Spacer()
                 Button {
                     PBHaptics.tap()
-                    showingPicker = true
+                    FolderPickerPresenter.shared.present { url in
+                        guard let url else { return }
+                        if let error = mounts.add(url: url) {
+                            PBHaptics.warning()
+                            toast = .warn(error)
+                        } else {
+                            PBHaptics.success()
+                            toast = .ok(
+                                "已挂载「\(url.lastPathComponent)」")
+                        }
+                    }
                 } label: {
                     Label("挂载文件夹", systemImage: "folder.badge.plus")
                         .font(.subheadline)
@@ -46,7 +112,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
             .padding(.bottom, 6)
 
             if mounts.folders.isEmpty {
-                Text("选手机里的文件夹挂载进来，直接列出里面的视频播放，不用拷贝。授权会记住，重启 App 还在。")
+                Text("选手机里的文件夹挂载进来，直接列出里面的视频播放，不用拷贝。点「挂载文件夹」后进入要挂载的文件夹，再点右上角「打开」。授权会记住，重启 App 还在。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 20)
@@ -58,24 +124,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
                         .overlay(Color.white.opacity(0.12))
                         .padding(.leading, 20)
                 }
-            }
-        }
-        .fileImporter(
-            isPresented: $showingPicker,
-            allowedContentTypes: [.folder]
-        ) { result in
-            switch result {
-            case .success(let url):
-                if let error = mounts.add(url: url) {
-                    PBHaptics.warning()
-                    toast = .warn(error)
-                } else {
-                    PBHaptics.success()
-                    toast = .ok("已挂载「\(url.lastPathComponent)」")
-                }
-            case .failure(let error):
-                PBHaptics.warning()
-                toast = .warn("挂载失败：\(error.localizedDescription)")
             }
         }
         .confirmationDialog(

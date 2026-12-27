@@ -32,19 +32,27 @@ struct SiteVerificationView: View {
         baseURL?.host ?? ""
     }
 
+    // Split out of body (CI #139): the inline
+    // concatenation made the whole body expression
+    // too complex for the type checker.
+    private var headerMessage: String {
+        var text = "在下方网页里自己过验证 / 登录，完成后点"
+            + "「保存验证 cookie」。之后该源请求会"
+            + "复用这份 cookie（存钥匙串，不回显）。"
+        if source.kind == "javdb" {
+            text += "当前打开域名：\(host)。若页面显示"
+                + "版权/地区禁止访问，是当前节点地区"
+                + "被封，不是验证问题：请换一个地区"
+                + "的节点，或回源管理给 JavDB 填一个"
+                + "能打开的自定义域名再来过验证。"
+        }
+        return text
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Text("在下方网页里自己过验证 / 登录，完成后点"
-                     + "「保存验证 cookie」。之后该源请求会"
-                     + "复用这份 cookie（存钥匙串，不回显）。"
-                     + (source.kind == "javdb"
-                        ? "当前打开域名：\(host)。若页面显示"
-                          + "版权/地区禁止访问，是当前节点地区"
-                          + "被封，不是验证问题：请换一个地区"
-                          + "的节点，或回源管理给 JavDB 填一个"
-                          + "能打开的自定义域名再来过验证。"
-                        : ""))
+                Text(headerMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity,
@@ -60,33 +68,7 @@ struct SiteVerificationView: View {
                         .padding()
                     Spacer()
                 }
-                HStack(spacing: 10) {
-                    Button {
-                        saveCookies()
-                    } label: {
-                        Label(saved
-                              ? "已保存，可重新保存"
-                              : "保存验证 cookie",
-                              systemImage: "key.fill")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.pbProminent())
-                    .accessibilityIdentifier(
-                        "site-verify-save")
-                    Button(role: .destructive) {
-                        SiteCookieStore.clear(host: host)
-                        saved = false
-                        toast = .ok("已清除保存的 cookie")
-                    } label: {
-                        Label("清除", systemImage: "trash")
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.pbBordered())
-                    .accessibilityIdentifier(
-                        "site-verify-clear")
-                }
-                .padding(12)
+                actionRow
             }
             .pbToast($toast)
             .navigationTitle("\(source.name) 过验证")
@@ -110,6 +92,36 @@ struct SiteVerificationView: View {
                     host: host)
             }
         }
+    }
+
+    private var actionRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                saveCookies()
+            } label: {
+                Label(saved
+                      ? "已保存，可重新保存"
+                      : "保存验证 cookie",
+                      systemImage: "key.fill")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.pbProminent())
+            .accessibilityIdentifier(
+                "site-verify-save")
+            Button(role: .destructive) {
+                SiteCookieStore.clear(host: host)
+                saved = false
+                toast = .ok("已清除保存的 cookie")
+            } label: {
+                Label("清除", systemImage: "trash")
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.pbBordered())
+            .accessibilityIdentifier(
+                "site-verify-clear")
+        }
+        .padding(12)
     }
 
     private func saveCookies(

@@ -1210,8 +1210,8 @@ final class VLCBackend: NSObject, PlayerBackend,
                 videoHeight: Int(player.videoSize.height))
             let path = NSTemporaryDirectory()
                 + "playbox-vr-snapshot.jpg"
-            player.saveVideoSnapshotAt(
-                path,
+            player.saveVideoSnapshot(
+                at: path,
                 withWidth: Int32(size.width),
                 andHeight: Int32(size.height))
         }

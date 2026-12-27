@@ -312,7 +312,7 @@ struct SourcesView: View {
         let configured = VideoSourceStore.isConfigured(source)
         return Button {
             store.selectedID = source.id
-            if !source.enabled, configured,
+            if !source.enabled, !source.apiBase.isEmpty,
                let index = store.sources.firstIndex(
                    where: { $0.id == source.id }) {
                 store.sources[index].enabled = true
@@ -1596,8 +1596,7 @@ private struct SourceManageRow: View {
             Spacer()
             Toggle("", isOn: $source.enabled)
                 .labelsHidden()
-                .disabled(
-                    !VideoSourceStore.isConfigured(source))
+                .disabled(source.apiBase.isEmpty)
                 .accessibilityIdentifier(
                     "source-toggle-\(source.name)")
         }

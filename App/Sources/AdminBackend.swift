@@ -363,11 +363,12 @@ final class AdminBackend: ObservableObject {
                     updated.note = item.note
                 }
                 if VideoSourceStore.isTokenKind(kind) {
-                    // 没填 token 的 ONE/TXVlog 不能被
-                    // 热更新打开抢占当前源；填了 token
-                    // 后源管理保存时会自动启用。
-                    updated.enabled = VideoSourceStore
-                        .isConfigured(updated)
+                    // 后台推了接口域名的 ONE/TXVlog
+                    // 直接启用可选（用户反馈选不了）；
+                    // 没填 token 时加载会明确提示，
+                    // 不再强制禁用。选中状态不被抢占：
+                    // currentSource 仍优先 selectedID。
+                    updated.enabled = true
                 } else if wasUnconfigured {
                     updated.enabled = true
                 }
@@ -378,8 +379,7 @@ final class AdminBackend: ObservableObject {
                     enabled: true, preset: true,
                     kind: kind, note: item.note)
                 if VideoSourceStore.isTokenKind(kind) {
-                    created.enabled = VideoSourceStore
-                        .isConfigured(created)
+                    created.enabled = true
                 }
                 source = created
             }

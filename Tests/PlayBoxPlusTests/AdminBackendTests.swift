@@ -76,6 +76,23 @@ final class AdminBackendTests: XCTestCase {
                        "maccms")
     }
 
+    func testMergeOneEnabledWithoutToken() {
+        // 后台推 ONE 接口域名后必须可选：没填 token
+        // 也不能被合并逻辑强制禁用（用户反馈选不了）。
+        let preset = VideoSource(
+            name: "ONE", apiBase: "https://old.example.com",
+            enabled: false, preset: true, kind: "one")
+        let remote = [AdminRemoteSource(
+            id: "one-preset", name: "ONE", type: "one",
+            url: "https://api.example.com", note: "",
+            sort: 92)]
+        let result = AdminBackend.merge(
+            existing: [preset], remote: remote, mapping: [:])
+        XCTAssertEqual(result.sources.count, 1)
+        XCTAssertEqual(result.sources[0].id, preset.id)
+        XCTAssertTrue(result.sources[0].enabled)
+    }
+
     func testAnnouncementReadKeyTracksContent() {
         let first = AdminAnnouncement(
             id: "a1", title: "公告", content: "第一版")

@@ -632,4 +632,25 @@ final class JSSpiderRuntimeTests: XCTestCase {
         XCTAssertTrue(text.contains("Content-Length: 2"))
         XCTAssertTrue(text.hasSuffix("hi"))
     }
+
+    /// Regression: start() must not return before the
+    /// listener is ready, or the first connection is
+    /// refused. Non-JS source makes the handler 502,
+    /// which still proves the socket accepted us.
+    func testConfigServerStartWaitsReady() async throws {
+        let source = VideoSource(
+            name: "ready-probe", apiBase: "")
+        try await CatPawConfigServer.shared
+            .start(source: source)
+        defer { CatPawConfigServer.shared.stop() }
+        var request = URLRequest(
+            url: CatPawConfigServer.shared.url)
+        request.timeoutInterval = 5
+        let (_, response) = try await URLSession(
+            configuration: .ephemeral)
+            .data(for: request)
+        XCTAssertEqual(
+            (response as? HTTPURLResponse)?.statusCode,
+            502)
+    }
 }

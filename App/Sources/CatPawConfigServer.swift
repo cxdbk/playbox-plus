@@ -29,14 +29,20 @@ final class CatPawConfigServer: @unchecked Sendable {
     }
 
     /// Start (or reuse) the server for `source`.
-    /// Throws a Chinese message when the port is busy.
-    func start(source: VideoSource) throws {
-        lock.lock(); defer { lock.unlock() }
-        if listener != nil, sourceID == source.id {
+    /// Returns only after the listener is `.ready`
+    /// (actually accepting connections): NWListener
+    /// binds asynchronously, so returning right after
+    /// `start(queue:)` let the web view / tests hit
+    /// connection-refused on 127.0.0.1:9988.
+    /// Throws a Chinese message when the port is busy
+    /// or the listener fails / times out.
+    func start(source: VideoSource) async throws {
+        // Locking lives in sync helpers: NSLock is
+        // unavailable from async contexts.
+        if let existing = existingListener(for: source) {
+            try await Self.waitReady(existing)
             return
         }
-        listener?.cancel()
-        listener = nil
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(
@@ -53,9 +59,93 @@ final class CatPawConfigServer: @unchecked Sendable {
         newListener.newConnectionHandler = { [weak self] conn in
             self?.handle(conn, source: source)
         }
+        install(newListener, source: source)
         newListener.start(queue: .global(qos: .userInitiated))
+        do {
+            try await Self.waitReady(newListener)
+        } catch {
+            clear(ifSame: newListener)
+            newListener.cancel()
+            throw error
+        }
+    }
+
+    private func existingListener(
+        for source: VideoSource) -> NWListener? {
+        lock.lock(); defer { lock.unlock() }
+        guard let listener, sourceID == source.id
+        else { return nil }
+        return listener
+    }
+
+    private func install(_ newListener: NWListener,
+                         source: VideoSource) {
+        lock.lock(); defer { lock.unlock() }
+        listener?.cancel()
         listener = newListener
         sourceID = source.id
+    }
+
+    private func clear(ifSame target: NWListener) {
+        lock.lock(); defer { lock.unlock() }
+        if listener === target {
+            listener = nil
+            sourceID = nil
+        }
+    }
+
+    /// Wait until `listener` reaches `.ready`.
+    /// Resumes exactly once; `.failed`/`.cancelled`
+    /// and a 5s timeout throw a Chinese message.
+    private static func waitReady(
+        _ listener: NWListener) async throws {
+        if case .ready = listener.state { return }
+        final class ResumeOnce: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func claim() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if done { return false }
+                done = true
+                return true
+            }
+        }
+        let once = ResumeOnce()
+        try await withCheckedThrowingContinuation {
+            (continuation:
+                CheckedContinuation<Void, Error>) in
+            func finish(_ result: Result<Void, Error>) {
+                guard once.claim() else { return }
+                listener.stateUpdateHandler = nil
+                continuation.resume(with: result)
+            }
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    finish(.success(()))
+                case .failed(let error):
+                    finish(.failure(SpiderSources.error(
+                        "配置中心本地服务器启动失败：\(error.localizedDescription)")))
+                case .cancelled:
+                    finish(.failure(SpiderSources.error(
+                        "配置中心本地服务器已取消")))
+                default:
+                    break
+                }
+            }
+            // State may have flipped to ready between
+            // the pre-check and attaching the handler.
+            if case .ready = listener.state {
+                finish(.success(()))
+                return
+            }
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: 5_000_000_000)
+                finish(.failure(SpiderSources.error(
+                    "配置中心本地服务器启动超时")))
+            }
+        }
     }
 
     func stop() {
@@ -243,7 +333,7 @@ struct CatPawConfigCenterView: View {
         }
         .task {
             do {
-                try CatPawConfigServer.shared
+                try await CatPawConfigServer.shared
                     .start(source: source)
                 // Warm the bundle so the first page
                 // load doesn't race script download.

@@ -113,7 +113,7 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(VideoSourceStore.presets
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["黄果", "采集源2",
+            ["黄果", "采集源2", "ONE",
              "Perverzija", "SupJav", "Jable",
              "LTX", "JavDB"])
         // Dead slots deleted v1.8.67; ONE/TXVlog token
@@ -190,6 +190,22 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(videos[1].lines[0].episodes[0].url,
                        "https://cdn.example/v.m3u8")
         XCTAssertEqual(videos[0].sourceKind, "one")
+        // ONE real fields from the original IPA.
+        let oneJSON: [String: Any] = ["data": ["list": [
+            ["video_id": 42, "video_name": "演示ONE片",
+             "video_cover": "https://img.example/o.jpg",
+             "video_hls": "https://cdn.example/o.m3u8"],
+        ]]]
+        let oneVideos = TokenAPIClient.parse(
+            json: oneJSON, source: source)
+        XCTAssertEqual(oneVideos.count, 1)
+        XCTAssertEqual(oneVideos[0].vodID, "42")
+        XCTAssertEqual(oneVideos[0].poster,
+                       "https://img.example/o.jpg")
+        XCTAssertEqual(
+            oneVideos[0].lines[0].episodes[0].url,
+            "https://cdn.example/o.m3u8")
+        XCTAssertEqual(TokenAPIClient.oneAPIBases.count, 9)
     }
 
     func testSubtitleCatParse() {

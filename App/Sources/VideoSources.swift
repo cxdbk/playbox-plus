@@ -322,6 +322,29 @@ final class VideoSourceStore: ObservableObject {
                     seeded.append(preset)
                 }
             }
+            // v1.8.131: ONE interface domains recovered
+            // from the original IPA (api.* pool, all
+            // live-checked 2026-12-28); fill the empty
+            // ONE slot once, token stays user-filled.
+            if !UserDefaults.standard.bool(
+                forKey: "pb-one-v18131") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-one-v18131")
+                if let idx = seeded.firstIndex(where: {
+                    $0.kind == "one" && $0.preset
+                }) {
+                    if seeded[idx].apiBase.isEmpty {
+                        seeded[idx].apiBase =
+                            TokenAPIClient.oneAPIBases[0]
+                    }
+                    seeded[idx].enabled = true
+                    seeded[idx].note =
+                        "接口域名已预置，填 token 即可（源管理）"
+                } else if let preset = Self.presets
+                    .first(where: { $0.kind == "one" }) {
+                    seeded.append(preset)
+                }
+            }
             _sources = Published(initialValue: seeded)
             // Persist migrations/seeds immediately:
             // initial-value assignment does not fire
@@ -372,9 +395,9 @@ final class VideoSourceStore: ObservableObject {
         // honestly until the sign algorithm is recovered.
         VideoSource(
             name: "ONE",
-            apiBase: "",
+            apiBase: "https://api.61c76a0.com",
             enabled: true, preset: true, kind: "one",
-            note: "网关域名已预置，填 token 即可（源管理）"),
+            note: "接口域名已预置，填 token 即可（源管理）"),
         // Original-app families (v1.8.44): each candidate
         // was live-checked 2026-12-26. Only Perverzija
         // verified end to end (WP REST search + player
@@ -1219,10 +1242,20 @@ enum OneCloudClient {
     private static var cachedToken: String?
     private static var cachedAt: Date?
 
+    // Full gate pool from the original IPA strings
+    // (18 hosts, live-checked 2026-12-28: all answer
+    // the signature-violation message unsigned).
     private static let gateHosts = [
-        "122.10.20.249", "168.76.70.26",
-        "198.44.248.101", "202.95.22.200",
-        "38.46.10.2",
+        "122.10.20.249",
+        "168.76.70.26", "168.76.70.27",
+        "168.76.70.28", "168.76.70.29",
+        "168.76.70.30",
+        "198.44.248.101", "198.44.248.102",
+        "202.95.22.200", "202.95.22.201",
+        "202.95.22.202", "202.95.22.203",
+        "202.95.22.204",
+        "38.46.10.2", "38.46.10.3", "38.46.10.4",
+        "38.46.10.5", "38.46.10.6",
     ]
 
     static func cloudToken(key: String = "token_one") async throws -> String {
@@ -2288,6 +2321,7 @@ enum TXSourceClient {
                 sourceID: source.id, sourceName: source.name,
                 vodID: "\(dict["id"] ?? title)", title: title,
                 poster: (dict["pic"] as? String)
+                    ?? (dict["video_cover"] as? String)
                     ?? (dict["cover"] as? String) ?? "",
                 remarks: "", year: "", area: "",
                 typeName: "", intro: "",
@@ -2308,6 +2342,26 @@ enum TXSourceClient {
 /// that user-configured domain. Unconfigured slots
 /// fail with an explicit prompt, never fake results.
 enum TokenAPIClient {
+    /// ONE interface domain pool recovered from the
+    /// original IPA (one_api.dart strings); all nine
+    /// answered HTTPS 200 on 2026-12-28. The first is
+    /// the preset; fetch rotates through the pool when
+    /// the configured base is one of them. The token
+    /// itself is user-filled (Keychain only) — the
+    /// signed/encrypted request body of the original
+    /// (oneSignedPost) is not forged here.
+    static let oneAPIBases = [
+        "https://api.61c76a0.com",
+        "https://api.2b37894.com",
+        "https://api.3459381.com",
+        "https://api.35a46dd.com",
+        "https://api.43b8477.com",
+        "https://api.5ce3771.com",
+        "https://api.632d809.com",
+        "https://api.em1oifd0.com",
+        "https://api.j7y675.com",
+    ]
+
     /// Accept a bare token or a pasted JSON blob carrying
     /// token_one / token_txvlog / token.
     static func extractPastedToken(_ raw: String,
@@ -2356,13 +2410,42 @@ enum TokenAPIClient {
     private static func fetch(source: VideoSource,
                               paths: [String]) async throws -> Any {
         let (base, token) = try config(source: source)
+        // ONE: rotate the recovered domain pool when the
+        // configured base belongs to it (user-custom
+        // domains are used alone, as configured).
+        var bases = [base]
+        if source.kind == "one",
+           oneAPIBases.contains(base.absoluteString) {
+            bases = oneAPIBases.compactMap {
+                SourceClients.baseURL($0)
+            }
+            if let idx = bases.firstIndex(of: base) {
+                bases = Array(bases[idx...])
+                    + Array(bases[..<idx])
+            }
+        }
         var lastError: Error?
+        for base in bases {
         for path in paths {
             guard let url = URL(
                 string: base.absoluteString + path)
             else { continue }
+            // Original ONE calls are signed POSTs
+            // (oneSignedPost); send the same parameters
+            // as a form body as well as in the query so
+            // a user token works either way.
+            let attempts: [Data?] = source.kind == "one"
+                ? [formBody(from: path), nil] : [nil]
+            for body in attempts {
             var req = URLRequest(url: url)
-            req.timeoutInterval = 15
+            req.timeoutInterval = source.kind == "one" ? 8 : 15
+            if let body {
+                req.httpMethod = "POST"
+                req.httpBody = body
+                req.setValue(
+                    "application/x-www-form-urlencoded",
+                    forHTTPHeaderField: "Content-Type")
+            }
             req.setValue(token, forHTTPHeaderField: "token")
             req.setValue("Bearer \(token)",
                          forHTTPHeaderField: "Authorization")
@@ -2389,7 +2472,8 @@ enum TokenAPIClient {
                             "接口返回非 JSON（域名或 token 不对）"])
                 }
                 if let dict = json as? [String: Any],
-                   let msg = dict["msg"] as? String,
+                   let msg = (dict["msg"] as? String)
+                       ?? (dict["message"] as? String),
                    !msg.isEmpty,
                    parse(json: json, source: source).isEmpty,
                    (dict["code"] as? Int).map({ $0 != 0 && $0 != 200 }) == true {
@@ -2398,9 +2482,19 @@ enum TokenAPIClient {
                 }
                 return json
             } catch { lastError = error }
+            }
+        }
         }
         throw lastError ?? NSError(domain: "Source", code: -14,
             userInfo: [NSLocalizedDescriptionKey: "接口无响应"])
+    }
+
+    private static func formBody(from path: String) -> Data? {
+        guard let query = path.split(separator: "?",
+                                     maxSplits: 1)
+            .dropFirst().first, !query.isEmpty
+        else { return Data() }
+        return Data(query.utf8)
     }
 
     private static func paths(source: VideoSource,
@@ -2422,23 +2516,26 @@ enum TokenAPIClient {
                         "/txapi/list?\(query)"]
             }
         }
+        // Real ONE endpoints from the original IPA
+        // (one_api.dart): video/lists, video/info,
+        // tag/lists, actor/detail, comment/list.
         switch action {
         case "search":
-            return ["/v1/one/search?\(query)",
-                    "/v1/one/movie/search?\(query)",
-                    "/api/search?\(query)"]
+            return ["/api/video/lists?\(query)",
+                    "/api/search?\(query)",
+                    "/v1/one/search?\(query)"]
         case "detail":
-            return ["/v1/one/detail?\(query)",
-                    "/v1/one/movie/detail?\(query)",
-                    "/api/detail?\(query)"]
+            return ["/api/video/info?\(query)",
+                    "/api/video/detail?\(query)",
+                    "/v1/one/detail?\(query)"]
         case "categories":
-            return ["/v1/one/category/list",
-                    "/v1/one/categories",
+            return ["/api/tag/lists",
+                    "/api/movie/nav",
                     "/api/category/list"]
         default:
-            return ["/v1/one/list?\(query)",
-                    "/v1/one/movie/list?\(query)",
-                    "/api/list?\(query)"]
+            return ["/api/video/lists?\(query)",
+                    "/api/movie/list?\(query)",
+                    "/v1/one/list?\(query)"]
         }
     }
 
@@ -2454,6 +2551,7 @@ enum TokenAPIClient {
             if let dict = value as? [String: Any] {
                 let name = (dict["type_name"] as? String)
                     ?? (dict["category_name"] as? String)
+                    ?? (dict["tag_name"] as? String)
                     ?? (dict["name"] as? String) ?? ""
                 let id = "\(dict["type_id"] ?? dict["category_id"] ?? dict["id"] ?? "")"
                 if !name.isEmpty, !id.isEmpty,
@@ -2561,9 +2659,10 @@ enum TokenAPIClient {
             let title = (dict["title"] as? String)
                 ?? (dict["name"] as? String)
                 ?? (dict["vod_name"] as? String)
+                ?? (dict["video_name"] as? String)
                 ?? (dict["movie_name"] as? String) ?? ""
             guard title.count >= 2 else { continue }
-            let id = "\(dict["id"] ?? dict["vod_id"] ?? dict["movie_id"] ?? title)"
+            let id = "\(dict["id"] ?? dict["vod_id"] ?? dict["video_id"] ?? dict["movie_id"] ?? title)"
             guard !seen.contains(id) else { continue }
             var episodes: [Episode] = []
             for key in ["episodes", "play_list", "urls", "sources"] {
@@ -2595,6 +2694,7 @@ enum TokenAPIClient {
                 sourceID: source.id, sourceName: source.name,
                 vodID: id, title: title,
                 poster: (dict["pic"] as? String)
+                    ?? (dict["video_cover"] as? String)
                     ?? (dict["cover"] as? String)
                     ?? (dict["poster"] as? String)
                     ?? (dict["vod_pic"] as? String)
@@ -2617,11 +2717,16 @@ enum TokenAPIClient {
     }
 
     private static func streamURL(in dict: [String: Any]) -> String {
-        for key in ["m3u8", "play_url", "video_url",
+        for key in ["m3u8", "m3u8_url", "video_hls",
+                    "video_hls_h265", "play_url",
+                    "video_url", "video_file",
+                    "video_download", "audio_download",
                     "url", "vod_play_url", "src"] {
             if let value = dict[key] as? String,
                value.hasPrefix("http"),
-               value.contains(".m3u8") || value.contains(".mp4") {
+               value.contains(".m3u8") || value.contains(".mp4")
+                || key.hasSuffix("_download")
+                || key == "video_file" {
                 return value
             }
         }

@@ -10,6 +10,9 @@ import UniformTypeIdentifiers
 /// resource stations.
 struct SourcesView: View {
     @ObservedObject private var store = VideoSourceStore.shared
+    @EnvironmentObject private var taskStore: TaskStore
+    /// JavDB 列表番号旁取链进行中的条目 (v1.8.119).
+    @State private var fetchingMagnetID: String?
     @State private var keyword = ""
     @State private var results: [SourceVideo] = []
     @State private var errors: [String] = []
@@ -440,12 +443,17 @@ struct SourcesView: View {
             spacing: 14
         ) {
             ForEach(results) { video in
-                NavigationLink(value: video) {
-                    posterCell(video)
+                VStack(alignment: .leading, spacing: 4) {
+                    NavigationLink(value: video) {
+                        posterCell(video)
+                    }
+                    .buttonStyle(.pbPlain)
+                    .accessibilityIdentifier(
+                        "source-result-\(video.vodID)")
+                    if video.sourceKind == "javdb" {
+                        javdbCodeRow(video)
+                    }
                 }
-                .buttonStyle(.pbPlain)
-                .accessibilityIdentifier(
-                    "source-result-\(video.vodID)")
                 .onAppear {
                     if video.id == results.last?.id {
                         Task { await loadList(reset: false) }
@@ -503,6 +511,72 @@ struct SourcesView: View {
         }
         .frame(maxWidth: .infinity)
         .clipped()
+    }
+
+    /// JavDB 番号 + 取链 (v1.8.119): one tap fetches
+    /// the magnet list via the backend proxy (direct
+    /// rotation fallback), copies the first magnet and
+    /// fills 首页's parse box, staying on the list.
+    private func javdbCodeRow(
+        _ video: SourceVideo) -> some View {
+        HStack(spacing: 6) {
+            Text(video.intro.isEmpty
+                 ? video.title : video.intro)
+                .font(.caption2.bold().monospaced())
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Button {
+                fetchJavDBMagnet(video)
+            } label: {
+                if fetchingMagnetID == video.vodID {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Label("取链", systemImage: "magnet")
+                        .font(.caption2.bold())
+                }
+            }
+            .buttonStyle(.pbBordered())
+            .disabled(fetchingMagnetID != nil)
+            .accessibilityIdentifier(
+                "javdb-fetch-magnet-\(video.vodID)")
+            .accessibilityLabel("取磁链")
+        }
+        .frame(height: 26)
+    }
+
+    private func fetchJavDBMagnet(_ video: SourceVideo) {
+        guard fetchingMagnetID == nil else { return }
+        fetchingMagnetID = video.vodID
+        PBHaptics.tap()
+        Task {
+            do {
+                let detail = try await VideoSourceStore
+                    .shared.detail(for: video)
+                if let magnet = detail.lines
+                    .flatMap({ $0.episodes })
+                    .first(where: {
+                        MagnetLinkEpisodes
+                            .isDownloadLink($0.url)
+                    }) {
+                    let link = MagnetLinkEpisodes
+                        .rawLink(magnet.url)
+                    UIPasteboard.general.string = link
+                    taskStore.pendingParseText = link
+                    PBHaptics.success()
+                    toast = .ok(
+                        "磁链已复制，已填到首页解析框")
+                } else {
+                    toast = .warn(
+                        "还没取到磁链，可能需要到源管理"
+                        + "过验证/登录后再试")
+                }
+            } catch {
+                PBHaptics.warning()
+                toast = .warn(error.localizedDescription)
+            }
+            fetchingMagnetID = nil
+        }
     }
 
     private var searchBar: some View {

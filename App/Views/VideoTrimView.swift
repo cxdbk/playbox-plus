@@ -196,6 +196,39 @@ enum VideoTrimLogic {
         guard value.isFinite else { return 0 }
         return min(max(value, 0), 1)
     }
+
+    struct Segment: Identifiable, Equatable {
+        let id = UUID()
+        var start: Double
+        var end: Double
+        var duration: Double { max(0, end - start) }
+    }
+
+    static func segmentsTotal(
+        _ segments: [Segment]) -> Double {
+        segments.reduce(0) { $0 + $1.duration }
+    }
+
+    static func outputBaseName(
+        sourceFileName: String,
+        segments: [Segment]) -> String {
+        if segments.count == 1, let only = segments.first {
+            return outputBaseName(
+                sourceFileName: sourceFileName,
+                start: only.start, end: only.end)
+        }
+        var base = (sourceFileName as NSString)
+            .deletingPathExtension
+        for hostile in ["/", ":", "\\"] {
+            base = base.replacingOccurrences(
+                of: hostile, with: "_")
+        }
+        base = base.trimmingCharacters(
+            in: .whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: ".")))
+        if base.isEmpty { base = "video" }
+        return "\(base)-拼接\(segments.count)段"
+    }
 }
 
 // MARK: - Trim sheet
@@ -232,6 +265,14 @@ struct VideoTrimView: View {
     @State private var previewToken = UUID()
     @State private var imageGenerator: AVAssetImageGenerator?
 
+    /// 拼接片段 (v1.8.119): empty = export the
+    /// current range only; 添加片段 appends ranges
+    /// that export concatenated in order.
+    @State private var segments:
+        [VideoTrimLogic.Segment] = []
+    /// false = 新存到已下载文件, true = 覆盖原文件.
+    @State private var overwriteOriginal = false
+    @State private var confirmingOverwrite = false
     @State private var isExporting = false
     @State private var exportProgress: Double = 0
     @State private var exportStatus = ""
@@ -290,7 +331,7 @@ struct VideoTrimView: View {
                         exportControls
                     }
 
-                    Text("导出到「已下载文件」，原文件不动。优先无损裁剪，失败会自动改用转码导出。")
+                    Text("取段或多段拼接，优先无损导出（不转码），失败自动改用转码。可新存到「已下载文件」，也可覆盖原文件。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -314,6 +355,17 @@ struct VideoTrimView: View {
             }
         }
         .interactiveDismissDisabled(isExporting)
+        .confirmationDialog(
+            "覆盖原文件？",
+            isPresented: $confirmingOverwrite,
+            titleVisibility: .visible) {
+            Button("覆盖原文件", role: .destructive) {
+                Task { await runExport() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("导出成功后用剪辑结果替换「\(sourceURL.lastPathComponent)」，原文件无法恢复。")
+        }
         .task { await load() }
         .onDisappear {
             previewTask?.cancel()
@@ -402,6 +454,56 @@ struct VideoTrimView: View {
                 .buttonStyle(.pbBordered())
                 .disabled(isExporting)
             }
+            HStack {
+                Button {
+                    PBHaptics.tap()
+                    segments.append(.init(
+                        start: start, end: end))
+                } label: {
+                    Label("添加片段（拼接）",
+                          systemImage: "plus.rectangle.on.rectangle")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.pbBordered())
+                .disabled(isExporting)
+                .accessibilityIdentifier("trim-add-segment")
+                Spacer()
+                if !segments.isEmpty {
+                    Text("共 \(segments.count) 段 · "
+                         + VideoTrimLogic.formatTime(
+                            VideoTrimLogic
+                                .segmentsTotal(segments)))
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ForEach(Array(segments.enumerated()),
+                    id: \.element.id) { index, segment in
+                HStack {
+                    Text("片段 \(index + 1)："
+                         + "\(VideoTrimLogic.formatTime(segment.start))"
+                         + " – "
+                         + "\(VideoTrimLogic.formatTime(segment.end))")
+                        .font(.caption.monospacedDigit())
+                    Spacer()
+                    Button(role: .destructive) {
+                        segments.removeAll {
+                            $0.id == segment.id
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isExporting)
+                    .accessibilityLabel("删除片段 \(index + 1)")
+                }
+            }
+            if !segments.isEmpty {
+                Text("导出时按顺序拼接这些片段；当前滑杆范围不再单独导出。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .pbCard()
     }
@@ -442,9 +544,20 @@ struct VideoTrimView: View {
 
     private var exportControls: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Picker("保存方式", selection: $overwriteOriginal) {
+                Text("新存到已下载文件").tag(false)
+                Text("覆盖原文件").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .disabled(isExporting)
+            .accessibilityIdentifier("trim-save-mode")
             Button {
                 PBHaptics.tap()
-                Task { await runExport() }
+                if overwriteOriginal {
+                    confirmingOverwrite = true
+                } else {
+                    Task { await runExport() }
+                }
             } label: {
                 PBActionLabel(
                     title: "导出片段",
@@ -612,11 +725,38 @@ struct VideoTrimView: View {
             start: start, end: end, duration: duration)
         start = range.start
         end = range.end
-        guard range.end - range.start
+        // Effective segments: added 拼接片段 win over
+        // the current slider range.
+        let effective: [VideoTrimLogic.Segment] =
+            segments.isEmpty
+            ? [.init(start: range.start, end: range.end)]
+            : segments.map {
+                let clamped = VideoTrimLogic.clampedRange(
+                    start: $0.start, end: $0.end,
+                    duration: duration)
+                return .init(start: clamped.start,
+                             end: clamped.end)
+            }
+        guard VideoTrimLogic.segmentsTotal(effective)
                 >= effectiveMinDuration else {
             fail("所选片段太短，至少选 "
                  + "\(VideoTrimLogic.formatTime(effectiveMinDuration))。")
             return
+        }
+        // Multi-segment: build a composition so export
+        // concatenates in order (passthrough stays
+        // lossless when codecs match).
+        let exportAsset: AVAsset
+        if effective.count > 1 {
+            do {
+                exportAsset = try await Self.composition(
+                    asset: asset, segments: effective)
+            } catch {
+                fail("拼接片段失败：\(error.localizedDescription)")
+                return
+            }
+        } else {
+            exportAsset = asset
         }
         do {
             try FileManager.default.createDirectory(
@@ -636,20 +776,29 @@ struct VideoTrimView: View {
 
         let base = VideoTrimLogic.outputBaseName(
             sourceFileName: sourceURL.lastPathComponent,
-            start: range.start, end: range.end)
+            segments: effective)
         let plans = VideoTrimLogic.exportPlans(
             sourceExtension: sourceURL.pathExtension)
         var failures: [String] = []
 
         for (index, plan) in plans.enumerated() {
+            // Overwrite exports to a temp file beside
+            // the original first; only a successful
+            // export replaces it, so a failure never
+            // destroys the source.
+            let destinationDirectory = overwriteOriginal
+                ? sourceURL.deletingLastPathComponent()
+                : downloadsDirectory
             let existing = Set(
                 (try? FileManager.default.contentsOfDirectory(
-                    atPath: downloadsDirectory.path)) ?? [])
+                    atPath: destinationDirectory.path)) ?? [])
             let fileName = VideoTrimLogic.uniqueFileName(
-                base: base,
+                base: overwriteOriginal
+                    ? ".pb-trim-\(UUID().uuidString)"
+                    : base,
                 fileExtension: plan.fileExtension,
                 existingNames: existing)
-            let outputURL = downloadsDirectory
+            let outputURL = destinationDirectory
                 .appendingPathComponent(fileName)
             let presetName = plan.preset == .passthrough
                 ? AVAssetExportPresetPassthrough
@@ -658,7 +807,8 @@ struct VideoTrimView: View {
                              ? "无损裁剪" : "转码导出")
                 + "（.\(plan.fileExtension)）"
             guard let session = AVAssetExportSession(
-                asset: asset, presetName: presetName) else {
+                asset: exportAsset,
+                presetName: presetName) else {
                 failures.append(
                     "\(planLabel)：系统不支持该导出方式")
                 continue
@@ -674,12 +824,14 @@ struct VideoTrimView: View {
             session.outputURL = outputURL
             session.outputFileType = fileType
             session.shouldOptimizeForNetworkUse = true
-            session.timeRange = CMTimeRange(
-                start: CMTime(seconds: range.start,
-                              preferredTimescale: 600),
-                duration: CMTime(
-                    seconds: range.end - range.start,
-                    preferredTimescale: 600))
+            if effective.count == 1, let only = effective.first {
+                session.timeRange = CMTimeRange(
+                    start: CMTime(seconds: only.start,
+                                  preferredTimescale: 600),
+                    duration: CMTime(
+                        seconds: only.end - only.start,
+                        preferredTimescale: 600))
+            }
             exportSession = session
             exportProgress = 0
             exportStatus = index == 0
@@ -714,8 +866,29 @@ struct VideoTrimView: View {
                     continue
                 }
                 exportProgress = 1
+                let lossless = plan.preset == .passthrough
+                if overwriteOriginal {
+                    do {
+                        _ = try FileManager.default
+                            .replaceItemAt(
+                                sourceURL,
+                                withItemAt: outputURL)
+                    } catch {
+                        try? FileManager.default
+                            .removeItem(at: outputURL)
+                        failures.append(
+                            "\(planLabel)：覆盖原文件失败"
+                            + "（\(error.localizedDescription)）")
+                        continue
+                    }
+                    resultMessage = "已\(lossless ? "无损" : "转码")"
+                        + "导出并覆盖原文件："
+                        + sourceURL.lastPathComponent
+                } else {
+                    resultMessage = "已\(lossless ? "无损" : "转码")"
+                        + "导出到「已下载文件」：\(fileName)"
+                }
                 resultIsError = false
-                resultMessage = "已导出到「已下载文件」：\(fileName)"
                 PBHaptics.success()
                 return
             case .cancelled:
@@ -735,6 +908,45 @@ struct VideoTrimView: View {
         fail("导出失败，原文件未改动。\n"
              + failures.joined(separator: "\n")
              + "\n编码不受系统支持时，请先转成 H.264 的 mp4 / mov 再剪辑。")
+    }
+
+    /// Concatenate segments (video + audio) in order.
+    private static func composition(
+        asset: AVAsset,
+        segments: [VideoTrimLogic.Segment]
+    ) async throws -> AVMutableComposition {
+        let composition = AVMutableComposition()
+        let videoTracks = try await asset.loadTracks(
+            withMediaType: .video)
+        let audioTracks = try await asset.loadTracks(
+            withMediaType: .audio)
+        var cursor = CMTime.zero
+        for segment in segments {
+            let range = CMTimeRange(
+                start: CMTime(seconds: segment.start,
+                              preferredTimescale: 600),
+                duration: CMTime(
+                    seconds: segment.end - segment.start,
+                    preferredTimescale: 600))
+            for source in videoTracks {
+                let track = composition.addMutableTrack(
+                    withMediaType: .video,
+                    preferredTrackID: kCMPersistentTrackID_Invalid)
+                try track?.insertTimeRange(
+                    range, of: source, at: cursor)
+                track?.preferredTransform =
+                    try await source.load(.preferredTransform)
+            }
+            for source in audioTracks {
+                let track = composition.addMutableTrack(
+                    withMediaType: .audio,
+                    preferredTrackID: kCMPersistentTrackID_Invalid)
+                try track?.insertTimeRange(
+                    range, of: source, at: cursor)
+            }
+            cursor = CMTimeAdd(cursor, range.duration)
+        }
+        return composition
     }
 
     @MainActor

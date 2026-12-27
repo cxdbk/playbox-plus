@@ -743,7 +743,7 @@ struct TaskTitleButtons: View {
 
     @ViewBuilder
     private var cloudDownloadButton: some View {
-        if live.status == .completed {
+        if live.status == .completed || live.progress >= 1 {
             Button {
                 downloadCloudFiles()
             } label: {
@@ -752,7 +752,7 @@ struct TaskTitleButtons: View {
             }
             .buttonStyle(.borderless)
             .disabled(busy)
-            .accessibilityLabel("下载到本地")
+            .accessibilityLabel("取回本地")
             .accessibilityIdentifier("task-row-download-\(live.title)")
         } else if live.status == .failed || live.cloudTaskID == nil {
             Button {

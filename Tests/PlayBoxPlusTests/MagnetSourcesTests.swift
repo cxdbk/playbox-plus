@@ -409,6 +409,23 @@ final class MagnetSourcesTests: XCTestCase {
         XCTAssertTrue(customHosts.contains("jable.tv"))
     }
 
+    func testJavDBTypeCategoriesAndPaths() {
+        XCTAssertEqual(
+            JavDBClient.categories.map(\.name),
+            ["最新", "有码", "无码", "欧美", "排行"])
+        XCTAssertEqual(
+            JavDBClient.listPath(
+                categoryID: "western", page: 2),
+            "/western?page=2")
+        XCTAssertEqual(
+            JavDBClient.listPath(
+                categoryID: "rankings", page: 1),
+            "/rankings/movies")
+        XCTAssertEqual(
+            JavDBClient.listPath(
+                categoryID: "latest", page: 1), "/")
+    }
+
     func testPresetsContainLTXAndJavDB() {
         let kinds = VideoSourceStore.presets.map(\.kind)
         XCTAssertTrue(kinds.contains("ltx"))

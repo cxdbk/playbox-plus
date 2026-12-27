@@ -509,15 +509,26 @@ enum LTXClient {
                     video.posterFallback
             }
         }
+        // Already carrying a real magnet: done.
+        let hasMagnet = result.lines
+            .flatMap({ $0.episodes })
+            .contains {
+                MagnetLinkEpisodes.isDownloadLink($0.url)
+            }
+        if hasMagnet { return result }
+        // LTX gated sessions do not replay outside the
+        // web view: saved cookie still reads gated=true
+        // (verified on device + backend, v1.8.119), so
+        // do not loop 过验证 — fetch via JavDB backend
+        // (item's JavDB page first, then 番号 search).
+        var lastError: Error?
         let placeholder = result.lines
             .flatMap({ $0.episodes })
             .first { $0.url.hasPrefix("javdbpage://") }
-        if let placeholder {
-            let page = String(placeholder.url
-                .dropFirst("javdbpage://".count))
-            guard let pageURL = URL(string: page) else {
-                return result
-            }
+        if let placeholder,
+           let pageURL = URL(string: String(
+               placeholder.url
+                   .dropFirst("javdbpage://".count))) {
             do {
                 let magnets = try await JavDBClient
                     .magnets(fromDetailURL: pageURL)
@@ -525,38 +536,34 @@ enum LTXClient {
                     result.lines = [PlayLine(
                         name: "磁链（JavDB）",
                         episodes: magnets)]
+                    return result
                 }
             } catch {
-                // Name the real blocker: LTX withheld
-                // the link (its verification did not
-                // carry), so the JavDB fallback was
-                // needed at all. A bare JavDB prompt
-                // after the user verified LTX reads
-                // as "saved cookie ignored".
-                let host = base.host ?? ""
-                let saved = SiteCookieStore.hasSaved(
-                    host: host)
-                let ltxNote = gated
-                    ? (saved
-                        ? "LTX 仍判定未验证（已保存的"
-                          + " cookie 没生效，可能已失效"
-                          + "或换了节点）：请到源管理对"
-                          + " LTX 重新「过验证」并保存，"
-                          + "保存后马上点开试。转 JavDB"
-                          + "取磁链也失败："
-                        : "LTX 未验证、磁链被扣下：请到"
-                          + "源管理对 LTX 点「过验证」"
-                          + "保存 cookie。转 JavDB 取"
-                          + "磁链也失败：")
-                    : ""
-                throw NSError(
-                    domain: "LTX", code: -2,
-                    userInfo: [NSLocalizedDescriptionKey:
-                        ltxNote
-                        + error.localizedDescription])
+                lastError = error
             }
         }
-        return result
+        do {
+            let magnets = try await JavDBClient
+                .magnetsByCode(code)
+            if !magnets.isEmpty {
+                result.lines = [PlayLine(
+                    name: "磁链（JavDB）",
+                    episodes: magnets)]
+                return result
+            }
+        } catch {
+            lastError = error
+        }
+        let note = gated
+            ? "LTX 磁链被扣下（验证会话在网页外不生效，"
+              + "反复过验证没用），已改走 JavDB 后台取链"
+              + "仍失败："
+            : "取磁链失败："
+        throw NSError(
+            domain: "LTX", code: -2,
+            userInfo: [NSLocalizedDescriptionKey:
+                note + (lastError?.localizedDescription
+                        ?? "没取到磁链")])
     }
 
     // MARK: Parsing (fixture-tested)
@@ -907,11 +914,31 @@ private extension URL {
 // MARK: - JavDB
 
 enum JavDBClient {
+    /// 类型选择 (v1.8.119): site sections verified on
+    /// the backend (western/rankings serve cards
+    /// anonymously; uncensored redirects to login, so
+    /// it needs the saved 过验证 cookie).
     static let categories = [
         SourceCategory(id: "latest", name: "最新"),
         SourceCategory(id: "censored", name: "有码"),
         SourceCategory(id: "uncensored", name: "无码"),
+        SourceCategory(id: "western", name: "欧美"),
+        SourceCategory(id: "rankings", name: "排行"),
     ]
+
+    static func listPath(categoryID: String,
+                         page: Int) -> String {
+        let basePath: String
+        switch categoryID {
+        case "censored": basePath = "/censored"
+        case "uncensored": basePath = "/uncensored"
+        case "western": basePath = "/western"
+        case "rankings": basePath = "/rankings/movies"
+        default: basePath = "/"
+        }
+        return page > 1
+            ? basePath + "?page=\(page)" : basePath
+    }
 
     private static let defaultCookies = ["over18": "1"]
 
@@ -1252,14 +1279,8 @@ enum JavDBClient {
                      categoryID: String, page: Int)
         async throws
         -> (videos: [SourceVideo], pageCount: Int) {
-        let basePath: String
-        switch categoryID {
-        case "censored": basePath = "/censored"
-        case "uncensored": basePath = "/uncensored"
-        default: basePath = "/"
-        }
-        let path = page > 1
-            ? basePath + "?page=\(page)" : basePath
+        let path = listPath(categoryID: categoryID,
+                            page: page)
         let html = try await fetchPage(
             path: path, source: source,
             accept: {
@@ -1323,6 +1344,41 @@ enum JavDBClient {
         return try await magnets(
             path: path, source: nil,
             preferredHost: url.host)
+    }
+
+    /// Magnets by 番号 via search (backend proxy
+    /// first). LTX verification sessions do not replay
+    /// outside the web view (gated stays true with the
+    /// saved cookie, and the backend is gated too), so
+    /// LTX detail falls back to this instead of
+    /// looping the user through 过验证 again.
+    static func magnetsByCode(
+        _ code: String) async throws -> [Episode] {
+        let query = code.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed)
+            ?? code
+        let html = try await fetchPage(
+            path: "/search?q=\(query)&f=all",
+            source: nil)
+        let dummy = VideoSource(
+            name: "JavDB", apiBase: "https://javdb.com",
+            preset: true, kind: "javdb")
+        let cards = parseCards(html: html, source: dummy)
+        let wanted = code.uppercased()
+            .filter { $0.isLetter || $0.isNumber }
+        guard let card = cards.first(where: {
+            $0.intro.uppercased()
+                .filter { $0.isLetter || $0.isNumber }
+                == wanted
+        }) else {
+            throw NSError(
+                domain: "JavDB", code: -3,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "JavDB 没搜到番号 \(code)"])
+        }
+        return try await magnets(
+            path: "/v/\(card.vodID)", source: nil,
+            preferredHost: nil)
     }
 
     private static func magnets(

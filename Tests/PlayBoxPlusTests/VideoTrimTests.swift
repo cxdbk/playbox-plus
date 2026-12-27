@@ -186,6 +186,20 @@ final class VideoTrimTests: XCTestCase {
         }
     }
 
+    func testSegmentsTotalAndConcatName() {
+        let segments = [
+            VideoTrimLogic.Segment(start: 1, end: 4),
+            VideoTrimLogic.Segment(start: 10, end: 12.5),
+        ]
+        XCTAssertEqual(
+            VideoTrimLogic.segmentsTotal(segments), 5.5)
+        XCTAssertEqual(
+            VideoTrimLogic.outputBaseName(
+                sourceFileName: "clip.mp4",
+                segments: segments),
+            "clip-拼接2段")
+    }
+
     func testClampedProgress() {
         XCTAssertEqual(VideoTrimLogic.clampedProgress(-0.5), 0)
         XCTAssertEqual(VideoTrimLogic.clampedProgress(0.42), 0.42)

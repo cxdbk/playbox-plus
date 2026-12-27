@@ -35,6 +35,16 @@ struct CloudTaskSection: View {
         store.task(id: task.id) ?? task
     }
 
+    /// 云端已完成可取回本地 (v1.8.119): status may lag
+    /// at 100% progress, so either signal counts —
+    /// before, the only entry was a small row icon
+    /// gated on .completed and users could not find
+    /// 取回本地 at all.
+    private var canRetrieve: Bool {
+        current.status == .completed
+            || current.progress >= 1
+    }
+
     var body: some View {
         Section {
             if current.isCloudTask {
@@ -62,7 +72,7 @@ struct CloudTaskSection: View {
                  : "云下载（推荐）")
                 .task(id: current.status) {
                     if current.isCloudTask,
-                       current.status == .completed, files.isEmpty {
+                       canRetrieve, files.isEmpty {
                         await loadFiles()
                     }
                 }
@@ -160,12 +170,26 @@ struct CloudTaskSection: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(busy)
-                .accessibilityLabel("下载到本地")
+                .accessibilityLabel("取回本地")
                 .accessibilityIdentifier("cloud-download-\(file.id)")
             }
             .padding(.vertical, 2)
         }
-        if current.status == .completed {
+        if canRetrieve {
+            Button {
+                downloadAllToLocal()
+            } label: {
+                PBActionLabel(
+                    title: files.isEmpty
+                        ? "取回本地"
+                        : "取回本地（全部 \(files.count) 个文件）",
+                    systemImage: "arrow.down.circle.fill",
+                    busyTitle: "正在取回本地…",
+                    isBusy: busyAction == "download-all")
+            }
+            .buttonStyle(.pbProminent())
+            .disabled(busy)
+            .accessibilityIdentifier("cloud-retrieve-local")
             Button {
                 Task { await loadFiles() }
             } label: {
@@ -323,6 +347,59 @@ struct CloudTaskSection: View {
                 group.cancelAll()
                 return first
             }
+        }
+    }
+
+    /// 取回本地: load result files if needed, then
+    /// queue every file into 下载队列 (same path as
+    /// the task-list row button).
+    private func downloadAllToLocal() {
+        guard busyAction == nil else { return }
+        busyAction = "download-all"
+        message = nil
+        PBHaptics.tap()
+        let task = current
+        let store = store
+        Task {
+            do {
+                var targets = files.filter { !$0.isDir }
+                if targets.isEmpty {
+                    targets = try await store
+                        .cloudFiles(for: task)
+                        .filter { !$0.isDir }
+                    files = targets
+                }
+                guard !targets.isEmpty else {
+                    message = "云端没定位到结果文件，请点「刷新云端文件」或到云盘 App 查看"
+                    busyAction = nil
+                    return
+                }
+                for file in targets {
+                    Task {
+                        _ = try? await DownloadQueue.shared
+                            .perform(
+                                title: file.name,
+                                totalBytes: file.size
+                            ) { report, control in
+                                try await store
+                                    .downloadCloudFileToLocal(
+                                        task: task,
+                                        file: file,
+                                        control: control,
+                                        progress: report)
+                            }
+                    }
+                }
+                message = "已加入下载队列，下载完在「已下载文件」里"
+                toast = .ok(targets.count == 1
+                    ? "已加入下载队列"
+                    : "已加入下载队列（\(targets.count) 个文件）")
+            } catch {
+                message = error.localizedDescription
+                toast = .warn(
+                    "取回失败：\(error.localizedDescription)")
+            }
+            busyAction = nil
         }
     }
 

@@ -135,7 +135,7 @@ class H(BaseHTTPRequestHandler):
     JAVDB_CACHE = {}
     def javdb_page(self, q):
         path = (q.get("path") or [""])[0]
-        if not re.fullmatch(r"/(search\?q=[^&]{1,80}&f=all|v/[A-Za-z0-9_-]{1,32}|censored(\?page=\d{1,3})?|uncensored(\?page=\d{1,3})?|\?page=\d{1,3})?", path):
+        if not re.fullmatch(r"/(search\?q=[^&]{1,80}&f=all|v/[A-Za-z0-9_-]{1,32}|censored(\?page=\d{1,3})?|uncensored(\?page=\d{1,3})?|western(\?page=\d{1,3})?|rankings/movies(\?page=\d{1,3})?|\?page=\d{1,3})?", path):
             return self.json(400, {"ok": False, "error": "bad path"})
         ip = self.headers.get("CF-Connecting-IP") or self.client_address[0]
         now = time.time()

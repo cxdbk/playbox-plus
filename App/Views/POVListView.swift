@@ -153,7 +153,7 @@ private struct POVWebView: UIViewRepresentable {
     @Binding var isLoading: Bool
     @Binding var loadFailed: Bool
     /// (code, done) — done flips the injected button
-    /// to 已复制磁链 ✓ / 取不到·过验证.
+    /// to 已复制磁链 ✓ / 取不到.
     var onMagnetRequest: (String,
                           @escaping (Bool) -> Void)
         -> Void = { _, done in done(false) }
@@ -439,20 +439,14 @@ enum POVMagnet {
             return "没取到磁链：" + message
         }
         return "没取到磁链：" + message
-            + "。请到源管理对 LTX/JavDB 点「过验证」，"
-            + "在 App 内过一次验证（或登录）保存 cookie"
-            + "后重试"
     }
 
     static func notFoundError(code: String) -> NSError {
         NSError(
             domain: "POVMagnet", code: -1,
             userInfo: [NSLocalizedDescriptionKey:
-                "LTX 详情里没取到 \(code) 的磁链"
-                + "（可能未收录，或验证未生效被扣下）。"
-                + "请到源管理对 LTX/JavDB 点「过验证」，"
-                + "在 App 内过一次验证（或登录）保存 "
-                + "cookie 后重试"])
+                "没取到 \(code) 的磁链"
+                + "（LTX/JavDB 可能未收录）"])
     }
 
     /// LTX source as configured in 源管理 (custom
@@ -490,7 +484,7 @@ enum POVMagnet {
     /// Injected at document end. Buttons reuse the
     /// page's .copy pill style; state flips
     /// 复制磁链 → 取链中… → 已复制磁链 ✓ /
-    /// 取不到·过验证， driven by the native result
+    /// 取不到， driven by the native result
     /// callback (120s safety timeout: LTX fetch plus
     /// JavDB mirror rotation can take that long).
     static let bridgeScript = """
@@ -505,7 +499,7 @@ enum POVMagnet {
         if (!btn) return;
         btn.disabled = false;
         btn.textContent = ok ? '已复制磁链 \\u2713'
-                             : '取不到·过验证';
+                             : '取不到';
         btn.classList.toggle('done', !!ok);
         setTimeout(function () {
           btn.textContent = '复制磁链';

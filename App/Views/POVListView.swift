@@ -439,6 +439,8 @@ enum POVMagnet {
             return "没取到磁链：" + message
         }
         return "没取到磁链：" + message
+            + "。请到源管理对 LTX/JavDB 点「过验证」"
+            + "后重试"
     }
 
     static func notFoundError(code: String) -> NSError {
@@ -446,7 +448,8 @@ enum POVMagnet {
             domain: "POVMagnet", code: -1,
             userInfo: [NSLocalizedDescriptionKey:
                 "没取到 \(code) 的磁链"
-                + "（LTX/JavDB 可能未收录）"])
+                + "（LTX/JavDB 可能未收录，"
+                + "或需到源管理点「过验证」后重试）"])
     }
 
     /// LTX source as configured in 源管理 (custom

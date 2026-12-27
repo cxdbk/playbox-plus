@@ -496,7 +496,21 @@ private struct PBGlassListModifier: ViewModifier {
             .scrollContentBackground(.hidden)
             .listRowBackground(themeStore.rowFill)
             .background { PBGlassBackground() }
-            .presentationBackground(.ultraThinMaterial)
+            .pbPresentationBackground()
+    }
+}
+
+private extension View {
+    /// presentationBackground is iOS 16.4+; deployment
+    /// target is 16.0 (CI #126). The branch is per-OS
+    /// version only, so identity never flips at runtime.
+    @ViewBuilder
+    func pbPresentationBackground() -> some View {
+        if #available(iOS 16.4, *) {
+            self.presentationBackground(.ultraThinMaterial)
+        } else {
+            self
+        }
     }
 }
 

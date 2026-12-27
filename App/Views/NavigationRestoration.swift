@@ -339,6 +339,17 @@ enum PBNavRestore {
 /// recreating the section) restores from storage, which
 /// pop-to-root/back has already kept up to date through
 /// the onChange write-through.
+/// In-memory path cache, keyed by storage key. On iPad
+/// the split detail renders one section at a time, so
+/// switching sections recreates the section view and its
+/// @State path; this cache (process-lifetime, so UI tests
+/// start clean each launch) hands the path back on
+/// return — 二级界面 survives tab switch without stacking
+/// hidden NavigationStacks (CI #129).
+enum PBNavPathCache {
+    static var encodedByKey: [String: String] = [:]
+}
+
 struct PBNavPathRestore<Route: Codable & Equatable>:
     ViewModifier {
     @Binding var path: [Route]
@@ -362,12 +373,19 @@ struct PBNavPathRestore<Route: Codable & Equatable>:
             .onAppear {
                 guard !didRestore else { return }
                 didRestore = true
-                guard !PBNavRestore.isUITest,
-                      path.isEmpty else { return }
-                let candidate = PBNavRestore
-                    .restoreCandidate(
-                        sceneValue: stored,
-                        storageKey: storageKey)
+                guard path.isEmpty else { return }
+                // In-memory cache first (section switch
+                // within this process, incl. UI tests);
+                // durable storage only on real launches.
+                let cached = storageKey.flatMap {
+                    PBNavPathCache.encodedByKey[$0]
+                }
+                let candidate = cached
+                    ?? (PBNavRestore.isUITest
+                        ? ""
+                        : PBNavRestore.restoreCandidate(
+                            sceneValue: stored,
+                            storageKey: storageKey))
                 guard let restored: [Route] =
                         PBNavRestore.decodePath(candidate)
                 else {
@@ -396,9 +414,14 @@ struct PBNavPathRestore<Route: Codable & Equatable>:
                 }
             }
             .onChange(of: path) { newPath in
+                let encoded =
+                    PBNavRestore.encodePath(newPath)
+                if let storageKey {
+                    PBNavPathCache
+                        .encodedByKey[storageKey] = encoded
+                }
                 guard !PBNavRestore.isUITest else { return }
-                writeStored(
-                    PBNavRestore.encodePath(newPath))
+                writeStored(encoded)
             }
     }
 }

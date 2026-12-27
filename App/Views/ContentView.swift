@@ -29,7 +29,11 @@ struct ContentView: View {
     // own stack, see NavigationRestoration.swift).
     @SceneStorage("pb-selected-tab-v1")
     private var selectedTab = 0
-    @State private var didValidateTab = false
+    /// Process-lifetime, not @State: a recreated shell
+    /// (size-class / split switch) must not re-validate
+    /// against a possibly stale durable mirror and yank
+    /// the user back to 首页 mid-session.
+    private static var didValidateTab = false
     // iPad portrait: NavigationSplitView hides the sidebar by
     // default (detail full-width, toggle to reveal), so the four
     // sections are not visible/tappable on launch. Force both
@@ -119,8 +123,8 @@ struct ContentView: View {
         // flips live; PBTheme.isLight reads the store, not
         // the (possibly overridden) trait collection.
         .onAppear {
-            if !didValidateTab {
-                didValidateTab = true
+            if !Self.didValidateTab {
+                Self.didValidateTab = true
                 // UI tests share one container across
                 // launches: a restored tab from a previous
                 // test would break determinism, so tests

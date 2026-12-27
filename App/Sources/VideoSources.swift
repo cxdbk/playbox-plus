@@ -71,6 +71,26 @@ struct VideoSource: Identifiable, Codable, Equatable, Sendable {
 struct SourceVideo: Identifiable, Equatable, Hashable,
                     Codable, Sendable {
     var id: String { "\(sourceID)-\(vodID)" }
+
+    // Identity-only equality/hash: this value IS the
+    // navigation route. Synthesized hashing over every
+    // field meant a list refresh (poster fallback,
+    // remarks, lines arriving) produced a "different"
+    // value for the same item, and SwiftUI popped the
+    // detail stack back to the grid mid-visit (LTX
+    // 点封面进详情取磁链跳回首页）. Snapshot content
+    // still travels in the value; only identity
+    // decides sameness.
+    static func == (lhs: SourceVideo,
+                    rhs: SourceVideo) -> Bool {
+        lhs.sourceID == rhs.sourceID
+            && lhs.vodID == rhs.vodID
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(sourceID)
+        hasher.combine(vodID)
+    }
     var sourceID: UUID
     var sourceName: String
     var vodID: String

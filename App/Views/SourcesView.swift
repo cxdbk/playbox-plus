@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import CommonCrypto
 import UniformTypeIdentifiers
 
@@ -778,6 +779,13 @@ struct SourceDetailView: View {
                     startLocalDownload(episode)
                 }
                 .accessibilityIdentifier("source-cloud-local")
+                Button("复制并填到首页解析框") {
+                    cloudChoice = nil
+                    copyToParseBox(episode)
+                    toast = .ok(
+                        "磁链已复制，已填到首页解析框")
+                }
+                .accessibilityIdentifier("source-copy-parse")
                 Button("取消", role: .cancel) {
                     cloudChoice = nil
                 }
@@ -993,12 +1001,21 @@ struct SourceDetailView: View {
                     .detail(for: video)
                 favorites.refresh(
                     FavoriteItem.source(video))
-                if video.lines.flatMap({ $0.episodes })
-                    .contains(where: {
+                if let magnet = video.lines
+                    .flatMap({ $0.episodes })
+                    .first(where: {
                         MagnetLinkEpisodes
                             .isDownloadLink($0.url)
                     }) {
-                    toast = .ok("磁链已取到，点一条选云下载")
+                    // Stay on the detail page: copy the
+                    // first magnet and pre-fill 首页's
+                    // parse box (pendingParseText is
+                    // consumed there without switching
+                    // tabs), instead of yanking the user
+                    // home mid-detail.
+                    copyToParseBox(magnet)
+                    toast = .ok(
+                        "磁链已复制，已填到首页解析框")
                 } else {
                     toast = .warn(
                         "还没取到磁链，可能需要到源管理"
@@ -1009,6 +1026,14 @@ struct SourceDetailView: View {
             }
             loadingDetail = false
         }
+    }
+
+    /// Copy a fetched magnet and pre-fill 首页's parse
+    /// box without leaving this detail page.
+    private func copyToParseBox(_ episode: Episode) {
+        let link = MagnetLinkEpisodes.rawLink(episode.url)
+        UIPasteboard.general.string = link
+        taskStore.pendingParseText = link
     }
 
     private func submitOrLogin(_ provider: CloudProvider,

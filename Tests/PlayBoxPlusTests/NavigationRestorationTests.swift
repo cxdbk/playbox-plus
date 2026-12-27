@@ -328,6 +328,27 @@ final class NavigationRestorationTests: XCTestCase {
             [.favorites])
     }
 
+    /// Route identity is source+vod only: a refreshed
+    /// snapshot (new poster fallback / lines) is the
+    /// same route, so the detail stack is not popped
+    /// when the list or detail data updates.
+    func testSourceVideoIdentityIgnoresSnapshot() {
+        var refreshed = sampleVideo()
+        refreshed.posterFallback =
+            "https://example.com/shot.jpg"
+        refreshed.remarks = "磁链已取到"
+        refreshed.lines = [PlayLine(name: "磁链", episodes: [
+            Episode(name: "磁链",
+                    url: "magnet:?xt=urn:btih:abc"),
+        ])]
+        XCTAssertEqual(sampleVideo(), refreshed)
+        XCTAssertEqual(sampleVideo().hashValue,
+                       refreshed.hashValue)
+        var other = sampleVideo()
+        other.vodID = "43"
+        XCTAssertNotEqual(sampleVideo(), other)
+    }
+
     func testSourcesCategoryRoundTrip() {
         let sourceID = UUID()
         let stored = PBNavRestore.encodeSourcesCategory(

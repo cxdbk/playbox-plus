@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// v1.8.31 external subtitles + online subtitle sources.
 ///
@@ -111,13 +112,48 @@ enum SubtitleFontStyle: String, CaseIterable, Identifiable {
     // stored values keep decoding to the same style.
     case system, rounded, serif, monospaced, songti
     var id: String { rawValue }
-    /// iOS-bundled Songti SC (宋体), bold cut to match
-    /// the semibold weight of the other styles. This is
-    /// the PostScript name Font.custom/UIFont look up;
-    /// the family display name "Songti SC" is not.
-    /// One font() path feeds the settings preview and
-    /// the shared overlay, so all kernels match.
-    static let songtiFontName = "STSongti-SC-Bold"
+    /// Songti SC (宋体) is a downloadable document font,
+    /// NOT preinstalled on iOS (CI #127: UIFont(name:
+    /// "STSongti-SC-Bold") == nil in the simulator), so
+    /// resolve at runtime: any installed Songti/STSong
+    /// face wins, otherwise fall back to the system
+    /// serif design (PingFang-backed 宋体-like cut for
+    /// CJK) instead of silently rendering default sans.
+    static let songtiCandidates = [
+        "STSongti-SC-Bold", "STSongti-SC-Regular",
+        "Songti SC", "STSong",
+    ]
+    static func resolvedSongtiName() -> String? {
+        for name in songtiCandidates
+        where UIFont(name: name, size: 18) != nil {
+            return name
+        }
+        for family in ["Songti SC", "STSong"] {
+            if let name = UIFont
+                .fontNames(forFamilyName: family).first {
+                return name
+            }
+        }
+        return nil
+    }
+    func uiFont(size: Double) -> UIFont {
+        if self == .songti {
+            if let name = Self.resolvedSongtiName(),
+               let font = UIFont(name: name, size: size) {
+                return font
+            }
+            let base = UIFont.systemFont(
+                ofSize: size, weight: .semibold)
+            if let descriptor = base.fontDescriptor
+                .withDesign(.serif) {
+                return UIFont(descriptor: descriptor,
+                              size: size)
+            }
+            return base
+        }
+        return UIFont.systemFont(ofSize: size,
+                                 weight: .semibold)
+    }
     var label: String {
         switch self {
         case .system: return "系统"
@@ -141,7 +177,7 @@ enum SubtitleFontStyle: String, CaseIterable, Identifiable {
             return .system(size: size, weight: .semibold,
                            design: .monospaced)
         case .songti:
-            return .custom(Self.songtiFontName, size: size)
+            return Font(uiFont(size: size))
         }
     }
 }

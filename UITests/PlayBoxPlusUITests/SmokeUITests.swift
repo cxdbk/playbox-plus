@@ -187,13 +187,23 @@ final class SmokeUITests: XCTestCase {
         // hittable. Use short drags and wait for hittable
         // after each one so momentum settles first.
         func waitHittable(_ timeout: TimeInterval) -> Bool {
-            if element.exists && element.isHittable { return true }
+            // Rows under the floating dock report hittable
+            // but taps land on the dock (CI #127 theme row
+            // "disappeared" = tap switched tabs).
+            func clear() -> Bool {
+                UIDevice.current.userInterfaceIdiom == .pad
+                    || element.frame.maxY
+                        <= app.frame.maxY - 112
+            }
+            if element.exists && element.isHittable
+                && clear() { return true }
             let exp = XCTNSPredicateExpectation(
                 predicate: NSPredicate(
                     format: "exists == true AND isHittable == true"),
                 object: element)
             return XCTWaiter.wait(for: [exp],
                                   timeout: timeout) == .completed
+                && clear()
         }
         func drag(up: Bool) {
             let x: CGFloat =
@@ -217,6 +227,8 @@ final class SmokeUITests: XCTestCase {
             if waitHittable(1.2) { return true }
         }
         return element.exists && element.isHittable
+            && (UIDevice.current.userInterfaceIdiom == .pad
+                || element.frame.maxY <= app.frame.maxY - 112)
     }
 
     /// 我的 groups with >3 rows fold into one entry
@@ -986,8 +998,8 @@ final class SmokeUITests: XCTestCase {
         // 本地下载 has >3 rows: folded into one entry.
         expandMeSection(app, "local-download")
         let meReannounce = element(app, "me-reannounce")
-        scrollUntilHittable(app, meReannounce)
-        XCTAssertTrue(meReannounce.isHittable, "me reannounce tappable")
+        XCTAssertTrue(reveal(app, meReannounce),
+                      "me reannounce tappable")
         meReannounce.tap()
         XCTAssertTrue(toast(app, containing: "重新找源", timeout: 8)
                         || toast(app, containing: "没有下载中", timeout: 8),

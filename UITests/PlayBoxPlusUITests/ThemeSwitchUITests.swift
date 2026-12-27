@@ -22,13 +22,23 @@ final class ThemeSwitchUITests: XCTestCase {
     private func reveal(_ app: XCUIApplication,
                         _ element: XCUIElement) -> Bool {
         func waitHittable(_ timeout: TimeInterval) -> Bool {
-            if element.exists && element.isHittable { return true }
+            // Rows under the floating dock report hittable
+            // but taps land on the dock (CI #127 theme row
+            // "disappeared" = tap switched tabs).
+            func clear() -> Bool {
+                UIDevice.current.userInterfaceIdiom == .pad
+                    || element.frame.maxY
+                        <= app.frame.maxY - 112
+            }
+            if element.exists && element.isHittable
+                && clear() { return true }
             let exp = XCTNSPredicateExpectation(
                 predicate: NSPredicate(
                     format: "exists == true AND isHittable == true"),
                 object: element)
             return XCTWaiter.wait(for: [exp],
                                   timeout: timeout) == .completed
+                && clear()
         }
         func drag(up: Bool) {
             let x: CGFloat =
@@ -52,6 +62,8 @@ final class ThemeSwitchUITests: XCTestCase {
             if waitHittable(1.2) { return true }
         }
         return element.exists && element.isHittable
+            && (UIDevice.current.userInterfaceIdiom == .pad
+                || element.frame.maxY <= app.frame.maxY - 112)
     }
 
     @discardableResult

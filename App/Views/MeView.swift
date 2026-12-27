@@ -3,6 +3,7 @@ import SwiftUI
 /// 我的 tab: cloud accounts （光鸭/115), storage, engine status,
 /// cleanup, about (v1.1 cloud-first scope).
 struct MeView: View {
+    private static var didResetExpandedForUITest = false
     @EnvironmentObject private var store: TaskStore
     @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -327,6 +328,17 @@ struct MeView: View {
                     mountedIDs: Set(mounts.folders.map(\.id)))
             }
             .onAppear {
+                // UI tests share one container: expanded
+                // groups from an earlier test lengthened
+                // the list until theme rows were
+                // unreachable (CI #127). Reset once per
+                // launch; folding itself is asserted by
+                // testMeSectionFolding.
+                if PBNavRestore.isUITest,
+                   !Self.didResetExpandedForUITest {
+                    Self.didResetExpandedForUITest = true
+                    expandedSectionsRaw = ""
+                }
                 downloadsBytes = store.downloadsSize()
                 vpnMode = VPNCompatMode.stored
                 uploadLimit = UploadLimitMode.stored

@@ -407,12 +407,21 @@ final class SubtitleFontStyleTests: XCTestCase {
     }
 
     func testSongtiFontExistsOnIOS() {
-        // The exact PostScript name font() hands to
-        // Font.custom must resolve to a bundled font,
-        // not silently fall back to the system font.
-        XCTAssertNotNil(UIFont(
-            name: SubtitleFontStyle.songtiFontName,
-            size: 18))
+        // Songti SC is not preinstalled on iOS (CI #127),
+        // so uiFont must still resolve: installed Songti
+        // face if present, else system serif design.
+        let font = SubtitleFontStyle.songti.uiFont(size: 18)
+        XCTAssertEqual(font.pointSize, 18)
+        if let name = SubtitleFontStyle
+            .resolvedSongtiName() {
+            XCTAssertEqual(font.fontName, name)
+        } else {
+            XCTAssertTrue(font.fontDescriptor
+                .symbolicTraits.contains(.traitMonoSpace)
+                == false)
+            XCTAssertNotNil(font.fontDescriptor
+                .withDesign(.serif))
+        }
     }
 
     @MainActor

@@ -202,9 +202,19 @@ enum VideoTrimLogic {
 
 struct VideoTrimView: View {
     let sourceURL: URL
-    let folder: MountedFolder
+    /// Mounted-folder source only: the mount authorization
+    /// must still be alive. Downloaded files live in the
+    /// app sandbox and pass nil — no scope check needed.
+    let folder: MountedFolder?
     /// TaskStore.downloadsDirectory (Documents/Downloads).
     let downloadsDirectory: URL
+
+    init(sourceURL: URL, folder: MountedFolder? = nil,
+         downloadsDirectory: URL) {
+        self.sourceURL = sourceURL
+        self.folder = folder
+        self.downloadsDirectory = downloadsDirectory
+    }
 
     @ObservedObject private var mounts = MountedFolderStore.shared
     @Environment(\.dismiss) private var dismiss
@@ -502,7 +512,7 @@ struct VideoTrimView: View {
                 + "「.\(ext)」暂不支持（仍可在播放器里播放）。"
             return
         }
-        guard mounts.isAvailable(folder) else {
+        if let folder, !mounts.isAvailable(folder) {
             loadError = "挂载授权已失效，请移除后重新挂载该文件夹再剪辑。"
             return
         }
@@ -594,7 +604,7 @@ struct VideoTrimView: View {
         guard !isExporting, let asset, let duration else { return }
         resultMessage = nil
         resultIsError = false
-        guard mounts.isAvailable(folder) else {
+        if let folder, !mounts.isAvailable(folder) {
             fail("挂载授权已失效，请移除后重新挂载该文件夹再剪辑。")
             return
         }

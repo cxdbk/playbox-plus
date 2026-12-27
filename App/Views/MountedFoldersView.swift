@@ -12,18 +12,31 @@ import UniformTypeIdentifiers
 final class FolderPickerPresenter: NSObject,
     UIDocumentPickerDelegate {
     static let shared = FolderPickerPresenter()
-    private var completion: ((URL?) -> Void)?
 
-    func present(completion: @escaping (URL?) -> Void) {
+    enum Result {
+        case picked(URL)
+        case cancelled
+        case failed(String)
+    }
+
+    private var completion: ((Result) -> Void)?
+
+    func present(completion: @escaping (Result) -> Void) {
+        guard self.completion == nil else {
+            completion(.failed("文件夹选择器已打开，请先完成选择。"))
+            return
+        }
         self.completion = completion
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: [.folder], asCopy: false)
         picker.delegate = self
         picker.allowsMultipleSelection = false
         picker.modalPresentationStyle = .formSheet
-        guard let top = Self.topViewController() else {
-            completion(nil)
+        guard let top = Self.topViewController(),
+              !(top is UIDocumentPickerViewController) else {
             self.completion = nil
+            completion(.failed(
+                "文件夹选择器没能打开，请回到本页再点一次「挂载文件夹」。"))
             return
         }
         top.present(picker, animated: true)
@@ -32,14 +45,20 @@ final class FolderPickerPresenter: NSObject,
     func documentPicker(
         _ controller: UIDocumentPickerViewController,
         didPickDocumentsAt urls: [URL]) {
-        completion?(urls.first)
+        let done = completion
         completion = nil
+        if let url = urls.first {
+            done?(.picked(url))
+        } else {
+            done?(.failed("没选到文件夹，请再点一次「挂载文件夹」。"))
+        }
     }
 
     func documentPickerWasCancelled(
         _ controller: UIDocumentPickerViewController) {
-        completion?(nil)
+        let done = completion
         completion = nil
+        done?(.cancelled)
     }
 
     private static func topViewController()
@@ -89,15 +108,29 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 Spacer()
                 Button {
                     PBHaptics.tap()
-                    FolderPickerPresenter.shared.present { url in
-                        guard let url else { return }
-                        if let error = mounts.add(url: url) {
+                    FolderPickerPresenter.shared.present { result in
+                        switch result {
+                        case .cancelled:
+                            break
+                        case .failed(let message):
                             PBHaptics.warning()
-                            toast = .warn(error)
-                        } else {
-                            PBHaptics.success()
-                            toast = .ok(
-                                "已挂载「\(url.lastPathComponent)」")
+                            toast = .warn(message)
+                        case .picked(let url):
+                            // mounts.folders is @Published:
+                            // the row appears in the list
+                            // as soon as add() returns.
+                            if let error = mounts.add(url: url) {
+                                PBHaptics.warning()
+                                toast = .warn(error)
+                            } else {
+                                PBHaptics.success()
+                                let count = mounts.folders
+                                    .last.map {
+                                        mounts.videos(in: $0).count
+                                    } ?? 0
+                                toast = .ok(
+                                    "已挂载「\(url.lastPathComponent)」，\(count) 个视频")
+                            }
                         }
                     }
                 } label: {

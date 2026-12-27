@@ -35,6 +35,7 @@ struct LocalFilesView<Route: Hashable>: View {
     @State private var suppressTapUntil = Date.distantPast
     @State private var toast: PBToast?
     @State private var playURL: URL?
+    @State private var trimURL: URL?
     /// Custom swipe-to-delete offsets per file (run #41:
     /// List swipeActions never revealed under XCUI across
     /// runs #28-#41 whatever the row structure — hierarchy
@@ -127,6 +128,11 @@ struct LocalFilesView<Route: Hashable>: View {
         .fullScreenCover(item: playItemBinding) { item in
             PlayerView(url: item.url, title: item.url.lastPathComponent)
         }
+        .sheet(item: trimItemBinding, onDismiss: { reload() }) { item in
+            VideoTrimView(
+                sourceURL: item.url,
+                downloadsDirectory: store.downloadsDirectory)
+        }
         .confirmationDialog(
             menuTarget?.lastPathComponent ?? "本地文件",
             isPresented: $showRowMenu,
@@ -135,6 +141,14 @@ struct LocalFilesView<Route: Hashable>: View {
             Button("播放") {
                 if let menuTarget { playURL = menuTarget }
                 menuTarget = nil
+            }
+            if let menuTarget,
+               VideoTrimLogic.isTrimmable(
+                   fileExtension: menuTarget.pathExtension) {
+                Button("剪辑") {
+                    trimURL = menuTarget
+                    self.menuTarget = nil
+                }
             }
             Button("删除", role: .destructive) {
                 if let menuTarget { deleteTargets = [menuTarget] }
@@ -173,6 +187,11 @@ struct LocalFilesView<Route: Hashable>: View {
     private var playItemBinding: Binding<PlayItem?> {
         Binding(get: { playURL.map(PlayItem.init) },
                 set: { playURL = $0?.url })
+    }
+
+    private var trimItemBinding: Binding<PlayItem?> {
+        Binding(get: { trimURL.map(PlayItem.init) },
+                set: { trimURL = $0?.url })
     }
 
     private func row(_ url: URL) -> some View {
@@ -246,6 +265,23 @@ struct LocalFilesView<Route: Hashable>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.pbPlain)
+                if !selecting,
+                   VideoTrimLogic.isTrimmable(
+                       fileExtension: url.pathExtension) {
+                    Button {
+                        PBHaptics.tap()
+                        trimURL = url
+                    } label: {
+                        Image(systemName: "scissors")
+                            .foregroundStyle(PBTheme.accent)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pbPlain)
+                    .accessibilityLabel("剪辑视频")
+                    .accessibilityIdentifier(
+                        "local-trim-\(url.lastPathComponent)")
+                }
                 if !selecting {
                     Button {
                         PBHaptics.tap()

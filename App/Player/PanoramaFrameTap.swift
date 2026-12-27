@@ -338,8 +338,10 @@ final class VLCVMemTap {
 }
 
 /// C callbacks: non-capturing, the tap arrives via opaque.
-private enum VLCVMemCallbacks {
-    static func lock(
+/// Top-level functions, not static methods: a C function
+/// pointer can only be formed from a reference to a 'func'
+/// or a literal closure (CI #138).
+private func vlcVMemLock(
         _ opaque: UnsafeMutableRawPointer?,
         _ planes: UnsafeMutablePointer<UnsafeMutableRawPointer?>?)
         -> UnsafeMutableRawPointer? {
@@ -347,7 +349,7 @@ private enum VLCVMemCallbacks {
         return Unmanaged<VLCVMemTap>.fromOpaque(opaque)
             .takeUnretainedValue().lockBuffer(planes: planes)
     }
-    static func unlock(
+private func vlcVMemUnlock(
         _ opaque: UnsafeMutableRawPointer?,
         _ picture: UnsafeMutableRawPointer?,
         _ planes: UnsafePointer<UnsafeMutableRawPointer?>?) {
@@ -356,14 +358,14 @@ private enum VLCVMemCallbacks {
             .takeUnretainedValue()
             .unlockBuffer(picture: picture)
     }
-    static func display(
+private func vlcVMemDisplay(
         _ opaque: UnsafeMutableRawPointer?,
         _ picture: UnsafeMutableRawPointer?) {
         guard let opaque else { return }
         Unmanaged<VLCVMemTap>.fromOpaque(opaque)
             .takeUnretainedValue().display(picture: picture)
     }
-    static func format(
+private func vlcVMemFormat(
         _ opaque: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
         _ chroma: UnsafeMutablePointer<CChar>?,
         _ width: UnsafeMutablePointer<UInt32>?,
@@ -378,11 +380,10 @@ private enum VLCVMemCallbacks {
                          height: height, pitches: pitches,
                          lines: lines)
     }
-    static func cleanup(_ opaque: UnsafeMutableRawPointer?) {
+private func vlcVMemCleanup(_ opaque: UnsafeMutableRawPointer?) {
         guard let opaque else { return }
         Unmanaged<VLCVMemTap>.fromOpaque(opaque)
             .takeUnretainedValue().cleanup()
-    }
 }
 
 private typealias VLCLockCallback = @convention(c) (
@@ -472,8 +473,8 @@ enum VLCVMemInstaller {
             as: VLCSetFormatCallbacks.self)
         if let setFormatCallbacks {
             setFormatCallbacks(playerPointer,
-                               VLCVMemCallbacks.format,
-                               VLCVMemCallbacks.cleanup)
+                               vlcVMemFormat,
+                               vlcVMemCleanup)
         } else if let setFormat = resolve(
             "libvlc_video_set_format", as: VLCSetFormat.self) {
             // No format negotiation: fixed 2:1 BGRA surface,
@@ -497,9 +498,9 @@ enum VLCVMemInstaller {
             return nil
         }
         setCallbacks(playerPointer,
-                     VLCVMemCallbacks.lock,
-                     VLCVMemCallbacks.unlock,
-                     VLCVMemCallbacks.display,
+                     vlcVMemLock,
+                     vlcVMemUnlock,
+                     vlcVMemDisplay,
                      opaque)
         return VLCVMemInstallation(
             tap: tap, opaque: opaque,

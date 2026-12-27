@@ -66,6 +66,21 @@ final class ThemeSwitchUITests: XCTestCase {
                 || element.frame.maxY <= app.frame.maxY - 112)
     }
 
+    /// Wait until the element's frame stops moving (list
+    /// scroll deceleration after reveal's drags) so a tap
+    /// lands on the element, not where it just was.
+    private func waitStable(_ element: XCUIElement,
+                            timeout: TimeInterval = 5) {
+        let deadline = Date().addingTimeInterval(timeout)
+        var last = element.frame
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.3)
+            let frame = element.frame
+            if frame == last, element.isHittable { return }
+            last = frame
+        }
+    }
+
     @discardableResult
     private func tapSection(_ app: XCUIApplication,
                             _ name: String) -> Bool {
@@ -126,21 +141,49 @@ final class ThemeSwitchUITests: XCTestCase {
             let row = element(app, identifier)
             XCTAssertTrue(reveal(app, row),
                           "\(label) theme row should exist")
+            // CI #132 (iPad): reveal's drags can leave the list
+            // still decelerating, so the tap may land while
+            // the row is moving and never select it
+            // (跟随系统 timed out; the same tap on iPhone
+            // and in SmokeUITests.testThemeSwitch landed).
+            // Wait for the row frame to settle before
+            // tapping, so the tap hits the row itself.
+            waitStable(row)
             row.tap()
             // In place, immediately: no scrolling, no shell
             // rebuild — the row is still where it was, now
             // selected. A rebuild would scroll the list to
             // the top and this row would be offscreen/gone.
             let selected = element(app, identifier)
-            let exp = XCTNSPredicateExpectation(
-                predicate: NSPredicate(
-                    format: "exists == true AND isHittable == true "
-                        + "AND isSelected == true"),
-                object: selected)
-            XCTAssertEqual(
-                XCTWaiter.wait(for: [exp], timeout: 5),
-                .completed,
-                "\(label) applies in place, row stays put")
+            func waitSelected() -> Bool {
+                let exp = XCTNSPredicateExpectation(
+                    predicate: NSPredicate(
+                        format: "exists == true "
+                            + "AND isHittable == true "
+                            + "AND isSelected == true"),
+                    object: selected)
+                return XCTWaiter.wait(for: [exp],
+                                      timeout: 10) == .completed
+            }
+            var applied = waitSelected()
+            if !applied, selected.exists,
+               selected.isHittable, !selected.isSelected {
+                // Row stayed put but the tap missed it
+                // (scroll momentum, CI #132): tap the same
+                // row once more. If a rebuild had scrolled
+                // it away, exists/isHittable would be false
+                // here and the assertion below still fails.
+                waitStable(selected)
+                selected.tap()
+                applied = waitSelected()
+            }
+            XCTAssertTrue(
+                applied,
+                "\(label) applies in place, row stays put "
+                    + "(exists=\(selected.exists) "
+                    + "hittable=\(selected.isHittable) "
+                    + "selected=\(selected.isSelected) "
+                    + "frame=\(selected.frame))")
             XCTAssertTrue(
                 app.navigationBars["我的"].exists,
                 "still on 我的 root after \(label)")

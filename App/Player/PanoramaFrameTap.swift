@@ -128,17 +128,22 @@ final class BGRAPixelBufferPool {
 /// (the shader treats the whole frame as the panorama, so
 /// distorting it would bend the sphere).
 func panoramaTapSize(videoWidth: Int,
-                     videoHeight: Int) -> (width: Int,
-                                            height: Int) {
-    // 2048: the mpv SW render / VLC vmem conversion is
-    // CPU work per pixel. 2560 (1.8.111, for画质) made
-    // mpv VR非常卡 and VLC VR crash on device — the
-    // conversion saturated the CPU / memory bandwidth
-    // next to a 4K hardware decode. 2048 is 36% fewer
-    // pixels; a 90° FOV slice is ~512px across, still
-    // past the capped drawable's needs.
-    let maxWidth = 2048
-    guard videoWidth > 0, videoHeight > 0 else { return (0, 0) }
+                     videoHeight: Int,
+                     maxWidth: Int = 2048) -> (width: Int,
+                                                 height: Int) {
+    // 2048 default: the mpv SW render / VLC vmem
+    // conversion is CPU work per pixel. Fixed 2560
+    // (1.8.111, for画质) made mpv VR非常卡 and VLC VR
+    // crash on device — the conversion saturated the
+    // CPU / memory bandwidth next to a 4K hardware
+    // decode, at a fixed 60fps schedule. VLC keeps the
+    // fixed 2048 (its format is negotiated once at vout
+    // open); mpv passes an adaptive maxWidth instead
+    // (panoramaTapLevel below): it only earns 2560 when
+    // the measured SW-render cost leaves real headroom,
+    // and drops to 1600 when the render cannot keep up.
+    guard videoWidth > 0, videoHeight > 0,
+          maxWidth >= 2 else { return (0, 0) }
     var width = videoWidth
     var height = videoHeight
     if width > maxWidth {
@@ -152,12 +157,46 @@ func panoramaTapSize(videoWidth: Int,
     return (width, height)
 }
 
+/// Adaptive mpv tap width: pick the next level from the
+/// measured SW-render cost. Step down when one render
+/// eats most of the frame budget (the decoder and the
+/// Metal draw still need CPU/GPU time beside it); step
+/// up only with clear headroom and a source wider than
+/// the current level, so画质 rises on content the phone
+/// actually sustains instead of a fixed guess. Pure, so
+/// the thresholds are unit-testable off device.
+func panoramaTapLevel(current: Int,
+                      levels: [Int],
+                      renderCost: TimeInterval,
+                      sourceFPS: Double,
+                      sourceWidth: Int) -> Int {
+    guard levels.indices.contains(current),
+          renderCost > 0 else { return current }
+    // 60fps sources halve the per-frame budget.
+    let budget: TimeInterval = sourceFPS > 40 ? 0.014 : 0.026
+    if renderCost > budget, current > 0 {
+        return current - 1
+    }
+    if renderCost < budget * 0.35,
+       current < levels.count - 1,
+       sourceWidth > levels[current] {
+        return current + 1
+    }
+    return current
+}
+
 /// Metal drawable size for the panorama layer: bounds ×
-/// native scale, capped so the fragment shader (atan2/asin
-/// per pixel) never runs at full iPad native resolution
-/// (2732×2048 ≈ 5.6Mpx/frame — the iPad black/lag path).
-/// 1920 on the long side is visually lossless for a
-/// re-projected FOV slice and ~3× fewer fragments.
+/// native scale, capped by total pixels so the fragment
+/// shader (atan2/asin per pixel) never runs at full iPad
+/// native resolution (2732×2048 ≈ 5.6Mpx/frame — the
+/// iPad black/lag path). The old flat 1920 long-side cap
+/// also cut phones to 1920×887 (1.7Mpx) and the
+/// compositor upscaled that to the 2778-wide panel —
+/// visibly soft VR. A 2.4Mpx budget gives a phone
+/// ~2280×1050 while an iPad stays ~1850×1300, both well
+/// under native; unchanged-frame draws are skipped in
+/// the coordinator, so the extra fragments only run
+/// when the picture or the viewpoint actually changes.
 /// Zero/tiny bounds (view created at .zero, mid-rotation)
 /// return .zero so callers skip the draw instead of
 /// baking a degenerate drawable.
@@ -165,13 +204,20 @@ func panoramaDrawableSize(bounds: CGSize,
                           scale: CGFloat) -> CGSize {
     guard bounds.width > 1, bounds.height > 1,
           scale > 0 else { return .zero }
-    let maxSide: CGFloat = 1920
+    let maxSide: CGFloat = 2560
+    let maxPixels: CGFloat = 2_400_000
     var width = bounds.width * scale
     var height = bounds.height * scale
     let longest = max(width, height)
     if longest > maxSide {
         width *= maxSide / longest
         height *= maxSide / longest
+    }
+    let pixels = width * height
+    if pixels > maxPixels {
+        let factor = (maxPixels / pixels).squareRoot()
+        width *= factor
+        height *= factor
     }
     return CGSize(width: max(2, width.rounded()),
                   height: max(2, height.rounded()))
@@ -185,20 +231,70 @@ func panoramaDrawableSize(bounds: CGSize,
 /// is behind one lock; the lock is never held across a libvlc
 /// call back into the player.
 final class VLCVMemTap {
+    /// One picture handed to libvlc by lockBuffer and not
+    /// yet retired by display/cleanup/invalidate.
+    private struct InFlight {
+        let buffer: CVPixelBuffer
+        /// Base address currently locked by us (lockBuffer
+        /// locks, unlockBuffer unlocks; a stranded picture
+        /// must be unlocked before its retain is released
+        /// or the pool buffer returns still-locked).
+        var baseLocked: Bool
+        /// False for scratch pictures: real memory libvlc
+        /// may write, but never published as `latest`.
+        let publish: Bool
+        /// Balances the passRetained that made the picture
+        /// identity (the buffer itself, or a token object
+        /// for scratch so repeated scratch handouts never
+        /// share one identity).
+        let releaseIdentity: () -> Void
+    }
+
     private let lock = NSLock()
     private let pool = BGRAPixelBufferPool()
     private var negotiatedSize = CGSize.zero
     private var latest: CVPixelBuffer?
-    /// Buffers handed to libvlc by lock() and not yet shown
-    /// by display(), as retained opaque pointers. A frame
-    /// libvlc drops never reaches display(); without pruning
-    /// its retain (and pool buffer) would leak per drop.
-    private var inFlight: [UnsafeMutableRawPointer] = []
+    private var inFlight: [UnsafeMutableRawPointer: InFlight] = [:]
+    /// Discard surface for lockBuffer when no publishable
+    /// buffer can be handed out (pool exhausted, vout
+    /// already cleaned up, tap invalidated but a late
+    /// vout thread still calls in). libvlc writes through
+    /// planes[0] unconditionally, so lock must always
+    /// return a real plane of the negotiated size; the
+    /// old fallback handed it `latest` itself, i.e. it
+    /// overwrote the frame the panorama shader was
+    /// sampling — tearing/闪屏, and the coordinator's
+    /// buffer-identity texture cache never saw a "new"
+    /// frame. Scratch is never vended, so overwriting it
+    /// is invisible.
+    private var scratch: CVPixelBuffer?
+    /// True between setupFormat/prepareFixedSize and
+    /// cleanup/invalidate: only then may lockBuffer hand
+    /// out publishable pool buffers.
+    private var acceptingFrames = false
+    /// Vout lifecycle for teardown: the opaque retain may
+    /// only be released once no vout can call back, which
+    /// is exactly "never opened, or cleanup observed".
+    /// VLCKit's stop() returning does not by itself prove
+    /// the vout thread exited.
+    private var voutOpened = false
+    private var voutActive = false
+    /// Set by the installer: false when the build has no
+    /// format callbacks, so no cleanup signal exists and
+    /// teardown must fall back to a grace delay.
+    var cleanupSignalAvailable = false
 
     var hasFrame: Bool {
         lock.lock()
         defer { lock.unlock() }
         return latest != nil
+    }
+
+    /// No vout can call into the tap any more.
+    var voutClosedOrNeverOpened: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !voutOpened || !voutActive
     }
 
     func latestFrame() -> CVPixelBuffer? {
@@ -233,8 +329,19 @@ final class VLCVMemTap {
         lock.lock()
         negotiatedSize = CGSize(width: size.width,
                                 height: size.height)
+        if scratch != nil,
+           CVPixelBufferGetWidth(scratch!) != size.width
+            || CVPixelBufferGetHeight(scratch!)
+                != size.height {
+            scratch = nil
+        }
         let pitch = pool.bytesPerRow(width: size.width,
                                      height: size.height)
+        if pitch != nil {
+            acceptingFrames = true
+            voutOpened = true
+            voutActive = true
+        }
         lock.unlock()
         guard let pitch, pitch >= size.width * 4 else { return 0 }
         width.pointee = UInt32(size.width)
@@ -258,12 +365,23 @@ final class VLCVMemTap {
         lock.lock()
         defer { lock.unlock() }
         negotiatedSize = CGSize(width: width, height: height)
-        return pool.bytesPerRow(width: width, height: height)
+        let pitch = pool.bytesPerRow(width: width,
+                                     height: height)
+        if pitch != nil {
+            acceptingFrames = true
+            voutOpened = true
+            // No cleanup callback on this path; teardown
+            // uses cleanupSignalAvailable == false.
+            voutActive = true
+        }
+        return pitch
     }
 
     /// libvlc_video_lock_cb: hand libvlc a pool buffer's
     /// base address; the returned pointer identifies the
-    /// picture to unlock/display.
+    /// picture to unlock/display. Always returns a real
+    /// plane (scratch if nothing publishable is available)
+    /// — a nil plane is written through and crashes.
     func lockBuffer(
         planes: UnsafeMutablePointer<UnsafeMutableRawPointer?>?)
         -> UnsafeMutableRawPointer? {
@@ -271,23 +389,33 @@ final class VLCVMemTap {
         for index in 0..<4 { planes[index] = nil }
         lock.lock()
         let size = negotiatedSize
-        var buffer = size.width > 0
-            ? pool.makeBuffer(width: Int(size.width),
-                              height: Int(size.height))
-            : nil
+        var buffer: CVPixelBuffer?
+        var publish = false
+        if acceptingFrames, size.width > 0 {
+            buffer = pool.makeBuffer(width: Int(size.width),
+                                     height: Int(size.height))
+            publish = buffer != nil
+        }
         if buffer == nil {
-            // Pool exhausted under memory pressure (4K
-            // decode + two backends alive during the VR
-            // recreate): hand libvlc the latest frame's
-            // buffer to overwrite instead of a nil plane,
-            // which it would write through and crash.
-            // Tearing for one frame beats闪退.
-            if let latest,
-               CVPixelBufferGetWidth(latest) == Int(size.width),
-               CVPixelBufferGetHeight(latest)
-                   == Int(size.height) {
-                buffer = latest
+            // Scratch, sized to the negotiated format so
+            // libvlc's pitch/line writes stay in bounds.
+            // Before any format was negotiated there is no
+            // size to honour; a 2x2 surface at least keeps
+            // the pointer valid (libvlc cannot be decoding
+            // into a format it never negotiated).
+            let scratchWidth = max(2, Int(size.width))
+            let scratchHeight = max(2, Int(size.height))
+            if let existing = scratch,
+               CVPixelBufferGetWidth(existing) == scratchWidth,
+               CVPixelBufferGetHeight(existing)
+                   == scratchHeight {
+                buffer = existing
+            } else {
+                buffer = pool.makeBuffer(width: scratchWidth,
+                                         height: scratchHeight)
+                scratch = buffer
             }
+            publish = false
         }
         lock.unlock()
         guard let buffer else { return nil }
@@ -298,9 +426,29 @@ final class VLCVMemTap {
             return nil
         }
         planes[0] = base
-        let picture = Unmanaged.passRetained(buffer).toOpaque()
+        // Picture identity: publishable buffers identify
+        // themselves (retained); scratch gets a fresh
+        // token per handout so two concurrent scratch
+        // pictures never alias in inFlight.
+        let picture: UnsafeMutableRawPointer
+        let releaseIdentity: () -> Void
+        if publish {
+            picture = Unmanaged.passRetained(buffer).toOpaque()
+            releaseIdentity = {
+                Unmanaged<CVPixelBuffer>.fromOpaque(picture)
+                    .release()
+            }
+        } else {
+            let token = NSObject()
+            picture = Unmanaged.passRetained(token).toOpaque()
+            releaseIdentity = {
+                Unmanaged<NSObject>.fromOpaque(picture).release()
+            }
+        }
         lock.lock()
-        inFlight.append(picture)
+        inFlight[picture] = InFlight(
+            buffer: buffer, baseLocked: true,
+            publish: publish, releaseIdentity: releaseIdentity)
         // Never prune-release here: a frame libvlc has not
         // displayed yet may still be queued in its vout and
         // displayed later — releasing its retain recycled
@@ -317,17 +465,19 @@ final class VLCVMemTap {
     /// its contents cannot be recycled under the renderer.
     func unlockBuffer(picture: UnsafeMutableRawPointer?) {
         guard let picture else { return }
-        // Only unlock pictures lockBuffer actually handed
-        // out and display/cleanup have not retired: a
-        // stray unlock for a retired picture would deref
-        // a released buffer.
         lock.lock()
-        let known = inFlight.contains(picture)
+        guard var entry = inFlight[picture],
+              entry.baseLocked else {
+            // Unknown or already-unlocked picture (repeat
+            // unlock, retired by cleanup): dereferencing
+            // or double-unlocking it is the crash path.
+            lock.unlock()
+            return
+        }
+        entry.baseLocked = false
+        inFlight[picture] = entry
         lock.unlock()
-        guard known else { return }
-        let buffer = Unmanaged<CVPixelBuffer>
-            .fromOpaque(picture).takeUnretainedValue()
-        CVPixelBufferUnlockBaseAddress(buffer, [])
+        CVPixelBufferUnlockBaseAddress(entry.buffer, [])
     }
 
     /// libvlc_video_display_cb: this frame is on screen now;
@@ -337,55 +487,74 @@ final class VLCVMemTap {
         lock.lock()
         // libvlc can display the same picture again
         // (paused redraw, first-frame repeat on seek).
-        // Only the first display owns lockBuffer's
-        // retain; a repeat must not release it again —
-        // that over-release crashed VLC VR on open.
-        guard inFlight.contains(picture) else {
+        // Only the first display owns the inFlight entry;
+        // a repeat must not release it again — that
+        // over-release crashed VLC VR on open.
+        guard let entry = inFlight.removeValue(
+            forKey: picture) else {
             lock.unlock()
             return
         }
-        inFlight.removeAll { $0 == picture }
-        let buffer = Unmanaged<CVPixelBuffer>
-            .fromOpaque(picture).takeUnretainedValue()
-        latest = buffer
+        if entry.publish {
+            latest = entry.buffer
+        }
         lock.unlock()
-        // Balance lockBuffer's passRetained; `latest` now
-        // holds the strong reference.
-        Unmanaged<CVPixelBuffer>.fromOpaque(picture).release()
+        if entry.baseLocked {
+            // Display without a preceding unlock: balance
+            // lockBuffer's base-address lock before the
+            // buffer can recycle through the pool.
+            CVPixelBufferUnlockBaseAddress(entry.buffer, [])
+        }
+        entry.releaseIdentity()
+    }
+
+    /// Release every stranded inFlight entry (frames
+    /// libvlc dropped or a vout that closed mid-frame),
+    /// unlocking base addresses first.
+    private func retireStranded() {
+        lock.lock()
+        let stranded = Array(inFlight.values)
+        inFlight = [:]
+        lock.unlock()
+        for entry in stranded {
+            if entry.baseLocked {
+                CVPixelBufferUnlockBaseAddress(entry.buffer, [])
+            }
+            entry.releaseIdentity()
+        }
     }
 
     /// libvlc_video_cleanup_cb: vout closed. Drop the pool;
     /// keep `latest` so a paused panorama does not blank.
+    /// negotiatedSize is kept so a late lockBuffer can
+    /// still size its scratch surface correctly.
     func cleanup() {
         lock.lock()
-        let stranded = inFlight
-        inFlight = []
+        acceptingFrames = false
+        voutActive = false
         pool.reset()
-        negotiatedSize = .zero
         lock.unlock()
-        for picture in stranded {
-            Unmanaged<CVPixelBuffer>.fromOpaque(picture)
-                .release()
-        }
+        retireStranded()
     }
 
     /// Player stopped for good: release everything libvlc
     /// might still reference. Only call after stop()
-    /// returns — libvlc copies the callback pointers when
-    /// the vout opens, so clearing them earlier does not
-    /// revoke a live vout's copy.
+    /// returns and the vout is known closed (see
+    /// voutClosedOrNeverOpened) — libvlc copies the
+    /// callback pointers when the vout opens, so clearing
+    /// them earlier does not revoke a live vout's copy,
+    /// and a late lock/display after invalidate must land
+    /// on scratch / unknown-picture no-ops, never on
+    /// freed state.
     func invalidate() {
         lock.lock()
-        let stranded = inFlight
-        inFlight = []
+        acceptingFrames = false
+        voutActive = false
         latest = nil
+        scratch = nil
         pool.reset()
-        negotiatedSize = .zero
         lock.unlock()
-        for picture in stranded {
-            Unmanaged<CVPixelBuffer>.fromOpaque(picture)
-                .release()
-        }
+        retireStranded()
     }
 }
 
@@ -523,6 +692,7 @@ enum VLCVMemInstaller {
         let setFormatCallbacks = resolve(
             "libvlc_video_set_format_callbacks",
             as: VLCSetFormatCallbacks.self)
+        tap.cleanupSignalAvailable = setFormatCallbacks != nil
         if let setFormatCallbacks {
             setFormatCallbacks(playerPointer,
                                vlcVMemFormat,

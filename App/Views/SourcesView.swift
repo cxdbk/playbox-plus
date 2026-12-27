@@ -234,7 +234,7 @@ struct SourcesView: View {
                     Text("主观视角片单")
                         .font(.headline)
                         .foregroundStyle(.primary)
-                    Text("离线片单 · 番号旁可复制磁链")
+                    Text("离线片单 · 番号旁可复制ed2k")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -2325,8 +2325,6 @@ struct PosterImage: View {
         default:
             switch video.sourceName {
             case "SupJav": return "https://supjav.blog/"
-            case "Perverzija":
-                return "https://tube.perverzija.com/"
             default: return nil
             }
         }

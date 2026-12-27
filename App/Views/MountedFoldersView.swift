@@ -10,7 +10,8 @@ import UniformTypeIdentifiers
 /// the visible window always shows; asCopy=false keeps
 /// the security-scoped authorization for the bookmark.
 final class FolderPickerPresenter: NSObject,
-    UIDocumentPickerDelegate {
+    UIDocumentPickerDelegate,
+    UIAdaptivePresentationControllerDelegate {
     static let shared = FolderPickerPresenter()
 
     enum Result {
@@ -20,8 +21,20 @@ final class FolderPickerPresenter: NSObject,
     }
 
     private var completion: ((Result) -> Void)?
+    /// The picker currently on screen, if any. A
+    /// pending completion with no live picker means a
+    /// previous presentation was dismissed without a
+    /// delegate callback (interactive swipe-dismiss
+    /// of the form sheet); that stale state must not
+    /// block every later tap with 已打开 forever.
+    private weak var presentedPicker:
+        UIDocumentPickerViewController?
 
     func present(completion: @escaping (Result) -> Void) {
+        if self.completion != nil,
+           presentedPicker == nil {
+            self.completion = nil
+        }
         guard self.completion == nil else {
             completion(.failed("文件夹选择器已打开，请先完成选择。"))
             return
@@ -32,6 +45,10 @@ final class FolderPickerPresenter: NSObject,
         picker.delegate = self
         picker.allowsMultipleSelection = false
         picker.modalPresentationStyle = .formSheet
+        // Swipe-dismiss must go through the cancel
+        // path, not silently strand the completion.
+        picker.isModalInPresentation = true
+        picker.presentationController?.delegate = self
         guard let top = Self.topViewController(),
               !(top is UIDocumentPickerViewController) else {
             self.completion = nil
@@ -39,39 +56,75 @@ final class FolderPickerPresenter: NSObject,
                 "文件夹选择器没能打开，请回到本页再点一次「挂载文件夹」。"))
             return
         }
-        top.present(picker, animated: true)
+        presentedPicker = picker
+        // Present on the next runloop turn: a tap
+        // landing mid navigation/sheet transition
+        // otherwise drops the presentation silently.
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.presentedPicker === picker,
+                  picker.presentingViewController == nil
+            else { return }
+            top.present(picker, animated: true)
+        }
+    }
+
+    private func finish(_ result: Result) {
+        let done = completion
+        completion = nil
+        presentedPicker = nil
+        done?(result)
     }
 
     func documentPicker(
         _ controller: UIDocumentPickerViewController,
         didPickDocumentsAt urls: [URL]) {
-        let done = completion
-        completion = nil
         if let url = urls.first {
-            done?(.picked(url))
+            finish(.picked(url))
         } else {
-            done?(.failed("没选到文件夹，请再点一次「挂载文件夹」。"))
+            finish(.failed("没选到文件夹，请再点一次「挂载文件夹」。"))
         }
     }
 
     func documentPickerWasCancelled(
         _ controller: UIDocumentPickerViewController) {
-        let done = completion
-        completion = nil
-        done?(.cancelled)
+        finish(.cancelled)
+    }
+
+    /// Interactive dismissal (if it ever happens
+    /// despite isModalInPresentation) still releases
+    /// the pending completion as a cancel.
+    func presentationControllerDidDismiss(
+        _ presentationController:
+            UIPresentationController) {
+        guard completion != nil else { return }
+        finish(.cancelled)
     }
 
     private static func topViewController()
         -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-        let window = scenes
+        // Foreground-active scene first: on iPad a
+        // background scene's key window is not the
+        // one the user is looking at.
+        let ordered = scenes.sorted {
+            $0.activationState == .foregroundActive
+                && $1.activationState != .foregroundActive
+        }
+        let window = ordered
             .flatMap(\.windows)
             .first { $0.isKeyWindow }
-            ?? scenes.flatMap(\.windows).first
+            ?? ordered.flatMap(\.windows).first
         var top = window?.rootViewController
-        while let presented = top?.presentedViewController {
+        while let presented = top?.presentedViewController,
+              !presented.isBeingDismissed {
             top = presented
+        }
+        // A controller mid-dismissal cannot present;
+        // fall back to its presenter.
+        if let current = top, current.isBeingDismissed {
+            top = current.presentingViewController
         }
         return top
     }

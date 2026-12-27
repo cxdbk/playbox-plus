@@ -56,16 +56,47 @@ final class MountedFolderStore: ObservableObject {
                 options: .minimalBookmark,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil)
+            // Round-trip the bookmark before mounting:
+            // a bookmark that does not resolve back to
+            // a readable folder would mount a dead row
+            // that lists nothing now and reads as
+            // 授权失效 after relaunch. Fail here, while
+            // the picker choice is still fresh, with a
+            // message the user can act on.
+            var stale = false
+            let resolvedURL = try URL(
+                resolvingBookmarkData: bookmark,
+                options: [.withoutUI],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale)
+            let resolvedScoped = resolvedURL
+                .startAccessingSecurityScopedResource()
+            guard Self.isReadableDirectory(resolvedURL)
+            else {
+                if resolvedScoped {
+                    resolvedURL
+                        .stopAccessingSecurityScopedResource()
+                }
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+                return "挂载失败：选中的文件夹读不到内容，"
+                    + "请重新点「挂载文件夹」再选一次。"
+            }
             let folder = MountedFolder(
                 id: UUID(),
                 name: url.lastPathComponent.isEmpty
                     ? "文件夹" : url.lastPathComponent,
                 bookmark: bookmark)
             folders.append(folder)
-            // Keep the scope we just opened: it is the same
-            // authorization the bookmark encodes, and listing
-            // / playback need it open.
-            resolved[folder.id] = url
+            // Keep the resolved scope open: it is the
+            // authorization the bookmark encodes, and
+            // listing / playback need it open. The
+            // picker's own scope is then redundant.
+            resolved[folder.id] = resolvedURL
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
             persist()
             return nil
         } catch {
@@ -152,6 +183,23 @@ final class MountedFolderStore: ObservableObject {
     /// Stale bookmarks are refreshed in place; unresolvable
     /// ones stay listed as unavailable so the user can
     /// remove / re-mount instead of silently losing the row.
+    /// A resolved bookmark only counts as available
+    /// when the folder can actually be listed.
+    /// startAccessing returning false is normal for
+    /// in-sandbox folders, so readability — not the
+    /// scope call — is the availability test.
+    static func isReadableDirectory(_ url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(
+            atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else { return false }
+        return (try? FileManager.default
+            .contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: nil)) != nil
+    }
+
     private func resolveAll() {
         var refreshed = false
         for index in folders.indices {
@@ -162,7 +210,18 @@ final class MountedFolderStore: ObservableObject {
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale)
             else { continue }
-            _ = url.startAccessingSecurityScopedResource()
+            let scoped = url
+                .startAccessingSecurityScopedResource()
+            guard Self.isReadableDirectory(url) else {
+                // Bookmark resolves but the folder is
+                // gone/unreadable: leave the row listed
+                // as unavailable （授权失效） instead of
+                // available-but-empty.
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+                continue
+            }
             resolved[folders[index].id] = url
             if stale,
                let fresh = try? url.bookmarkData(

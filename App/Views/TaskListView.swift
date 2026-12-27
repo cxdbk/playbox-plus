@@ -627,7 +627,7 @@ struct TaskRow: View {
 /// row's NavigationLink (a button nested in the link label had
 /// its tap swallowed by row navigation, v1.5.0).
 ///
-/// Play: finished cloud task -> first media result file, opened
+/// Play: finished cloud task -> largest media result file, opened
 /// instantly with the signed URL resolved inside the player
 /// (same entry as task detail); local task -> largest selected
 /// media file streamed while downloading (same entry as detail's
@@ -814,7 +814,8 @@ struct TaskTitleButtons: View {
                 ) { group in
                     group.addTask {
                         let files = try await store.cloudFiles(for: task)
-                        guard let file = files.first(where: \.isMedia)
+                        guard let file = CloudFileItem
+                            .largestMedia(in: files)
                         else {
                             throw TaskPlayError.noMediaFile
                         }

@@ -32,8 +32,9 @@ final class POVListTests: XCTestCase {
     }
 }
 
-/// 复制磁链 bridge (v1.8.110): injected button script,
-/// code verification before copying a magnet, and
+/// 复制ed2k bridge (v1.8.110): injected button script,
+/// code verification before copying LTX's native
+/// ed2k link, and
 /// failure copy that always names 过验证.
 final class POVMagnetTests: XCTestCase {
 
@@ -51,7 +52,8 @@ final class POVMagnetTests: XCTestCase {
 
     func testBridgeScriptInjectsMagnetButton() {
         let script = POVMagnet.bridgeScript
-        XCTAssertTrue(script.contains("复制磁链"))
+        XCTAssertTrue(script.contains("复制ed2k"))
+        XCTAssertFalse(script.contains("复制磁链"))
         XCTAssertTrue(script.contains("pbMagnet"))
         XCTAssertTrue(script.contains("MutationObserver"))
         XCTAssertTrue(script.contains(".code-row"))
@@ -84,6 +86,52 @@ final class POVMagnetTests: XCTestCase {
         XCTAssertNil(
             POVMagnet.magnetLink(from: detail,
                                  requestedCode: "MIDA-794"))
+    }
+
+    /// The button mirrors LTX's own 复制 ed2k:
+    /// LTX's native ed2k wins over a magnet
+    /// regardless of episode order; a magnet is
+    /// only the fallback when there is no ed2k.
+    func testMagnetLinkPrefersNativeEd2kOverMagnet() {
+        let magnet = "magnet:?xt=urn:btih:"
+            + "0123456789abcdef0123456789abcdef01234567"
+        let ed2k = "ed2k://|file|a.mp4|123|"
+            + "0123456789abcdef0123456789abcdef|/"
+        for episodes in [
+            [Episode(name: "磁链", url: magnet),
+             Episode(name: "ed2k", url: ed2k)],
+            [Episode(name: "ed2k", url: ed2k),
+             Episode(name: "磁链", url: magnet)],
+        ] {
+            let both = video(vodID: "WAAA-697",
+                             episodes: episodes)
+            XCTAssertEqual(
+                POVMagnet.magnetLink(
+                    from: both,
+                    requestedCode: "WAAA-697"),
+                ed2k)
+        }
+        let magnetOnly = video(
+            vodID: "WAAA-697", episodes: [
+                Episode(name: "磁链", url: magnet),
+            ])
+        XCTAssertEqual(
+            POVMagnet.magnetLink(
+                from: magnetOnly,
+                requestedCode: "WAAA-697"),
+            magnet)
+    }
+
+    func testCopiedMessageNamesActualLinkKind() {
+        let ed2kMessage = POVMagnet.copiedMessage(
+            for: "ed2k://|file|a.mp4|123|ABC|/")
+        XCTAssertTrue(
+            ed2kMessage.contains("ed2k 链接已复制"))
+        XCTAssertFalse(ed2kMessage.contains("磁链已复制"))
+        // Magnet fallback still names itself.
+        XCTAssertTrue(POVMagnet.copiedMessage(
+            for: "magnet:?xt=urn:btih:abc")
+            .contains("磁链已复制"))
     }
 
     func testMagnetLinkSkipsPlaceholders() {

@@ -79,18 +79,46 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     private let tapRenderQueue = DispatchQueue(
         label: "playbox.mpv.tap-render",
         qos: .userInitiated)
-    /// Guards lastTapBuffer / tapRenderScheduled /
-    /// lastTapRenderAt. Lock order: renderLock ->
-    /// tapStateLock, never the reverse.
+    /// Guards the tap state below. Lock order:
+    /// renderLock -> tapStateLock, never the reverse.
     private let tapStateLock = NSLock()
     private var lastTapBuffer: CVPixelBuffer?
     private var tapRenderScheduled = false
-    private var lastTapRenderAt: TimeInterval = 0
-    /// Measured SW-render cost; the schedule interval
-    /// adapts to it so a slow render cannot saturate
-    /// every core and starve the decoder (mpv VR非常卡:
-    /// fixed 60fps scheduling of a ~40ms render).
+    /// An update callback arrived while a render was
+    /// queued/running: render once more after it, instead
+    /// of queueing unbounded renders or dropping the
+    /// newest frame until the next draw poll.
+    private var tapRenderPending = false
+    private var tapRenderRetryScheduled = false
+    /// When the last render *started*. The interval gate
+    /// must measure from the start: measuring from
+    /// completion (the old lastTapRenderAt) made the
+    /// period cost+interval ≈ 2×cost, halving the frame
+    /// rate exactly when renders were slow (mpv VR帧率低).
+    private var lastTapRenderStartedAt: TimeInterval = 0
+    /// Measured SW-render cost (actual renders only —
+    /// no-new-frame polls must not dilute it); the
+    /// schedule interval and the adaptive tap width both
+    /// key off it so a slow render cannot saturate every
+    /// core and starve the decoder.
     private var tapRenderCost: TimeInterval = 0
+    /// Adaptive tap width levels (panoramaTapLevel):
+    /// start at the proven 2048, earn 2560画质 only with
+    /// measured headroom, drop to 1600 rather than卡.
+    private static let tapWidthLevels = [1600, 2048, 2560]
+    private var tapWidthLevel = 1
+    private var tapRendersSinceLevelChange = 0
+    /// Decoded size/fps cached on the main thread by
+    /// panoramaPixelBuffer(): calling the mpv property
+    /// API from the render thread can deadlock against
+    /// the core (render.h threading rules; made non-fatal
+    /// with timeouts that look exactly like卡顿), and
+    /// renderTapFrame used to read dwidth/dheight there
+    /// on every frame.
+    private var cachedVideoWidth = 0
+    private var cachedVideoHeight = 0
+    private var cachedVideoFPS: Double = 0
+    private var cachedVideoSizeAt: TimeInterval = 0
     /// "bgr0" for MPV_RENDER_PARAM_SW_FORMAT, allocated
     /// once instead of strdup/free per rendered frame.
     private var tapFormat: [CChar] = [98, 103, 114, 48, 0]
@@ -205,11 +233,30 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             // Presentation is driven by our render calls at
             // panorama draw rate, not by a display vsync.
             setOption(handle, "video-sync", "audio")
+            // Without this, mpv_render_context_render()
+            // blocks until the frame's supposed display
+            // time (render.h) — on our serial tap queue
+            // that serialised every frame behind a sleep,
+            // inflated the measured render cost, and held
+            // renderLock against teardown. We pace from
+            // the update callback + draw vend instead.
+            setOption(handle, "video-timing-offset", "0")
+            setOption(handle, "video-latency-hacks", "yes")
+            // Drop late frames at the VO rather than
+            // accumulating lag the panorama then shows as
+            // judder while audio runs ahead.
+            setOption(handle, "framedrop", "vo")
             // SW render scales 4K equirect down on CPU
-            // every frame; fast-bilinear is the cheapest
-            // scaler and the FOV slice hides the quality
-            // difference.
+            // every frame. fast-bilinear alone was not
+            // enough: without sws-fast, mpv still ORs in
+            // the HQ swscale flags (full chroma
+            // interpolation + accurate rounding) on every
+            // conversion — the sw-fast profile's whole
+            // point. The FOV slice hides the difference.
             setOption(handle, "sws-scaler", "fast-bilinear")
+            setOption(handle, "sws-fast", "yes")
+            setOption(handle, "zimg-scaler", "bilinear")
+            setOption(handle, "zimg-dither", "no")
         } else {
             // Hand mpv the metal layer to render into (wid
             // option). MPV_FORMAT_INT64 wants an int64_t*: pass
@@ -321,6 +368,24 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         guard mpv_render_context_create(
             &context, handle, &params) >= 0,
             let context else { return false }
+        // render.h: "Correct functionality is impossible
+        // if the update callback is not set, or not set
+        // soon enough after mpv_render_context_create" —
+        // the core paces frame delivery around it. The
+        // old code never set one and polled from the
+        // 60fps Metal draw, so renders were scheduled
+        // late, duplicated, or gated by the draw. The
+        // callback itself must not call any mpv API; it
+        // only coalesces a render onto tapRenderQueue.
+        // ctx is passUnretained like the wakeup callback:
+        // teardown retains self until freeRenderContext
+        // clears this, and the dispatched work is weak.
+        mpv_render_context_set_update_callback(context, { ctx in
+            guard let ctx else { return }
+            let backend = Unmanaged<MPVBackend>.fromOpaque(ctx)
+                .takeUnretainedValue()
+            backend.scheduleTapRender()
+        }, Unmanaged.passUnretained(self).toOpaque())
         renderLock.lock()
         renderContext = context
         renderLock.unlock()
@@ -341,9 +406,20 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         tapStateLock.lock()
         lastTapBuffer = nil
         tapRenderScheduled = false
+        tapRenderPending = false
+        tapRenderRetryScheduled = false
+        cachedVideoWidth = 0
+        cachedVideoHeight = 0
+        cachedVideoFPS = 0
+        cachedVideoSizeAt = 0
         tapStateLock.unlock()
         framePool.reset()
         if let context {
+            // Stop update callbacks before freeing; one
+            // already in flight only dispatches weak work
+            // that then sees the nil context and drops.
+            mpv_render_context_set_update_callback(
+                context, nil, nil)
             mpv_render_context_free(context)
         }
         renderLock.unlock()
@@ -356,34 +432,86 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// the render API into a BGRA pixel buffer (bgr0 memory
     /// layout; the 4th byte is undefined, the shader forces
     /// alpha to 1). Called on the main thread at draw rate:
-    /// never renders here — vends the last completed buffer
-    /// and schedules the next SW render (scale + colour
-    /// conversion, CPU) on tapRenderQueue at up to 60 fps (source frame rate).
-    /// Subtitles/OSD are part of the rendered frame, as
-    /// with any mpv VO.
+    /// never renders here — vends the last completed buffer.
+    /// Renders are driven by mpv's update callback (new
+    /// frame ready); this call only refreshes the cached
+    /// decoded size (property API stays off the render
+    /// thread) and polls as a fallback in case a callback
+    /// was coalesced away. Subtitles/OSD are part of the
+    /// rendered frame, as with any mpv VO.
     func panoramaPixelBuffer() -> CVPixelBuffer? {
         guard panoramaTap else { return nil }
         let now = CACurrentMediaTime()
         tapStateLock.lock()
         let latest = lastTapBuffer
-        // At most 60fps, and never faster than the
-        // render itself can sustain (interval >= cost,
-        // floored at 20fps): drag stays 60fps in the
-        // shader, frame updates degrade gracefully
-        // instead of choking playback.
+        let sizeStale = cachedVideoWidth == 0
+            || now - cachedVideoSizeAt >= 1
+        tapStateLock.unlock()
+        if sizeStale {
+            let width = Int(getDouble("dwidth"))
+            let height = Int(getDouble("dheight"))
+            var fps = getDouble("container-fps")
+            if fps <= 0 { fps = getDouble("estimated-vf-fps") }
+            tapStateLock.lock()
+            if width > 0, height > 0 {
+                cachedVideoWidth = width
+                cachedVideoHeight = height
+            }
+            if fps > 0 { cachedVideoFPS = fps }
+            cachedVideoSizeAt = now
+            tapStateLock.unlock()
+        }
+        scheduleTapRender()
+        return latest
+    }
+
+    /// Coalescing render scheduler, called from mpv's
+    /// update callback (any thread), the draw poll (main)
+    /// and render completion (tap queue). At most one
+    /// render queued/running; arrivals during a render
+    /// set pending and run once more after it. The
+    /// interval gate (from render *start*, floored at
+    /// 60fps, capped at 20fps) only bites when the SW
+    /// render itself is slow, degrading frame rate
+    /// gracefully instead of choking playback.
+    private func scheduleTapRender() {
+        let now = CACurrentMediaTime()
+        tapStateLock.lock()
+        if tapRenderScheduled {
+            tapRenderPending = true
+            tapStateLock.unlock()
+            return
+        }
         let interval = min(1.0 / 20.0,
                            max(1.0 / 60.0, tapRenderCost))
-        let due = !tapRenderScheduled
-            && (latest == nil
-                || now - lastTapRenderAt >= interval)
-        if due { tapRenderScheduled = true }
-        tapStateLock.unlock()
-        if due {
-            tapRenderQueue.async { [weak self] in
-                self?.renderTapFrame()
+        let wait = lastTapBuffer == nil
+            ? 0
+            : interval - (now - lastTapRenderStartedAt)
+        if wait > 0 {
+            tapRenderPending = true
+            if tapRenderRetryScheduled {
+                tapStateLock.unlock()
+                return
             }
+            tapRenderRetryScheduled = true
+            tapStateLock.unlock()
+            tapRenderQueue.asyncAfter(
+                deadline: .now() + wait) { [weak self] in
+                guard let self else { return }
+                self.tapStateLock.lock()
+                self.tapRenderRetryScheduled = false
+                let pending = self.tapRenderPending
+                self.tapStateLock.unlock()
+                if pending { self.scheduleTapRender() }
+            }
+            return
         }
-        return latest
+        tapRenderScheduled = true
+        tapRenderPending = false
+        tapStateLock.unlock()
+        tapRenderQueue.async { [weak self] in
+            self?.renderTapFrame()
+        }
     }
 
     /// One SW render on tapRenderQueue. renderLock
@@ -391,27 +519,26 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// scheduled before teardown sees a nil context and
     /// drops out.
     private func renderTapFrame() {
-        let renderStartedAt = CACurrentMediaTime()
-        defer {
-            let cost = CACurrentMediaTime() - renderStartedAt
-            tapStateLock.lock()
-            tapRenderCost = tapRenderCost == 0
-                ? cost
-                : tapRenderCost * 0.7 + cost * 0.3
-            tapStateLock.unlock()
-        }
         defer {
             tapStateLock.lock()
             tapRenderScheduled = false
+            let pending = tapRenderPending
             tapStateLock.unlock()
+            if pending { scheduleTapRender() }
         }
         renderLock.lock()
         defer { renderLock.unlock() }
         guard let context = renderContext, handle != nil
         else { return }
+        tapStateLock.lock()
+        let videoWidth = cachedVideoWidth
+        let videoHeight = cachedVideoHeight
+        let videoFPS = cachedVideoFPS
+        let maxWidth = Self.tapWidthLevels[tapWidthLevel]
+        tapStateLock.unlock()
         let size = panoramaTapSize(
-            videoWidth: Int(getDouble("dwidth")),
-            videoHeight: Int(getDouble("dheight")))
+            videoWidth: videoWidth, videoHeight: videoHeight,
+            maxWidth: maxWidth)
         guard size.width > 0, size.height > 0 else { return }
         let flags = mpv_render_context_update(context)
         let hasNewFrame = flags
@@ -419,11 +546,18 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         tapStateLock.lock()
         let last = lastTapBuffer
         tapStateLock.unlock()
-        if let last,
-           CVPixelBufferGetWidth(last) == size.width,
-           CVPixelBufferGetHeight(last) == size.height,
-           !hasNewFrame {
-            return
+        if !hasNewFrame {
+            // No new frame: only a size change (adaptive
+            // level / first decoded size) justifies a
+            // redraw. Rendering with no frame at all would
+            // vend a black buffer as the "first frame" and
+            // defeat the coordinator's capture-failure
+            // timeout/auto-switch.
+            guard let last,
+                  CVPixelBufferGetWidth(last) != size.width
+                    || CVPixelBufferGetHeight(last)
+                        != size.height
+            else { return }
         }
         guard let buffer = framePool.makeBuffer(
             width: size.width, height: size.height)
@@ -439,6 +573,10 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         // mpv adds no letterbox bars into the equirect
         // frame. Panscan/aspect override are never applied
         // in tap mode for the same reason (applyAspect).
+        let renderStartedAt = CACurrentMediaTime()
+        tapStateLock.lock()
+        lastTapRenderStartedAt = renderStartedAt
+        tapStateLock.unlock()
         let rendered = dimensions
             .withUnsafeMutableBufferPointer { dimensionBuffer in
                 withUnsafeMutablePointer(to: &stride) {
@@ -471,9 +609,40 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
                 }
             }
         guard rendered else { return }
+        let cost = CACurrentMediaTime() - renderStartedAt
         tapStateLock.lock()
         lastTapBuffer = buffer
-        lastTapRenderAt = CACurrentMediaTime()
+        tapRenderCost = tapRenderCost == 0
+            ? cost
+            : tapRenderCost * 0.7 + cost * 0.3
+        // Adaptive width, re-evaluated every ~45 rendered
+        // frames so a level change (pool + texture realloc,
+        // one redraw) never thrashes.
+        tapRendersSinceLevelChange += 1
+        if tapRendersSinceLevelChange >= 45 {
+            tapRendersSinceLevelChange = 0
+            let next = panoramaTapLevel(
+                current: tapWidthLevel,
+                levels: Self.tapWidthLevels,
+                renderCost: tapRenderCost,
+                sourceFPS: videoFPS,
+                sourceWidth: videoWidth)
+            if next != tapWidthLevel {
+                tapWidthLevel = next
+                // Cost scales with pixels; re-measure at
+                // the new level instead of carrying the
+                // old level's EMA into the next verdict.
+                tapRenderCost = 0
+                let width = Self.tapWidthLevels[next]
+                let costMs = Int(cost * 1000)
+                tapStateLock.unlock()
+                AppLog.log(
+                    "mpv VR tap width -> \(width) "
+                        + "(render \(costMs)ms)",
+                    category: "player")
+                return
+            }
+        }
         tapStateLock.unlock()
     }
 

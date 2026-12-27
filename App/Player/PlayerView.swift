@@ -2736,6 +2736,34 @@ private struct PanoramaView: UIViewRepresentable {
         /// pure allocation churn.
         private var textureBufferID: ObjectIdentifier?
         private var retainedCVTexture: CVMetalTexture?
+        /// The pixel buffer behind `texture`, retained
+        /// until the GPU finishes sampling it. Without
+        /// this, a tap pool (VLC vmem / mpv frame pool)
+        /// could recycle and overwrite the buffer while a
+        /// submitted command buffer was still reading its
+        /// IOSurface — intermittent tearing/闪屏 that no
+        /// amount of callback care fixes.
+        private var retainedPixelBuffer: CVPixelBuffer?
+        /// Skip-present bookkeeping: at 60fps draw with a
+        /// ≤30fps tap and a still viewpoint, half the
+        /// presents redraw the identical quad. Each one
+        /// acquires a drawable (blocking main when the
+        /// compositor is behind) and burns GPU/thermal
+        /// headroom the decoder + SW conversion need.
+        private var lastPresentedKey: PresentKey?
+        private var lastPresentAt: TimeInterval = 0
+        private var presentGeneration = 0
+
+        private struct PresentKey: Equatable {
+            var bufferID: ObjectIdentifier?
+            var yaw: Double
+            var pitch: Double
+            var fovDegrees: Double
+            var layout: VRLayout
+            var drawableWidth: CGFloat
+            var drawableHeight: CGFloat
+            var generation: Int
+        }
         private var reportedState: VRFrameState = .waiting
         private var failed = false
         /// Once a real frame has landed the capture
@@ -2771,8 +2799,16 @@ private struct PanoramaView: UIViewRepresentable {
                 kCFAllocatorDefault, nil, device, nil, &cache)
             textureCache = cache
             do {
+                // atan2/asin per pixel: fast math is the
+                // difference between a capped drawable
+                // holding 60fps and thermal throttling
+                // next to a 4K decode. Explicit, not
+                // relying on the compile-options default.
+                let compileOptions = MTLCompileOptions()
+                compileOptions.fastMathEnabled = true
                 let library = try device.makeLibrary(
-                    source: Self.shaderSource, options: nil)
+                    source: Self.shaderSource,
+                    options: compileOptions)
                 let descriptor = MTLRenderPipelineDescriptor()
                 descriptor.vertexFunction =
                     library.makeFunction(name: "vr_vertex")
@@ -2797,6 +2833,11 @@ private struct PanoramaView: UIViewRepresentable {
                 texture = nil
                 textureBufferID = nil
                 retainedCVTexture = nil
+                retainedPixelBuffer = nil
+                // Force one present of the transparent
+                // layer so the old kernel's last frame
+                // cannot linger under the new backend.
+                presentGeneration += 1
                 failed = false
                 hasBeenLive = false
                 waitingSince = nil
@@ -2816,6 +2857,7 @@ private struct PanoramaView: UIViewRepresentable {
             if failed, parent.frameState == .waiting {
                 // PlayerView asked for a retry (format
                 // switch): clear the failure verdict.
+                presentGeneration += 1
                 failed = false
                 hasBeenLive = false
                 waitingSince = nil
@@ -2842,6 +2884,8 @@ private struct PanoramaView: UIViewRepresentable {
             texture = nil
             textureBufferID = nil
             retainedCVTexture = nil
+            retainedPixelBuffer = nil
+            lastPresentedKey = nil
             backend = nil
             backendID = nil
         }
@@ -2885,13 +2929,37 @@ private struct PanoramaView: UIViewRepresentable {
             syncDrawableSize(view)
             guard view.drawableSize.width > 1,
                   view.drawableSize.height > 1,
-                  let queue, let pipeline,
-                  let drawable = view.currentDrawable,
-                  let pass = view.currentRenderPassDescriptor
+                  let queue, let pipeline
             else { return }
             if !failed {
                 acquireFrame()
             }
+            // Identical frame + viewpoint + drawable as
+            // the last present: the layer already shows
+            // exactly this. Skipping avoids acquiring a
+            // drawable (which blocks main when the
+            // compositor is behind — touch卡顿) and a
+            // full-screen fragment pass. A 0.5s heartbeat
+            // present covers the system discarding layer
+            // contents (background/foreground) while
+            // nothing else changes.
+            let key = PresentKey(
+                bufferID: textureBufferID, yaw: yaw,
+                pitch: pitch, fovDegrees: fovDegrees,
+                layout: layout,
+                drawableWidth: view.drawableSize.width,
+                drawableHeight: view.drawableSize.height,
+                generation: presentGeneration)
+            let now = CACurrentMediaTime()
+            if key == lastPresentedKey,
+               now - lastPresentAt < 0.5 {
+                return
+            }
+            guard let drawable = view.currentDrawable,
+                  let pass = view.currentRenderPassDescriptor
+            else { return }
+            lastPresentedKey = key
+            lastPresentAt = now
             guard let commandBuffer = queue.makeCommandBuffer(),
                   let encoder = commandBuffer
                     .makeRenderCommandEncoder(descriptor: pass)
@@ -2935,11 +3003,14 @@ private struct PanoramaView: UIViewRepresentable {
                     vertexCount: 3)
             }
             encoder.endEncoding()
-            // Keep the CVMetalTexture alive until the GPU
-            // finishes sampling it.
-            if let retainedCVTexture {
+            // Keep the CVMetalTexture *and* its pixel
+            // buffer alive until the GPU finishes sampling:
+            // the buffer retain is what stops a tap pool
+            // recycling/overwriting the IOSurface mid-read.
+            if let retainedCVTexture, let retainedPixelBuffer {
                 commandBuffer.addCompletedHandler { _ in
                     _ = retainedCVTexture
+                    _ = retainedPixelBuffer
                 }
             }
             commandBuffer.present(drawable)
@@ -3013,6 +3084,7 @@ private struct PanoramaView: UIViewRepresentable {
             texture = metalTexture
             textureBufferID = ObjectIdentifier(pixelBuffer)
             retainedCVTexture = cvTexture
+            retainedPixelBuffer = pixelBuffer
             // Release the cache's hold on replaced frames
             // so pooled buffers recycle instead of piling.
             CVMetalTextureCacheFlush(textureCache, 0)

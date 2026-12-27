@@ -43,6 +43,23 @@ struct CloudFileItem: Identifiable, Equatable {
         ["mp4", "m4v", "mov", "mkv", "avi", "rmvb", "rm", "flv", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg", "vob", "asf", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus"]
             .contains((name as NSString).pathExtension.lowercased())
     }
+
+    /// Default file for one-tap cloud-task playback:
+    /// the largest media file. Result lists routinely
+    /// put a sample/trailer or a small extra first, so
+    /// "first media" played the wrong file. Ties break
+    /// by name so the choice is deterministic.
+    static func largestMedia(
+        in files: [CloudFileItem]) -> CloudFileItem? {
+        files
+            .filter { $0.isMedia && !$0.isDir }
+            .max {
+                if $0.size != $1.size {
+                    return $0.size < $1.size
+                }
+                return $0.name > $1.name
+            }
+    }
 }
 
 /// Snapshot of a cloud offline task as reported by the provider.

@@ -227,9 +227,14 @@ final class VideoSourceStore: ObservableObject {
             let merged = decoded.filter { source in
                 // v1.8.67: 采集源1/3 removed (device:
                 // unplayable / stuttering), keep 采集源2.
+                // 2026-12-28 source audit: Perverzija
+                // player changed, play resolution only
+                // reaches preview clips — preset removed
+                // (user-added copies are kept).
                 !(source.preset
                   && ["采集源1", "采集源3", "GetAV",
-                      "INSAV", "MRDS", "HDDJ"]
+                      "INSAV", "MRDS", "HDDJ",
+                      "Perverzija"]
                       .contains(source.name))
                     && source.kind != "hongguo"
                     && source.name != "红果短剧"
@@ -399,24 +404,26 @@ final class VideoSourceStore: ObservableObject {
             enabled: true, preset: true, kind: "one",
             note: "接口域名已预置，填 token 即可（源管理）"),
         // Original-app families (v1.8.44): each candidate
-        // was live-checked 2026-12-26. Only Perverzija
-        // verified end to end (WP REST search + player
-        // iframe m3u8 loader, playlist 200 with referer),
-        // so only it ships enabled. The rest stay honest
-        // slots: GetAV behind bot-wall 403 from
-        // this network, HDDJ detail pages carry only
-        // netdisk links (no stream), TXVlog/INSAV/MRDS
-        // need signed/private APIs not recovered.
-        VideoSource(
-            name: "Perverzija",
-            apiBase: "https://tube.perverzija.com",
-            enabled: true, preset: true, kind: "html",
-            note: "已验证搜索与播放"),
-        // SupJav rechecked 2026-12-26: homepage and
-        // /search?keyword= return 200 with parseable
-        // single-quoted video cards; detail pages embed
-        // a player iframe. Player host still 403s from
-        // the build VM, so playback needs device check.
+        // was live-checked 2026-12-26. GetAV behind
+        // bot-wall 403 from this network, HDDJ detail
+        // pages carry only netdisk links (no stream),
+        // TXVlog/INSAV/MRDS need signed/private APIs not
+        // recovered. Perverzija verified end to end on
+        // 2026-12-26 but its player changed: rechecked
+        // 2026-12-28, list/search/detail still 200 yet
+        // the player iframe no longer exposes the m3u8
+        // loader pattern and the detail-page fallback
+        // only reaches ~0.1MB preview clips, so the
+        // preset is removed (migration above purges
+        // existing preset copies).
+        // SupJav rechecked 2026-12-26 and 2026-12-28:
+        // homepage, /search?keyword= and detail return
+        // 200 with parseable single-quoted video cards;
+        // detail pages embed a player iframe. Player
+        // host still 403s from the build VM, so playback
+        // needs device check. Burst retries draw 502s,
+        // so HTML WP/search probes are single/double
+        // attempt (see HTMLSourceClient).
         VideoSource(
             name: "SupJav",
             apiBase: "https://supjav.blog",
@@ -1123,11 +1130,18 @@ enum SourceClients {
     /// bare requests; a same-origin Referer, Accept and
     /// Accept-Language plus two retries clears most of
     /// the flaky blocks (device report v1.8.54).
+    /// `attempts` caps the retry storm: probe-style
+    /// calls (WP REST checks, html search-path sweep)
+    /// pass 1-2, because four retries per path drew
+    /// 502s from SupJav in the 2026-12-28 audit while
+    /// single requests answered 200.
     static func fetchText(_ url: URL,
-                          referer: String? = nil)
+                          referer: String? = nil,
+                          attempts: Int = 4)
         async throws -> String {
+        let maxAttempts = max(1, attempts)
         var lastError: Error?
-        for attempt in 0..<4 {
+        for attempt in 0..<maxAttempts {
             if attempt > 0 {
                 try? await Task.sleep(
                     nanoseconds: UInt64(attempt) * 800_000_000)
@@ -1200,7 +1214,7 @@ enum SourceClients {
                     // Only transient blocks are retried.
                     if [403, 429, 500, 502, 503]
                         .contains(http.statusCode),
-                       attempt < 3 {
+                       attempt < maxAttempts - 1 {
                         lastError = error
                         continue
                     }
@@ -1210,7 +1224,9 @@ enum SourceClients {
                     ?? String(decoding: data, as: UTF8.self)
             } catch {
                 lastError = error
-                if attempt == 3 { throw error }
+                if attempt == maxAttempts - 1 {
+                    throw error
+                }
             }
         }
         throw lastError ?? NSError(
@@ -1907,14 +1923,17 @@ enum HTMLSourceClient {
         "/index.php?search=", "/search/",
     ]
 
-    /// WordPress REST categories (Perverzija verified
-    /// 2026-12-26); non-WP html sites get no categories.
+    /// WordPress REST categories; non-WP html sites
+    /// get no categories. WP probes are single-attempt:
+    /// retrying a 502-ing WP endpoint only deepens the
+    /// rate limit (SupJav, 2026-12-28 audit).
     static func categories(source: VideoSource) async
         -> [SourceCategory] {
         guard let base = SourceClients.baseURL(source.apiBase),
               let url = URL(string: base.absoluteString
                 + "/wp-json/wp/v2/categories?per_page=50&orderby=count&order=desc"),
-              let text = try? await SourceClients.fetchText(url),
+              let text = try? await SourceClients
+                  .fetchText(url, attempts: 1),
               let data = text.data(using: .utf8),
               let items = try? JSONSerialization
                 .jsonObject(with: data) as? [[String: Any]]
@@ -1948,7 +1967,8 @@ enum HTMLSourceClient {
             path += "&categories=\(categoryID)"
         }
         if let url = URL(string: base.absoluteString + path),
-           let text = try? await SourceClients.fetchText(url),
+           let text = try? await SourceClients
+                  .fetchText(url, attempts: 1),
            let data = text.data(using: .utf8),
            let items = try? JSONSerialization
                .jsonObject(with: data) as? [[String: Any]],
@@ -1996,7 +2016,8 @@ enum HTMLSourceClient {
         if let url = URL(string: base.absoluteString
             + "/wp-json/wp/v2/search?search=" + encoded
             + "&per_page=24"),
-           let text = try? await SourceClients.fetchText(url),
+           let text = try? await SourceClients
+                  .fetchText(url, attempts: 1),
            let data = text.data(using: .utf8),
            let items = try? JSONSerialization
                .jsonObject(with: data) as? [[String: Any]] {
@@ -2011,7 +2032,8 @@ enum HTMLSourceClient {
                 string: base.absoluteString + path + encoded)
             else { continue }
             do {
-                let html = try await SourceClients.fetchText(url)
+                let html = try await SourceClients
+                    .fetchText(url, attempts: 2)
                 let videos = parseSearch(html: html, base: base,
                                          source: source)
                 if !videos.isEmpty { return videos }
@@ -2089,7 +2111,9 @@ enum HTMLSourceClient {
                                         "详情地址无效"])
         }
         let html = try await SourceClients.fetchText(url)
-        // Player-iframe sites (Perverzija verified): the
+        // Player-iframe sites (pattern verified on
+        // Perverzija until its 2026-12-28 player change
+        // removed it; kept for other html sources): the
         // detail page embeds a player whose script holds
         // video_id + m3u8_loader_url; stream is their
         // concatenation. Preview mp4s in the page are

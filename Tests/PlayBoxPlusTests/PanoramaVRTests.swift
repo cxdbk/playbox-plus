@@ -113,6 +113,63 @@ final class PanoramaVRTests: XCTestCase {
                                     videoHeight: 640)
         XCTAssertEqual(small.width, 1280)
         XCTAssertEqual(small.height, 640)
+        // Adaptive mpv levels pass their own cap.
+        let wide = panoramaTapSize(videoWidth: 3840,
+                                   videoHeight: 1920,
+                                   maxWidth: 2560)
+        XCTAssertEqual(wide.width, 2560)
+        XCTAssertEqual(wide.height, 1280)
+        let narrow = panoramaTapSize(videoWidth: 3840,
+                                     videoHeight: 1920,
+                                     maxWidth: 1600)
+        XCTAssertEqual(narrow.width, 1600)
+        XCTAssertEqual(narrow.height, 800)
+    }
+
+    /// Adaptive mpv tap width: earn 2560 only with
+    /// headroom, drop a level when the SW render eats
+    /// the frame budget, never upscale past the source.
+    func testAdaptiveTapLevel() {
+        let levels = [1600, 2048, 2560]
+        // Slow render at 30fps: step down.
+        XCTAssertEqual(
+            panoramaTapLevel(current: 1, levels: levels,
+                             renderCost: 0.040, sourceFPS: 30,
+                             sourceWidth: 3840), 0)
+        // Fast render, wider source: step up.
+        XCTAssertEqual(
+            panoramaTapLevel(current: 1, levels: levels,
+                             renderCost: 0.005, sourceFPS: 30,
+                             sourceWidth: 3840), 2)
+        // Fast render but source no wider than the level:
+        // stay (no upscale gain).
+        XCTAssertEqual(
+            panoramaTapLevel(current: 1, levels: levels,
+                             renderCost: 0.005, sourceFPS: 30,
+                             sourceWidth: 2048), 1)
+        // Mid cost: stay. 60fps halves the budget, so a
+        // 20ms render that is fine at 30fps steps down.
+        XCTAssertEqual(
+            panoramaTapLevel(current: 1, levels: levels,
+                             renderCost: 0.020, sourceFPS: 30,
+                             sourceWidth: 3840), 1)
+        XCTAssertEqual(
+            panoramaTapLevel(current: 1, levels: levels,
+                             renderCost: 0.020, sourceFPS: 60,
+                             sourceWidth: 3840), 0)
+        // Bounds and no measurement yet.
+        XCTAssertEqual(
+            panoramaTapLevel(current: 0, levels: levels,
+                             renderCost: 0.040, sourceFPS: 30,
+                             sourceWidth: 3840), 0)
+        XCTAssertEqual(
+            panoramaTapLevel(current: 2, levels: levels,
+                             renderCost: 0.005, sourceFPS: 30,
+                             sourceWidth: 3840), 2)
+        XCTAssertEqual(
+            panoramaTapLevel(current: 1, levels: levels,
+                             renderCost: 0, sourceFPS: 30,
+                             sourceWidth: 3840), 1)
     }
 
     /// VLC vmem: libvlc may display the same picture
@@ -166,18 +223,93 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertFalse(tap.hasFrame)
     }
 
+    /// VLC vmem scratch path: lock after cleanup /
+    /// invalidate (late vout thread) must still return a
+    /// real plane libvlc can write through, but the
+    /// scratch frame must never be published — the old
+    /// fallback overwrote `latest` itself (闪屏).
+    /// Cleanup must also retire a stranded locked
+    /// picture without leaving it locked or crashing on
+    /// a late display/unlock.
+    func testVMemScratchAndCleanupRetirement() {
+        let tap = VLCVMemTap()
+        XCTAssertTrue(tap.voutClosedOrNeverOpened)
+        var chroma: [CChar] = [0, 0, 0, 0]
+        var width: UInt32 = 3840
+        var height: UInt32 = 1920
+        var pitches: [UInt32] = [0, 0, 0, 0]
+        var lines: [UInt32] = [0, 0, 0, 0]
+        _ = chroma.withUnsafeMutableBufferPointer {
+            chromaBuffer in
+            pitches.withUnsafeMutableBufferPointer {
+                pitchBuffer in
+                lines.withUnsafeMutableBufferPointer {
+                    lineBuffer in
+                    tap.setupFormat(
+                        chroma: chromaBuffer.baseAddress,
+                        width: &width, height: &height,
+                        pitches: pitchBuffer.baseAddress,
+                        lines: lineBuffer.baseAddress)
+                }
+            }
+        }
+        XCTAssertFalse(tap.voutClosedOrNeverOpened)
+        var planes: [UnsafeMutableRawPointer?] =
+            [nil, nil, nil, nil]
+        // Stranded picture: locked, never unlocked or
+        // displayed, then the vout closes.
+        let stranded = planes.withUnsafeMutableBufferPointer {
+            tap.lockBuffer(planes: $0.baseAddress)
+        }
+        XCTAssertNotNil(stranded)
+        XCTAssertNotNil(planes[0])
+        tap.cleanup()
+        XCTAssertTrue(tap.voutClosedOrNeverOpened)
+        // Late callbacks for the retired picture: no-ops.
+        tap.unlockBuffer(picture: stranded)
+        tap.display(picture: stranded)
+        XCTAssertFalse(tap.hasFrame)
+        // Late lock after cleanup: scratch plane, and
+        // displaying it publishes nothing.
+        let scratch = planes.withUnsafeMutableBufferPointer {
+            tap.lockBuffer(planes: $0.baseAddress)
+        }
+        XCTAssertNotNil(scratch)
+        XCTAssertNotNil(planes[0])
+        tap.unlockBuffer(picture: scratch)
+        tap.display(picture: scratch)
+        XCTAssertFalse(tap.hasFrame)
+        // Same after invalidate.
+        tap.invalidate()
+        let late = planes.withUnsafeMutableBufferPointer {
+            tap.lockBuffer(planes: $0.baseAddress)
+        }
+        XCTAssertNotNil(late)
+        XCTAssertNotNil(planes[0])
+        tap.display(picture: late)
+        XCTAssertFalse(tap.hasFrame)
+    }
+
     func testDrawableSizeCappedForIPad() {
         // iPad Pro 11" landscape native: 2388×1668.
+        // Pixel budget caps it well under native.
         let size = panoramaDrawableSize(
             bounds: CGSize(width: 1194, height: 834),
             scale: 2)
-        XCTAssertEqual(size.width, 1920, accuracy: 1)
+        XCTAssertLessThan(size.width, 2000)
         XCTAssertLessThan(size.height, 1400)
-        // Phone native stays under the cap, untouched.
+        XCTAssertLessThanOrEqual(
+            size.width * size.height, 2_450_000)
+        // Phone landscape native 2556×1179: capped by
+        // the pixel budget, but wider than the old flat
+        // 1920 long-side cap that made VR visibly soft.
         let phone = panoramaDrawableSize(
             bounds: CGSize(width: 852, height: 393),
             scale: 3)
-        XCTAssertEqual(phone.width, 1920, accuracy: 1)
+        XCTAssertGreaterThan(phone.width, 2100)
+        XCTAssertLessThan(phone.width, 2556)
+        XCTAssertLessThanOrEqual(
+            phone.width * phone.height, 2_450_000)
         let small = panoramaDrawableSize(
             bounds: CGSize(width: 400, height: 300),
             scale: 2)

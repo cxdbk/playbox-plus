@@ -1108,7 +1108,12 @@ final class VLCBackend: NSObject, PlayerBackend,
     private let panoramaTap: Bool
     private var vmem: VLCVMemInstallation?
     private var snapshotPool = BGRAPixelBufferPool()
+    /// Guards snapshotBuffer / snapshotConverting: the
+    /// CGImage->pixel-buffer conversion runs off main
+    /// (below), panoramaPixelBuffer() vends on main.
+    private let snapshotLock = NSLock()
     private var snapshotBuffer: CVPixelBuffer?
+    private var snapshotConverting = false
     private var snapshotRequestedAt: TimeInterval = 0
     private var lastSnapshotID: ObjectIdentifier?
 
@@ -1124,6 +1129,17 @@ final class VLCBackend: NSObject, PlayerBackend,
         videoView.addSubview(drawableView)
         if panoramaTap {
             vmem = VLCVMemInstaller.install(player: player)
+            // Which tap path the device actually took is
+            // the first thing a VLC VR闪退/闪屏 report
+            // needs: vmem and the snapshot fallback have
+            // completely different failure modes, and
+            // until now nothing recorded the choice.
+            AppLog.log(
+                vmem != nil
+                    ? "VLC VR tap: vmem installed"
+                    : "VLC VR tap: vmem unavailable, "
+                        + "snapshot fallback",
+                category: "player")
         }
         if vmem == nil {
             // Normal mode, or tap mode on the snapshot
@@ -1180,25 +1196,43 @@ final class VLCBackend: NSObject, PlayerBackend,
         applyAspect()
     }
 
-    var hasVideoOutput: Bool {
-        if let vmem {
-            // A displayed vmem frame is the picture; before
-            // the first one, hasVideoOut + a decoded size
-            // says the vout exists and frames are coming.
-            return vmem.tap.hasFrame
-                || (player.hasVideoOut
-                    && player.videoSize.width > 0
-                    && player.videoSize.height > 0)
+    /// Pure form of the hasVideoOutput decision, so
+    /// the black-screen rule is unit-testable without
+    /// a live VLCKit player. A decoded size alone is
+    /// NOT picture: libVLC reports videoSize as soon
+    /// as the track is parsed, even when the vout
+    /// never opened against the drawable (downloaded
+    /// file, audio advancing, black screen). Counting
+    /// size alone as output disarmed the controller's
+    /// no-picture watchdog, so recoverVideoOutput
+    /// never ran and the black screen stayed.
+    static func hasVideoOutput(
+        hasVideoOut: Bool, videoSize: CGSize,
+        vmemHasFrame: Bool?) -> Bool {
+        if let vmemHasFrame, vmemHasFrame {
+            return true
         }
-        return player.videoSize.width > 0
-            && player.videoSize.height > 0
+        return hasVideoOut
+            && videoSize.width > 0
+            && videoSize.height > 0
+    }
+
+    var hasVideoOutput: Bool {
+        Self.hasVideoOutput(
+            hasVideoOut: player.hasVideoOut,
+            videoSize: player.videoSize,
+            vmemHasFrame: vmem?.tap.hasFrame)
     }
 
     /// Latest decoded frame for the panorama shader.
     /// Vmem: the last displayed BGRA buffer. Snapshot
-    /// fallback: request a snapshot at ~10 fps (async file
+    /// fallback: request a snapshot at ~15 fps (async file
     /// write inside VLCKit; lastSnapshot is the image) and
-    /// vend the converted buffer between requests.
+    /// vend the converted buffer between requests. The
+    /// conversion runs off main: at 2048×1024 the
+    /// CGContext draw alone was a multi-ms main-thread
+    /// hit inside the Metal draw, 30×/s —卡顿/闪屏 on
+    /// exactly the path taken when vmem cannot install.
     func panoramaPixelBuffer() -> CVPixelBuffer? {
         guard panoramaTap else { return nil }
         if let vmem {
@@ -1208,23 +1242,43 @@ final class VLCBackend: NSObject, PlayerBackend,
            ObjectIdentifier(image) != lastSnapshotID,
            let cgImage = image.cgImage {
             lastSnapshotID = ObjectIdentifier(image)
-            snapshotBuffer = snapshotPool.makeBuffer(
-                from: cgImage)
+            snapshotLock.lock()
+            let converting = snapshotConverting
+            if !converting { snapshotConverting = true }
+            snapshotLock.unlock()
+            if !converting {
+                DispatchQueue.global(qos: .userInitiated)
+                    .async { [weak self] in
+                        guard let self else { return }
+                        let buffer = self.snapshotPool
+                            .makeBuffer(from: cgImage)
+                        self.snapshotLock.lock()
+                        if let buffer {
+                            self.snapshotBuffer = buffer
+                        }
+                        self.snapshotConverting = false
+                        self.snapshotLock.unlock()
+                    }
+            }
         }
         let now = CACurrentMediaTime()
         if player.isPlaying,
-           now - snapshotRequestedAt >= 1.0 / 30.0 {
+           now - snapshotRequestedAt >= 1.0 / 15.0 {
             snapshotRequestedAt = now
             let size = panoramaTapSize(
                 videoWidth: Int(player.videoSize.width),
                 videoHeight: Int(player.videoSize.height))
-            let path = NSTemporaryDirectory()
-                + "playbox-vr-snapshot.jpg"
-            player.saveVideoSnapshot(
-                at: path,
-                withWidth: Int32(size.width),
-                andHeight: Int32(size.height))
+            if size.width > 0, size.height > 0 {
+                let path = NSTemporaryDirectory()
+                    + "playbox-vr-snapshot.jpg"
+                player.saveVideoSnapshot(
+                    at: path,
+                    withWidth: Int32(size.width),
+                    andHeight: Int32(size.height))
+            }
         }
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
         return snapshotBuffer
     }
 
@@ -1396,7 +1450,9 @@ final class VLCBackend: NSObject, PlayerBackend,
         appliedSize = .zero
         appliedVideoSize = .zero
         cachedVideoInfo = nil
+        snapshotLock.lock()
         snapshotBuffer = nil
+        snapshotLock.unlock()
         lastSnapshotID = nil
         if drawableReady {
             pendingPlay = false
@@ -1575,8 +1631,45 @@ final class VLCBackend: NSObject, PlayerBackend,
         let stopping = player
         DispatchQueue.global(qos: .userInitiated).async {
             stopping.stop()
-            installation?.tap.invalidate()
-            installation?.releaseOpaque()
+            guard let installation else { return }
+            // stop() returning does not prove the vout
+            // thread exited: releasing the tap's opaque
+            // retain here while a late lock/display was
+            // still in flight is a use-after-free (VLC VR
+            //闪退 on kernel/VR switch). The format cleanup
+            // callback is the actual "vout closed" signal;
+            // wait for it (bounded). Without format
+            // callbacks there is no signal, so take a grace
+            // delay after stop instead. On timeout, leak
+            // the tap shell deliberately — a few hundred
+            // bytes beats a crash, and invalidate() has
+            // already freed its buffers/pool.
+            let tap = installation.tap
+            if tap.cleanupSignalAvailable {
+                let deadline = Date().addingTimeInterval(2)
+                while !tap.voutClosedOrNeverOpened,
+                      Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                // Capture before invalidate(): it clears
+                // voutActive itself, which would make the
+                // check below always pass.
+                let voutClosed = tap.voutClosedOrNeverOpened
+                tap.invalidate()
+                if voutClosed {
+                    installation.releaseOpaque()
+                } else {
+                    AppLog.log(
+                        "VLC VR tap: vout cleanup not "
+                            + "observed after stop; "
+                            + "tap retained to avoid UAF",
+                        category: "player")
+                }
+            } else {
+                Thread.sleep(forTimeInterval: 0.5)
+                tap.invalidate()
+                installation.releaseOpaque()
+            }
         }
     }
 }

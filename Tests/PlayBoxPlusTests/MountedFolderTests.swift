@@ -48,4 +48,21 @@ final class MountedFolderTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(
             atPath: root.appendingPathComponent("a.mp4").path))
     }
+
+    /// A bookmark that cannot round-trip to a
+    /// readable folder must fail at mount time, not
+    /// mount a dead row that lists nothing.
+    @MainActor
+    func testMountUnreadableFolderFails() {
+        let store = MountedFolderStore.shared
+        let missing = FileManager.default
+            .temporaryDirectory.appendingPathComponent(
+                "pb-mount-missing-\(UUID().uuidString)",
+                isDirectory: true)
+        let before = store.folders.count
+        XCTAssertNotNil(store.add(url: missing))
+        XCTAssertEqual(store.folders.count, before)
+        XCTAssertFalse(
+            MountedFolderStore.isReadableDirectory(missing))
+    }
 }

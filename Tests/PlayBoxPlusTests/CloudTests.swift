@@ -2,6 +2,36 @@ import XCTest
 @testable import PlayBoxPlus
 
 final class CloudHelperTests: XCTestCase {
+    /// One-tap cloud-task play defaults to the
+    /// largest media file, not the first (samples /
+    /// extras routinely sort first in result lists).
+    func testLargestMediaDefaultPlayFile() {
+        func file(_ name: String, _ size: Int64,
+                  isDir: Bool = false) -> CloudFileItem {
+            CloudFileItem(fileID: name, name: name,
+                          size: size, isDir: isDir)
+        }
+        let files = [
+            file("sample.mp4", 10),
+            file("movie.mkv", 5_000),
+            file("poster.jpg", 99_999),
+            file("folder.mp4", 88_888, isDir: true),
+            file("extra.mp4", 100),
+        ]
+        XCTAssertEqual(
+            CloudFileItem.largestMedia(in: files)?.name,
+            "movie.mkv")
+        XCTAssertNil(CloudFileItem.largestMedia(in: [
+            file("readme.txt", 10),
+        ]))
+        XCTAssertNil(CloudFileItem.largestMedia(in: []))
+        // Deterministic on size ties.
+        XCTAssertEqual(
+            CloudFileItem.largestMedia(in: [
+                file("b.mp4", 10), file("a.mp4", 10),
+            ])?.name, "a.mp4")
+    }
+
     func testExtract115CookieFields() {
         let fields = Pan115Client.extractCookieFields(
             "UID=123_abc; CID=xyz; SEID=seid-value; KID=kid-value; other=1")

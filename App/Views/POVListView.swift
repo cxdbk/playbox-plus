@@ -67,12 +67,13 @@ struct POVListView: View {
         }
     }
 
-    /// 复制磁链 (injected button beside each 番号）:
+    /// 复制ed2k (injected button beside each 番号）:
     /// resolve through the app's LTX detail path —
     /// LTXClient.detail reuses the saved 过验证 cookies
     /// (Keychain, per host) and itself falls back to
     /// the item's JavDB detail page when LTX withholds
-    /// the link. Success copies the magnet and fills
+    /// the link. Success copies LTX's native ed2k
+    /// link (magnet only as fallback) and fills
     /// 首页's parse box (pendingParseText, no tab
     /// switch); failure says plainly to go pass
     /// verification in 源管理. The button state is
@@ -80,7 +81,7 @@ struct POVListView: View {
     private func fetchMagnet(
         code: String,
         done: @escaping (Bool) -> Void) {
-        toast = .ok("正在取 \(code) 的磁链…")
+        toast = .ok("正在取 \(code) 的 ed2k 链接…")
         Task { @MainActor in
             do {
                 let link = try await POVMagnet
@@ -88,7 +89,8 @@ struct POVListView: View {
                 UIPasteboard.general.string = link
                 taskStore.pendingParseText = link
                 PBHaptics.success()
-                toast = .ok("磁链已复制，已填到首页解析框")
+                toast = .ok(
+                    POVMagnet.copiedMessage(for: link))
                 done(true)
             } catch {
                 PBHaptics.warning()
@@ -139,7 +141,7 @@ struct POVListView: View {
 
 /// WKWebView wrapper for the bundled page. Native
 /// bridges back the page's 复制番号 buttons and the
-/// injected 复制磁链 buttons (see POVMagnet):
+/// injected 复制ed2k buttons (see POVMagnet):
 /// navigator.clipboard is not guaranteed on a file://
 /// origin, so taps are intercepted (capture phase) and
 /// the code is handed to UIPasteboard natively; the
@@ -153,7 +155,7 @@ private struct POVWebView: UIViewRepresentable {
     @Binding var isLoading: Bool
     @Binding var loadFailed: Bool
     /// (code, done) — done flips the injected button
-    /// to 已复制磁链 ✓ / 取不到.
+    /// to 已复制ed2k ✓ / 取不到.
     var onMagnetRequest: (String,
                           @escaping (Bool) -> Void)
         -> Void = { _, done in done(false) }
@@ -367,9 +369,9 @@ private struct POVWebView: UIViewRepresentable {
     }
 }
 
-/// 复制磁链 for the bundled 片单 (v1.8.110): the page
+/// 复制ed2k for the bundled 片单 (v1.8.110): the page
 /// file ships unchanged; a user script injects a
-/// 复制磁链 button beside every card's 番号/复制 row
+/// 复制ed2k button beside every card's 番号/复制 row
 /// (MutationObserver covers tab switches, search,
 /// favorites and 加载更多 re-renders), and taps cross
 /// the pbMagnet bridge to the app's existing LTX
@@ -410,20 +412,52 @@ enum POVMagnet {
         return !a.isEmpty && a == normalized(rhs)
     }
 
-    /// First download link (magnet/ed2k/cloudlink) of
-    /// a detail result, only when the result is the
-    /// requested code.
+    static func isMagnetLink(_ link: String) -> Bool {
+        link.lowercased().hasPrefix("magnet:")
+    }
+
+    static func isEd2kLink(_ link: String) -> Bool {
+        link.lowercased().hasPrefix("ed2k://")
+    }
+
+    /// Toast wording must name what was actually
+    /// copied: the button copies LTX's native ed2k
+    /// link (like LTX's own 复制 ed2k), so the toast
+    /// says ed2k — 磁链 only when the magnet fallback
+    /// is what landed on the clipboard.
+    static func copiedMessage(for link: String)
+        -> String {
+        if isEd2kLink(link) {
+            return "ed2k 链接已复制，已填到首页解析框"
+        }
+        if isMagnetLink(link) {
+            return "磁链已复制，已填到首页解析框"
+        }
+        return "链接已复制，已填到首页解析框"
+    }
+
+    /// Download link of a detail result, only when
+    /// the result is the requested code. LTX's
+    /// native ed2k wins over magnet/cloudlink
+    /// regardless of episode order — the button
+    /// mirrors LTX's own 复制 ed2k; a magnet is
+    /// only the fallback when LTX carries no ed2k
+    /// (e.g. LTXClient.detail's JavDB fallback).
     static func magnetLink(from video: SourceVideo,
                            requestedCode: String)
         -> String? {
         guard codesMatch(video.vodID, requestedCode)
         else { return nil }
-        guard let episode = video.lines
+        let episodes = video.lines
             .flatMap({ $0.episodes })
-            .first(where: {
+            .filter {
                 MagnetLinkEpisodes
                     .isDownloadLink($0.url)
-            }) else { return nil }
+            }
+        guard let episode = episodes.first(where: {
+            isEd2kLink(
+                MagnetLinkEpisodes.rawLink($0.url))
+        }) ?? episodes.first else { return nil }
         return MagnetLinkEpisodes.rawLink(episode.url)
     }
 
@@ -436,9 +470,9 @@ enum POVMagnet {
         -> String {
         let message = error.localizedDescription
         if message.contains("过验证") {
-            return "没取到磁链：" + message
+            return "没取到 ed2k 链接：" + message
         }
-        return "没取到磁链：" + message
+        return "没取到 ed2k 链接：" + message
             + "。请到源管理对 LTX/JavDB 点「过验证」"
             + "后重试"
     }
@@ -447,7 +481,7 @@ enum POVMagnet {
         NSError(
             domain: "POVMagnet", code: -1,
             userInfo: [NSLocalizedDescriptionKey:
-                "没取到 \(code) 的磁链"
+                "没取到 \(code) 的 ed2k 链接"
                 + "（LTX/JavDB 可能未收录，"
                 + "或需到源管理点「过验证」后重试）"])
     }
@@ -481,12 +515,17 @@ enum POVMagnet {
         guard let link = magnetLink(
             from: detail, requestedCode: code)
         else { throw notFoundError(code: code) }
+        // LTX's native ed2k is what the button
+        // copies — never swap it for a JavDB magnet.
+        // (LTXClient.detail itself only falls back
+        // to JavDB magnets when LTX withholds the
+        // native link entirely.)
         return link
     }
 
     /// Injected at document end. Buttons reuse the
     /// page's .copy pill style; state flips
-    /// 复制磁链 → 取链中… → 已复制磁链 ✓ /
+    /// 复制ed2k → 取链中… → 已复制ed2k ✓ /
     /// 取不到， driven by the native result
     /// callback (120s safety timeout: LTX fetch plus
     /// JavDB mirror rotation can take that long).
@@ -501,11 +540,11 @@ enum POVMagnet {
         delete pending[id];
         if (!btn) return;
         btn.disabled = false;
-        btn.textContent = ok ? '已复制磁链 \\u2713'
+        btn.textContent = ok ? '已复制ed2k \\u2713'
                              : '取不到';
         btn.classList.toggle('done', !!ok);
         setTimeout(function () {
-          btn.textContent = '复制磁链';
+          btn.textContent = '复制ed2k';
           btn.classList.remove('done');
         }, 2400);
       };
@@ -523,10 +562,10 @@ enum POVMagnet {
           var btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'copy pb-magnet';
-          btn.textContent = '复制磁链';
+          btn.textContent = '复制ed2k';
           btn.setAttribute('data-pb-magnet-code', code);
           btn.setAttribute('aria-label',
-                           '复制磁链 ' + code);
+                           '复制ed2k ' + code);
           row.appendChild(btn);
         }
       }

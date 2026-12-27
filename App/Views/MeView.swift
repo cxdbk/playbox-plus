@@ -25,14 +25,17 @@ struct MeView: View {
     /// the reliable signal the tap took effect.
     @State private var networkStatusText: String?
     @Namespace private var networkLens
+    @ObservedObject private var mounts =
+        MountedFolderStore.shared
+    @State private var navPath: [MeRoute] = []
+    @SceneStorage("pb-nav-me-v1")
+    private var storedNavPath = ""
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             List {
                 Section("我的收藏") {
-                    NavigationLink {
-                        FavoritesView()
-                    } label: {
+                    NavigationLink(value: MeRoute.favorites) {
                         HStack {
                             Label("我的收藏", systemImage: "star.fill")
                             Spacer()
@@ -44,9 +47,7 @@ struct MeView: View {
                 }
 
                 Section("云下载账号") {
-                    NavigationLink {
-                        GuangYaLoginView()
-                    } label: {
+                    NavigationLink(value: MeRoute.guangyaLogin) {
                         HStack {
                             Label("光鸭云盘", systemImage: CloudProvider.guangya.systemImage)
                             Spacer()
@@ -55,9 +56,7 @@ struct MeView: View {
                                 .foregroundStyle(guangya.isLoggedIn ? .green : .secondary)
                         }
                     }
-                    NavigationLink {
-                        Pan115LoginView()
-                    } label: {
+                    NavigationLink(value: MeRoute.pan115Login) {
                         HStack {
                             Label("115 网盘", systemImage: CloudProvider.pan115.systemImage)
                             Spacer()
@@ -200,7 +199,9 @@ struct MeView: View {
                     LabeledContent("下载占用", value: ByteCountFormatter.string(
                         fromByteCount: downloadsBytes, countStyle: .file))
                     LabeledContent("任务数", value: "\(store.tasks.count)")
-                    NavigationLink("本地文件") { LocalFilesView() }
+                    NavigationLink(value: MeRoute.localFiles) {
+                        Text("本地文件")
+                    }
                     Button("清除已完成任务记录") {
                         confirmingClearCompleted = true
                     }
@@ -215,11 +216,11 @@ struct MeView: View {
                 Section("主题") {
                     ForEach(PBThemeStyle.allCases) { style in
                         Button {
-                            // No toast: the shell rebuilds on
-                            // switch (ContentView .id), which
-                            // would drop toast state; the whole
-                            // UI restyling + checkmark moving is
-                            // the feedback.
+                            // No toast: the whole UI restyling
+                            // + checkmark moving is the
+                            // feedback. (The shell no longer
+                            // rebuilds on switch — that .id
+                            // destroyed navigation stacks.)
                             PBHaptics.tap()
                             themeStore.style = style
                         } label: {
@@ -271,16 +272,12 @@ struct MeView: View {
                 }
 
                 Section("关于") {
-                    NavigationLink {
-                        FeedbackView()
-                    } label: {
+                    NavigationLink(value: MeRoute.feedback) {
                         Label("反馈(文字+图片)",
                               systemImage: "paperplane")
                     }
                     .accessibilityIdentifier("me-feedback")
-                    NavigationLink {
-                        LogExportView()
-                    } label: {
+                    NavigationLink(value: MeRoute.logExport) {
                         Label("导出日志（查修 bug）",
                               systemImage: "doc.text.magnifyingglass")
                     }
@@ -302,6 +299,23 @@ struct MeView: View {
             .pbGlassBackground()
             .navigationTitle("我的")
         .pbGlassBar(.navigationBar)
+            .navigationDestination(for: MeRoute.self) { route in
+                destination(route)
+            }
+            .onReceive(NotificationCenter.default
+                .publisher(for: .pbPopToRoot)) { note in
+                if note.object as? Int == 3 {
+                    navPath = []
+                    if !PBNavRestore.isUITest {
+                        storedNavPath = ""
+                    }
+                }
+            }
+            .pbRestoreNavPath($navPath, stored: $storedNavPath) {
+                PBNavRestore.sanitizedMePath(
+                    $0,
+                    mountedIDs: Set(mounts.folders.map(\.id)))
+            }
             .onAppear {
                 downloadsBytes = store.downloadsSize()
                 vpnMode = VPNCompatMode.stored
@@ -330,6 +344,34 @@ struct MeView: View {
                         : .warn("没有已下载文件可清空")
                 }
                 Button("取消", role: .cancel) {}
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func destination(_ route: MeRoute) -> some View {
+        switch route {
+        case .favorites:
+            FavoritesView(sourceRoute: { MeRoute.source($0) })
+        case .guangyaLogin:
+            GuangYaLoginView()
+        case .pan115Login:
+            Pan115LoginView()
+        case .localFiles:
+            LocalFilesView(
+                mountedRoute: { MeRoute.mountedFolder($0.id) })
+        case .feedback:
+            FeedbackView()
+        case .logExport:
+            LogExportView()
+        case .source(let video):
+            SourceDetailView(video: video)
+        case .mountedFolder(let id):
+            if let folder = mounts.folders.first(
+                where: { $0.id == id }) {
+                MountedFolderDetailView(folder: folder)
+            } else {
+                Text("挂载已移除").foregroundStyle(.secondary)
             }
         }
     }

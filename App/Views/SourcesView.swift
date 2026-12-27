@@ -23,6 +23,10 @@ struct SourcesView: View {
     @State private var pageCount = 1
     @State private var loadingList = false
     @State private var navPath: [SourceVideo] = []
+    /// JSON mirror of navPath in scene storage, restored
+    /// after process death (see NavigationRestoration).
+    @SceneStorage("pb-nav-sources-v1")
+    private var storedNavPath = ""
     @State private var longPressedAt: Date?
 
     var body: some View {
@@ -142,10 +146,19 @@ struct SourcesView: View {
                 // Dock tap on the already-selected tab
                 // pops back to the grid (device report:
                 // tapping the dock in detail did nothing).
+                // Clearing the stored path too, so the
+                // popped detail does not resurrect on
+                // relaunch (onChange write-through also
+                // does this; explicit here for the
+                // already-at-root case).
                 if note.object as? Int == 4 {
                     navPath = []
+                    if !PBNavRestore.isUITest {
+                        storedNavPath = ""
+                    }
                 }
             }
+            .pbRestoreNavPath($navPath, stored: $storedNavPath)
         }
     }
 

@@ -1,0 +1,22 @@
+# PlayBox+ feedback relay — Cloudflare Worker (free tier).
+# Secrets are NOT in this file. Set them once with:
+#   wrangler secret put TG_BOT_TOKEN
+#   wrangler secret put TG_CHAT_ID
+# (wrangler prompts for the value; it never lands in the repo.)
+name = "playbox-feedback"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Per-IP: 5 feedback posts per minute.
+[[ratelimits]]
+name = "FEEDBACK_LIMITER"
+namespace_id = "1001"
+simple = { limit = 5, period = 60 }
+
+# Global ceiling: 60 posts per minute across everyone, so a
+# distributed flood cannot burn the bot's quota either.
+[[ratelimits]]
+name = "FEEDBACK_GLOBAL_LIMITER"
+namespace_id = "1002"
+simple = { limit = 60, period = 60 }

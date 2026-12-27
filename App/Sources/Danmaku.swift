@@ -14,7 +14,8 @@ import CommonCrypto
 ///  - 弹弹play兼容: danmu_api / dandanplay-style base URL
 ///    (search/episodes -> comment). User fills own
 ///    instance address; no third-party token is baked in.
-struct DanmakuSource: Identifiable, Codable, Equatable {
+struct DanmakuSource: Identifiable, Codable, Equatable,
+    Sendable {
     var id = UUID()
     var name: String
     /// bilibili / fongmi / dandan
@@ -29,6 +30,56 @@ struct DanmakuComment: Equatable {
     var mode: Int          // 1 scroll, 4 bottom, 5 top
     var color: UInt32
     var text: String
+}
+
+/// Where a candidate's comments live; resolved to actual
+/// comments only when the user (or autoMount) mounts it.
+enum DanmakuCandidateLocator: Equatable, Sendable {
+    case bilibiliSeason(Int)          // season_id
+    case bilibiliVideo(String)        // bvid
+    case remoteFile(String)           // danmaku file URL
+    case dandanEpisode(base: String, episodeID: Int)
+}
+
+/// One manual-search result across the enabled sources.
+struct DanmakuCandidate: Identifiable, Equatable, Sendable {
+    var id: String
+    var sourceName: String
+    /// bilibili / fongmi / dandan
+    var kind: String
+    var title: String
+    /// Episode this candidate would mount.
+    var episode: Int
+    /// Total episodes when the source reports it.
+    var episodeCount: Int? = nil
+    /// Extra context: type/area/author/episode title...
+    var detail: String? = nil
+    var locator: DanmakuCandidateLocator
+}
+
+/// Manual search result: candidates in source order plus
+/// human-readable notices (unconfigured/skipped/failed
+/// sources) so the UI can say exactly what happened.
+struct DanmakuSearchOutcome: Equatable {
+    var candidates: [DanmakuCandidate] = []
+    var notices: [String] = []
+}
+
+enum DanmakuError: LocalizedError, Equatable {
+    case emptyComments
+    case invalidURL
+    case message(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyComments:
+            return "该候选没有弹幕内容"
+        case .invalidURL:
+            return "弹幕地址无效"
+        case .message(let text):
+            return text
+        }
+    }
 }
 
 @MainActor
@@ -154,6 +205,93 @@ final class DanmakuStore: ObservableObject {
         return nil
     }
 
+    /// Manual search across every enabled source
+    /// (concurrently, results kept in source order).
+    /// Unconfigured and failing sources land in `notices`
+    /// instead of failing the whole search.
+    func searchCandidates(name: String, episode: Int) async
+        -> DanmakuSearchOutcome {
+        let query = name.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            return DanmakuSearchOutcome(
+                notices: ["先输入片名再搜索"])
+        }
+        let enabledSources = sources.filter { $0.enabled }
+        guard !enabledSources.isEmpty else {
+            return DanmakuSearchOutcome(notices: [
+                "没有启用的弹幕源，请先在下方开启或添加",
+            ])
+        }
+        var notices: [String] = []
+        var configured: [DanmakuSource] = []
+        for source in enabledSources {
+            if source.kind != "bilibili",
+               source.url.trimmingCharacters(
+                   in: .whitespaces).isEmpty {
+                notices.append(
+                    "\(source.name)未配置地址，已跳过")
+            } else {
+                configured.append(source)
+            }
+        }
+        let targetEpisode = max(episode, 1)
+        let results = await withTaskGroup(
+            of: (Int, [DanmakuCandidate], String?).self
+        ) { group in
+            for (index, source) in configured.enumerated() {
+                group.addTask {
+                    do {
+                        let found = try await DanmakuClient
+                            .search(source: source,
+                                    name: query,
+                                    episode: targetEpisode)
+                        return (index, found, nil)
+                    } catch {
+                        return (index, [],
+                                "\(source.name)搜索失败："
+                                    + error
+                                        .localizedDescription)
+                    }
+                }
+            }
+            var collected:
+                [(Int, [DanmakuCandidate], String?)] = []
+            for await result in group {
+                collected.append(result)
+            }
+            return collected.sorted { $0.0 < $1.0 }
+        }
+        var candidates: [DanmakuCandidate] = []
+        for (_, found, notice) in results {
+            candidates += found
+            if let notice { notices.append(notice) }
+        }
+        return DanmakuSearchOutcome(
+            candidates: DanmakuClient.deduped(candidates),
+            notices: notices)
+    }
+
+    /// Mount one manually picked candidate. Only replaces
+    /// the current comments on success; throws
+    /// `DanmakuError.emptyComments` when it has none.
+    /// Returns the mounted comment count.
+    @discardableResult
+    func mount(_ candidate: DanmakuCandidate,
+               owner: String? = nil) async throws -> Int {
+        let found = try await DanmakuClient.mount(candidate)
+        guard !found.isEmpty else {
+            throw DanmakuError.emptyComments
+        }
+        comments = found.sorted { $0.time < $1.time }
+        loadedName = "\(candidate.sourceName) · "
+            + candidate.title
+        self.owner = owner
+        // Picking a candidate by hand implies showing it.
+        enabled = true
+        return comments.count
+    }
+
     /// "庆余年 第3集" -> ("庆余年", 3); "片名 S01E03" too.
     nonisolated static func splitTitle(
         _ title: String) -> (String, Int) {
@@ -191,24 +329,146 @@ enum DanmakuClient {
     static let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 "
         + "like Mac OS X) AppleWebKit/605.1.15"
 
+    /// Auto-mount path: first candidate (in the same
+    /// order the old per-kind fetch tried them) that
+    /// actually has comments wins.
     static func fetch(source: DanmakuSource, name: String,
                       episode: Int) async throws
         -> [DanmakuComment] {
+        let candidates = try await search(
+            source: source, name: name, episode: episode)
+        var lastError: Error?
+        var sawEmpty = false
+        for candidate in candidates {
+            do {
+                let comments = try await mount(candidate)
+                if !comments.isEmpty { return comments }
+                sawEmpty = true
+            } catch {
+                lastError = error
+            }
+        }
+        // Only surface an error when nothing at all came
+        // back; an empty-but-reachable candidate means
+        // "no danmaku", same as before the refactor.
+        if !sawEmpty, let lastError { throw lastError }
+        return []
+    }
+
+    /// Candidates for one source; empty when the source
+    /// is unconfigured or simply has no match. Throws
+    /// when the source itself failed (network/HTTP/API),
+    /// so manual search can report it per source.
+    static func search(source: DanmakuSource, name: String,
+                       episode: Int) async throws
+        -> [DanmakuCandidate] {
         switch source.kind {
         case "bilibili":
-            return try await fetchBilibili(
-                name: name, episode: episode)
+            return try await searchBilibili(
+                source: source, name: name, episode: episode)
         case "fongmi":
-            return try await fetchFongmi(
-                template: source.url, name: name,
-                episode: episode)
+            return try await searchFongmi(
+                source: source, name: name, episode: episode)
         case "dandan":
-            return try await fetchDandan(
-                base: source.url, name: name,
-                episode: episode)
+            return try await searchDandan(
+                source: source, name: name, episode: episode)
         default:
             return []
         }
+    }
+
+    /// Fetch the comments behind one candidate.
+    static func mount(_ candidate: DanmakuCandidate)
+        async throws -> [DanmakuComment] {
+        switch candidate.locator {
+        case .bilibiliSeason(let seasonID):
+            guard let cid = try await bilibiliCID(
+                seasonID: seasonID,
+                episode: candidate.episode)
+            else { return [] }
+            return try await bilibiliComments(cid: cid)
+        case .bilibiliVideo(let bvid):
+            guard let cid = try await bilibiliCID(
+                bvid: bvid, episode: candidate.episode)
+            else { return [] }
+            return try await bilibiliComments(cid: cid)
+        case .remoteFile(let urlText):
+            guard let url = URL(string: urlText) else {
+                throw DanmakuError.invalidURL
+            }
+            return parse(try await get(url))
+        case .dandanEpisode(let base, let episodeID):
+            guard let url = URL(
+                string: "\(base)/api/v2/comment/"
+                    + "\(episodeID)?format=json")
+            else { throw DanmakuError.invalidURL }
+            return parse(try await get(url))
+        }
+    }
+
+    /// Drop later duplicates (same season surfacing in
+    /// two B站 search types, etc.), keeping first order.
+    static func deduped(_ candidates: [DanmakuCandidate])
+        -> [DanmakuCandidate] {
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0.id).inserted }
+    }
+
+    /// B站 search titles embed <em class="keyword"> tags
+    /// and HTML entities; strip both for display/matching.
+    static func cleanTitle(_ raw: String) -> String {
+        var text = raw
+        if let regex = try? NSRegularExpression(
+            pattern: "<[^>]+>") {
+            text = regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(text.startIndex..., in: text),
+                withTemplate: "")
+        }
+        for (entity, replacement) in [
+            ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+            ("&quot;", "\""), ("&#39;", "'"),
+            ("&apos;", "'"), ("&nbsp;", " "),
+        ] {
+            text = text.replacingOccurrences(
+                of: entity, with: replacement)
+        }
+        return text
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    /// Episode number spelled out in a label like
+    /// "第3话"/"S01E03", else the fallback.
+    static func episodeNumber(in label: String,
+                              fallback: Int) -> Int {
+        let patterns = [
+            "第\\s*(\\d+)\\s*[集话期]",
+            "[Ss]\\d+[Ee](\\d+)",
+            "\\b[Ee][Pp]?(\\d+)\\b",
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(
+                pattern: pattern),
+               let match = regex.firstMatch(
+                   in: label,
+                   range: NSRange(label.startIndex...,
+                                  in: label)),
+               let range = Range(match.range(at: 1),
+                                 in: label),
+               let number = Int(label[range]) {
+                return number
+            }
+        }
+        return fallback
+    }
+
+    /// JSON numbers arrive as Int or String depending on
+    /// the source; accept both.
+    static func intValue(_ value: Any?) -> Int? {
+        if let number = value as? Int { return number }
+        if let text = value as? String { return Int(text) }
+        return nil
     }
 
     private static func get(_ url: URL,
@@ -239,12 +499,12 @@ enum DanmakuClient {
 
     // MARK: FongMi template
 
-    private static func fetchFongmi(
-        template: String, name: String,
-        episode: Int) async throws -> [DanmakuComment] {
+    static func fongmiSearchURL(template: String,
+                                name: String,
+                                episode: Int) -> URL? {
         let trimmed = template.trimmingCharacters(
             in: .whitespaces)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty else { return nil }
         let encodedName = name.addingPercentEncoding(
             withAllowedCharacters: .urlQueryAllowed) ?? name
         let urlText: String
@@ -260,56 +520,164 @@ enum DanmakuClient {
             urlText = trimmed + separator
                 + "name=\(encodedName)&episode=\(episode)"
         }
-        guard let url = URL(string: urlText) else { return [] }
-        let data = try await get(url)
-        // [{name,url}] -> fetch first danmaku file.
-        if let list = json(data) as? [[String: Any]],
-           let first = list.first,
-           let fileURL = (first["url"] as? String)
-               .flatMap(URL.init(string:)) {
-            return parse(try await get(fileURL))
-        }
-        return parse(data)
+        return URL(string: urlText)
     }
 
-    // MARK: dandanplay-compatible
+    private static func searchFongmi(
+        source: DanmakuSource, name: String,
+        episode: Int) async throws -> [DanmakuCandidate] {
+        guard let url = fongmiSearchURL(
+            template: source.url, name: name,
+            episode: episode) else { return [] }
+        let data = try await get(url)
+        return parseFongmiCandidates(
+            data: data, source: source, name: name,
+            episode: episode, searchURL: url)
+    }
 
-    private static func fetchDandan(
-        base: String, name: String,
-        episode: Int) async throws -> [DanmakuComment] {
-        var root = base.trimmingCharacters(in: .whitespaces)
-        while root.hasSuffix("/") { root.removeLast() }
-        guard !root.isEmpty else { return [] }
-        let encoded = name.addingPercentEncoding(
-            withAllowedCharacters: .urlQueryAllowed) ?? name
-        guard let searchURL = URL(
-            string: "\(root)/api/v2/search/episodes"
-                + "?anime=\(encoded)&episode=\(episode)")
-        else { return [] }
-        let searchData = try await get(searchURL)
-        guard let dict = json(searchData) as? [String: Any],
-              let animes = dict["animes"]
-                  as? [[String: Any]] else { return [] }
-        for anime in animes {
-            guard let episodes = anime["episodes"]
-                    as? [[String: Any]],
-                  let first = episodes.first,
-                  let episodeID = first["episodeId"] as? Int,
-                  let commentURL = URL(
-                      string: "\(root)/api/v2/comment/"
-                          + "\(episodeID)?format=json")
-            else { continue }
-            let comments = parse(try await get(commentURL))
-            if !comments.isEmpty { return comments }
+    /// [{name,url}] (optionally wrapped in data/list/
+    /// results) -> one candidate per danmaku file; a
+    /// response that already is a danmaku file becomes a
+    /// single candidate pointing back at the search URL.
+    static func parseFongmiCandidates(
+        data: Data, source: DanmakuSource, name: String,
+        episode: Int, searchURL: URL) -> [DanmakuCandidate] {
+        let payload = json(data)
+        var list = payload as? [[String: Any]]
+        if list == nil, let dict = payload as? [String: Any] {
+            for key in ["data", "list", "results"] {
+                if let wrapped = dict[key]
+                    as? [[String: Any]] {
+                    list = wrapped
+                    break
+                }
+            }
+        }
+        if let list {
+            let candidates: [DanmakuCandidate] =
+                list.prefix(20).compactMap { item in
+                    guard let fileURL = (item["url"]
+                        as? String) ?? (item["link"]
+                        as? String),
+                          URL(string: fileURL) != nil
+                    else { return nil }
+                    let rawTitle = (item["name"] as? String)
+                        ?? (item["title"] as? String) ?? name
+                    let title = cleanTitle(rawTitle)
+                    return DanmakuCandidate(
+                        id: "fongmi-\(source.id)-\(fileURL)",
+                        sourceName: source.name,
+                        kind: source.kind,
+                        title: title.isEmpty ? name : title,
+                        episode: episode,
+                        locator: .remoteFile(fileURL))
+                }
+            if !candidates.isEmpty { return deduped(candidates) }
+        }
+        if !parse(data).isEmpty {
+            return [DanmakuCandidate(
+                id: "fongmi-\(source.id)-\(searchURL)",
+                sourceName: source.name, kind: source.kind,
+                title: name, episode: episode,
+                detail: "直接弹幕文件",
+                locator: .remoteFile(searchURL.absoluteString))]
         }
         return []
     }
 
+    // MARK: dandanplay-compatible
+
+    static func normalizedBase(_ base: String) -> String {
+        var root = base.trimmingCharacters(in: .whitespaces)
+        while root.hasSuffix("/") { root.removeLast() }
+        return root
+    }
+
+    static func dandanSearchURL(base: String, name: String,
+                                episode: Int) -> URL? {
+        let root = normalizedBase(base)
+        guard !root.isEmpty else { return nil }
+        let encoded = name.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? name
+        return URL(
+            string: "\(root)/api/v2/search/episodes"
+                + "?anime=\(encoded)&episode=\(episode)")
+    }
+
+    private static func searchDandan(
+        source: DanmakuSource, name: String,
+        episode: Int) async throws -> [DanmakuCandidate] {
+        guard let searchURL = dandanSearchURL(
+            base: source.url, name: name, episode: episode)
+        else { return [] }
+        let data = try await get(searchURL)
+        return parseDandanCandidates(
+            data: data, source: source, base: source.url,
+            episode: episode)
+    }
+
+    /// {animes:[{animeTitle,typeDescription,startDate,
+    /// episodeCount,episodes:[{episodeId,episodeTitle}]}]}
+    /// -> one candidate per episode entry.
+    static func parseDandanCandidates(
+        data: Data, source: DanmakuSource, base: String,
+        episode: Int) -> [DanmakuCandidate] {
+        let root = normalizedBase(base)
+        guard !root.isEmpty,
+              let dict = json(data) as? [String: Any],
+              let animes = dict["animes"]
+                  as? [[String: Any]] else { return [] }
+        var candidates: [DanmakuCandidate] = []
+        for anime in animes.prefix(10) {
+            let rawTitle = (anime["animeTitle"] as? String)
+                ?? (anime["title"] as? String) ?? ""
+            let title = cleanTitle(rawTitle)
+            guard !title.isEmpty,
+                  let episodes = anime["episodes"]
+                      as? [[String: Any]] else { continue }
+            let total = intValue(anime["episodeCount"])
+            var detailParts: [String] = []
+            if let type = anime["typeDescription"] as? String,
+               !type.isEmpty {
+                detailParts.append(type)
+            }
+            if let start = anime["startDate"] as? String,
+               start.count >= 4 {
+                detailParts.append(String(start.prefix(4)))
+            }
+            for entry in episodes {
+                guard let episodeID = intValue(
+                    entry["episodeId"]) else { continue }
+                let episodeTitle = cleanTitle(
+                    entry["episodeTitle"] as? String ?? "")
+                var parts = detailParts
+                if !episodeTitle.isEmpty {
+                    parts.append(episodeTitle)
+                }
+                candidates.append(DanmakuCandidate(
+                    id: "dandan-\(source.id)-\(episodeID)",
+                    sourceName: source.name,
+                    kind: source.kind, title: title,
+                    episode: episodeNumber(
+                        in: episodeTitle, fallback: episode),
+                    episodeCount: total,
+                    detail: parts.isEmpty
+                        ? nil : parts.joined(separator: " · "),
+                    locator: .dandanEpisode(
+                        base: root, episodeID: episodeID)))
+                if candidates.count >= 20 {
+                    return deduped(candidates)
+                }
+            }
+        }
+        return deduped(candidates)
+    }
+
     // MARK: Bilibili direct
 
-    private static func fetchBilibili(
-        name: String, episode: Int) async throws
-        -> [DanmakuComment] {
+    private static func searchBilibili(
+        source: DanmakuSource, name: String,
+        episode: Int) async throws -> [DanmakuCandidate] {
         // Seed buvid cookie, then WBI keys.
         _ = try? await get(URL(string:
             "https://www.bilibili.com/")!)
@@ -321,10 +689,14 @@ enum DanmakuClient {
               let wbi = data["wbi_img"] as? [String: Any],
               let img = wbi["img_url"] as? String,
               let sub = wbi["sub_url"] as? String
-        else { return [] }
+        else {
+            throw DanmakuError.message("B站接口返回异常")
+        }
         let mixin = mixinKey(
             img: fileStem(img), sub: fileStem(sub))
 
+        var candidates: [DanmakuCandidate] = []
+        var lastError: Error?
         for type in ["media_ft", "media_bangumi", "video"] {
             let params: [String: String] = [
                 "search_type": type,
@@ -336,53 +708,105 @@ enum DanmakuClient {
                 "https://api.bilibili.com/x/web-interface/"
                     + "wbi/search/type?" + signed)
             else { continue }
-            guard let resultData = try? await get(
-                url, referer: "https://search.bilibili.com/"),
-                  let root = json(resultData)
-                      as? [String: Any],
-                  (root["code"] as? Int) == 0,
-                  let payload = root["data"]
-                      as? [String: Any],
-                  let items = payload["result"]
-                      as? [[String: Any]],
-                  !items.isEmpty
-            else { continue }
-            for item in items.prefix(3) {
-                if let cid = try await cid(
-                    for: item, type: type, episode: episode),
-                   let comments = try? await bilibiliComments(
-                       cid: cid), !comments.isEmpty {
-                    return comments
+            do {
+                let resultData = try await get(
+                    url,
+                    referer: "https://search.bilibili.com/")
+                guard let root = json(resultData)
+                        as? [String: Any] else {
+                    lastError = DanmakuError.message(
+                        "B站搜索返回异常")
+                    continue
                 }
+                let code = intValue(root["code"]) ?? -1
+                guard code == 0 else {
+                    lastError = DanmakuError.message(
+                        "B站搜索失败（code \(code)）")
+                    continue
+                }
+                guard let payload = root["data"]
+                        as? [String: Any],
+                      let items = payload["result"]
+                          as? [[String: Any]]
+                else { continue }
+                // Same top-3-per-type the old fetch tried.
+                candidates += parseBilibiliCandidates(
+                    items: Array(items.prefix(3)), type: type,
+                    source: source, episode: episode)
+            } catch {
+                lastError = error
             }
         }
-        return []
+        let unique = deduped(candidates)
+        // No candidates + a real failure = report the
+        // failure, not a misleading "no results".
+        if unique.isEmpty, let lastError { throw lastError }
+        return unique
     }
 
-    private static func cid(for item: [String: Any],
-                            type: String,
-                            episode: Int) async throws
-        -> Int? {
-        if type == "video" {
-            guard let bvid = item["bvid"] as? String,
-                  let url = URL(string:
-                    "https://api.bilibili.com/x/player/"
-                        + "pagelist?bvid=\(bvid)"),
-                  let data = try? await get(
-                      url,
-                      referer: "https://www.bilibili.com/"),
-                  let root = json(data) as? [String: Any],
-                  let pages = root["data"]
-                      as? [[String: Any]],
-                  let first = pages.first
+    /// One B站 search type's items -> candidates. Media
+    /// items carry season_id; video items carry bvid.
+    static func parseBilibiliCandidates(
+        items: [[String: Any]], type: String,
+        source: DanmakuSource, episode: Int)
+        -> [DanmakuCandidate] {
+        items.compactMap { item in
+            var title = cleanTitle(
+                item["title"] as? String ?? "")
+            if title.isEmpty {
+                title = cleanTitle(
+                    item["org_title"] as? String ?? "")
+            }
+            guard !title.isEmpty else { return nil }
+            if type == "video" {
+                guard let bvid = item["bvid"] as? String,
+                      !bvid.isEmpty else { return nil }
+                var parts: [String] = []
+                if let author = item["author"] as? String,
+                   !author.isEmpty {
+                    parts.append(cleanTitle(author))
+                }
+                if let duration = item["duration"] as? String,
+                   !duration.isEmpty {
+                    parts.append(duration)
+                }
+                return DanmakuCandidate(
+                    id: "bilibili-\(source.id)-video-"
+                        + "\(bvid)-\(episode)",
+                    sourceName: source.name,
+                    kind: source.kind, title: title,
+                    episode: episode,
+                    detail: parts.isEmpty
+                        ? nil : parts.joined(separator: " · "),
+                    locator: .bilibiliVideo(bvid))
+            }
+            guard let seasonID = intValue(item["season_id"])
             else { return nil }
-            return first["cid"] as? Int
+            var parts: [String] = []
+            for key in ["season_type_name", "areas",
+                        "styles", "index_show"] {
+                if let value = item[key] as? String,
+                   !value.isEmpty {
+                    parts.append(cleanTitle(value))
+                }
+            }
+            return DanmakuCandidate(
+                id: "bilibili-\(source.id)-season-"
+                    + "\(seasonID)-\(episode)",
+                sourceName: source.name, kind: source.kind,
+                title: title, episode: episode,
+                detail: parts.isEmpty
+                    ? nil : parts.joined(separator: " · "),
+                locator: .bilibiliSeason(seasonID))
         }
-        // media_ft / media_bangumi: season -> episodes.
-        guard let seasonID = item["season_id"] as? Int,
-              let url = URL(string:
-                "https://api.bilibili.com/pgc/view/web/"
-                    + "season?season_id=\(seasonID)"),
+    }
+
+    private static func bilibiliCID(seasonID: Int,
+                                    episode: Int) async throws
+        -> Int? {
+        guard let url = URL(string:
+            "https://api.bilibili.com/pgc/view/web/"
+                + "season?season_id=\(seasonID)"),
               let data = try? await get(
                   url, referer: "https://www.bilibili.com/"),
               let root = json(data) as? [String: Any],
@@ -392,7 +816,25 @@ enum DanmakuClient {
         else { return nil }
         let index = min(max(episode - 1, 0),
                         episodes.count - 1)
-        return episodes[index]["cid"] as? Int
+        return intValue(episodes[index]["cid"])
+    }
+
+    private static func bilibiliCID(bvid: String,
+                                    episode: Int) async throws
+        -> Int? {
+        guard let url = URL(string:
+            "https://api.bilibili.com/x/player/"
+                + "pagelist?bvid=\(bvid)"),
+              let data = try? await get(
+                  url, referer: "https://www.bilibili.com/"),
+              let root = json(data) as? [String: Any],
+              let pages = root["data"] as? [[String: Any]],
+              !pages.isEmpty
+        else { return nil }
+        // Multi-part videos: episode picks the part
+        // (episode 1 = first page, as before).
+        let index = min(max(episode - 1, 0), pages.count - 1)
+        return intValue(pages[index]["cid"])
     }
 
     private static func bilibiliComments(cid: Int) async throws
@@ -583,6 +1025,21 @@ struct DanmakuSheetView: View {
     @State private var newURL = ""
     @State private var message: String?
     @State private var searching = false
+    @State private var searchName: String
+    @State private var searchEpisode: Int
+    @State private var candidates: [DanmakuCandidate] = []
+    @State private var searchMessage: String?
+    @State private var searchingCandidates = false
+    @State private var mountingID: String?
+
+    init(videoTitle: String) {
+        self.videoTitle = videoTitle
+        // Prefill manual search with the playing title,
+        // episode suffix split off into the stepper.
+        let split = DanmakuStore.splitTitle(videoTitle)
+        _searchName = State(initialValue: split.0)
+        _searchEpisode = State(initialValue: split.1)
+    }
 
     var body: some View {
         NavigationStack {
@@ -625,6 +1082,89 @@ struct DanmakuSheetView: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
+                }
+                Section {
+                    TextField("片名", text: $searchName)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .onSubmit { runSearch() }
+                        .accessibilityIdentifier(
+                            "danmaku-search-field")
+                    Stepper(
+                        "集数：第 \(searchEpisode) 集",
+                        value: $searchEpisode, in: 1...9999)
+                        .accessibilityIdentifier(
+                            "danmaku-search-episode")
+                    Button {
+                        runSearch()
+                    } label: {
+                        if searchingCandidates {
+                            HStack {
+                                ProgressView()
+                                Text("搜索中…")
+                            }
+                        } else {
+                            Label("搜索弹幕",
+                                  systemImage: "magnifyingglass")
+                        }
+                    }
+                    .disabled(searchingCandidates
+                              || mountingID != nil
+                              || searchName
+                                  .trimmingCharacters(
+                                      in: .whitespaces)
+                                  .isEmpty)
+                    .accessibilityIdentifier(
+                        "danmaku-search-button")
+                    if let searchMessage {
+                        Text(searchMessage)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier(
+                                "danmaku-search-message")
+                    }
+                    ForEach(candidates) { candidate in
+                        Button {
+                            mountCandidate(candidate)
+                        } label: {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading,
+                                       spacing: 3) {
+                                    Text(candidate.title)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                    Text(candidateSubtitle(
+                                        candidate))
+                                        .font(.caption)
+                                        .foregroundStyle(
+                                            .secondary)
+                                        .lineLimit(2)
+                                }
+                                Spacer()
+                                if mountingID == candidate.id {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName:
+                                        "text.bubble")
+                                        .foregroundStyle(
+                                            .secondary)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(mountingID != nil
+                                  || searchingCandidates)
+                        .accessibilityIdentifier(
+                            "danmaku-search-result")
+                        .accessibilityLabel(
+                            "\(candidate.title)，"
+                                + candidateSubtitle(candidate))
+                    }
+                } header: {
+                    Text("手动搜索弹幕")
+                } footer: {
+                    Text("跨所有已启用的弹幕源搜索，点候选即可挂载到当前视频；自动匹配不准时用这里手动选。")
                 }
                 Section("显示") {
                     HStack {
@@ -732,6 +1272,68 @@ struct DanmakuSheetView: View {
                         .accessibilityIdentifier("danmaku-done")
                 }
             }
+        }
+    }
+
+    private func candidateSubtitle(
+        _ candidate: DanmakuCandidate) -> String {
+        var parts = [candidate.sourceName,
+                     "第\(candidate.episode)集"]
+        if let total = candidate.episodeCount, total > 0 {
+            parts.append("共\(total)集")
+        }
+        if let detail = candidate.detail, !detail.isEmpty {
+            parts.append(detail)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func runSearch() {
+        let query = searchName.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            candidates = []
+            searchMessage = "先输入片名再搜索"
+            return
+        }
+        searchingCandidates = true
+        searchMessage = nil
+        let episode = searchEpisode
+        Task {
+            let outcome = await store.searchCandidates(
+                name: query, episode: episode)
+            candidates = outcome.candidates
+            var lines = outcome.notices
+            if outcome.candidates.isEmpty {
+                lines.insert(
+                    "没有找到候选弹幕，换个片名或集数再试",
+                    at: 0)
+            } else {
+                lines.insert(
+                    "找到 \(outcome.candidates.count) 个候选，点一个挂载",
+                    at: 0)
+            }
+            searchMessage = lines.joined(separator: "\n")
+            searchingCandidates = false
+        }
+    }
+
+    private func mountCandidate(_ candidate: DanmakuCandidate) {
+        mountingID = candidate.id
+        searchMessage = nil
+        Task {
+            do {
+                let count = try await store.mount(
+                    candidate, owner: videoTitle)
+                searchMessage = "已挂载：\(candidate.title)"
+                    + "（\(candidate.sourceName)）"
+                    + "共 \(count) 条弹幕"
+            } catch {
+                searchMessage = "挂载失败："
+                    + error.localizedDescription
+                    + "，换一个候选试试"
+            }
+            mountingID = nil
         }
     }
 

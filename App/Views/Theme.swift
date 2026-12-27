@@ -8,8 +8,10 @@ import UIKit
 /// pbGlassBackground / pbGlassBar / button styles in
 /// Feedback.swift), and each modifier branches on the current
 /// PBThemeStyle. Switching in 我的 therefore restyles the whole
-/// app immediately; ContentView observes PBThemeStore and
-/// rebuilds the shell on change so no view keeps stale chrome.
+/// app immediately; ContentView observes PBThemeStore, so a
+/// switch re-runs its body and surfaces re-read the tokens
+/// in place. (It must NOT rebuild the shell via .id: that
+/// destroyed every navigation stack — see ContentView.)
 ///
 /// Performance rule: real Material blur only on static surfaces
 /// (cards, bars, toast, player chrome). Scrolling list/grid rows

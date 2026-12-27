@@ -257,7 +257,16 @@ final class FavoritesStore: ObservableObject {
 /// icon tiles for links. Tap a show to open its detail
 /// page, an episode to play it, a link to reopen it in
 /// the 首页 parse preview. Swipe / long-press to delete.
-struct FavoritesView: View {
+/// Generic over the host tab's route type: tapping a
+/// show pushes a value route (built by the host) so
+/// 首页/我的 stacks stay homogeneous and restorable.
+struct FavoritesView<Route: Hashable>: View {
+    let sourceRoute: (SourceVideo) -> Route
+
+    init(sourceRoute: @escaping (SourceVideo) -> Route) {
+        self.sourceRoute = sourceRoute
+    }
+
     @EnvironmentObject private var taskStore: TaskStore
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var favorites = FavoritesStore.shared
@@ -359,9 +368,7 @@ struct FavoritesView: View {
             .accessibilityIdentifier("favorite-row-\(item.id)")
             .contextMenu { deleteButton(item) }
         } else if let video = item.sourceVideo {
-            NavigationLink {
-                SourceDetailView(video: video)
-            } label: {
+            NavigationLink(value: sourceRoute(video)) {
                 rowLabel(item, trailing: nil)
             }
             .accessibilityIdentifier("favorite-row-\(item.id)")

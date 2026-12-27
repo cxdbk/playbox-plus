@@ -1603,6 +1603,10 @@ final class SmokeUITests: XCTestCase {
                       "feedback text editor should appear")
         XCTAssertTrue(element(app, "feedback-pick-photo").exists,
                       "photo picker should exist")
+        XCTAssertTrue(element(app, "feedback-category").exists,
+                      "category picker should exist")
+        XCTAssertTrue(element(app, "feedback-include-log").exists,
+                      "include-log toggle should exist")
         XCTAssertTrue(reveal(app, element(app, "feedback-token")),
                       "token field should exist")
         XCTAssertTrue(element(app, "feedback-chat-id").exists,

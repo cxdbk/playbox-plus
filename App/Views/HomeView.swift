@@ -8,13 +8,18 @@ import UniformTypeIdentifiers
 struct HomeView: View {
     @EnvironmentObject private var store: TaskStore
     @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var mounts =
+        MountedFolderStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showingTorrentImporter = false
     @State private var importError: String?
     @State private var toast: PBToast?
+    @State private var navPath: [HomeRoute] = []
+    @SceneStorage("pb-nav-home-v1")
+    private var storedNavPath = ""
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     header
@@ -36,10 +41,23 @@ struct HomeView: View {
             .pbGlassBackground()
             .navigationTitle("PlayBox+")
         .pbGlassBar(.navigationBar)
-            .navigationDestination(for: UUID.self) { id in
-                if let task = store.task(id: id) {
-                    TaskDetailView(task: task)
+            .navigationDestination(for: HomeRoute.self) { route in
+                destination(route)
+            }
+            .onReceive(NotificationCenter.default
+                .publisher(for: .pbPopToRoot)) { note in
+                if note.object as? Int == 0 {
+                    navPath = []
+                    if !PBNavRestore.isUITest {
+                        storedNavPath = ""
+                    }
                 }
+            }
+            .pbRestoreNavPath($navPath, stored: $storedNavPath) {
+                PBNavRestore.sanitizedHomePath(
+                    $0,
+                    taskIDs: Set(store.tasks.map(\.id)),
+                    mountedIDs: Set(mounts.folders.map(\.id)))
             }
             .fileImporter(
                 isPresented: $showingTorrentImporter,
@@ -63,6 +81,34 @@ struct HomeView: View {
                 Button("好") { importError = nil }
             } message: {
                 Text(importError ?? "")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func destination(_ route: HomeRoute) -> some View {
+        switch route {
+        case .task(let id):
+            if let task = store.task(id: id) {
+                TaskDetailView(task: task)
+            } else {
+                Text("任务已删除").foregroundStyle(.secondary)
+            }
+        case .favorites:
+            FavoritesView(sourceRoute: { HomeRoute.source($0) })
+        case .guangyaDrive:
+            GuangYaDriveView()
+        case .localFiles:
+            LocalFilesView(
+                mountedRoute: { HomeRoute.mountedFolder($0.id) })
+        case .source(let video):
+            SourceDetailView(video: video)
+        case .mountedFolder(let id):
+            if let folder = mounts.folders.first(
+                where: { $0.id == id }) {
+                MountedFolderDetailView(folder: folder)
+            } else {
+                Text("挂载已移除").foregroundStyle(.secondary)
             }
         }
     }
@@ -136,7 +182,7 @@ struct HomeView: View {
                     spacing: 12
                 ) {
                     ForEach(Array(store.tasks.prefix(8))) { task in
-                        NavigationLink(value: task.id) {
+                        NavigationLink(value: HomeRoute.task(task.id)) {
                             TaskRow(task: task)
                                 .pbCard()
                         }
@@ -145,7 +191,7 @@ struct HomeView: View {
                 }
             } else {
                 ForEach(Array(store.tasks.prefix(5))) { task in
-                    NavigationLink(value: task.id) {
+                    NavigationLink(value: HomeRoute.task(task.id)) {
                         TaskRow(task: task)
                             .pbCard()
                     }
@@ -157,9 +203,7 @@ struct HomeView: View {
 
     private var localSection: some View {
         VStack(spacing: 10) {
-            NavigationLink {
-                FavoritesView()
-            } label: {
+            NavigationLink(value: HomeRoute.favorites) {
                 HStack {
                     Image(systemName: "star.fill")
                         .foregroundStyle(PBTheme.accent)
@@ -181,9 +225,7 @@ struct HomeView: View {
             .buttonStyle(.pbPlain)
             .accessibilityIdentifier("home-favorites")
 
-            NavigationLink {
-                GuangYaDriveView()
-            } label: {
+            NavigationLink(value: HomeRoute.guangyaDrive) {
                 HStack {
                     Image(systemName: "cloud.fill")
                         .foregroundStyle(PBTheme.accent)
@@ -203,9 +245,7 @@ struct HomeView: View {
             .buttonStyle(.pbPlain)
             .accessibilityIdentifier("home-guangya-drive")
 
-            NavigationLink {
-                LocalFilesView()
-            } label: {
+            NavigationLink(value: HomeRoute.localFiles) {
             HStack {
                 Image(systemName: "film.stack")
                     .foregroundStyle(PBTheme.accent)

@@ -6,12 +6,23 @@ import UniformTypeIdentifiers
 /// once; the bookmark in MountedFolderStore keeps it
 /// available across relaunches. Removing a mount only
 /// drops the authorization — files are never touched.
-struct MountedFoldersSection: View {
+/// Generic over the host tab's route type: the folder
+/// row pushes a value route (built by the host) so the
+/// stack stays homogeneous and restorable. The route
+/// carries only the mount id — never the bookmark.
+struct MountedFoldersSection<Route: Hashable>: View {
     @ObservedObject private var mounts = MountedFolderStore.shared
     @State private var showingPicker = false
     @State private var removeTarget: MountedFolder?
     @State private var showRemoveConfirm = false
     @Binding var toast: PBToast?
+    let mountedRoute: (MountedFolder) -> Route
+
+    init(mountedRoute: @escaping (MountedFolder) -> Route,
+         toast: Binding<PBToast?>) {
+        self.mountedRoute = mountedRoute
+        _toast = toast
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -91,9 +102,7 @@ struct MountedFoldersSection: View {
         let available = mounts.isAvailable(folder)
         let count = available ? mounts.videos(in: folder).count : 0
         return HStack(spacing: 12) {
-            NavigationLink {
-                MountedFolderDetailView(folder: folder)
-            } label: {
+            NavigationLink(value: mountedRoute(folder)) {
                 HStack(spacing: 12) {
                     Image(systemName: available
                           ? "folder.fill" : "folder.badge.questionmark")

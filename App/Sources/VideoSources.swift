@@ -57,7 +57,15 @@ struct VideoSource: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-struct SourceVideo: Identifiable, Equatable, Hashable, Sendable {
+/// Codable so the 视频源 navigation path can be persisted
+/// in SceneStorage and restored after the process is
+/// reclaimed in the background (二级界面切别的软件复制
+/// 再回来自己退出). The full snapshot (incl. play lines)
+/// is stored: detail pages for most source kinds do not
+/// refetch lines, so restoring identity alone would land
+/// on an empty detail page.
+struct SourceVideo: Identifiable, Equatable, Hashable,
+                    Codable, Sendable {
     var id: String { "\(sourceID)-\(vodID)" }
     var sourceID: UUID
     var sourceName: String
@@ -72,15 +80,71 @@ struct SourceVideo: Identifiable, Equatable, Hashable, Sendable {
     /// Play lines: line name -> episodes.
     var lines: [PlayLine]
     var sourceKind: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case sourceID, sourceName, vodID, title, poster
+        case remarks, year, area, typeName, intro, lines
+        case sourceKind
+    }
+
+    init(sourceID: UUID, sourceName: String, vodID: String,
+         title: String, poster: String, remarks: String,
+         year: String, area: String, typeName: String,
+         intro: String, lines: [PlayLine],
+         sourceKind: String = "") {
+        self.sourceID = sourceID
+        self.sourceName = sourceName
+        self.vodID = vodID
+        self.title = title
+        self.poster = poster
+        self.remarks = remarks
+        self.year = year
+        self.area = area
+        self.typeName = typeName
+        self.intro = intro
+        self.lines = lines
+        self.sourceKind = sourceKind
+    }
+
+    // Tolerant decode: a path stored by an older build
+    // (missing newer fields) must still restore instead
+    // of dropping the whole stack. Identity fields
+    // (sourceID/vodID/title) stay required.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sourceID = try c.decode(UUID.self, forKey: .sourceID)
+        sourceName = try c.decodeIfPresent(
+            String.self, forKey: .sourceName) ?? ""
+        vodID = try c.decode(String.self, forKey: .vodID)
+        title = try c.decode(String.self, forKey: .title)
+        poster = try c.decodeIfPresent(
+            String.self, forKey: .poster) ?? ""
+        remarks = try c.decodeIfPresent(
+            String.self, forKey: .remarks) ?? ""
+        year = try c.decodeIfPresent(
+            String.self, forKey: .year) ?? ""
+        area = try c.decodeIfPresent(
+            String.self, forKey: .area) ?? ""
+        typeName = try c.decodeIfPresent(
+            String.self, forKey: .typeName) ?? ""
+        intro = try c.decodeIfPresent(
+            String.self, forKey: .intro) ?? ""
+        lines = try c.decodeIfPresent(
+            [PlayLine].self, forKey: .lines) ?? []
+        sourceKind = try c.decodeIfPresent(
+            String.self, forKey: .sourceKind) ?? ""
+    }
 }
 
-struct PlayLine: Identifiable, Equatable, Hashable, Sendable {
+struct PlayLine: Identifiable, Equatable, Hashable,
+                 Codable, Sendable {
     var id: String { name }
     var name: String
     var episodes: [Episode]
 }
 
-struct Episode: Identifiable, Equatable, Hashable, Sendable {
+struct Episode: Identifiable, Equatable, Hashable,
+                Codable, Sendable {
     var id: String { url }
     var name: String
     var url: String

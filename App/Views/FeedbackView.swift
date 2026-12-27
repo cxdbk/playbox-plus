@@ -4,11 +4,124 @@ import UIKit
 
 /// 反馈入口:文字 + 一张图片。
 ///
-/// 发送通道是用户自己的 Telegram 机器人。Bot Token 与 Chat ID
-/// 由用户在 App 内填写,只存 Keychain(`feedback.telegramToken`
-/// / `feedback.telegramChatID`),绝不硬编码、不进仓库、不回显、
-/// 不写日志(请求 URL 里含 token,所以任何日志都不能带 URL)。
-/// 未填写时仍可用系统分享 / 复制把文字和图片发出去。
+/// 主通道是免费中转(Cloudflare Worker,代码在
+/// `server/feedback-relay/`):机器人钥匙只存在服务器的密钥
+/// 变量里,App 只知道中转的公开地址,逆向也拿不到钥匙,
+/// 所以装了 App 的人不用填任何东西就能反馈。
+/// 兜底通道是自己填 Telegram 机器人:Bot Token 与 Chat ID
+/// 只存 Keychain,绝不硬编码、不进仓库、不回显、不写日志
+/// (请求 URL 里含 token,所以任何日志都不能带 URL)。
+/// 两条都没有时仍可用系统分享 / 复制把文字和图片发出去。
+
+/// 反馈类别,随反馈一起发送,中转转发时在开头标明。
+enum FeedbackCategory: String, CaseIterable {
+    case bug
+    case feature
+
+    var label: String {
+        switch self {
+        case .bug: return "Bug"
+        case .feature: return "功能建议"
+        }
+    }
+}
+
+/// 中转地址已预置(已部署的 Worker 公开地址),所有人
+/// 开箱即用,不用填任何东西;App 内手动填的地址优先于
+/// 预置,存 UserDefaults(只是公开地址,不是秘密)。
+/// 机器人钥匙只在 Worker 的密钥变量里,绝不进 App/仓库。
+enum FeedbackRelay {
+    static let presetURLString =
+        "https://playbox-feedback.3586661.workers.dev/feedback"
+    static let defaultsKey = "feedback.relayURL"
+
+    static var customURLString: String? {
+        UserDefaults.standard.string(forKey: defaultsKey)
+    }
+
+    static var resolvedURL: URL? {
+        if let custom = customURLString,
+           let url = validatedURL(custom) { return url }
+        return validatedURL(presetURLString)
+    }
+
+    static var isConfigured: Bool { resolvedURL != nil }
+
+    /// 只收 https 地址(中转是公开地址,但反馈内容不能明文跑)。
+    static func validatedURL(_ raw: String) -> URL? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty,
+              let url = URL(string: value),
+              url.scheme == "https",
+              url.host != nil else { return nil }
+        return url
+    }
+
+    static func saveCustomURL(_ raw: String) -> Bool {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+            return true
+        }
+        guard validatedURL(value) != nil else { return false }
+        UserDefaults.standard.set(value, forKey: defaultsKey)
+        return true
+    }
+
+    enum RelayError: LocalizedError {
+        case notConfigured
+        case rejected(String)
+        case network(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .notConfigured:
+                return "中转地址还没配置"
+            case .rejected(let message):
+                return "中转拒绝:\(message)"
+            case .network(let message):
+                return "发送失败:\(message)"
+            }
+        }
+    }
+
+    static func send(text: String, photoJPEG: Data?,
+                     logText: Data? = nil,
+                     category: FeedbackCategory = .bug) async throws {
+        guard let url = resolvedURL else {
+            throw RelayError.notConfigured
+        }
+        let boundary = "PlayBoxFeedback-\(UUID().uuidString)"
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)",
+                         forHTTPHeaderField: "Content-Type")
+        request.httpBody = TelegramFeedback.multipartBody(
+            boundary: boundary,
+            fields: [("text", text),
+                     ("category", category.rawValue)],
+            photo: photoJPEG, log: logText)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared
+                .data(for: request)
+        } catch {
+            throw RelayError.network(error.localizedDescription)
+        }
+        struct Reply: Decodable {
+            let ok: Bool
+            let error: String?
+        }
+        let reply = try? JSONDecoder().decode(Reply.self, from: data)
+        if reply?.ok == true { return }
+        if let message = reply?.error {
+            throw RelayError.rejected(message)
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        throw RelayError.network("中转返回 \(code)")
+    }
+}
 enum TelegramFeedback {
     static let tokenKey = "feedback.telegramToken"
     static let chatIDKey = "feedback.telegramChatID"
@@ -53,9 +166,12 @@ enum TelegramFeedback {
     /// sendPhoto 的 caption 上限 1024 字;超了就先发文字再发图。
     static func captionFits(_ text: String) -> Bool { text.count <= 1024 }
 
+    /// `logFieldName`:中转收 "log",Telegram 直发收 "document"。
     static func multipartBody(boundary: String,
                               fields: [(String, String)],
-                              photo: Data?) -> Data {
+                              photo: Data?,
+                              log: Data? = nil,
+                              logFieldName: String = "log") -> Data {
         var body = Data()
         func append(_ string: String) { body.append(Data(string.utf8)) }
         for (name, value) in fields {
@@ -70,6 +186,15 @@ enum TelegramFeedback {
                    + "name=\"photo\"; filename=\"feedback.jpg\"\r\n")
             append("Content-Type: image/jpeg\r\n\r\n")
             body.append(photo)
+            append("\r\n")
+        }
+        if let log {
+            append("--\(boundary)\r\n")
+            append("Content-Disposition: form-data; "
+                   + "name=\"\(logFieldName)\"; "
+                   + "filename=\"playbox-log.txt\"\r\n")
+            append("Content-Type: text/plain; charset=utf-8\r\n\r\n")
+            body.append(log)
             append("\r\n")
         }
         append("--\(boundary)--\r\n")
@@ -94,7 +219,8 @@ enum TelegramFeedback {
     }
 
     /// 发送反馈。凭据只从 Keychain 读;失败信息不含 token。
-    static func send(text: String, photoJPEG: Data?) async throws {
+    static func send(text: String, photoJPEG: Data?,
+                     logText: Data? = nil) async throws {
         guard let token = KeychainStore.get(tokenKey),
               let chatID = KeychainStore.get(chatIDKey) else {
             throw FeedbackError.notConfigured
@@ -104,24 +230,32 @@ enum TelegramFeedback {
                            fields: [("chat_id", chatID),
                                     ("caption", text)],
                            photo: photoJPEG)
-            return
+        } else {
+            for chunk in chunks(text) {
+                try await post(token: token, method: "sendMessage",
+                               fields: [("chat_id", chatID),
+                                        ("text", chunk)],
+                               photo: nil)
+            }
+            if let photoJPEG {
+                try await post(token: token, method: "sendPhoto",
+                               fields: [("chat_id", chatID)],
+                               photo: photoJPEG)
+            }
         }
-        for chunk in chunks(text) {
-            try await post(token: token, method: "sendMessage",
+        if let logText {
+            try await post(token: token, method: "sendDocument",
                            fields: [("chat_id", chatID),
-                                    ("text", chunk)],
-                           photo: nil)
-        }
-        if let photoJPEG {
-            try await post(token: token, method: "sendPhoto",
-                           fields: [("chat_id", chatID)],
-                           photo: photoJPEG)
+                                    ("caption",
+                                     "PlayBox+ 日志(已脱敏)")],
+                           photo: nil, log: logText)
         }
     }
 
     private static func post(token: String, method: String,
                              fields: [(String, String)],
-                             photo: Data?) async throws {
+                             photo: Data?,
+                             log: Data? = nil) async throws {
         // URL 含 token:禁止把 url/request 写进日志或错误信息。
         guard let url = URL(
             string: "https://api.telegram.org/bot\(token)/\(method)")
@@ -131,8 +265,9 @@ enum TelegramFeedback {
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)",
                          forHTTPHeaderField: "Content-Type")
-        request.httpBody = multipartBody(boundary: boundary,
-                                         fields: fields, photo: photo)
+        request.httpBody = multipartBody(
+            boundary: boundary, fields: fields, photo: photo,
+            log: log, logFieldName: "document")
         let data: Data
         do {
             (data, _) = try await URLSession.shared.data(for: request)
@@ -159,16 +294,22 @@ struct FeedbackView: View {
     @State private var image: UIImage?
     @State private var tokenInput = ""
     @State private var chatIDInput = ""
+    @State private var relayInput =
+        FeedbackRelay.customURLString ?? ""
+    @State private var relayConfigured = FeedbackRelay.isConfigured
     @State private var configured = TelegramFeedback.isConfigured
     @State private var sending = false
     @State private var status: String?
     @State private var statusIsError = false
     @State private var showShare = false
     @State private var showClearConfirm = false
+    @State private var category: FeedbackCategory = .bug
+    /// 默认关:只有用户主动打开才附带脱敏日志。
+    @State private var includeLog = false
 
     private var hasContent: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || image != nil
+            || image != nil || includeLog
     }
 
     private var composedText: String {
@@ -176,7 +317,8 @@ struct FeedbackView: View {
             "CFBundleShortVersionString"] as? String ?? "?"
         let build = Bundle.main.infoDictionary?[
             "CFBundleVersion"] as? String ?? "?"
-        let header = "【PlayBox+ 反馈】v\(version) (\(build)) · "
+        let header = "【\(category.label)】PlayBox+ 反馈 "
+            + "v\(version) (\(build)) · "
             + "\(UIDevice.current.model) · "
             + "iOS \(UIDevice.current.systemVersion)"
         let body = text.trimmingCharacters(
@@ -188,6 +330,7 @@ struct FeedbackView: View {
         List {
             contentSection
             sendSection
+            relaySection
             credentialsSection
         }
         .navigationTitle("反馈")
@@ -222,7 +365,14 @@ struct FeedbackView: View {
 
     @ViewBuilder
     private var contentSection: some View {
-            Section("反馈内容") {
+            Section {
+                Picker("类别", selection: $category) {
+                    ForEach(FeedbackCategory.allCases, id: \.self) {
+                        Text($0.label).tag($0)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("feedback-category")
                 TextEditor(text: $text)
                     .frame(minHeight: 120)
                     .accessibilityIdentifier("feedback-text")
@@ -247,6 +397,17 @@ struct FeedbackView: View {
                     }
                     .accessibilityIdentifier("feedback-remove-photo")
                 }
+                Toggle(isOn: $includeLog) {
+                    Label("附带最近日志",
+                          systemImage: "doc.text.magnifyingglass")
+                }
+                .accessibilityIdentifier("feedback-include-log")
+            } header: {
+                Text("反馈内容")
+            } footer: {
+                Text("日志默认不带。打开后附带最近一次日志,"
+                     + "发送前已自动打码 token/cookie/password "
+                     + "等敏感信息。")
             }
     }
 
@@ -262,11 +423,14 @@ struct FeedbackView: View {
                             Text("发送中…")
                         }
                     } else {
-                        Label("发送到我的 Telegram 机器人",
+                        Label(relayConfigured
+                                  ? "发送反馈"
+                                  : "发送到我的 Telegram 机器人",
                               systemImage: "paperplane.fill")
                     }
                 }
-                .disabled(sending || !hasContent || !configured)
+                .disabled(sending || !hasContent
+                          || (!relayConfigured && !configured))
                 .accessibilityIdentifier("feedback-send")
                 Button {
                     showShare = true
@@ -295,10 +459,50 @@ struct FeedbackView: View {
                         .accessibilityIdentifier("feedback-status")
                 }
             } footer: {
-                Text(configured
-                     ? "已配置机器人,发送后到 Telegram 查收。"
-                     : "还没配置机器人:填好下面两项就能直发;"
-                       + "不填也能分享或复制发给我。")
+                Text(relayConfigured
+                     ? "走免费中转直达,不用填任何钥匙。"
+                     : configured
+                       ? "已配置机器人,发送后到 Telegram 查收。"
+                       : "中转地址无效:可改下面的中转地址,"
+                         + "或填自己的机器人;也能分享或复制。")
+            }
+    }
+
+    @ViewBuilder
+    private var relaySection: some View {
+            Section {
+                TextField("中转地址 https://…/feedback",
+                          text: $relayInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .accessibilityIdentifier("feedback-relay-url")
+                Button {
+                    if FeedbackRelay.saveCustomURL(relayInput) {
+                        relayConfigured = FeedbackRelay.isConfigured
+                        setStatus(relayInput.trimmingCharacters(
+                                      in: .whitespacesAndNewlines)
+                                      .isEmpty
+                                  ? "已清空,用预置中转地址"
+                                  : "中转地址已保存",
+                                  isError: false)
+                    } else {
+                        setStatus("地址不对,要 https 开头",
+                                  isError: true)
+                    }
+                } label: {
+                    Label("保存中转地址",
+                          systemImage:
+                            "antenna.radiowaves.left.and.right")
+                }
+                .accessibilityIdentifier("feedback-save-relay")
+            } header: {
+                Text("免费中转(推荐)")
+            } footer: {
+                Text("反馈先发到中转服务器,再转到 Telegram;"
+                     + "机器人钥匙只在服务器上,App 里没有。"
+                     + "地址已预置,不用手填;这里填的会优先"
+                     + "于预置地址,清空则恢复预置。")
             }
     }
 
@@ -339,7 +543,7 @@ struct FeedbackView: View {
                     .accessibilityIdentifier("feedback-clear-credentials")
                 }
             } header: {
-                Text("Telegram 机器人(自己填)")
+                Text("Telegram 机器人(自己填,兜底)")
             } footer: {
                 Text("Token 和 Chat ID 只存在本机钥匙串,"
                      + "不进安装包、不上传到别处。先在 Telegram "
@@ -395,16 +599,30 @@ struct FeedbackView: View {
         status = nil
         let payload = composedText
         let jpeg = image?.jpegData(compressionQuality: 0.8)
+        // 只有开关打开才取日志;exportText 已脱敏,再截最近
+        // 512KB 尾部,避免超中转上限。
+        let logData: Data? = includeLog
+            ? Data(AppLog.shared.exportText().utf8.suffix(512 * 1024))
+            : nil
+        let useRelay = relayConfigured
+        let chosenCategory = category
         Task {
             do {
-                try await TelegramFeedback.send(text: payload,
-                                                photoJPEG: jpeg)
-                AppLog.log("feedback sent via telegram",
-                           category: "feedback")
+                if useRelay {
+                    try await FeedbackRelay.send(
+                        text: payload, photoJPEG: jpeg,
+                        logText: logData, category: chosenCategory)
+                } else {
+                    try await TelegramFeedback.send(
+                        text: payload, photoJPEG: jpeg,
+                        logText: logData)
+                }
+                AppLog.log("feedback sent", category: "feedback")
                 setStatus("已发送,到 Telegram 查收", isError: false)
                 text = ""
                 image = nil
                 pickerItem = nil
+                includeLog = false
             } catch {
                 AppLog.log("feedback send failed", category: "feedback",
                            level: .warning)

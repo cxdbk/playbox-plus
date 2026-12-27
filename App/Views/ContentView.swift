@@ -21,7 +21,13 @@ struct ContentView: View {
     @ObservedObject private var themeStore = PBThemeStore.shared
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var selectedTab = 0
+    // SceneStorage, not @State: if iOS reclaims the app
+    // while the user is in another app, relaunch lands
+    // back on the same tab (and each tab restores its
+    // own stack, see NavigationRestoration.swift).
+    @SceneStorage("pb-selected-tab-v1")
+    private var selectedTab = 0
+    @State private var didValidateTab = false
     // iPad portrait: NavigationSplitView hides the sidebar by
     // default (detail full-width, toggle to reveal), so the four
     // sections are not visible/tappable on launch. Force both
@@ -63,10 +69,17 @@ struct ContentView: View {
                 tabShell
             }
         }
-        // Theme switch (or system light/dark flip in 跟随系统)
-        // rebuilds the shell so every surface re-reads the style
-        // tokens immediately; selectedTab lives here and survives.
-        .id("\(themeStore.style.rawValue)-\(systemScheme)")
+        // NO .id(theme-scheme) rebuild here: changing the
+        // shell's identity destroyed every tab's
+        // NavigationStack, so a theme switch — or a system
+        // light/dark flip landing while backgrounded —
+        // popped 二级界面 back to the root on return
+        // (device report: 切别的软件复制再回来自己退出).
+        // Theme restyle does not need it: this view
+        // observes PBThemeStore + the environment scheme,
+        // so a switch re-runs body and every surface
+        // re-reads the PBTheme tokens in place, stacks
+        // and presented covers intact.
         .tint(PBTheme.accent)
         // Feed the real system scheme to the theme store:
         // with the window override unspecified (跟随系统) the
@@ -74,6 +87,26 @@ struct ContentView: View {
         // flips live; PBTheme.isLight reads the store, not
         // the (possibly overridden) trait collection.
         .onAppear {
+            if !didValidateTab {
+                didValidateTab = true
+                // UI tests share one container across
+                // launches: a restored tab from a previous
+                // test would break determinism, so tests
+                // always start on 首页. Real launches only
+                // validate the stored id (1 was the removed
+                // 解析 tab). First appear only — a later
+                // onAppear (cover dismissed) must not yank
+                // the user back to 首页.
+                if PBNavRestore.isUITest {
+                    if selectedTab != 0 { selectedTab = 0 }
+                } else {
+                    let valid = PBNavRestore
+                        .validatedTab(selectedTab)
+                    if valid != selectedTab {
+                        selectedTab = valid
+                    }
+                }
+            }
             // Safety net: tab shell is portrait-only; if a
             // player exit left the scene landscape, force
             // it back without waiting for a tab switch.

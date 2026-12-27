@@ -8,7 +8,16 @@ import SwiftUI
 /// multi-select batch delete, all behind a confirmation that
 /// names the files and the space freed. Deletion also clears
 /// resume records and task-file state (TaskStore.deleteLocalFiles).
-struct LocalFilesView: View {
+/// Generic over the host tab's route type (see
+/// MountedFoldersSection): 首页/我的 both push this page
+/// and its mounted-folder detail as value routes.
+struct LocalFilesView<Route: Hashable>: View {
+    let mountedRoute: (MountedFolder) -> Route
+
+    init(mountedRoute: @escaping (MountedFolder) -> Route) {
+        self.mountedRoute = mountedRoute
+    }
+
     @EnvironmentObject private var store: TaskStore
     @State private var files: [URL] = []
     @State private var history: [PlayHistoryEntry] = []
@@ -43,7 +52,8 @@ struct LocalFilesView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                MountedFoldersSection(toast: $toast)
+                MountedFoldersSection(
+                    mountedRoute: mountedRoute, toast: $toast)
                 sectionHeader("已下载文件", id: "local-downloaded-section")
                 if files.isEmpty {
                     Text("还没有下载完成的文件。本地或云端下载到本地完成后会出现在这里；也可以通过「文件」App 把视频拷进 Downloads 文件夹。")

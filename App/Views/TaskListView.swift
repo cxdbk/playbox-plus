@@ -22,6 +22,9 @@ struct TaskListView: View {
     @State private var selectedTaskIDs: Set<UUID> = []
     @State private var selectedQueueIDs: Set<UUID> = []
     @State private var showBatchDeleteConfirm = false
+    @State private var navPath: [UUID] = []
+    @SceneStorage("pb-nav-tasks-v1")
+    private var storedNavPath = ""
 
     private var totalCount: Int { store.tasks.count + queue.items.count }
     private var selectedCount: Int {
@@ -32,7 +35,7 @@ struct TaskListView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             Group {
                 if store.tasks.isEmpty && queue.items.isEmpty {
                     EmptyStateView(
@@ -150,6 +153,22 @@ struct TaskListView: View {
             .onChange(of: queue.items.map(\.id)) { ids in
                 selectedQueueIDs.formIntersection(ids)
                 exitSelectingIfEmpty()
+            }
+            .onReceive(NotificationCenter.default
+                .publisher(for: .pbPopToRoot)) { note in
+                if note.object as? Int == 2 {
+                    navPath = []
+                    if !PBNavRestore.isUITest {
+                        storedNavPath = ""
+                    }
+                }
+            }
+            // Restore the detail stack after process
+            // death; drop ids whose task was deleted
+            // meanwhile instead of landing on a blank page.
+            .pbRestoreNavPath($navPath, stored: $storedNavPath) {
+                PBNavRestore.sanitizedTaskPath(
+                    $0, taskIDs: Set(store.tasks.map(\.id)))
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {

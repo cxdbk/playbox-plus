@@ -58,4 +58,47 @@ final class FeedbackTests: XCTestCase {
         XCTAssertFalse(text.contains("photo"))
         XCTAssertTrue(text.hasSuffix("--B--\r\n"))
     }
+
+    func testRelayURLValidation() {
+        XCTAssertNotNil(FeedbackRelay.validatedURL(
+            "https://playbox-feedback.example.workers.dev/feedback"))
+        XCTAssertNil(FeedbackRelay.validatedURL(
+            "http://example.com/feedback"))
+        XCTAssertNil(FeedbackRelay.validatedURL(""))
+        XCTAssertNil(FeedbackRelay.validatedURL("not a url"))
+    }
+
+    /// 预置中转地址已部署:开箱即用,断言地址本身有效
+    /// (https + host + /feedback),防止改空/改错后
+    /// 所有人反馈通道静默失效。只断言预置,不读
+    /// resolvedURL(手动地址优先,测试机上可能有残留)。
+    func testPresetRelayURLIsValid() {
+        XCTAssertEqual(
+            FeedbackRelay.presetURLString,
+            "https://playbox-feedback.3586661.workers.dev/feedback")
+        let url = FeedbackRelay.validatedURL(
+            FeedbackRelay.presetURLString)
+        XCTAssertNotNil(url)
+        XCTAssertEqual(url?.scheme, "https")
+        XCTAssertEqual(url?.host,
+                       "playbox-feedback.3586661.workers.dev")
+        XCTAssertEqual(url?.path, "/feedback")
+    }
+
+    func testCategoryLabels() {
+        XCTAssertEqual(FeedbackCategory.bug.label, "Bug")
+        XCTAssertEqual(FeedbackCategory.feature.label, "功能建议")
+        XCTAssertEqual(FeedbackCategory.feature.rawValue, "feature")
+    }
+
+    func testMultipartWithLog() {
+        let body = TelegramFeedback.multipartBody(
+            boundary: "B", fields: [("category", "bug")],
+            photo: nil, log: Data("log line".utf8))
+        let text = String(decoding: body, as: UTF8.self)
+        XCTAssertTrue(text.contains("name=\"category\"\r\n\r\nbug\r\n"))
+        XCTAssertTrue(text.contains(
+            "name=\"log\"; filename=\"playbox-log.txt\""))
+        XCTAssertTrue(text.contains("log line"))
+    }
 }

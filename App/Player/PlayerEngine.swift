@@ -1,6 +1,8 @@
 import AVFoundation
 import AVKit
 import CoreMedia
+import CoreVideo
+import QuartzCore
 import SwiftUI
 import UIKit
 import VLCKit
@@ -200,6 +202,20 @@ protocol PlayerBackend: AnyObject {
 
 extension PlayerBackend {
     var videoInfo: VideoStreamInfo? { nil }
+}
+
+/// Read-only decoded-frame access for the VR 360 panorama
+/// renderer (PlayerView.PanoramaView). Only the system
+/// kernel can vend frames this way; VLC/mpv do not conform
+/// and the panorama falls back to backend-view snapshots.
+protocol PanoramaFrameProviding: AnyObject {
+    /// Latest decoded frame as a BGRA, Metal-compatible
+    /// pixel buffer, or nil if none is available yet.
+    /// Called on the main thread at render rate; must not
+    /// block. The buffer is in the track's natural
+    /// orientation (preferredTransform not applied — 360
+    /// sources are not rotated in practice).
+    func panoramaPixelBuffer() -> CVPixelBuffer?
 }
 
 /// Rotation delivers a stream of intermediate bounds and the
@@ -661,7 +677,8 @@ final class PlayerController: ObservableObject {
 // MARK: - AVPlayer backend
 
 final class AVBackend: NSObject, PlayerBackend,
-    AVPictureInPictureControllerDelegate {
+    AVPictureInPictureControllerDelegate,
+    PanoramaFrameProviding {
     private let layerView = PlayerLayerView()
     var view: UIView { layerView }
     private var player: AVPlayer?
@@ -670,10 +687,34 @@ final class AVBackend: NSObject, PlayerBackend,
     var pipController: AVPictureInPictureController?
     private var aspect: PlayerAspect = .fit
     private let relayouts = DelayedRelayout()
+    /// Lazily attached on first panorama use so normal
+    /// playback pays nothing for the VR frame tap.
+    private var videoOutput: AVPlayerItemVideoOutput?
 
     override init() {
         super.init()
         layerView.onLayout = { [weak self] in self?.relayout() }
+    }
+
+    func panoramaPixelBuffer() -> CVPixelBuffer? {
+        guard let item else { return nil }
+        if videoOutput == nil {
+            let output = AVPlayerItemVideoOutput(
+                pixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String:
+                        kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferMetalCompatibilityKey as String:
+                        true,
+                ])
+            item.add(output)
+            videoOutput = output
+        }
+        guard let output = videoOutput else { return nil }
+        let itemTime = output.itemTime(
+            forHostTime: CACurrentMediaTime())
+        guard itemTime.isValid else { return nil }
+        return output.copyPixelBuffer(
+            forItemTime: itemTime, itemTimeForDisplay: nil)
     }
 
     var hasVideoOutput: Bool {
@@ -775,6 +816,7 @@ final class AVBackend: NSObject, PlayerBackend,
         // so rebuffers are rarer. See observeValue.
         item.preferredForwardBufferDuration = 8
         self.item = item
+        videoOutput = nil
         cachedTrackInfo = nil
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = false
@@ -886,6 +928,7 @@ final class AVBackend: NSObject, PlayerBackend,
         player?.pause()
         player = nil
         item = nil
+        videoOutput = nil
     }
 }
 

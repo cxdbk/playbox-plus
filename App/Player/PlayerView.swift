@@ -1,6 +1,10 @@
 import Combine
 import AVFoundation
+import CoreVideo
 import MediaPlayer
+import Metal
+import MetalKit
+import QuartzCore
 import SwiftUI
 import UIKit
 
@@ -140,24 +144,32 @@ struct PlayerView: View {
     @State private var episodeIndex = 0
     @State private var episodeTitle = ""
     @State private var boostRate: Float?
-    /// VR转2D: single-eye crop of a side-by-side / top-bottom
-    /// VR frame, applied as one affine transform on the
-    /// backend view (see VRMath / BackendContainerView), so
-    /// AVPlayerLayer, the VLC drawable and mpv's Metal view
-    /// all behave the same. Upper-half drag pans the crop
-    /// window, lower-half drag keeps scrub/brightness/volume,
-    /// pinch zooms. Off = identity transform, fully restored.
+    /// VR 360 全景: the frame is treated as an
+    /// equirectangular panorama and re-projected by a Metal
+    /// shader (see PanoramaView) — drag in the upper half to
+    /// look around (yaw wraps 360°, pitch clamps), lower
+    /// half keeps scrub/brightness/volume, pinch changes
+    /// the field of view. Off removes the panorama layer
+    /// entirely, so the original picture is exactly restored.
     @State private var vrEnabled = false
-    @State private var vrLayout: VRLayout = .sideBySide
-    @State private var vrZoom: CGFloat = 1
-    @State private var vrPanOffset: CGSize = .zero
-    /// Zoom captured when the pinch began (scale is relative
+    @State private var vrLayout: VRLayout = .full
+    @State private var vrYaw: Double = 0
+    @State private var vrPitch: Double = 0
+    /// Vertical field of view in degrees (pinch to change).
+    @State private var vrFOV: Double = VRMath.defaultFOV
+    /// Panorama texture state: the layer stays transparent
+    /// (original picture visible) until the first real frame
+    /// lands, and again if frame capture fails (VLC/mpv
+    /// snapshot black screen), instead of covering the
+    /// picture with black.
+    @State private var vrFrameState: VRFrameState = .waiting
+    /// FOV captured when the pinch began (scale is relative
     /// to pinch start); non-nil also marks "pinching" so taps
     /// and long-press boost stay out of the way.
-    @State private var vrPinchAnchorZoom: CGFloat?
+    @State private var vrPinchAnchorFOV: Double?
     /// A pan that was in flight when a pinch took over must
     /// not resume afterwards: its cumulative translation
-    /// would jump the crop window / scrub position.
+    /// would jump the viewpoint / scrub position.
     @State private var vrSuppressDrag = false
     @State private var autoAdvancedFrom = -1
     @State private var subtitleTask: Task<Void, Never>?
@@ -212,27 +224,46 @@ struct PlayerView: View {
             // last frame during a switch (needs a window for
             // VLC/mpv vout), then swaps in with picture.
             if let incoming = controller.incomingBackend {
-                BackendView(backend: incoming, hasPicture: false,
-                            vrEnabled: vrEnabled,
-                            vrLayout: vrLayout,
-                            vrZoom: vrZoom, vrPan: vrPanOffset,
-                            videoSize: controller.videoInfo?.size,
-                            aspect: controller.aspect)
+                BackendView(backend: incoming, hasPicture: false)
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity)
                     .ignoresSafeArea()
             }
             if let backend = controller.backend {
                 BackendView(backend: backend,
-                            hasPicture: controller.hasVideoOutput,
-                            vrEnabled: vrEnabled,
-                            vrLayout: vrLayout,
-                            vrZoom: vrZoom, vrPan: vrPanOffset,
-                            videoSize: controller.videoInfo?.size,
-                            aspect: controller.aspect)
+                            hasPicture: controller.hasVideoOutput)
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity)
                     .ignoresSafeArea()
+                if vrEnabled {
+                    // 360 panorama layer over the backend
+                    // view (which keeps decoding/rendering
+                    // underneath — the panorama samples its
+                    // frames). Transparent until a real
+                    // frame arrives / if capture fails.
+                    PanoramaView(
+                        backend: backend,
+                        layout: vrLayout,
+                        yaw: vrYaw, pitch: vrPitch,
+                        fovDegrees: vrFOV,
+                        videoSize: controller.videoInfo?.size,
+                        aspect: controller.aspect,
+                        isPlaying: controller.isPlaying,
+                        frameState: vrFrameState,
+                        onFrameState: { state in
+                            guard vrFrameState != state
+                            else { return }
+                            vrFrameState = state
+                            if state == .failed {
+                                flashHUD("全景取帧失败，已显示原画面，可切系统内核再试")
+                            }
+                        })
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity)
+                        .ignoresSafeArea()
+                        .opacity(vrFrameState == .live ? 1 : 0)
+                        .allowsHitTesting(false)
+                }
             }
             gestureLayer
             // Embedded (invisible) volume view: the system-volume
@@ -557,6 +588,11 @@ struct PlayerView: View {
         .onChange(of: controller.stallHint) { hint in
             if let hint { flashHUD(hint) }
         }
+        .onChange(of: controller.kernel) { _ in
+            // New kernel = new frame source; a previous
+            // kernel's snapshot failure must not stick.
+            if vrEnabled { vrFrameState = .waiting }
+        }
         .onChange(of: openPanel) { panel in
             // Panel closed: restart the auto-hide countdown
             // that was suppressed while it was open.
@@ -620,7 +656,7 @@ struct PlayerView: View {
         GestureLayer(
             lockZoneActive: controlsVisible || locked,
             onSingleTap: {
-                guard !locked, vrPinchAnchorZoom == nil
+                guard !locked, vrPinchAnchorFOV == nil
                 else { return }
                 withAnimation(.easeInOut(duration: 0.2)) {
                     controlsVisible.toggle()
@@ -628,7 +664,7 @@ struct PlayerView: View {
                 if controlsVisible { scheduleHideControls() }
             },
             onDoubleTap: { x in
-                guard !locked, vrPinchAnchorZoom == nil
+                guard !locked, vrPinchAnchorFOV == nil
                 else { return }
                 let width = UIScreen.main.bounds.width
                 if x < width / 3 {
@@ -643,7 +679,7 @@ struct PlayerView: View {
                 // Only the start is blocked while pinching:
                 // the end must always restore the rate.
                 guard !locked else { return }
-                if began, vrPinchAnchorZoom != nil { return }
+                if began, vrPinchAnchorFOV != nil { return }
                 if began {
                     boostRate = controller.rate
                     controller.setRate(2)
@@ -660,14 +696,14 @@ struct PlayerView: View {
                         "倍速 \(String(format: "%g", previous))x")
                 }
             },
-            onPinch: { scale, viewSize, ended in
+            onPinch: { scale, _, ended in
                 guard vrEnabled, !locked else {
-                    vrPinchAnchorZoom = nil
+                    vrPinchAnchorFOV = nil
                     if ended { vrSuppressDrag = false }
                     return
                 }
-                if vrPinchAnchorZoom == nil {
-                    vrPinchAnchorZoom = vrZoom
+                if vrPinchAnchorFOV == nil {
+                    vrPinchAnchorFOV = vrFOV
                     // Pinch takes over: cancel any in-flight
                     // drag without committing its scrub, and
                     // swallow the rest of that pan.
@@ -675,15 +711,12 @@ struct PlayerView: View {
                     scrubPreview = nil
                     vrSuppressDrag = true
                 }
-                if let anchorZoom = vrPinchAnchorZoom {
-                    vrZoom = min(max(anchorZoom * scale, 0.5), 4)
-                    vrPanOffset = VRMath.clampedPan(
-                        vrPanOffset, container: viewSize,
-                        videoSize: controller.videoInfo?.size,
-                        aspect: controller.aspect,
-                        layout: vrLayout, zoom: vrZoom)
+                if let anchorFOV = vrPinchAnchorFOV {
+                    // Pinch out = zoom in = narrower FOV.
+                    vrFOV = VRMath.clampedFOV(
+                        anchorFOV / Double(scale))
                 }
-                if ended { vrPinchAnchorZoom = nil }
+                if ended { vrPinchAnchorFOV = nil }
             },
             onDrag: { translation, start, viewSize, ended in
                 guard !locked else { return }
@@ -747,13 +780,14 @@ struct PlayerView: View {
             guard max(abs(dx), abs(dy)) > 18 else { return }
             // Short-drama portrait: vertical drags are
             // episode swipes, not brightness/volume (VR mode
-            // disables the episode swipe: upper half is the
-            // viewpoint, lower half keeps the level drags).
+            // disables the episode swipe: upper half looks
+            // around the panorama, lower half keeps the
+            // level drags).
             if shortDramaMode, !vrEnabled, abs(dy) > abs(dx) {
                 return
             }
             // Gesture partition. VR on: a drag starting in
-            // the upper half pans the single-eye crop window
+            // the upper half looks around the 360 panorama
             // (any direction); the lower half keeps the
             // existing horizontal scrub and vertical
             // brightness (left) / volume (right). VR off:
@@ -762,7 +796,7 @@ struct PlayerView: View {
             // UIScreen, so landscape partitions are right.
             let mode: DragAnchor.Mode
             if vrEnabled, start.y < viewSize.height / 2 {
-                mode = .vrPan
+                mode = .vrLook
             } else if abs(dx) > abs(dy) * 1.3,
                       controller.duration > 0 {
                 mode = .scrub
@@ -775,21 +809,24 @@ struct PlayerView: View {
                 startBrightness: UIScreen.main.brightness,
                 startVolume: AVAudioSession.sharedInstance().outputVolume,
                 startTime: controller.currentTime,
-                startVRPan: vrPanOffset)
+                startVRYaw: vrYaw, startVRPitch: vrPitch)
         }
         guard let anchor = dragAnchor else { return }
         let height = max(viewSize.height, 1)
         switch anchor.mode {
-        case .vrPan:
-            // Content follows the finger, clamped so the
-            // crop window never leaves the single eye.
-            vrPanOffset = VRMath.clampedPan(
-                CGSize(width: anchor.startVRPan.width + dx,
-                       height: anchor.startVRPan.height + dy),
-                container: viewSize,
-                videoSize: controller.videoInfo?.size,
-                aspect: controller.aspect,
-                layout: vrLayout, zoom: vrZoom)
+        case .vrLook:
+            // Content follows the finger (grab the world):
+            // yaw wraps the full 360°, pitch clamps short
+            // of the poles. Sensitivity scales with FOV so
+            // a zoomed-in view moves slower.
+            let look = VRMath.look(
+                yaw: anchor.startVRYaw,
+                pitch: anchor.startVRPitch,
+                dx: dx, dy: dy,
+                viewHeight: viewSize.height,
+                fovDegrees: vrFOV)
+            vrYaw = look.yaw
+            vrPitch = look.pitch
         case .scrub:
             let width = max(viewSize.width, 1)
             let delta = Double(dx / width) * 120
@@ -1423,26 +1460,23 @@ struct PlayerView: View {
                         }
                     }
                     panelItem(
-                        vrEnabled ? "VR转2D：开" : "VR转2D：关",
+                        vrEnabled ? "VR全景360：开" : "VR全景360：关",
                         icon: "eyeglasses",
                         identifier: "player-vr-toggle") {
                         toggleVR()
                     }
                     if vrEnabled {
                         panelItem(
-                            "VR布局：\(vrLayout.label)",
-                            icon: vrLayout == .sideBySide
-                                ? "rectangle.split.2x1"
-                                : "rectangle.split.1x2",
+                            "全景格式：\(vrLayout.label)",
+                            icon: vrLayout.icon,
                             identifier: "player-vr-layout") {
                             toggleVRLayout()
                         }
-                        panelItem("VR视角复位",
+                        panelItem("视角复位",
                                   icon: "arrow.counterclockwise",
                                   identifier: "player-vr-reset") {
-                            vrZoom = 1
-                            vrPanOffset = .zero
-                            flashHUD("VR视角已复位")
+                            resetVRViewpoint()
+                            flashHUD("视角已复位")
                         }
                     }
                     trackPanelContent
@@ -1939,28 +1973,39 @@ struct PlayerView: View {
         scheduleHideControls()
     }
 
+    private func resetVRViewpoint() {
+        vrYaw = 0
+        vrPitch = 0
+        vrFOV = VRMath.defaultFOV
+    }
+
     private func toggleVR() {
         vrEnabled.toggle()
-        // Entering starts centred at cover zoom; leaving
-        // drops the transform entirely (identity), so the
-        // picture is exactly as before VR.
-        vrZoom = 1
-        vrPanOffset = .zero
-        vrPinchAnchorZoom = nil
+        // Entering starts looking at the panorama centre;
+        // leaving removes the panorama layer entirely, so
+        // the picture is exactly as before VR.
+        resetVRViewpoint()
+        vrFrameState = .waiting
+        vrPinchAnchorFOV = nil
         vrSuppressDrag = false
         dragAnchor = nil
         flashHUD(vrEnabled
-            ? "VR转2D：上拖视角·下拖进度·双指缩放"
-            : "VR转2D已关")
+            ? "VR全景360：上拖看四周·下拖进度·双指缩放"
+            : "VR全景360已关")
         scheduleHideControls()
     }
 
     private func toggleVRLayout() {
-        vrLayout = vrLayout == .sideBySide
-            ? .topBottom : .sideBySide
-        vrZoom = 1
-        vrPanOffset = .zero
-        flashHUD("VR布局：\(vrLayout.label)")
+        // 整幅360 -> 左右眼360（取左半幅）-> 上下眼360
+        // （取上半幅）-> 整幅360 … Viewpoint is kept: it is
+        // the same scene, only the source region changes.
+        // A format switch also retries frame capture after
+        // a snapshot failure.
+        vrLayout = vrLayout.next
+        if vrFrameState == .failed {
+            vrFrameState = .waiting
+        }
+        flashHUD("全景格式：\(vrLayout.label)")
         scheduleHideControls()
     }
 
@@ -2001,133 +2046,144 @@ struct PlayerView: View {
 }
 
 private struct DragAnchor {
-    enum Mode { case scrub, brightness, volume, vrPan }
+    enum Mode { case scrub, brightness, volume, vrLook }
     var mode: Mode
     var startBrightness: CGFloat
     var startVolume: Float
     var startTime: Double
-    var startVRPan: CGSize = .zero
+    var startVRYaw: Double = 0
+    var startVRPitch: Double = 0
 }
 
-/// Which half of a VR frame is the single eye shown in
-/// VR转2D: side-by-side takes the left half, top-bottom
-/// takes the top half.
-private enum VRLayout {
-    case sideBySide, topBottom
+/// Panorama texture state (see PlayerView.vrFrameState).
+enum VRFrameState: Equatable {
+    case waiting, live, failed
+}
+
+/// Which region of the frame is the equirectangular
+/// panorama: the whole frame, the left half of a
+/// side-by-side (左右眼） frame, or the top half of a
+/// top-bottom （上下眼） frame. Internal (not private) so
+/// unit tests can cover the format cycle / UV regions.
+enum VRLayout: CaseIterable {
+    case full, sideBySide, topBottom
     var label: String {
         switch self {
-        case .sideBySide: return "左右眼（取左）"
-        case .topBottom: return "上下眼（取上）"
+        case .full: return "整幅360"
+        case .sideBySide: return "左右眼360（取左）"
+        case .topBottom: return "上下眼360（取上）"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .full: return "globe"
+        case .sideBySide: return "rectangle.split.2x1"
+        case .topBottom: return "rectangle.split.1x2"
+        }
+    }
+    /// 整幅 -> 左右眼 -> 上下眼 -> 整幅 …
+    var next: VRLayout {
+        switch self {
+        case .full: return .sideBySide
+        case .sideBySide: return .topBottom
+        case .topBottom: return .full
+        }
+    }
+    /// Source region in normalised texture UV (origin
+    /// top-left): the shader maps the full 360°×180°
+    /// equirect UV into this rect, so a half-frame eye is
+    /// itself treated as a complete panorama.
+    var uvRect: CGRect {
+        switch self {
+        case .full:
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        case .sideBySide:
+            return CGRect(x: 0, y: 0, width: 0.5, height: 1)
+        case .topBottom:
+            return CGRect(x: 0, y: 0, width: 1, height: 0.5)
         }
     }
 }
 
-/// Single-eye crop geometry, shared by the drag clamp and
-/// the render transform so they can never disagree. The
-/// eye rect is computed in backend-view coordinates: the
-/// video as actually displayed (fit letterbox / fill cover
-/// of the full frame), halved per layout. Unknown video
-/// size (mpv, or not decoded yet) assumes the canonical
-/// VR frame shape for the layout (SBS 2:1, TB 1:1) so the
-/// crop still lands on the letterboxed frame.
-private enum VRMath {
-    static func eyeRect(container: CGSize, videoSize: CGSize?,
-                        aspect: PlayerAspect,
-                        layout: VRLayout) -> CGRect {
+/// 360 viewpoint maths, shared by the drag handler and
+/// the Metal renderer so they can never disagree.
+/// Angles are radians; yaw wraps the full circle, pitch
+/// clamps short of the poles (the equirect poles pinch
+/// to a point, so looking straight up/down is useless
+/// and numerically touchy).
+enum VRMath {
+    static let defaultFOV: Double = 90
+    static let minFOV: Double = 30
+    static let maxFOV: Double = 120
+    /// ±85°.
+    static let maxPitch: Double = 85 * .pi / 180
+
+    static func wrappedYaw(_ yaw: Double) -> Double {
+        var wrapped = yaw.truncatingRemainder(
+            dividingBy: 2 * .pi)
+        if wrapped > .pi { wrapped -= 2 * .pi }
+        if wrapped < -.pi { wrapped += 2 * .pi }
+        return wrapped
+    }
+
+    static func clampedPitch(_ pitch: Double) -> Double {
+        min(max(pitch, -maxPitch), maxPitch)
+    }
+
+    static func clampedFOV(_ fovDegrees: Double) -> Double {
+        min(max(fovDegrees, minFOV), maxFOV)
+    }
+
+    /// Drag -> viewpoint. Content follows the finger
+    /// (grab the world): dragging right turns the view
+    /// left, dragging down looks up. One view-height of
+    /// drag sweeps roughly one vertical FOV, so zooming
+    /// in (narrower FOV) slows the look-around 1:1.
+    static func look(yaw: Double, pitch: Double,
+                     dx: CGFloat, dy: CGFloat,
+                     viewHeight: CGFloat,
+                     fovDegrees: Double)
+        -> (yaw: Double, pitch: Double) {
+        let height = max(Double(viewHeight), 1)
+        let radiansPerPoint =
+            clampedFOV(fovDegrees) * .pi / 180 / height
+        return (
+            yaw: wrappedYaw(
+                yaw + Double(dx) * radiansPerPoint),
+            pitch: clampedPitch(
+                pitch + Double(dy) * radiansPerPoint))
+    }
+
+    /// Where the video actually sits inside the backend
+    /// view (fit letterbox / fill cover), for cropping
+    /// VLC/mpv snapshot textures: the snapshot includes
+    /// the black bars, and feeding those into the
+    /// equirect projection would squash the panorama.
+    /// Unknown video size assumes the canonical 2:1
+    /// equirect shape. Fill already covers (and clips)
+    /// the whole view, so its rect is the full container.
+    static func displayedRect(container: CGSize,
+                              videoSize: CGSize?,
+                              aspect: PlayerAspect) -> CGRect {
+        guard container.width > 0, container.height > 0
+        else { return .zero }
+        if aspect == .fill {
+            return CGRect(origin: .zero, size: container)
+        }
         let frameSize: CGSize
         if let videoSize, videoSize.width > 0,
            videoSize.height > 0 {
             frameSize = videoSize
         } else {
-            frameSize = layout == .sideBySide
-                ? CGSize(width: 2, height: 1)
-                : CGSize(width: 1, height: 1)
+            frameSize = CGSize(width: 2, height: 1)
         }
-        let scale = aspect == .fill
-            ? max(container.width / frameSize.width,
-                  container.height / frameSize.height)
-            : min(container.width / frameSize.width,
-                  container.height / frameSize.height)
+        let scale = min(container.width / frameSize.width,
+                        container.height / frameSize.height)
         let width = frameSize.width * scale
         let height = frameSize.height * scale
-        let displayed = CGRect(
-            x: (container.width - width) / 2,
-            y: (container.height - height) / 2,
-            width: width, height: height)
-        switch layout {
-        case .sideBySide:
-            return CGRect(x: displayed.minX, y: displayed.minY,
-                          width: displayed.width / 2,
-                          height: displayed.height)
-        case .topBottom:
-            return CGRect(x: displayed.minX, y: displayed.minY,
-                          width: displayed.width,
-                          height: displayed.height / 2)
-        }
-    }
-
-    /// Cover scale (eye fills the container, overflow
-    /// cropped) times the user's pinch zoom.
-    static func scale(container: CGSize, eye: CGRect,
-                      zoom: CGFloat) -> CGFloat {
-        max(container.width / eye.width,
-            container.height / eye.height) * zoom
-    }
-
-    /// Pan is the eye centre's offset from the container
-    /// centre; clamp it so the crop window stays inside
-    /// the eye (never reveals the other eye or letterbox).
-    static func clampedPan(_ pan: CGSize, container: CGSize,
-                           videoSize: CGSize?,
-                           aspect: PlayerAspect,
-                           layout: VRLayout,
-                           zoom: CGFloat) -> CGSize {
-        guard container.width > 0, container.height > 0
-        else { return .zero }
-        let eye = eyeRect(container: container,
-                          videoSize: videoSize,
-                          aspect: aspect, layout: layout)
-        guard eye.width > 0, eye.height > 0 else { return .zero }
-        let scale = scale(container: container, eye: eye,
-                          zoom: zoom)
-        let maxX = max(0, (eye.width * scale
-                           - container.width) / 2)
-        let maxY = max(0, (eye.height * scale
-                           - container.height) / 2)
-        return CGSize(
-            width: min(max(pan.width, -maxX), maxX),
-            height: min(max(pan.height, -maxY), maxY))
-    }
-
-    /// Affine transform for the backend view (anchor =
-    /// its centre, which the constraints pin to the
-    /// container centre): scale about the centre, then
-    /// translate so the eye centre lands on container
-    /// centre + pan.
-    static func transform(container: CGSize,
-                          videoSize: CGSize?,
-                          aspect: PlayerAspect,
-                          layout: VRLayout, zoom: CGFloat,
-                          pan: CGSize) -> CGAffineTransform {
-        guard container.width > 0, container.height > 0
-        else { return .identity }
-        let eye = eyeRect(container: container,
-                          videoSize: videoSize,
-                          aspect: aspect, layout: layout)
-        guard eye.width > 0, eye.height > 0
-        else { return .identity }
-        let scale = scale(container: container, eye: eye,
-                          zoom: zoom)
-        let pan = clampedPan(pan, container: container,
-                             videoSize: videoSize,
-                             aspect: aspect, layout: layout,
-                             zoom: zoom)
-        return CGAffineTransform(
-            a: scale, b: 0, c: 0, d: scale,
-            tx: pan.width
-                - scale * (eye.midX - container.width / 2),
-            ty: pan.height
-                - scale * (eye.midY - container.height / 2))
+        return CGRect(x: (container.width - width) / 2,
+                      y: (container.height - height) / 2,
+                      width: width, height: height)
     }
 }
 
@@ -2181,45 +2237,19 @@ private struct BackendView: UIViewRepresentable {
     /// existence alone never proved (VLC first-open black
     /// screen shipped through green tests).
     var hasPicture: Bool
-    /// VR转2D single-eye crop, applied uniformly to every
-    /// kernel's render view (AVPlayerLayer view / VLC
-    /// drawable container / mpv Metal view) as a transform
-    /// on the backend view inside a clipping container.
-    /// The kernels keep rendering the full frame into their
-    /// own surface; the transform scales/translates that
-    /// surface so only the one eye is visible. Off restores
-    /// identity + no clipping.
-    var vrEnabled: Bool = false
-    var vrLayout: VRLayout = .sideBySide
-    var vrZoom: CGFloat = 1
-    var vrPan: CGSize = .zero
-    var videoSize: CGSize?
-    var aspect: PlayerAspect = .fit
-    func makeUIView(context: Context) -> BackendContainerView {
-        let container = BackendContainerView()
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
         container.backgroundColor = .black
         container.isAccessibilityElement = true
         container.accessibilityIdentifier = "player-video-surface"
         container.accessibilityValue = hasPicture
             ? "picture" : "no-picture"
-        configure(container)
         embed(backend.view, in: container)
         return container
     }
-    private func configure(_ container: BackendContainerView) {
-        container.vrEnabled = vrEnabled
-        container.vrLayout = vrLayout
-        container.vrZoom = vrZoom
-        container.vrPan = vrPan
-        container.videoSize = videoSize
-        container.aspect = aspect
-        container.applyVRTransform()
-    }
     /// v1.5.2 freeze fix: swap the embedded view whenever the
     /// backend instance changes (kernel switch / fallback).
-    func updateUIView(_ uiView: BackendContainerView,
-                      context: Context) {
-        configure(uiView)
+    func updateUIView(_ uiView: UIView, context: Context) {
         let hadPicture = uiView.accessibilityValue == "picture"
         uiView.accessibilityValue = hasPicture
             ? "picture" : "no-picture"
@@ -2237,15 +2267,10 @@ private struct BackendView: UIViewRepresentable {
         uiView.subviews.forEach { $0.removeFromSuperview() }
         embed(backend.view, in: uiView)
     }
-    private func embed(_ view: UIView,
-                       in container: BackendContainerView) {
-        // A swapped-in backend view may carry a transform
-        // from its previous container; start clean, the
-        // container re-applies VR below.
+    private func embed(_ view: UIView, in container: UIView) {
         view.transform = .identity
         view.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(view)
-        container.contentView = view
         NSLayoutConstraint.activate([
             view.leadingAnchor.constraint(
                 equalTo: container.leadingAnchor),
@@ -2255,40 +2280,458 @@ private struct BackendView: UIViewRepresentable {
             view.bottomAnchor.constraint(
                 equalTo: container.bottomAnchor),
         ])
-        container.applyVRTransform()
     }
 }
 
-/// Clipping container that owns the VR transform. It
-/// recomputes in layoutSubviews so rotation / resize
-/// re-derives the crop for the final bounds (pan is
-/// re-clamped there, never mutated), and on every SwiftUI
-/// update so pan/zoom/layout/aspect/video-size changes
-/// apply immediately.
-private final class BackendContainerView: UIView {
-    var vrEnabled = false
-    var vrLayout: VRLayout = .sideBySide
-    var vrZoom: CGFloat = 1
-    var vrPan: CGSize = .zero
+/// VR 360 全景 layer: a Metal view that samples the
+/// current frame as an equirectangular texture and
+/// re-projects it for the yaw/pitch/FOV viewpoint — a
+/// real spherical projection, not a crop. Per pixel the
+/// shader builds the camera ray, rotates it by
+/// pitch then yaw, and converts the direction back to
+/// equirect UV (longitude wraps via repeat sampling, so
+/// the ±180° seam is invisible).
+///
+/// Frame source per kernel, one shader for all:
+/// - 系统 (AVPlayer): AVPlayerItemVideoOutput pixel
+///   buffers via PanoramaFrameProviding, zero-copy into
+///   a Metal texture (CVMetalTextureCache) every draw.
+/// - VLC / mpv: no frame API is exposed, so the backend
+///   view is snapshotted (drawHierarchy, cropped to the
+///   displayed video rect, capped ~1440px wide) at
+///   ~15 fps and uploaded as a texture. Known risk:
+///   drawHierarchy cannot always capture GPU surfaces
+///   (mpv's CAMetalLayer, VLC's GL/Metal drawable) and
+///   may return pure black; a run of near-black
+///   snapshots while playing is reported as .failed and
+///   PlayerView drops this layer back to the original
+///   picture instead of showing a black panorama.
+private struct PanoramaView: UIViewRepresentable {
+    let backend: PlayerBackend
+    var layout: VRLayout
+    var yaw: Double
+    var pitch: Double
+    var fovDegrees: Double
     var videoSize: CGSize?
-    var aspect: PlayerAspect = .fit
-    weak var contentView: UIView?
+    var aspect: PlayerAspect
+    var isPlaying: Bool
+    /// PlayerView's copy of the frame state, so the
+    /// coordinator can re-sync after PlayerView resets it
+    /// (kernel switch) or asks for a capture retry
+    /// (format switch after a failure).
+    var frameState: VRFrameState
+    var onFrameState: (VRFrameState) -> Void
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        applyVRTransform()
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> MTKView {
+        let coordinator = context.coordinator
+        let view = MTKView(frame: .zero,
+                           device: coordinator.device)
+        view.delegate = coordinator
+        view.backgroundColor = .black
+        view.clearColor = MTLClearColor(
+            red: 0, green: 0, blue: 0, alpha: 1)
+        view.colorPixelFormat = .bgra8Unorm
+        view.depthStencilPixelFormat = .invalid
+        view.framebufferOnly = true
+        view.enableSetNeedsDisplay = false
+        view.isPaused = false
+        // 30 fps is plenty for look-around; the snapshot
+        // path throttles itself to ~15 fps on top.
+        view.preferredFramesPerSecond = 30
+        view.isAccessibilityElement = true
+        view.accessibilityIdentifier = "player-vr-panorama"
+        coordinator.configure(from: self, view: view)
+        return view
     }
 
-    func applyVRTransform() {
-        clipsToBounds = vrEnabled
-        guard let contentView else { return }
-        contentView.transform = vrEnabled
-            ? VRMath.transform(container: bounds.size,
-                               videoSize: videoSize,
-                               aspect: aspect,
-                               layout: vrLayout,
-                               zoom: vrZoom, pan: vrPan)
-            : .identity
+    func updateUIView(_ uiView: MTKView, context: Context) {
+        context.coordinator.configure(from: self, view: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: MTKView,
+                                coordinator: Coordinator) {
+        uiView.isPaused = true
+        uiView.delegate = nil
+        coordinator.teardown()
+    }
+
+    final class Coordinator: NSObject, MTKViewDelegate {
+        let device: MTLDevice? =
+            MTLCreateSystemDefaultDevice()
+        private var queue: MTLCommandQueue?
+        private var pipeline: MTLRenderPipelineState?
+        private var textureCache: CVMetalTextureCache?
+        private var texture: MTLTexture?
+        private var snapshotTextureSize = CGSize.zero
+        private var snapshotBytes: [UInt8] = []
+        private var lastSnapshotAt: TimeInterval = 0
+        private var blackStreak = 0
+        private var reportedState: VRFrameState = .waiting
+        private var failed = false
+
+        private weak var backend: PlayerBackend?
+        private var backendID: ObjectIdentifier?
+        private var layout: VRLayout = .full
+        private var yaw: Double = 0
+        private var pitch: Double = 0
+        private var fovDegrees: Double = VRMath.defaultFOV
+        private var videoSize: CGSize?
+        private var aspect: PlayerAspect = .fit
+        private var isPlaying = false
+        private var onFrameState: (VRFrameState) -> Void = { _ in }
+
+        override init() {
+            super.init()
+            guard let device else { return }
+            queue = device.makeCommandQueue()
+            var cache: CVMetalTextureCache?
+            CVMetalTextureCacheCreate(
+                kCFAllocatorDefault, nil, device, nil, &cache)
+            textureCache = cache
+            do {
+                let library = try device.makeLibrary(
+                    source: Self.shaderSource, options: nil)
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction =
+                    library.makeFunction(name: "vr_vertex")
+                descriptor.fragmentFunction =
+                    library.makeFunction(name: "vr_fragment")
+                descriptor.colorAttachments[0].pixelFormat =
+                    .bgra8Unorm
+                pipeline = try device.makeRenderPipelineState(
+                    descriptor: descriptor)
+            } catch {
+                pipeline = nil
+            }
+        }
+
+        func configure(from parent: PanoramaView,
+                       view: MTKView) {
+            if backendID != ObjectIdentifier(parent.backend) {
+                // Kernel switch: drop the old kernel's
+                // texture and failure verdict.
+                backend = parent.backend
+                backendID = ObjectIdentifier(parent.backend)
+                texture = nil
+                blackStreak = 0
+                failed = false
+                reportedState = .waiting
+                lastSnapshotAt = 0
+            }
+            layout = parent.layout
+            yaw = parent.yaw
+            pitch = parent.pitch
+            fovDegrees = parent.fovDegrees
+            videoSize = parent.videoSize
+            aspect = parent.aspect
+            isPlaying = parent.isPlaying
+            onFrameState = parent.onFrameState
+            view.accessibilityValue = reportedState == .live
+                ? "live" : (failed ? "failed" : "waiting")
+            if failed, parent.frameState == .waiting {
+                // PlayerView asked for a retry (format
+                // switch): clear the failure verdict.
+                failed = false
+                blackStreak = 0
+                reportedState = .waiting
+            } else if reportedState == .live,
+                      parent.frameState != .live {
+                // PlayerView reset to .waiting after this
+                // coordinator already went live (kernel
+                // switch ordering): re-report, async so
+                // state never changes mid view-update.
+                let callback = onFrameState
+                DispatchQueue.main.async { callback(.live) }
+            }
+            if device == nil || pipeline == nil {
+                failed = true
+                let callback = onFrameState
+                DispatchQueue.main.async {
+                    callback(.failed)
+                }
+            }
+        }
+
+        func teardown() {
+            texture = nil
+            snapshotBytes = []
+            backend = nil
+            backendID = nil
+        }
+
+        private func report(_ state: VRFrameState) {
+            guard reportedState != state else { return }
+            reportedState = state
+            onFrameState(state)
+        }
+
+        func mtkView(_ view: MTKView,
+                     drawableSizeWillChange size: CGSize) {}
+
+        func draw(in view: MTKView) {
+            guard let queue, let pipeline,
+                  let drawable = view.currentDrawable,
+                  let pass = view.currentRenderPassDescriptor
+            else { return }
+            // Retains the CVMetalTexture (system kernel)
+            // until the GPU is done with it.
+            var retainedFrame: CVMetalTexture?
+            if !failed {
+                retainedFrame = acquireFrame()
+            }
+            guard let commandBuffer = queue.makeCommandBuffer(),
+                  let encoder = commandBuffer
+                    .makeRenderCommandEncoder(descriptor: pass)
+            else { return }
+            if let texture {
+                let uv = layout.uvRect
+                let tanHalf = tan(
+                    VRMath.clampedFOV(fovDegrees)
+                        * .pi / 360)
+                let aspectRatio = view.drawableSize.height > 0
+                    ? view.drawableSize.width
+                        / view.drawableSize.height
+                    : 1
+                var uniforms = Uniforms(
+                    params: SIMD4<Float>(
+                        Float(yaw), Float(pitch),
+                        Float(tanHalf), Float(aspectRatio)),
+                    uvRect: SIMD4<Float>(
+                        Float(uv.minX), Float(uv.minY),
+                        Float(uv.width), Float(uv.height)))
+                encoder.setRenderPipelineState(pipeline)
+                encoder.setFragmentTexture(texture, index: 0)
+                encoder.setFragmentBytes(
+                    &uniforms,
+                    length: MemoryLayout<Uniforms>.stride,
+                    index: 0)
+                encoder.drawPrimitives(
+                    type: .triangle, vertexStart: 0,
+                    vertexCount: 3)
+            }
+            encoder.endEncoding()
+            if let retainedFrame {
+                commandBuffer.addCompletedHandler { _ in
+                    _ = retainedFrame
+                }
+            }
+            commandBuffer.present(drawable)
+            commandBuffer.commit()
+        }
+
+        private struct Uniforms {
+            var params: SIMD4<Float>
+            var uvRect: SIMD4<Float>
+        }
+
+        /// Refresh `texture` from the backend. Returns the
+        /// CVMetalTexture to retain for this frame on the
+        /// system-kernel path, nil otherwise.
+        private func acquireFrame() -> CVMetalTexture? {
+            guard let backend else { return nil }
+            if let provider =
+                backend as? PanoramaFrameProviding {
+                guard let pixelBuffer =
+                    provider.panoramaPixelBuffer(),
+                      let device, let textureCache
+                else { return nil }
+                var cvTexture: CVMetalTexture?
+                let width = CVPixelBufferGetWidth(pixelBuffer)
+                let height = CVPixelBufferGetHeight(pixelBuffer)
+                guard width > 0, height > 0,
+                      CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, textureCache,
+                        pixelBuffer, nil, .bgra8Unorm,
+                        width, height, 0,
+                        &cvTexture) == kCVReturnSuccess,
+                      let cvTexture,
+                      let metalTexture =
+                        CVMetalTextureGetTexture(cvTexture)
+                else { return nil }
+                texture = metalTexture
+                snapshotTextureSize = .zero
+                report(.live)
+                return cvTexture
+            }
+            acquireSnapshot(backend: backend)
+            return nil
+        }
+
+        /// VLC/mpv: snapshot the backend view at ~15 fps,
+        /// cropped to the displayed video rect and capped
+        /// in width, then upload. Pure-black runs while
+        /// playing mean the GPU surface did not capture —
+        /// report .failed so the original picture returns.
+        private func acquireSnapshot(backend: PlayerBackend) {
+            let now = CACurrentMediaTime()
+            guard now - lastSnapshotAt >= 1.0 / 15.0
+            else { return }
+            let source = backend.view
+            let crop = VRMath.displayedRect(
+                container: source.bounds.size,
+                videoSize: videoSize, aspect: aspect)
+            guard crop.width > 8, crop.height > 8,
+                  source.window != nil else { return }
+            lastSnapshotAt = now
+            let format = UIGraphicsImageRendererFormat()
+            format.opaque = true
+            format.scale = min(
+                2, max(0.25, 1440 / crop.width))
+            let renderer = UIGraphicsImageRenderer(
+                size: crop.size, format: format)
+            let image = renderer.image { context in
+                context.cgContext.translateBy(
+                    x: -crop.minX, y: -crop.minY)
+                source.drawHierarchy(
+                    in: source.bounds,
+                    afterScreenUpdates: false)
+            }
+            guard let cgImage = image.cgImage,
+                  upload(cgImage) else { return }
+            if isNearlyBlack(cgImage), isPlaying {
+                blackStreak += 1
+                // ~3s of black while playing: capture is
+                // not working on this kernel/surface.
+                if blackStreak >= 45 {
+                    failed = true
+                    report(.failed)
+                }
+            } else {
+                blackStreak = 0
+                report(.live)
+            }
+        }
+
+        /// CGImage -> BGRA bytes -> Metal texture (reused
+        /// across frames when the size is stable). Memory
+        /// row 0 is the image top, matching the shader's
+        /// v=0 at the equirect north pole and the system
+        /// kernel's pixel-buffer orientation.
+        private func upload(_ cgImage: CGImage) -> Bool {
+            guard let device else { return false }
+            let width = cgImage.width
+            let height = cgImage.height
+            guard width > 0, height > 0 else { return false }
+            let bytesPerRow = width * 4
+            if snapshotBytes.count != bytesPerRow * height {
+                snapshotBytes = [UInt8](
+                    repeating: 0, count: bytesPerRow * height)
+            }
+            let drawn = snapshotBytes.withUnsafeMutableBytes {
+                raw -> Bool in
+                guard let base = raw.baseAddress,
+                      let context = CGContext(
+                        data: base, width: width,
+                        height: height, bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo
+                            .premultipliedFirst.rawValue
+                            | CGBitmapInfo.byteOrder32Little
+                                .rawValue)
+                else { return false }
+                context.draw(cgImage, in: CGRect(
+                    x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            guard drawn else { return false }
+            let size = CGSize(width: width, height: height)
+            if texture == nil || snapshotTextureSize != size {
+                let descriptor = MTLTextureDescriptor
+                    .texture2DDescriptor(
+                        pixelFormat: .bgra8Unorm,
+                        width: width, height: height,
+                        mipmapped: false)
+                descriptor.usage = .shaderRead
+                descriptor.storageMode = .shared
+                texture = device.makeTexture(
+                    descriptor: descriptor)
+                snapshotTextureSize = size
+            }
+            guard let texture else { return false }
+            snapshotBytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                texture.replace(
+                    region: MTLRegionMake2D(
+                        0, 0, width, height),
+                    mipmapLevel: 0, withBytes: base,
+                    bytesPerRow: bytesPerRow)
+            }
+            return true
+        }
+
+        /// Sample the uploaded BGRA bytes: a captured GPU
+        /// surface that failed is uniformly (near) black,
+        /// unlike a real dark scene, which still carries
+        /// compression noise / highlights somewhere.
+        private func isNearlyBlack(_ cgImage: CGImage) -> Bool {
+            let pixelCount = cgImage.width * cgImage.height
+            guard pixelCount > 0,
+                  snapshotBytes.count >= pixelCount * 4
+            else { return false }
+            let step = max(1, pixelCount / 512)
+            var index = 0
+            while index < pixelCount {
+                let offset = index * 4
+                if snapshotBytes[offset] > 1
+                    || snapshotBytes[offset + 1] > 1
+                    || snapshotBytes[offset + 2] > 1 {
+                    return false
+                }
+                index += step
+            }
+            return true
+        }
+
+        private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Uniforms { float4 params; float4 uvRect; };
+        struct VOut {
+            float4 position [[position]];
+            float2 ndc;
+        };
+        vertex VOut vr_vertex(uint vid [[vertex_id]]) {
+            float2 p = float2(float((vid << 1) & 2), float(vid & 2));
+            VOut out;
+            out.ndc = p * 2.0 - 1.0;
+            out.position = float4(out.ndc, 0.0, 1.0);
+            return out;
+        }
+        fragment float4 vr_fragment(
+            VOut in [[stage_in]],
+            texture2d<float> tex [[texture(0)]],
+            constant Uniforms &u [[buffer(0)]]) {
+            float yaw = u.params.x;
+            float pitch = u.params.y;
+            float tanHalf = u.params.z;
+            float aspect = u.params.w;
+            float3 dir = normalize(float3(
+                in.ndc.x * aspect * tanHalf,
+                in.ndc.y * tanHalf, -1.0));
+            float cp = cos(pitch), sp = sin(pitch);
+            dir = float3(dir.x,
+                         dir.y * cp - dir.z * sp,
+                         dir.y * sp + dir.z * cp);
+            float cy = cos(yaw), sy = sin(yaw);
+            dir = float3(dir.x * cy + dir.z * sy,
+                         dir.y,
+                         -dir.x * sy + dir.z * cy);
+            float lon = atan2(dir.x, -dir.z);
+            float lat = asin(clamp(dir.y, -1.0, 1.0));
+            float2 uv = float2(
+                lon / (2.0 * M_PI_F) + 0.5,
+                0.5 - lat / M_PI_F);
+            uv = u.uvRect.xy + uv * u.uvRect.zw;
+            constexpr sampler s(
+                coord::normalized, filter::linear,
+                s_address::repeat,
+                t_address::clamp_to_edge);
+            return tex.sample(s, uv);
+        }
+        """
     }
 }
 
@@ -2305,7 +2748,7 @@ private struct ShareSheet: UIViewControllerRepresentable {
 
 /// UIKit gesture recognizers (single tap waits for double tap to
 /// fail; pan for scrub/brightness/volume and, in VR mode,
-/// upper-half viewpoint pan; pinch for VR zoom). Avoids
+/// upper-half panorama look-around; pinch for VR FOV). Avoids
 /// iOS 17-only SwiftUI tap-location APIs.
 private struct GestureLayer: UIViewRepresentable {
     /// True while the left-edge lock/unlock button is on

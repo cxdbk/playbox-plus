@@ -1,0 +1,104 @@
+import XCTest
+@testable import PlayBoxPlus
+
+/// VR 360 全景 pure maths: format cycle / UV regions,
+/// yaw wrap, pitch clamp, FOV clamp, drag sensitivity and
+/// the snapshot crop rect. The Metal projection itself
+/// needs a GPU + real equirect material and is exercised
+/// on device, not here (CI has no VR素材).
+final class PanoramaVRTests: XCTestCase {
+
+    func testLayoutCycle() {
+        XCTAssertEqual(VRLayout.full.next, .sideBySide)
+        XCTAssertEqual(VRLayout.sideBySide.next, .topBottom)
+        XCTAssertEqual(VRLayout.topBottom.next, .full)
+    }
+
+    func testLayoutUVRects() {
+        XCTAssertEqual(VRLayout.full.uvRect,
+                       CGRect(x: 0, y: 0, width: 1, height: 1))
+        // 左右眼360: left half is the whole panorama.
+        XCTAssertEqual(VRLayout.sideBySide.uvRect,
+                       CGRect(x: 0, y: 0, width: 0.5, height: 1))
+        // 上下眼360: top half is the whole panorama.
+        XCTAssertEqual(VRLayout.topBottom.uvRect,
+                       CGRect(x: 0, y: 0, width: 1, height: 0.5))
+    }
+
+    func testYawWrapsFullCircle() {
+        XCTAssertEqual(VRMath.wrappedYaw(0), 0)
+        XCTAssertEqual(VRMath.wrappedYaw(.pi * 1.5),
+                       -.pi / 2, accuracy: 1e-9)
+        XCTAssertEqual(VRMath.wrappedYaw(-.pi * 1.5),
+                       .pi / 2, accuracy: 1e-9)
+        XCTAssertEqual(VRMath.wrappedYaw(.pi * 4),
+                       0, accuracy: 1e-9)
+    }
+
+    func testPitchClampsShortOfPoles() {
+        XCTAssertEqual(VRMath.clampedPitch(10), VRMath.maxPitch)
+        XCTAssertEqual(VRMath.clampedPitch(-10), -VRMath.maxPitch)
+        XCTAssertLessThan(VRMath.maxPitch, .pi / 2)
+        XCTAssertEqual(VRMath.clampedPitch(0.3), 0.3)
+    }
+
+    func testFOVClamp() {
+        XCTAssertEqual(VRMath.clampedFOV(1), VRMath.minFOV)
+        XCTAssertEqual(VRMath.clampedFOV(999), VRMath.maxFOV)
+        XCTAssertEqual(VRMath.clampedFOV(VRMath.defaultFOV),
+                       VRMath.defaultFOV)
+    }
+
+    func testDragLookAround() {
+        // One view-height of drag sweeps one vertical FOV.
+        let right = VRMath.look(yaw: 0, pitch: 0,
+                                dx: 400, dy: 0,
+                                viewHeight: 400,
+                                fovDegrees: 90)
+        XCTAssertEqual(right.yaw, .pi / 2, accuracy: 1e-9)
+        XCTAssertEqual(right.pitch, 0, accuracy: 1e-9)
+        // Dragging down looks up, clamped at the pole limit.
+        let down = VRMath.look(yaw: 0, pitch: 0,
+                               dx: 0, dy: 4000,
+                               viewHeight: 400,
+                               fovDegrees: 90)
+        XCTAssertEqual(down.pitch, VRMath.maxPitch,
+                       accuracy: 1e-9)
+        // Yaw keeps wrapping past ±180 instead of clamping.
+        let wrapped = VRMath.look(yaw: 3.0, pitch: 0,
+                                  dx: 400, dy: 0,
+                                  viewHeight: 400,
+                                  fovDegrees: 90)
+        XCTAssertEqual(wrapped.yaw, 3.0 + .pi / 2 - 2 * .pi,
+                       accuracy: 1e-9)
+        // Narrower FOV (zoomed in) looks around slower.
+        let zoomed = VRMath.look(yaw: 0, pitch: 0,
+                                 dx: 400, dy: 0,
+                                 viewHeight: 400,
+                                 fovDegrees: 45)
+        XCTAssertEqual(zoomed.yaw, .pi / 4, accuracy: 1e-9)
+    }
+
+    func testDisplayedRectCropsLetterbox() {
+        // 2:1 equirect in a 400x400 fit view: bars top/bottom.
+        let rect = VRMath.displayedRect(
+            container: CGSize(width: 400, height: 400),
+            videoSize: CGSize(width: 3840, height: 1920),
+            aspect: .fit)
+        XCTAssertEqual(rect, CGRect(x: 0, y: 100,
+                                    width: 400, height: 200))
+        // Fill covers the whole view (already clipped).
+        XCTAssertEqual(
+            VRMath.displayedRect(
+                container: CGSize(width: 400, height: 400),
+                videoSize: CGSize(width: 3840, height: 1920),
+                aspect: .fill),
+            CGRect(x: 0, y: 0, width: 400, height: 400))
+        // Unknown size assumes canonical 2:1.
+        XCTAssertEqual(
+            VRMath.displayedRect(
+                container: CGSize(width: 400, height: 400),
+                videoSize: nil, aspect: .fit),
+            CGRect(x: 0, y: 100, width: 400, height: 200))
+    }
+}

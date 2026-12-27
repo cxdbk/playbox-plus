@@ -31,3 +31,132 @@ final class POVListTests: XCTestCase {
             path)
     }
 }
+
+/// 复制磁链 bridge (v1.8.110): injected button script,
+/// code verification before copying a magnet, and
+/// failure copy that always names 过验证.
+final class POVMagnetTests: XCTestCase {
+
+    private func video(vodID: String,
+                       episodes: [Episode]) -> SourceVideo {
+        SourceVideo(
+            sourceID: UUID(), sourceName: "LTX",
+            vodID: vodID, title: vodID, poster: "",
+            remarks: "", year: "", area: "",
+            typeName: "LTX", intro: "",
+            lines: [PlayLine(name: "磁链",
+                             episodes: episodes)],
+            sourceKind: "ltx")
+    }
+
+    func testBridgeScriptInjectsMagnetButton() {
+        let script = POVMagnet.bridgeScript
+        XCTAssertTrue(script.contains("复制磁链"))
+        XCTAssertTrue(script.contains("pbMagnet"))
+        XCTAssertTrue(script.contains("MutationObserver"))
+        XCTAssertTrue(script.contains(".code-row"))
+        XCTAssertTrue(script.contains("__pbMagnetResult"))
+    }
+
+    func testPlausibleCodeGuard() {
+        XCTAssertTrue(POVMagnet.isPlausibleCode("WAAA-697"))
+        XCTAssertTrue(POVMagnet.isPlausibleCode("5642REHODV-20531"))
+        XCTAssertFalse(POVMagnet.isPlausibleCode(""))
+        XCTAssertFalse(POVMagnet.isPlausibleCode("a b"))
+        XCTAssertFalse(POVMagnet.isPlausibleCode("../etc"))
+        XCTAssertFalse(POVMagnet.isPlausibleCode(
+            String(repeating: "A", count: 65)))
+    }
+
+    func testMagnetLinkRequiresMatchingCode() {
+        let magnet = "magnet:?xt=urn:btih:"
+            + "0123456789abcdef0123456789abcdef01234567"
+        let detail = video(vodID: "WAAA-697", episodes: [
+            Episode(name: "磁链", url: magnet),
+        ])
+        XCTAssertEqual(
+            POVMagnet.magnetLink(from: detail,
+                                 requestedCode: "waaa697"),
+            magnet)
+        // LTX findItem falls back to the first SSR
+        // item: a different work's magnet must never
+        // be copied for the requested code.
+        XCTAssertNil(
+            POVMagnet.magnetLink(from: detail,
+                                 requestedCode: "MIDA-794"))
+    }
+
+    func testMagnetLinkSkipsPlaceholders() {
+        let detail = video(vodID: "WAAA-697", episodes: [
+            Episode(name: "取磁链",
+                    url: "ltxdetail://WAAA-697"),
+        ])
+        XCTAssertNil(
+            POVMagnet.magnetLink(from: detail,
+                                 requestedCode: "WAAA-697"))
+    }
+
+    func testFailureMessageAlwaysNamesVerification() {
+        let bare = NSError(
+            domain: "x", code: -1,
+            userInfo: [NSLocalizedDescriptionKey:
+                           "网络连接已断开"])
+        XCTAssertTrue(
+            POVMagnet.failureMessage(for: bare)
+                .contains("过验证"))
+        XCTAssertTrue(
+            POVMagnet.notFoundError(code: "WAAA-697")
+                .localizedDescription.contains("过验证"))
+    }
+}
+
+/// 回前台剪贴板磁链检测 (v1.8.110): extraction from
+/// share text and the changeCount/hasStrings gate
+/// that keeps plain foreground returns from reading
+/// the pasteboard (system paste banner).
+final class ClipboardMagnetTests: XCTestCase {
+
+    private let magnet = "magnet:?xt=urn:btih:"
+        + "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c"
+        + "&dn=Big+Buck+Bunny"
+
+    func testExtractBareMagnet() {
+        XCTAssertEqual(
+            ClipboardMagnet.extractLink(from: magnet),
+            magnet)
+    }
+
+    func testExtractMagnetFromShareText() {
+        let text = "分享给你：\(magnet) 。记得下"
+        XCTAssertEqual(
+            ClipboardMagnet.extractLink(from: text),
+            magnet)
+    }
+
+    func testExtractRejectsNonLinks() {
+        XCTAssertNil(ClipboardMagnet.extractLink(
+            from: "magnet: 这个词不是链接"))
+        XCTAssertNil(ClipboardMagnet.extractLink(
+            from: "https://example.com/movie"))
+        XCTAssertNil(ClipboardMagnet.extractLink(from: ""))
+    }
+
+    func testShouldReadGate() {
+        // First run baselines, never reads.
+        XCTAssertFalse(ClipboardMagnet.shouldRead(
+            changeCount: 5, lastSeen: nil,
+            hasStrings: true))
+        // Unchanged clipboard: no read, no banner.
+        XCTAssertFalse(ClipboardMagnet.shouldRead(
+            changeCount: 5, lastSeen: 5,
+            hasStrings: true))
+        // Changed but no text: no read.
+        XCTAssertFalse(ClipboardMagnet.shouldRead(
+            changeCount: 6, lastSeen: 5,
+            hasStrings: false))
+        // Changed with text: the one allowed read.
+        XCTAssertTrue(ClipboardMagnet.shouldRead(
+            changeCount: 6, lastSeen: 5,
+            hasStrings: true))
+    }
+}

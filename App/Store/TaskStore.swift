@@ -24,6 +24,20 @@ final class TaskStore: ObservableObject {
     @Published var pendingTorrent: (name: String, data: Data)?
     /// Tab the UI should switch to (0 home, 1 parse, 2 tasks, 3 me).
     @Published var requestedTab: Int?
+    /// Magnet/ed2k found on the clipboard when the app
+    /// returned to the foreground (ClipboardMagnet);
+    /// consumed by 首页's parse section, which fills
+    /// the box only when it is empty.
+    @Published var pendingClipboardLink: String?
+    /// Mirror of 首页 parse-box occupancy (text or a
+    /// torrent preview), updated by the parse section
+    /// so the clipboard check can defer without
+    /// reading the pasteboard. Plain var: it changes
+    /// per keystroke and nothing renders from it.
+    var parseBoxOccupied = false
+    /// Clipboard changed while the parse box was
+    /// occupied: re-check when the box is cleared.
+    var clipboardCheckDeferred = false
 
     private let engines = EngineRegistry.shared
     /// Background poller for unfinished cloud tasks (see TaskStore+Cloud).

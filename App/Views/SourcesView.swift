@@ -24,6 +24,13 @@ struct SourcesView: View {
     /// PBPresentedRestore in NavigationRestoration.
     @SceneStorage("pb-sheet-sources-manage-v1")
     private var storedShowManage = false
+    /// 主观视角片单 (top entry, v1.8.110): pushed via
+    /// isPresented (navPath is typed [SourceVideo]),
+    /// restored after background reclaim like the
+    /// 源管理 sheet. 我的 keeps its entry too.
+    @State private var showPOVList = false
+    @SceneStorage("pb-nav-sources-pov-v1")
+    private var storedShowPOVList = false
     @State private var categories: [SourceCategory] = []
     @State private var categoryID = ""
     @State private var page = 1
@@ -45,6 +52,7 @@ struct SourcesView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    povListEntry
                     searchBar
                     if store.currentSource == nil {
                         emptyGuide
@@ -167,6 +175,10 @@ struct SourcesView: View {
                 for: SourceVideo.self) { video in
                 SourceDetailView(video: video)
             }
+            .navigationDestination(
+                isPresented: $showPOVList) {
+                POVListView()
+            }
             .onReceive(NotificationCenter.default
                 .publisher(for: .pbPopToRoot)) { note in
                 // Dock tap on the already-selected tab
@@ -192,7 +204,41 @@ struct SourcesView: View {
             .pbRestorePresented(
                 $showManage, stored: $storedShowManage,
                 storageKey: PBNavRestore.sourcesManageKey)
+            .pbRestorePresented(
+                $showPOVList,
+                stored: $storedShowPOVList,
+                storageKey: PBNavRestore.sourcesPOVKey)
         }
+    }
+
+    /// 主观视角片单 entry at the very top of 视频源
+    /// (primary entry; 我的 keeps a secondary one).
+    /// Split out of body for the type-checker, same
+    /// as MeView's povSection.
+    private var povListEntry: some View {
+        Button {
+            showPOVList = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "list.bullet.rectangle")
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("主观视角片单")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Text("离线片单 · 番号旁可复制磁链")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .pbCard()
+        .accessibilityIdentifier("sources-pov-list")
     }
 
     /// 左上角点按小弹窗：按钮下方浮出源图标+名称

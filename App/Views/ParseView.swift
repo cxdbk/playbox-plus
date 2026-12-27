@@ -99,8 +99,18 @@ struct ParseSectionView: View {
             }
         }
         .pbToast($toast)
-        .onAppear { consumePending() }
+        .onAppear {
+            syncOccupancy()
+            consumePending()
+            consumeClipboard()
+        }
         .onChange(of: store.pendingParseText) { _ in consumePending() }
+        .onChange(of: store.pendingClipboardLink) { _ in
+            consumeClipboard()
+        }
+        .onChange(of: torrentPreview?.name) { _ in
+            syncOccupancy()
+        }
         .onChange(of: store.pendingTorrent?.name) { _ in consumePending() }
         .fileImporter(
             isPresented: $showingTorrentImporter,
@@ -205,6 +215,7 @@ struct ParseSectionView: View {
                 .onChange(of: text) { _ in
                     if !trimmed.isEmpty { torrentPreview = nil }
                     errorMessage = nil
+                    syncOccupancy()
                 }
             HStack(spacing: 10) {
                 Button {
@@ -587,6 +598,37 @@ struct ParseSectionView: View {
     }
 
     // MARK: - Actions
+
+    /// Keep the store's occupancy mirror current; a
+    /// clipboard check deferred while typing runs as
+    /// soon as the box is cleared.
+    private func syncOccupancy() {
+        store.parseBoxOccupied =
+            !trimmed.isEmpty || torrentPreview != nil
+        if !store.parseBoxOccupied,
+           store.clipboardCheckDeferred {
+            store.clipboardCheckDeferred = false
+            ClipboardMagnet.checkOnForeground(store: store)
+        }
+    }
+
+    /// Clipboard magnet found on foreground return:
+    /// fill only an empty box — input in progress is
+    /// never overwritten.
+    private func consumeClipboard() {
+        guard let link = store.pendingClipboardLink
+        else { return }
+        store.pendingClipboardLink = nil
+        guard trimmed.isEmpty, torrentPreview == nil
+        else {
+            toast = .warn(
+                "剪贴板里有磁链，未覆盖正在输入的内容")
+            return
+        }
+        text = link
+        errorMessage = nil
+        toast = .ok("已从剪贴板填入磁链")
+    }
 
     private func consumePending() {
         if let pending = store.pendingParseText {

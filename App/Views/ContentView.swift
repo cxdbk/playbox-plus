@@ -154,6 +154,12 @@ struct ContentView: View {
             // it back without waiting for a tab switch.
             OrientationLock.enforcePortrait()
             themeStore.syncSystemSchemeFromWindow()
+            // Cold launch counts as 回前台: scenePhase
+            // onChange does not fire for the initial
+            // .active, so check here too (changeCount
+            // gate keeps this read-free unless the
+            // clipboard changed while we were gone).
+            ClipboardMagnet.checkOnForeground(store: store)
         }
         .onChange(of: systemScheme) { scheme in
             if themeStore.style == .system {
@@ -173,6 +179,14 @@ struct ContentView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 themeStore.applyWindowOverride()
+                // Clipboard gained a magnet while we
+                // were away -> fill 首页 parse box
+                // (gated so plain returns never read
+                // the pasteboard; see ClipboardMagnet).
+                ClipboardMagnet
+                    .checkOnForeground(store: store)
+            } else {
+                ClipboardMagnet.noteBackgrounded()
             }
         }
         // v1.5.1: every button/link/menu in the app gets pressed

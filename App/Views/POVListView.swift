@@ -14,6 +14,8 @@ import WebKit
 /// remote cover images need the network, and they are
 /// already loading="lazy" in the page.
 struct POVListView: View {
+    @EnvironmentObject private var taskStore: TaskStore
+    @State private var toast: PBToast?
     @State private var isLoading = true
     @State private var loadFailed = false
     @State private var reloadToken = 0
@@ -31,7 +33,11 @@ struct POVListView: View {
                 POVWebView(url: url,
                            reloadToken: reloadToken,
                            isLoading: $isLoading,
-                           loadFailed: $loadFailed)
+                           loadFailed: $loadFailed,
+                           onMagnetRequest: { code, done in
+                               fetchMagnet(code: code,
+                                           done: done)
+                           })
                     .accessibilityIdentifier("pov-webview")
             } else {
                 missingResource
@@ -43,6 +49,7 @@ struct POVListView: View {
                 failureOverlay
             }
         }
+        .pbToast($toast)
         .navigationTitle("主观视角片单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -56,6 +63,38 @@ struct POVListView: View {
                 }
                 .accessibilityLabel("重新加载片单")
                 .accessibilityIdentifier("pov-reload")
+            }
+        }
+    }
+
+    /// 复制磁链 (injected button beside each 番号）:
+    /// resolve through the app's LTX detail path —
+    /// LTXClient.detail reuses the saved 过验证 cookies
+    /// (Keychain, per host) and itself falls back to
+    /// the item's JavDB detail page when LTX withholds
+    /// the link. Success copies the magnet and fills
+    /// 首页's parse box (pendingParseText, no tab
+    /// switch); failure says plainly to go pass
+    /// verification in 源管理. The button state is
+    /// flipped back through `done`.
+    private func fetchMagnet(
+        code: String,
+        done: @escaping (Bool) -> Void) {
+        toast = .ok("正在取 \(code) 的磁链…")
+        Task { @MainActor in
+            do {
+                let link = try await POVMagnet
+                    .fetchLink(code: code)
+                UIPasteboard.general.string = link
+                taskStore.pendingParseText = link
+                PBHaptics.success()
+                toast = .ok("磁链已复制，已填到首页解析框")
+                done(true)
+            } catch {
+                PBHaptics.warning()
+                toast = .warn(
+                    POVMagnet.failureMessage(for: error))
+                done(false)
             }
         }
     }
@@ -98,8 +137,9 @@ struct POVListView: View {
     }
 }
 
-/// WKWebView wrapper for the bundled page. A native copy
-/// bridge backs the page's 复制番号 buttons:
+/// WKWebView wrapper for the bundled page. Native
+/// bridges back the page's 复制番号 buttons and the
+/// injected 复制磁链 buttons (see POVMagnet):
 /// navigator.clipboard is not guaranteed on a file://
 /// origin, so taps are intercepted (capture phase) and
 /// the code is handed to UIPasteboard natively; the
@@ -112,10 +152,16 @@ private struct POVWebView: UIViewRepresentable {
     let reloadToken: Int
     @Binding var isLoading: Bool
     @Binding var loadFailed: Bool
+    /// (code, done) — done flips the injected button
+    /// to 已复制磁链 ✓ / 取不到·过验证.
+    var onMagnetRequest: (String,
+                          @escaping (Bool) -> Void)
+        -> Void = { _, done in done(false) }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(isLoading: $isLoading,
-                    loadFailed: $loadFailed)
+                    loadFailed: $loadFailed,
+                    onMagnetRequest: onMagnetRequest)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -125,11 +171,19 @@ private struct POVWebView: UIViewRepresentable {
         config.websiteDataStore = .default()
         let controller = config.userContentController
         controller.add(context.coordinator, name: "pbCopy")
+        controller.add(context.coordinator,
+                       name: "pbMagnet")
         controller.addUserScript(Self.copyBridgeScript)
+        controller.addUserScript(
+            WKUserScript(
+                source: POVMagnet.bridgeScript,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true))
         let webView = WKWebView(frame: .zero,
                                 configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
+        context.coordinator.webView = webView
         webView.allowsBackForwardNavigationGestures = true
         webView.isOpaque = false
         context.coordinator.loadedToken = reloadToken
@@ -141,6 +195,8 @@ private struct POVWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView,
                       context: Context) {
+        context.coordinator.onMagnetRequest =
+            onMagnetRequest
         guard context.coordinator.loadedToken != reloadToken
         else { return }
         context.coordinator.loadedToken = reloadToken
@@ -155,6 +211,8 @@ private struct POVWebView: UIViewRepresentable {
         let controller = webView.configuration
             .userContentController
         controller.removeScriptMessageHandler(forName: "pbCopy")
+        controller.removeScriptMessageHandler(
+            forName: "pbMagnet")
         controller.removeAllUserScripts()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -197,22 +255,47 @@ private struct POVWebView: UIViewRepresentable {
         WKScriptMessageHandler {
         @Binding var isLoading: Bool
         @Binding var loadFailed: Bool
+        var onMagnetRequest: (String,
+                              @escaping (Bool) -> Void)
+            -> Void
+        weak var webView: WKWebView?
         var loadedToken = -1
 
         init(isLoading: Binding<Bool>,
-             loadFailed: Binding<Bool>) {
+             loadFailed: Binding<Bool>,
+             onMagnetRequest: @escaping (String,
+                 @escaping (Bool) -> Void) -> Void) {
             _isLoading = isLoading
             _loadFailed = loadFailed
+            self.onMagnetRequest = onMagnetRequest
         }
 
         func userContentController(
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage) {
-            guard message.name == "pbCopy",
-                  let code = message.body as? String,
-                  !code.isEmpty else { return }
-            UIPasteboard.general.string = code
-            PBHaptics.success()
+            if message.name == "pbCopy" {
+                guard let code = message.body as? String,
+                      !code.isEmpty else { return }
+                UIPasteboard.general.string = code
+                PBHaptics.success()
+                return
+            }
+            guard message.name == "pbMagnet",
+                  let body = message.body
+                      as? [String: Any],
+                  let id = (body["id"] as? NSNumber)?
+                      .intValue,
+                  let code = body["code"] as? String,
+                  POVMagnet.isPlausibleCode(code)
+            else { return }
+            onMagnetRequest(code) { [weak self] ok in
+                // id is an Int from our own script;
+                // interpolating it cannot inject JS.
+                self?.webView?.evaluateJavaScript(
+                    "window.__pbMagnetResult && "
+                    + "window.__pbMagnetResult("
+                    + "\(id), \(ok))")
+            }
         }
 
         func webView(_ webView: WKWebView,
@@ -282,4 +365,211 @@ private struct POVWebView: UIViewRepresentable {
             return nil
         }
     }
+}
+
+/// 复制磁链 for the bundled 片单 (v1.8.110): the page
+/// file ships unchanged; a user script injects a
+/// 复制磁链 button beside every card's 番号/复制 row
+/// (MutationObserver covers tab switches, search,
+/// favorites and 加载更多 re-renders), and taps cross
+/// the pbMagnet bridge to the app's existing LTX
+/// detail path — LTXClient.detail reuses the saved
+/// 过验证 cookies and falls back to the item's JavDB
+/// detail page, exactly like tapping 取磁链 in the
+/// LTX source. No captcha is bypassed: a gated or
+/// missing link surfaces as an explicit 过验证 prompt.
+enum POVMagnet {
+
+    /// 番号 shape guard for bridge input: short,
+    /// alphanumerics plus -/_ only (the code goes into
+    /// an LTX /movie/{code} URL).
+    static func isPlausibleCode(_ code: String) -> Bool {
+        !code.isEmpty && code.count <= 64
+            && code.allSatisfy {
+                $0.isLetter || $0.isNumber
+                    || $0 == "-" || $0 == "_"
+            }
+    }
+
+    /// Alphanumeric-only uppercase form, so
+    /// "WAAA-697" / "waaa697" / "WAAA697" compare
+    /// equal when verifying the LTX detail really is
+    /// the requested work (LTXClient.findItem falls
+    /// back to the first SSR item — copying that
+    /// work's magnet for a code LTX does not carry
+    /// would be silently wrong).
+    static func normalized(_ code: String) -> String {
+        code.uppercased().filter {
+            $0.isLetter || $0.isNumber
+        }
+    }
+
+    static func codesMatch(_ lhs: String,
+                           _ rhs: String) -> Bool {
+        let a = normalized(lhs)
+        return !a.isEmpty && a == normalized(rhs)
+    }
+
+    /// First download link (magnet/ed2k/cloudlink) of
+    /// a detail result, only when the result is the
+    /// requested code.
+    static func magnetLink(from video: SourceVideo,
+                           requestedCode: String)
+        -> String? {
+        guard codesMatch(video.vodID, requestedCode)
+        else { return nil }
+        guard let episode = video.lines
+            .flatMap({ $0.episodes })
+            .first(where: {
+                MagnetLinkEpisodes
+                    .isDownloadLink($0.url)
+            }) else { return nil }
+        return MagnetLinkEpisodes.rawLink(episode.url)
+    }
+
+    /// Failure copy always names the fix: pass
+    /// verification in 源管理. Existing LTX/JavDB
+    /// errors already say so; anything else (network,
+    /// not carried, gated with no JavDB page) gets
+    /// the guidance appended instead of a bare error.
+    static func failureMessage(for error: Error)
+        -> String {
+        let message = error.localizedDescription
+        if message.contains("过验证") {
+            return "没取到磁链：" + message
+        }
+        return "没取到磁链：" + message
+            + "。请到源管理对 LTX/JavDB 点「过验证」，"
+            + "在 App 内过一次验证（或登录）保存 cookie"
+            + "后重试"
+    }
+
+    static func notFoundError(code: String) -> NSError {
+        NSError(
+            domain: "POVMagnet", code: -1,
+            userInfo: [NSLocalizedDescriptionKey:
+                "LTX 详情里没取到 \(code) 的磁链"
+                + "（可能未收录，或验证未生效被扣下）。"
+                + "请到源管理对 LTX/JavDB 点「过验证」，"
+                + "在 App 内过一次验证（或登录）保存 "
+                + "cookie 后重试"])
+    }
+
+    /// LTX source as configured in 源管理 (custom
+    /// address honored); if the user deleted it, the
+    /// preset address still works — saved cookies are
+    /// keyed by host, not by source row.
+    @MainActor
+    static func ltxSource() -> VideoSource {
+        VideoSourceStore.shared.sources.first {
+            $0.kind == "ltx"
+        } ?? VideoSource(
+            name: "LTX",
+            apiBase: "https://ltxlib.dpdns.org",
+            enabled: true, preset: true, kind: "ltx")
+    }
+
+    @MainActor
+    static func fetchLink(code: String) async throws
+        -> String {
+        let source = ltxSource()
+        let stub = SourceVideo(
+            sourceID: source.id, sourceName: source.name,
+            vodID: code, title: code, poster: "",
+            remarks: "", year: "", area: "",
+            typeName: "LTX", intro: "", lines: [],
+            sourceKind: "ltx")
+        let detail = try await LTXClient.detail(
+            source: source, video: stub)
+        guard let link = magnetLink(
+            from: detail, requestedCode: code)
+        else { throw notFoundError(code: code) }
+        return link
+    }
+
+    /// Injected at document end. Buttons reuse the
+    /// page's .copy pill style; state flips
+    /// 复制磁链 → 取链中… → 已复制磁链 ✓ /
+    /// 取不到·过验证， driven by the native result
+    /// callback (120s safety timeout: LTX fetch plus
+    /// JavDB mirror rotation can take that long).
+    static let bridgeScript = """
+    (function () {
+      if (window.__pbMagnetInstalled) return;
+      window.__pbMagnetInstalled = true;
+      var seq = 0;
+      var pending = {};
+      window.__pbMagnetResult = function (id, ok) {
+        var btn = pending[id];
+        delete pending[id];
+        if (!btn) return;
+        btn.disabled = false;
+        btn.textContent = ok ? '已复制磁链 \\u2713'
+                             : '取不到·过验证';
+        btn.classList.toggle('done', !!ok);
+        setTimeout(function () {
+          btn.textContent = '复制磁链';
+          btn.classList.remove('done');
+        }, 2400);
+      };
+      function decorate() {
+        var rows = document.querySelectorAll(
+          '.code-row:not([data-pb-magnet])');
+        for (var i = 0; i < rows.length; i++) {
+          var row = rows[i];
+          var copyBtn = row.querySelector(
+            '[data-act="copy"][data-code]');
+          if (!copyBtn) continue;
+          var code = copyBtn.getAttribute('data-code');
+          if (!code) continue;
+          row.setAttribute('data-pb-magnet', '1');
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'copy pb-magnet';
+          btn.textContent = '复制磁链';
+          btn.setAttribute('data-pb-magnet-code', code);
+          btn.setAttribute('aria-label',
+                           '复制磁链 ' + code);
+          row.appendChild(btn);
+        }
+      }
+      decorate();
+      var scheduled = false;
+      new MutationObserver(function () {
+        if (scheduled) return;
+        scheduled = true;
+        requestAnimationFrame(function () {
+          scheduled = false;
+          decorate();
+        });
+      }).observe(document.documentElement,
+                 { childList: true, subtree: true });
+      document.addEventListener('click', function (e) {
+        var btn = e.target && e.target.closest
+          ? e.target.closest('.pb-magnet') : null;
+        if (!btn || btn.disabled) return;
+        e.preventDefault();
+        e.stopPropagation();
+        var code = btn.getAttribute(
+          'data-pb-magnet-code') || '';
+        if (!code) return;
+        var id = ++seq;
+        pending[id] = btn;
+        btn.disabled = true;
+        btn.textContent = '取链中…';
+        try {
+          window.webkit.messageHandlers.pbMagnet
+            .postMessage({ id: id, code: code });
+        } catch (err) {
+          window.__pbMagnetResult(id, false);
+          return;
+        }
+        setTimeout(function () {
+          if (pending[id]) {
+            window.__pbMagnetResult(id, false);
+          }
+        }, 120000);
+      }, true);
+    })();
+    """
 }

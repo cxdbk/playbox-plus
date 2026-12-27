@@ -100,6 +100,9 @@ enum PBNavRestore {
     /// nav paths, under its own key.
     static let sourcesManageKey =
         "pb-sheet-sources-manage-v1"
+    /// 主观视角片单 pushed from 视频源 top entry
+    /// ("1" = open), same pairing as above.
+    static let sourcesPOVKey = "pb-nav-sources-pov-v1"
 
     // MARK: - Durable mirror (UserDefaults)
 

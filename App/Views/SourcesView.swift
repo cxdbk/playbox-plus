@@ -310,6 +310,8 @@ struct SourcesView: View {
         case "html": return "globe"
         case "huangguo": return "play.rectangle.fill"
         case "jable": return "play.tv.fill"
+        case "ltx": return "number.square.fill"
+        case "javdb": return "magnet"
         case "one", "txapi": return "key.fill"
         default: return "server.rack"
         }
@@ -565,6 +567,7 @@ struct SourcesView: View {
 }
 
 struct SourceDetailView: View {
+    @EnvironmentObject private var taskStore: TaskStore
     @ObservedObject private var favorites = FavoritesStore.shared
     @State private var video: SourceVideo
     @State private var playing: Episode?
@@ -572,6 +575,12 @@ struct SourceDetailView: View {
     @State private var downloading: String?
     @State private var loadingDetail = false
     @State private var resolving: String?
+    /// Magnet/ed2k episode awaiting 光鸭/115/本地 choice.
+    @State private var cloudChoice: Episode?
+    @State private var loginProvider: CloudProvider?
+    @State private var pendingCloud:
+        (provider: CloudProvider, episode: Episode)?
+    @State private var submittingCloud = false
 
     init(video: SourceVideo) {
         _video = State(initialValue: video)
@@ -682,9 +691,15 @@ struct SourceDetailView: View {
                                                   : "star")
                                     }
                                     Button {
-                                        download(episode)
+                                        if MagnetLinkEpisodes
+                                            .isDownloadLink(
+                                                episode.url) {
+                                            cloudChoice = episode
+                                        } else {
+                                            download(episode)
+                                        }
                                     } label: {
-                                        Label("下载到本地",
+                                        Label("下载",
                                               systemImage:
                                                 "arrow.down.circle")
                                     }
@@ -733,6 +748,44 @@ struct SourceDetailView: View {
         .task { await loadTokenDetail() }
         .navigationTitle(video.title)
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "下载方式",
+            isPresented: Binding(
+                get: { cloudChoice != nil },
+                set: { if !$0 { cloudChoice = nil } }),
+            titleVisibility: .visible) {
+            if let episode = cloudChoice {
+                ForEach(CloudProvider.allCases) { provider in
+                    Button("\(provider.label)云下载（推荐）") {
+                        cloudChoice = nil
+                        submitOrLogin(provider,
+                                      episode: episode)
+                    }
+                    .accessibilityIdentifier(
+                        "source-cloud-\(provider.rawValue)")
+                }
+                Button("本地下载") {
+                    cloudChoice = nil
+                    startLocalDownload(episode)
+                }
+                .accessibilityIdentifier("source-cloud-local")
+                Button("取消", role: .cancel) {
+                    cloudChoice = nil
+                }
+            }
+        } message: {
+            Text("磁链先走云端离线（光鸭/115 有缓存时秒好），"
+                 + "本地 P2P 兜底。")
+        }
+        .sheet(item: $loginProvider) { provider in
+            CloudLoginSheet(provider: provider) {
+                if let pending = pendingCloud {
+                    pendingCloud = nil
+                    submitCloud(pending.provider,
+                                episode: pending.episode)
+                }
+            }
+        }
         .fullScreenCover(item: $playing) { episode in
             if let url = URL(string: episode.url) {
                 makePlayer(episode: episode, url: url)
@@ -822,8 +875,17 @@ struct SourceDetailView: View {
     }
 
     private func loadTokenDetail() async {
+        let needsMagnetDetail =
+            ["ltx", "javdb"].contains(video.sourceKind)
+            && video.lines.flatMap({ $0.episodes })
+                .contains {
+                    $0.url.hasPrefix("javdbpage://")
+                        || $0.url.hasPrefix("ltxdetail://")
+                        || $0.url.hasPrefix("javdbdetail://")
+                }
         guard VideoSourceStore.isTokenKind(video.sourceKind)
-                || video.sourceKind == "huangguo",
+                || video.sourceKind == "huangguo"
+                || needsMagnetDetail,
               !video.lines.contains(where: {
                   $0.episodes.contains {
                       $0.url.hasPrefix("http")
@@ -843,7 +905,15 @@ struct SourceDetailView: View {
     }
 
     private func play(_ episode: Episode) {
-        if episode.url.hasPrefix("tokendetail://") {
+        if MagnetLinkEpisodes.isDownloadLink(episode.url) {
+            // Magnet/ed2k: cloud/local choice, never the
+            // player.
+            cloudChoice = episode
+        } else if episode.url.hasPrefix("javdbpage://")
+            || episode.url.hasPrefix("ltxdetail://")
+            || episode.url.hasPrefix("javdbdetail://") {
+            resolveMagnetDetail()
+        } else if episode.url.hasPrefix("tokendetail://") {
             toast = .ok("正在用 token 解析播放地址…")
             Task {
                 do {
@@ -903,6 +973,106 @@ struct SourceDetailView: View {
         }
     }
 
+    /// Placeholder episode （取磁链）: fetch the real
+    /// magnet list via detail, then let the user pick.
+    private func resolveMagnetDetail() {
+        guard !loadingDetail else { return }
+        loadingDetail = true
+        Task {
+            do {
+                video = try await VideoSourceStore.shared
+                    .detail(for: video)
+                favorites.refresh(
+                    FavoriteItem.source(video))
+                if video.lines.flatMap({ $0.episodes })
+                    .contains(where: {
+                        MagnetLinkEpisodes
+                            .isDownloadLink($0.url)
+                    }) {
+                    toast = .ok("磁链已取到，点一条选云下载")
+                } else {
+                    toast = .warn(
+                        "还没取到磁链，可能需要到源管理"
+                        + "过验证/登录后再试")
+                }
+            } catch {
+                toast = .warn(error.localizedDescription)
+            }
+            loadingDetail = false
+        }
+    }
+
+    private func submitOrLogin(_ provider: CloudProvider,
+                               episode: Episode) {
+        if taskStore.isCloudLoggedIn(provider) {
+            submitCloud(provider, episode: episode)
+        } else {
+            toast = .warn(
+                "还没登录\(provider.label)，登录后会自动提交")
+            pendingCloud = (provider, episode)
+            loginProvider = provider
+        }
+    }
+
+    private func submitCloud(_ provider: CloudProvider,
+                             episode: Episode) {
+        let link = MagnetLinkEpisodes.rawLink(episode.url)
+        var kind: TaskKind = .http
+        var infoHash: String?
+        var totalSize: Int64?
+        var trackers: [String] = []
+        if link.lowercased().hasPrefix("magnet:"),
+           let magnet = try? MagnetLinkParser.parse(link) {
+            kind = .magnet
+            infoHash = magnet.primaryInfoHash
+            totalSize = magnet.exactLength
+            trackers = magnet.trackers
+        } else if link.lowercased().hasPrefix("ed2k://"),
+                  let ed2k = try? Ed2kLinkParser.parse(link) {
+            kind = .ed2k
+            infoHash = ed2k.fileHash
+            totalSize = ed2k.fileSize
+        }
+        submittingCloud = true
+        toast = .ok("正在提交到\(provider.label)云端…")
+        Task {
+            do {
+                _ = try await taskStore.submitToCloud(
+                    provider: provider, link: link,
+                    title: "\(video.title) \(episode.name)",
+                    kind: kind, infoHash: infoHash,
+                    totalSize: totalSize, trackers: trackers)
+                PBHaptics.success()
+                toast = .ok("已提交\(provider.label)云下载")
+                taskStore.requestedTab = 2
+            } catch {
+                PBHaptics.warning()
+                toast = .warn(
+                    "提交失败：\(error.localizedDescription)")
+            }
+            submittingCloud = false
+        }
+    }
+
+    private func startLocalDownload(_ episode: Episode) {
+        let link = MagnetLinkEpisodes.rawLink(episode.url)
+        guard link.lowercased().hasPrefix("magnet:")
+                || link.lowercased().hasPrefix("ed2k://")
+        else {
+            toast = .warn("该链接本地下载不支持，请用云下载")
+            return
+        }
+        do {
+            _ = try taskStore.addLink(link)
+            PBHaptics.success()
+            toast = .ok("已加入本地下载")
+            taskStore.requestedTab = 2
+        } catch {
+            toast = .warn(
+                "本地下载失败：\(error.localizedDescription)")
+        }
+    }
+
     private func download(_ episode: Episode) {
         guard let url = URL(string: episode.url),
               downloading == nil else { return }
@@ -951,6 +1121,8 @@ struct SourceManageView: View {
     @State private var importing = false
     @State private var toast: PBToast?
     @State private var tokenInputs: [UUID: String] = [:]
+    @State private var verifySource: VideoSource?
+    @State private var verifyRefresh = 0
 
     var body: some View {
         List {
@@ -1022,7 +1194,8 @@ struct SourceManageView: View {
                         TextField(
                                 VideoSourceStore.isTokenKind(source.kind)
                                     ? "接口域名，如 https://example.com"
-                                    : source.kind == "html"
+                                    : ["html", "ltx", "javdb"]
+                                        .contains(source.kind)
                                     ? "站点地址，如 https://example.com"
                                     : "采集接口地址，如 https://example.com/api.php/provide/vod/",
                                 text: $source.apiBase)
@@ -1081,6 +1254,35 @@ struct SourceManageView: View {
                                 .accessibilityIdentifier(
                                     "source-token-status-\(source.name)")
                         }
+                        if ["ltx", "javdb"]
+                            .contains(source.kind) {
+                            let host = SourceClients
+                                .baseURL(source.apiBase)?
+                                .host ?? ""
+                            let saved = verifyRefresh >= 0
+                                && SiteCookieStore.hasSaved(
+                                    host: host)
+                            HStack(spacing: 8) {
+                                Button {
+                                    verifySource = source
+                                } label: {
+                                    Label("过验证",
+                                          systemImage:
+                                            "shield.lefthalf.filled")
+                                }
+                                .buttonStyle(.pbBordered())
+                                .accessibilityIdentifier(
+                                    "source-verify-\(source.name)")
+                                Text(saved
+                                     ? "验证 cookie 已保存（钥匙串）"
+                                     : "未保存验证 cookie，被拦截时点过验证")
+                                    .font(.caption2)
+                                    .foregroundStyle(saved
+                                        ? .green : .orange)
+                                    .accessibilityIdentifier(
+                                        "source-verify-status-\(source.name)")
+                            }
+                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -1094,6 +1296,11 @@ struct SourceManageView: View {
         }
         .pbToast($toast)
         .pbGlassList()
+        .sheet(item: $verifySource) { source in
+            SiteVerificationView(source: source) {
+                verifyRefresh += 1
+            }
+        }
         .navigationTitle("源管理")
         .toolbar { EditButton() }
     }

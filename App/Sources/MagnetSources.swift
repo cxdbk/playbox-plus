@@ -1,0 +1,1039 @@
+import Foundation
+
+/// LTX / JavDB 磁链源 (v1.8.96).
+///
+/// Both sites sit behind bot protection (Cloudflare /
+/// Turnstile). We do NOT bypass captchas: the user passes
+/// verification once inside the app (源管理 → 过验证，
+/// WKWebView), the resulting cookies are saved to the
+/// Keychain per host and reused by plain URLSession
+/// requests with the same browser UA (cf_clearance is
+/// bound to UA + IP). Cookies never enter the repo, logs
+/// or UI. A 403 / challenge page surfaces as an explicit
+/// "go pass verification" error, never as empty results.
+///
+/// LTX (ltxlib.dpdns.org): SSR pages embed
+/// `<script id=__LTX_INIT__>` JSON — homepage
+/// firstPage.items[] + firstPage.genres code→name map,
+/// /?actor=名 SSR, /movie/{code} detail SSR. The JSON
+/// API (/api/items/query) needs an encrypted session +
+/// Turnstile, so we only use SSR. Item link is gated
+/// (empty) for anonymous sessions; when present it is a
+/// magnet/ed2k episode, otherwise the episode points at
+/// the item's JavDB detail page and magnets are fetched
+/// from there at detail time.
+///
+/// JavDB (javdb.com): HTML search /search?q=&f=all,
+/// latest list, detail /v/{id} magnet section. Needs
+/// over18=1 plus whatever verification/login cookies the
+/// user saved via 过验证.
+enum SiteCookieStore {
+    /// Same UA in WKWebView and URLSession: clearance
+    /// cookies are bound to the UA that earned them.
+    static let browserUA =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 "
+        + "like Mac OS X) AppleWebKit/605.1.15 "
+        + "(KHTML, like Gecko) Version/16.0 "
+        + "Mobile/15E148 Safari/604.1"
+
+    static func key(host: String) -> String {
+        "pb-site-cookie-\(host.lowercased())"
+    }
+
+    static func savedHeader(host: String) -> String? {
+        KeychainStore.get(key(host: host))
+    }
+
+    static func hasSaved(host: String) -> Bool {
+        savedHeader(host: host) != nil
+    }
+
+    static func save(header: String, host: String) {
+        KeychainStore.set(
+            header.isEmpty ? nil : header,
+            forKey: key(host: host))
+    }
+
+    static func clear(host: String) {
+        KeychainStore.set(nil, forKey: key(host: host))
+    }
+
+    /// Build a Cookie header from web-view cookies whose
+    /// domain covers `host` (exact or parent domain).
+    /// Later duplicates win; order is first-seen.
+    static func header(
+        cookies: [(name: String, value: String,
+                   domain: String)],
+        host: String) -> String {
+        let host = host.lowercased()
+        var order: [String] = []
+        var values: [String: String] = [:]
+        for cookie in cookies {
+            var domain = cookie.domain.lowercased()
+            if domain.hasPrefix(".") {
+                domain.removeFirst()
+            }
+            guard !domain.isEmpty,
+                  host == domain
+                    || host.hasSuffix("." + domain)
+            else { continue }
+            if values[cookie.name] == nil {
+                order.append(cookie.name)
+            }
+            values[cookie.name] = cookie.value
+        }
+        return order
+            .map { "\($0)=\(values[$0] ?? "")" }
+            .joined(separator: "; ")
+    }
+
+    /// Merge default cookies (e.g. over18=1) under the
+    /// saved header: saved values win on name clash.
+    static func mergedHeader(defaults: [String: String],
+                             saved: String?) -> String? {
+        var order: [String] = []
+        var values: [String: String] = [:]
+        for (name, value) in defaults.sorted(
+            by: { $0.key < $1.key }) {
+            order.append(name)
+            values[name] = value
+        }
+        if let saved {
+            for pair in saved.split(separator: ";") {
+                let parts = pair.split(
+                    separator: "=", maxSplits: 1)
+                guard parts.count == 2 else { continue }
+                let name = parts[0].trimmingCharacters(
+                    in: .whitespaces)
+                let value = parts[1].trimmingCharacters(
+                    in: .whitespaces)
+                guard !name.isEmpty else { continue }
+                if values[name] == nil {
+                    order.append(name)
+                }
+                values[name] = value
+            }
+        }
+        guard !order.isEmpty else { return nil }
+        return order
+            .map { "\($0)=\(values[$0] ?? "")" }
+            .joined(separator: "; ")
+    }
+}
+
+/// Shared fetch for verification-gated sites: browser UA,
+/// saved Keychain cookies (+ defaults), challenge pages
+/// reported as "go pass verification" instead of empty.
+enum GatedSiteFetch {
+    static func verificationError(status: Int) -> NSError {
+        NSError(
+            domain: "GatedSite", code: status,
+            userInfo: [NSLocalizedDescriptionKey:
+                "站点验证拦截（HTTP \(status)）：请到源管理"
+                + "对该源点「过验证」，在 App 内过一次验证"
+                + "（或登录）后重试，cookie 会保存复用"])
+    }
+
+    /// Strong Cloudflare challenge markers only. A mere
+    /// Turnstile widget on a normal page is not a block.
+    static func isChallenge(status: Int,
+                            body: String) -> Bool {
+        if status == 403 || status == 429
+            || status == 503 {
+            return true
+        }
+        let lower = body.lowercased()
+        return lower.contains("just a moment")
+            || lower.contains("cf-chl")
+            || lower.contains(
+                "challenges.cloudflare.com/cdn-cgi")
+            || lower.contains("attention required")
+    }
+
+    static func fetchText(
+        _ url: URL, referer: String? = nil,
+        defaultCookies: [String: String] = [:])
+        async throws -> String {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        req.httpShouldHandleCookies = false
+        req.setValue(SiteCookieStore.browserUA,
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue(
+            "text/html,application/xhtml+xml,"
+            + "application/json;q=0.9,*/*;q=0.8",
+            forHTTPHeaderField: "Accept")
+        req.setValue("zh-CN,zh;q=0.9,en;q=0.8",
+                     forHTTPHeaderField: "Accept-Language")
+        let origin = referer
+            ?? url.scheme.map { scheme in
+                "\(scheme)://\(url.host ?? "")/"
+            }
+        if let origin {
+            req.setValue(origin,
+                         forHTTPHeaderField: "Referer")
+        }
+        if let host = url.host,
+           let cookie = SiteCookieStore.mergedHeader(
+               defaults: defaultCookies,
+               saved: SiteCookieStore.savedHeader(
+                   host: host)) {
+            req.setValue(cookie,
+                         forHTTPHeaderField: "Cookie")
+        }
+        let (data, response) = try await URLSession.shared
+            .data(for: req)
+        let status = (response as? HTTPURLResponse)?
+            .statusCode ?? 0
+        let body = String(data: data, encoding: .utf8)
+            ?? String(decoding: data, as: UTF8.self)
+        if isChallenge(status: status, body: body) {
+            throw verificationError(status: status)
+        }
+        guard status == 200 else {
+            throw NSError(
+                domain: "GatedSite", code: status,
+                userInfo: [NSLocalizedDescriptionKey:
+                              "HTTP \(status)"])
+        }
+        return body
+    }
+}
+
+enum MagnetLinkEpisodes {
+    /// Episode URL schemes the detail page routes to the
+    /// cloud/local download choice instead of the player.
+    static func isDownloadLink(_ url: String) -> Bool {
+        let lower = url.lowercased()
+        return lower.hasPrefix("magnet:")
+            || lower.hasPrefix("ed2k://")
+            || lower.hasPrefix("cloudlink://")
+    }
+
+    static func rawLink(_ url: String) -> String {
+        url.hasPrefix("cloudlink://")
+            ? String(url.dropFirst("cloudlink://".count))
+            : url
+    }
+
+    /// Wrap a raw magnet/ed2k/http download link as an
+    /// episode; http links get the cloudlink:// marker so
+    /// they are never handed to the player as a stream.
+    static func episode(name: String,
+                        link: String) -> Episode {
+        let lower = link.lowercased()
+        if lower.hasPrefix("magnet:")
+            || lower.hasPrefix("ed2k://") {
+            return Episode(name: name, url: link)
+        }
+        return Episode(name: name,
+                       url: "cloudlink://" + link)
+    }
+}
+
+// MARK: - LTX
+
+enum LTXClient {
+    struct InitData {
+        var items: [[String: Any]] = []
+        var genreNames: [String: String] = [:]
+    }
+
+    static func categories(source: VideoSource) async
+        -> [SourceCategory] {
+        guard let base = SourceClients.baseURL(
+            source.apiBase),
+              let html = try? await GatedSiteFetch
+                  .fetchText(base),
+              let data = parseInit(html: html)
+        else { return [] }
+        return data.genreNames
+            .sorted { $0.value < $1.value }
+            .map { SourceCategory(id: $0.key,
+                                  name: $0.value) }
+    }
+
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        guard let base = SourceClients.baseURL(
+            source.apiBase) else {
+            throw invalidBase()
+        }
+        if categoryID.isEmpty {
+            let url = page > 1
+                ? base.appendingPathComponent("")
+                    .appending(query: "page=\(page)")
+                : base
+            let data = try await fetchInit(url)
+            let videos = data.items.map {
+                video(from: $0, source: source,
+                      genreNames: data.genreNames)
+            }
+            return (videos,
+                    videos.isEmpty ? page : page + 1)
+        }
+        // Genre: try SSR /?genre= first; if that page
+        // carries no matching items, filter the homepage
+        // SSR items by genre code.
+        let genre = categoryID.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed)
+            ?? categoryID
+        if let url = URL(string: base.absoluteString
+                            + "/?genre=\(genre)"),
+           let data = try? await fetchInit(url) {
+            let matched = data.items.filter {
+                genreCodes(of: $0).contains(categoryID)
+            }
+            if !matched.isEmpty {
+                return (matched.map {
+                    video(from: $0, source: source,
+                          genreNames: data.genreNames)
+                }, page)
+            }
+        }
+        let home = try await fetchInit(base)
+        let filtered = home.items.filter {
+            genreCodes(of: $0).contains(categoryID)
+        }
+        return (filtered.map {
+            video(from: $0, source: source,
+                  genreNames: home.genreNames)
+        }, page)
+    }
+
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        guard let base = SourceClients.baseURL(
+            source.apiBase) else {
+            throw invalidBase()
+        }
+        let kw = keyword.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        var out: [SourceVideo] = []
+        var seen = Set<String>()
+        func append(_ videos: [SourceVideo]) {
+            for video in videos
+            where seen.insert(video.vodID).inserted {
+                out.append(video)
+            }
+        }
+        // 1) 番号直达详情 SSR.
+        if let code = normalizedCode(kw),
+           let url = URL(string: base.absoluteString
+                            + "/movie/\(code)"),
+           let data = try? await fetchInit(url),
+           let item = findItem(in: data, code: code) {
+            append([video(from: item, source: source,
+                          genreNames: data.genreNames)])
+        }
+        // 2) 演员 SSR.
+        let actor = kw.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? kw
+        if let url = URL(string: base.absoluteString
+                            + "/?actor=\(actor)"),
+           let data = try? await fetchInit(url) {
+            append(data.items.map {
+                video(from: $0, source: source,
+                      genreNames: data.genreNames)
+            })
+        }
+        // 3) 首页标题/番号/演员过滤.
+        if out.isEmpty {
+            let home = try await fetchInit(base)
+            let needle = kw.lowercased()
+            append(home.items.filter {
+                searchableText(of: $0)
+                    .lowercased().contains(needle)
+            }.map {
+                video(from: $0, source: source,
+                      genreNames: home.genreNames)
+            })
+        }
+        return out
+    }
+
+    /// Detail: /movie/{code} SSR; link present → magnet
+    /// episode; gated (link empty) → fetch magnets from
+    /// the item's JavDB detail page. JavDB verification
+    /// errors propagate so the UI can prompt 过验证.
+    static func detail(source: VideoSource,
+                       video: SourceVideo) async throws
+        -> SourceVideo {
+        guard let base = SourceClients.baseURL(
+            source.apiBase) else {
+            throw invalidBase()
+        }
+        let code = normalizedCode(video.vodID)
+            ?? video.vodID
+        var result = video
+        if let url = URL(string: base.absoluteString
+                            + "/movie/\(code)"),
+           let data = try? await fetchInit(url),
+           let item = findItem(in: data, code: code) {
+            result = self.video(
+                from: item, source: source,
+                genreNames: data.genreNames)
+            // Keep list poster/title if detail is sparse.
+            if result.poster.isEmpty {
+                result.poster = video.poster
+            }
+        }
+        let placeholder = result.lines
+            .flatMap({ $0.episodes })
+            .first { $0.url.hasPrefix("javdbpage://") }
+        if let placeholder {
+            let page = String(placeholder.url
+                .dropFirst("javdbpage://".count))
+            guard let pageURL = URL(string: page) else {
+                return result
+            }
+            let magnets = try await JavDBClient
+                .magnets(fromDetailURL: pageURL)
+            if !magnets.isEmpty {
+                result.lines = [PlayLine(
+                    name: "磁链（JavDB）",
+                    episodes: magnets)]
+            }
+        }
+        return result
+    }
+
+    // MARK: Parsing (fixture-tested)
+
+    static func fetchInit(_ url: URL) async throws
+        -> InitData {
+        let html = try await GatedSiteFetch.fetchText(url)
+        guard let data = parseInit(html: html) else {
+            throw NSError(
+                domain: "LTX", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "LTX 页面没有 SSR 数据，可能被验证拦截，"
+                    + "到源管理点「过验证」后重试"])
+        }
+        if !data.genreNames.isEmpty {
+            }
+        return data
+    }
+
+    /// Extract and decode the __LTX_INIT__ JSON blob.
+    static func parseInit(html: String) -> InitData? {
+        guard let marker = html.range(
+            of: "__LTX_INIT__") else { return nil }
+        let tail = html[marker.upperBound...]
+        guard let start = tail.firstIndex(of: "{"),
+              let json = balancedJSON(
+                  from: tail[start...]),
+              let object = try? JSONSerialization
+                  .jsonObject(
+                      with: Data(json.utf8)),
+              let root = object as? [String: Any]
+        else { return nil }
+        var data = InitData()
+        let firstPage = root["firstPage"]
+            as? [String: Any]
+        if let items = firstPage?["items"]
+            as? [[String: Any]] {
+            data.items = items
+        } else if let item = findItemDict(
+            in: root, code: nil) {
+            data.items = [item]
+        }
+        data.genreNames = genreNames(
+            from: firstPage?["genres"] ?? root["genres"])
+        return data
+    }
+
+    /// Balanced-brace slice respecting JSON strings.
+    static func balancedJSON(
+        from text: Substring) -> String? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = text.startIndex
+        while index < text.endIndex {
+            let char = text[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if char == "\\" {
+                    escaped = true
+                } else if char == "\"" {
+                    inString = false
+                }
+            } else if char == "\"" {
+                inString = true
+            } else if char == "{" {
+                depth += 1
+            } else if char == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return String(
+                        text[...index])
+                }
+            }
+            index = text.index(after: index)
+        }
+        return nil
+    }
+
+    /// genres may be {code: name}, [{code/id, name}] or
+    /// [{value, label}].
+    static func genreNames(from raw: Any?)
+        -> [String: String] {
+        var out: [String: String] = [:]
+        if let dict = raw as? [String: Any] {
+            for (key, value) in dict {
+                if let name = value as? String,
+                   !name.isEmpty {
+                    out[key] = name
+                } else if let nested =
+                    value as? [String: Any],
+                    let name = nested["name"]
+                        as? String {
+                    out[key] = name
+                }
+            }
+        } else if let array = raw as? [[String: Any]] {
+            for entry in array {
+                let code = stringValue(
+                    entry["code"] ?? entry["id"]
+                        ?? entry["value"])
+                let name = stringValue(
+                    entry["name"] ?? entry["label"])
+                if !code.isEmpty, !name.isEmpty {
+                    out[code] = name
+                }
+            }
+        }
+        return out
+    }
+
+    static func genreCodes(of item: [String: Any])
+        -> [String] {
+        guard let raw = item["genres"] as? [Any]
+        else { return [] }
+        return raw.compactMap { element in
+            if let dict = element as? [String: Any] {
+                let code = stringValue(
+                    dict["code"] ?? dict["id"]
+                        ?? dict["value"])
+                return code.isEmpty ? nil : code
+            }
+            let code = stringValue(element)
+            return code.isEmpty ? nil : code
+        }
+    }
+
+    static func findItem(in data: InitData,
+                         code: String)
+        -> [String: Any]? {
+        data.items.first {
+            stringValue($0["code"])
+                .caseInsensitiveCompare(code)
+                == .orderedSame
+        } ?? data.items.first
+    }
+
+    /// Recursive search for a dict that looks like an
+    /// LTX item (has code plus link/url/cover).
+    static func findItemDict(in value: Any,
+                             code: String?)
+        -> [String: Any]? {
+        if let dict = value as? [String: Any] {
+            let itemCode = stringValue(dict["code"])
+            if !itemCode.isEmpty,
+               dict["link"] != nil || dict["url"] != nil
+                || dict["cover"] != nil,
+               code == nil
+                || itemCode.caseInsensitiveCompare(
+                    code ?? "") == .orderedSame {
+                return dict
+            }
+            for child in dict.values {
+                if let found = findItemDict(
+                    in: child, code: code) {
+                    return found
+                }
+            }
+        } else if let array = value as? [Any] {
+            for child in array {
+                if let found = findItemDict(
+                    in: child, code: code) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
+    static func video(from item: [String: Any],
+                      source: VideoSource,
+                      genreNames: [String: String])
+        -> SourceVideo {
+        let code = stringValue(item["code"])
+        let titleZh = stringValue(item["title_zh"])
+        let titleRaw = stringValue(item["title"])
+        let name = !titleZh.isEmpty ? titleZh : titleRaw
+        let title = name.isEmpty ? code
+            : (code.isEmpty ? name : "\(code) \(name)")
+        let actors = actorNames(item["actors"])
+        let date = stringValue(item["date"])
+        let maker = stringValue(item["maker"])
+        let score = scoreText(item["score"])
+        let subtitle = subtitleText(item["subtitle"])
+        let size = sizeText(item["size"])
+        let remarks = [score, subtitle, size]
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        let genres = genreCodes(of: item).compactMap {
+            genreNames[$0]
+        }
+        let intro = [actors.joined(separator: "、"),
+                     maker, date]
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        let link = stringValue(item["link"])
+            .trimmingCharacters(in: .whitespaces)
+        let javdbURL = stringValue(item["url"])
+            .trimmingCharacters(in: .whitespaces)
+        let lines: [PlayLine]
+        if !link.isEmpty {
+            let label = ["磁链", size, subtitle]
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            lines = [PlayLine(name: "磁链", episodes: [
+                MagnetLinkEpisodes.episode(
+                    name: label, link: link),
+            ])]
+        } else if !javdbURL.isEmpty {
+            lines = [PlayLine(name: "磁链", episodes: [
+                Episode(name: "取磁链（JavDB）",
+                        url: "javdbpage://" + javdbURL),
+            ])]
+        } else {
+            lines = [PlayLine(name: "磁链", episodes: [
+                Episode(name: "取磁链",
+                        url: "ltxdetail://" + code),
+            ])]
+        }
+        return SourceVideo(
+            sourceID: source.id, sourceName: source.name,
+            vodID: code.isEmpty ? title : code,
+            title: title,
+            poster: stringValue(item["cover"]),
+            remarks: remarks,
+            year: String(date.prefix(4)),
+            area: maker,
+            typeName: genres.isEmpty
+                ? "LTX" : genres.joined(separator: "/"),
+            intro: intro, lines: lines,
+            sourceKind: "ltx")
+    }
+
+    static func normalizedCode(_ raw: String)
+        -> String? {
+        let text = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines).uppercased()
+        let pattern = "^([A-Z]{2,})-?(\\d{2,})$"
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern),
+              let match = regex.firstMatch(
+                  in: text,
+                  range: NSRange(
+                      location: 0,
+                      length: (text as NSString).length)),
+              match.numberOfRanges > 2
+        else { return nil }
+        let ns = text as NSString
+        return ns.substring(with: match.range(at: 1))
+            + "-" + ns.substring(with: match.range(at: 2))
+    }
+
+    static func stringValue(_ raw: Any?) -> String {
+        switch raw {
+        case let text as String: return text
+        case let number as NSNumber:
+            // Avoid "12.0" for integral codes/ids.
+            if number.doubleValue
+                == Double(number.int64Value) {
+                return String(number.int64Value)
+            }
+            return number.stringValue
+        default: return ""
+        }
+    }
+
+    static func actorNames(_ raw: Any?) -> [String] {
+        if let array = raw as? [Any] {
+            return array.compactMap { element in
+                if let dict = element as? [String: Any] {
+                    let name = stringValue(dict["name"])
+                    return name.isEmpty ? nil : name
+                }
+                let name = stringValue(element)
+                return name.isEmpty ? nil : name
+            }
+        }
+        let text = stringValue(raw)
+        return text.isEmpty ? [] : [text]
+    }
+
+    static func scoreText(_ raw: Any?) -> String {
+        if let number = raw as? NSNumber,
+           number.doubleValue > 0 {
+            return String(
+                format: "★%.1f", number.doubleValue)
+        }
+        let text = stringValue(raw)
+        return text.isEmpty || text == "0" ? "" : "★" + text
+    }
+
+    static func subtitleText(_ raw: Any?) -> String {
+        if let flag = raw as? Bool {
+            return flag ? "字幕" : ""
+        }
+        if let number = raw as? NSNumber {
+            return number.boolValue ? "字幕" : ""
+        }
+        let text = stringValue(raw)
+        return text.isEmpty || text == "false"
+            ? "" : text
+    }
+
+    static func sizeText(_ raw: Any?) -> String {
+        if let number = raw as? NSNumber,
+           number.doubleValue > 0 {
+            // Bare numbers are bytes when large.
+            if number.doubleValue >= 1024 * 1024 {
+                return ByteCountFormatter.string(
+                    fromByteCount: number.int64Value,
+                    countStyle: .file)
+            }
+            return number.stringValue
+        }
+        return stringValue(raw)
+    }
+
+    private static func searchableText(
+        of item: [String: Any]) -> String {
+        [stringValue(item["code"]),
+         stringValue(item["title"]),
+         stringValue(item["title_zh"]),
+         actorNames(item["actors"])
+            .joined(separator: " ")]
+            .joined(separator: " ")
+    }
+
+    private static func invalidBase() -> NSError {
+        NSError(domain: "LTX", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                              "LTX 站点地址无效"])
+    }
+}
+
+private extension URL {
+    func appending(query: String) -> URL {
+        URL(string: absoluteString + "?" + query) ?? self
+    }
+}
+
+// MARK: - JavDB
+
+enum JavDBClient {
+    static let categories = [
+        SourceCategory(id: "latest", name: "最新"),
+        SourceCategory(id: "censored", name: "有码"),
+        SourceCategory(id: "uncensored", name: "无码"),
+    ]
+
+    private static let defaultCookies = ["over18": "1"]
+
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        guard let base = SourceClients.baseURL(
+            source.apiBase) else {
+            throw invalidBase()
+        }
+        let path: String
+        switch categoryID {
+        case "censored": path = "/censored"
+        case "uncensored": path = "/uncensored"
+        default: path = "/"
+        }
+        var urlText = base.absoluteString + path
+        if page > 1 {
+            urlText += (path == "/" ? "?" : "?")
+                + "page=\(page)"
+        }
+        guard let url = URL(string: urlText) else {
+            throw invalidBase()
+        }
+        let html = try await GatedSiteFetch.fetchText(
+            url, defaultCookies: defaultCookies)
+        let videos = parseCards(html: html, source: source)
+        if videos.isEmpty {
+            throw emptyError()
+        }
+        return (videos, page + 1)
+    }
+
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        guard let base = SourceClients.baseURL(
+            source.apiBase) else {
+            throw invalidBase()
+        }
+        let query = keyword.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed)
+            ?? keyword
+        guard let url = URL(
+            string: base.absoluteString
+                + "/search?q=\(query)&f=all")
+        else { throw invalidBase() }
+        let html = try await GatedSiteFetch.fetchText(
+            url, defaultCookies: defaultCookies)
+        return parseCards(html: html, source: source)
+    }
+
+    static func detail(source: VideoSource,
+                       video: SourceVideo) async throws
+        -> SourceVideo {
+        guard let base = SourceClients.baseURL(
+            source.apiBase) else {
+            throw invalidBase()
+        }
+        let pageURL: URL
+        if video.vodID.hasPrefix("http"),
+           let url = URL(string: video.vodID) {
+            pageURL = url
+        } else if let url = URL(
+            string: base.absoluteString
+                + "/v/\(video.vodID)") {
+            pageURL = url
+        } else {
+            throw invalidBase()
+        }
+        let magnets = try await magnets(
+            fromDetailURL: pageURL)
+        var result = video
+        if !magnets.isEmpty {
+            result.lines = [PlayLine(
+                name: "磁链", episodes: magnets)]
+        }
+        return result
+    }
+
+    /// Fetch a JavDB detail page (over18 + saved
+    /// verification cookies) and parse its magnet list.
+    static func magnets(fromDetailURL url: URL)
+        async throws -> [Episode] {
+        let html = try await GatedSiteFetch.fetchText(
+            url, defaultCookies: defaultCookies)
+        let episodes = parseMagnets(html: html)
+        if episodes.isEmpty {
+            throw NSError(
+                domain: "JavDB", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "JavDB 详情页没解析到磁链，可能需要登录"
+                    + "或过验证：到源管理对 JavDB 点「过验证」"
+                    + "登录后再试"])
+        }
+        return episodes
+    }
+
+    // MARK: Parsing (fixture-tested)
+
+    /// Cards link to /v/{id}; the segment from one card
+    /// link to the next holds cover, code and title.
+    static func parseCards(html: String,
+                           source: VideoSource)
+        -> [SourceVideo] {
+        let pattern =
+            "href=[\"'](?:https?://[^\"'/]+)?/v/"
+            + "([A-Za-z0-9_-]+)[\"']"
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern,
+            options: [.caseInsensitive])
+        else { return [] }
+        let ns = html as NSString
+        let matches = regex.matches(
+            in: html,
+            range: NSRange(location: 0, length: ns.length))
+        var seen = Set<String>()
+        var out: [SourceVideo] = []
+        for (index, match) in matches.enumerated() {
+            guard match.numberOfRanges > 1 else { continue }
+            let vodID = ns.substring(
+                with: match.range(at: 1))
+            guard seen.insert(vodID).inserted else {
+                continue
+            }
+            let start = match.range.location
+            let next = index + 1 < matches.count
+                ? matches[index + 1].range.location
+                : ns.length
+            let length = min(next - start, 3000)
+            guard length > 0 else { continue }
+            let segment = ns.substring(with: NSRange(
+                location: start, length: length))
+            let poster = firstMatch(
+                "(?:data-src|src)=[\"']([^\"']+\\.(?:jpg|jpeg|png|webp)[^\"']*)[\"']",
+                in: segment) ?? ""
+            let code = firstMatch(
+                "<strong[^>]*>([^<]+)</strong>",
+                in: segment)?
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines) ?? ""
+            let date = firstMatch(
+                "(\\d{4}-\\d{2}-\\d{2})", in: segment)
+                ?? ""
+            // Prefer the .video-title block, then img
+            // alt, then bare code (segment starts mid-tag,
+            // so stripping the whole segment leaks attrs).
+            var title = ""
+            if let block = firstMatch(
+                "<div[^>]*class=[\"'][^\"']*video-title"
+                    + "[^\"']*[\"'][^>]*>(.*?)</div>",
+                in: segment) {
+                title = MacCMSClient.stripHTML(block)
+            }
+            if title.isEmpty,
+               let alt = firstMatch(
+                   "alt=[\"']([^\"']+)[\"']",
+                   in: segment) {
+                title = alt
+            }
+            if title.isEmpty { title = code }
+            title = title
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if title.count > 90 {
+                title = String(title.prefix(90))
+            }
+            if title.isEmpty { title = code }
+            guard !title.isEmpty else { continue }
+            out.append(SourceVideo(
+                sourceID: source.id,
+                sourceName: source.name,
+                vodID: vodID, title: title,
+                poster: poster,
+                remarks: date,
+                year: String(date.prefix(4)),
+                area: "", typeName: "JavDB",
+                intro: code,
+                lines: [PlayLine(name: "磁链", episodes: [
+                    Episode(
+                        name: "取磁链",
+                        url: "javdbdetail://" + vodID),
+                ])],
+                sourceKind: "javdb"))
+            if out.count >= 60 { break }
+        }
+        return out
+    }
+
+    /// Magnet/ed2k links on a detail page, labelled with
+    /// size and subtitle markers from nearby markup.
+    static func parseMagnets(html: String) -> [Episode] {
+        let decoded = html
+            .replacingOccurrences(of: "&amp;", with: "&")
+        let ns = decoded as NSString
+        var seen = Set<String>()
+        var out: [Episode] = []
+
+        func collect(pattern: String, kind: String) {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern,
+                options: [.caseInsensitive])
+            else { return }
+            for match in regex.matches(
+                in: decoded,
+                range: NSRange(location: 0,
+                               length: ns.length)) {
+                let link = ns.substring(with: match.range)
+                    .trimmingCharacters(
+                        in: CharacterSet(
+                            charactersIn: "\"'<>"))
+                let hashKey = link.lowercased()
+                guard seen.insert(hashKey).inserted
+                else { continue }
+                // Size/subtitle tags follow the link in
+                // JavDB markup; searching backwards would
+                // leak the previous item's labels.
+                let afterStart = match.range.location
+                    + match.range.length
+                let afterEnd = min(
+                    ns.length, afterStart + 600)
+                var after = ns.substring(with: NSRange(
+                    location: afterStart,
+                    length: afterEnd - afterStart))
+                // Cut at the next link so its labels do
+                // not leak into this item.
+                for marker in ["magnet:", "ed2k://"] {
+                    if let cut = after.range(of: marker) {
+                        after = String(
+                            after[..<cut.lowerBound])
+                    }
+                }
+                let size = firstMatch(
+                    "(\\d+(?:\\.\\d+)?\\s*(?:GB|MB|GiB|MiB))",
+                    in: after) ?? ""
+                let subtitle = after.contains("字幕")
+                    || after.lowercased()
+                        .contains("subtitle")
+                    || after.contains("中字")
+                let label = [kind, size,
+                             subtitle ? "字幕" : ""]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+                out.append(MagnetLinkEpisodes.episode(
+                    name: "\(out.count + 1). \(label)",
+                    link: link))
+            }
+        }
+        collect(
+            pattern: "magnet:\\?xt=urn:btih:[^\"'<>\\s]+",
+            kind: "磁链")
+        collect(
+            pattern: "ed2k://\\|file\\|[^\"'<>]+",
+            kind: "ed2k")
+        return out
+    }
+
+    static func firstMatch(_ pattern: String,
+                           in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern,
+            options: [.caseInsensitive,
+                      .dotMatchesLineSeparators])
+        else { return nil }
+        let ns = text as NSString
+        guard let match = regex.firstMatch(
+            in: text,
+            range: NSRange(location: 0, length: ns.length)),
+              match.numberOfRanges > 1
+        else { return nil }
+        return ns.substring(with: match.range(at: 1))
+    }
+
+    private static func invalidBase() -> NSError {
+        NSError(domain: "JavDB", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                              "JavDB 站点地址无效"])
+    }
+
+    private static func emptyError() -> NSError {
+        NSError(
+            domain: "JavDB", code: -1,
+            userInfo: [NSLocalizedDescriptionKey:
+                "JavDB 列表没解析到内容，可能被验证拦截："
+                + "到源管理对 JavDB 点「过验证」后重试"])
+    }
+}

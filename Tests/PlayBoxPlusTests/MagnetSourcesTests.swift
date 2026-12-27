@@ -1,0 +1,232 @@
+import XCTest
+@testable import PlayBoxPlus
+
+final class MagnetSourcesTests: XCTestCase {
+    private let ltxSource = VideoSource(
+        name: "LTX", apiBase: "https://ltxlib.dpdns.org",
+        preset: true, kind: "ltx")
+    private let javdbSource = VideoSource(
+        name: "JavDB", apiBase: "https://javdb.com",
+        preset: true, kind: "javdb")
+
+    // MARK: LTX SSR
+
+    func testLTXParseInitHomepage() throws {
+        let html = """
+        <html><head><script id="__LTX_INIT__">
+        {"firstPage":{"items":[
+          {"code":"SNIS-614","title":"Original",
+           "title_zh":"中文标题","actors":["演员甲","演员乙"],
+           "date":"2024-01-02","maker":"厂商",
+           "cover":"https://img.example.com/c.jpg",
+           "url":"https://javdb.com/v/abc123",
+           "score":4.5,"genres":[12,"34"],
+           "subtitle":true,"size":"5.2GB",
+           "link":"","gated":true},
+          {"code":"ABC-001","title":"Has Link",
+           "actors":[],"date":"2023-05-06","maker":"",
+           "cover":"","url":"","score":0,"genres":[],
+           "subtitle":false,"size":"",
+           "link":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+           "gated":false}
+        ],"genres":{"12":"剧情","34":"字幕版"}}}
+        </script></head></html>
+        """
+        let data = try XCTUnwrap(
+            LTXClient.parseInit(html: html))
+        XCTAssertEqual(data.items.count, 2)
+        XCTAssertEqual(data.genreNames["12"], "剧情")
+        XCTAssertEqual(data.genreNames["34"], "字幕版")
+
+        let gated = LTXClient.video(
+            from: data.items[0], source: ltxSource,
+            genreNames: data.genreNames)
+        XCTAssertEqual(gated.vodID, "SNIS-614")
+        XCTAssertEqual(gated.title, "SNIS-614 中文标题")
+        XCTAssertEqual(gated.typeName, "剧情/字幕版")
+        XCTAssertTrue(gated.remarks.contains("★4.5"))
+        XCTAssertTrue(gated.remarks.contains("字幕"))
+        XCTAssertTrue(gated.intro.contains("演员甲"))
+        // Gated link → JavDB detail placeholder.
+        XCTAssertEqual(
+            gated.lines.first?.episodes.first?.url,
+            "javdbpage://https://javdb.com/v/abc123")
+
+        let linked = LTXClient.video(
+            from: data.items[1], source: ltxSource,
+            genreNames: data.genreNames)
+        let episode = try XCTUnwrap(
+            linked.lines.first?.episodes.first)
+        XCTAssertTrue(episode.url.hasPrefix("magnet:"))
+        XCTAssertTrue(
+            MagnetLinkEpisodes.isDownloadLink(episode.url))
+    }
+
+    func testLTXParseInitDetailAndGenreArray() throws {
+        let html = """
+        <script id=__LTX_INIT__>
+        {"item":{"code":"XYZ-999","title":"Detail",
+         "link":"ed2k://|file|a.mp4|123|ABC|/",
+         "genres":[{"code":7,"name":"分类七"}]},
+         "genres":[{"id":7,"name":"分类七"}]}
+        </script>
+        """
+        let data = try XCTUnwrap(
+            LTXClient.parseInit(html: html))
+        XCTAssertEqual(data.genreNames["7"], "分类七")
+        let item = try XCTUnwrap(
+            LTXClient.findItem(in: data, code: "XYZ-999"))
+        let video = LTXClient.video(
+            from: item, source: ltxSource,
+            genreNames: data.genreNames)
+        XCTAssertEqual(video.typeName, "分类七")
+        XCTAssertTrue(
+            video.lines.first?.episodes.first?.url
+                .hasPrefix("ed2k://") ?? false)
+    }
+
+    func testLTXNormalizedCode() {
+        XCTAssertEqual(
+            LTXClient.normalizedCode("snis614"), "SNIS-614")
+        XCTAssertEqual(
+            LTXClient.normalizedCode("SNIS-614"), "SNIS-614")
+        XCTAssertNil(LTXClient.normalizedCode("演员名字"))
+        XCTAssertNil(LTXClient.normalizedCode("abc"))
+    }
+
+    func testLTXBalancedJSONWithBracesInStrings() {
+        let json = LTXClient.balancedJSON(
+            from: #"{"a":"} not end","b":1} trailing"#)
+        XCTAssertEqual(json, #"{"a":"} not end","b":1}"#)
+    }
+
+    // MARK: JavDB HTML
+
+    func testJavDBParseCards() {
+        let html = """
+        <div class="movie-list">
+          <a href="/v/abc123" class="box">
+            <div class="cover">
+              <img src="https://img.example.com/a.jpg">
+            </div>
+            <div class="video-title">
+              <strong>SNIS-614</strong> 某标题
+            </div>
+            <div class="meta">2024-01-02</div>
+          </a>
+          <a href="https://javdb.com/v/def456" class="box">
+            <img data-src="https://img.example.com/b.jpg">
+            <strong>ABC-001</strong> 另一标题
+          </a>
+          <a href="/v/abc123">duplicate</a>
+        </div>
+        """
+        let videos = JavDBClient.parseCards(
+            html: html, source: javdbSource)
+        XCTAssertEqual(videos.count, 2)
+        XCTAssertEqual(videos[0].vodID, "abc123")
+        XCTAssertTrue(videos[0].title.contains("SNIS-614"))
+        XCTAssertEqual(videos[0].poster,
+                       "https://img.example.com/a.jpg")
+        XCTAssertEqual(videos[0].year, "2024")
+        XCTAssertEqual(
+            videos[0].lines.first?.episodes.first?.url,
+            "javdbdetail://abc123")
+        XCTAssertEqual(videos[1].poster,
+                       "https://img.example.com/b.jpg")
+    }
+
+    func testJavDBParseMagnetsWithSizeAndSubtitle() {
+        let html = """
+        <div id="magnets-content">
+          <div class="item">
+            <a href="magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&amp;dn=SNIS-614">
+              SNIS-614-C.mp4</a>
+            <span class="tag is-warning">字幕</span>
+            <span class="meta">5.2GB</span>
+          </div>
+          <div class="item">
+            <a data-clipboard-text="magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB">
+              copy</a>
+            <span class="meta">1.1GB</span>
+          </div>
+          <a href="magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&amp;dn=dup">dup</a>
+          <a href="ed2k://|file|movie.mp4|123456|ABCDEF|/">ed2k</a>
+        </div>
+        """
+        let episodes = JavDBClient.parseMagnets(html: html)
+        XCTAssertEqual(episodes.count, 3)
+        XCTAssertTrue(episodes[0].url.hasPrefix("magnet:"))
+        XCTAssertFalse(episodes[0].url.contains("&amp;"))
+        XCTAssertTrue(episodes[0].name.contains("5.2GB"))
+        XCTAssertTrue(episodes[0].name.contains("字幕"))
+        XCTAssertTrue(episodes[1].name.contains("1.1GB"))
+        XCTAssertTrue(episodes[2].url.hasPrefix("ed2k://"))
+        for episode in episodes {
+            XCTAssertTrue(MagnetLinkEpisodes
+                .isDownloadLink(episode.url))
+        }
+    }
+
+    // MARK: Cookie header / challenge
+
+    func testCookieHeaderDomainFilter() {
+        let header = SiteCookieStore.header(
+            cookies: [
+                (name: "cf_clearance", value: "v1",
+                 domain: ".javdb.com"),
+                (name: "session", value: "v2",
+                 domain: "javdb.com"),
+                (name: "other", value: "v3",
+                 domain: ".example.com"),
+                (name: "session", value: "v2b",
+                 domain: ".javdb.com"),
+            ],
+            host: "javdb.com")
+        XCTAssertEqual(
+            header, "cf_clearance=v1; session=v2b")
+    }
+
+    func testMergedCookieHeaderDefaultsUnderSaved() {
+        let merged = SiteCookieStore.mergedHeader(
+            defaults: ["over18": "1"],
+            saved: "cf_clearance=abc; over18=1")
+        XCTAssertEqual(
+            merged, "over18=1; cf_clearance=abc")
+        XCTAssertEqual(
+            SiteCookieStore.mergedHeader(
+                defaults: ["over18": "1"], saved: nil),
+            "over18=1")
+        XCTAssertNil(SiteCookieStore.mergedHeader(
+            defaults: [:], saved: nil))
+    }
+
+    func testChallengeDetection() {
+        XCTAssertTrue(GatedSiteFetch.isChallenge(
+            status: 403, body: ""))
+        XCTAssertTrue(GatedSiteFetch.isChallenge(
+            status: 200,
+            body: "<title>Just a moment...</title>"))
+        XCTAssertFalse(GatedSiteFetch.isChallenge(
+            status: 200,
+            body: "<script id=__LTX_INIT__>{}</script>"
+                + "turnstile widget"))
+        let error = GatedSiteFetch.verificationError(
+            status: 403)
+        XCTAssertTrue(error.localizedDescription
+            .contains("过验证"))
+    }
+
+    func testAdminNormalizedKindNewSources() {
+        XCTAssertEqual(
+            AdminBackend.normalizedKind("ltx"), "ltx")
+        XCTAssertEqual(
+            AdminBackend.normalizedKind("JavDB"), "javdb")
+    }
+
+    func testPresetsContainLTXAndJavDB() {
+        let kinds = VideoSourceStore.presets.map(\.kind)
+        XCTAssertTrue(kinds.contains("ltx"))
+        XCTAssertTrue(kinds.contains("javdb"))
+    }
+}

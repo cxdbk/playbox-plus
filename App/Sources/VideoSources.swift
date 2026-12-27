@@ -273,6 +273,22 @@ final class VideoSourceStore: ObservableObject {
                     }
                 }
             }
+            // v1.8.96: seed LTX + JavDB magnet sources
+            // once (verification cookies live in
+            // Keychain, see MagnetSources).
+            if !UserDefaults.standard.bool(
+                forKey: "pb-ltx-javdb-v1896") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-ltx-javdb-v1896")
+                for preset in Self.presets where
+                    ["ltx", "javdb"].contains(preset.kind)
+                    && !seeded.contains(where: {
+                        $0.name == preset.name
+                            || $0.kind == preset.kind
+                    }) {
+                    seeded.append(preset)
+                }
+            }
             _sources = Published(initialValue: seeded)
         } else {
             _sources = Published(initialValue: Self.presets)
@@ -351,6 +367,24 @@ final class VideoSourceStore: ObservableObject {
             apiBase: "https://jable.tv",
             enabled: true, preset: true, kind: "jable",
             note: "配置已内嵌本地，站点防护待真机验证"),
+        // LTX (v1.8.96): SSR __LTX_INIT__ JSON list /
+        // actor / detail; magnet link gated for
+        // anonymous sessions, falls back to the item's
+        // JavDB detail page. Verification via 源管理
+        // 「过验证」 (cookie saved to Keychain).
+        VideoSource(
+            name: "LTX",
+            apiBase: "https://ltxlib.dpdns.org",
+            enabled: true, preset: true, kind: "ltx",
+            note: "番号库，磁链经 JavDB 取；被验证拦截时到源管理过验证"),
+        // JavDB (v1.8.96): search/latest/detail magnet
+        // HTML; needs over18 + verification/login
+        // cookie from 源管理「过验证」.
+        VideoSource(
+            name: "JavDB",
+            apiBase: "https://javdb.com",
+            enabled: true, preset: true, kind: "javdb",
+            note: "磁链源，先到源管理过验证/登录一次"),
         VideoSource(
             name: "TXVlog", apiBase: "",
             enabled: false, preset: true, kind: "txapi",
@@ -595,6 +629,13 @@ final class VideoSourceStore: ObservableObject {
         if source.kind == "jable" {
             return JableClient.categories
         }
+        if source.kind == "ltx" {
+            return await LTXClient
+                .categories(source: source)
+        }
+        if source.kind == "javdb" {
+            return JavDBClient.categories
+        }
         if source.kind == "html" {
             return await HTMLSourceClient
                 .categories(source: source)
@@ -629,6 +670,16 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "jable" {
             return try await JableClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
+        if source.kind == "ltx" {
+            return try await LTXClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
+        if source.kind == "javdb" {
+            return try await JavDBClient.list(
                 source: source, categoryID: categoryID,
                 page: page)
         }
@@ -676,6 +727,14 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "huangguo" {
             return try await HuangguoClient.detail(
+                source: source, video: video)
+        }
+        if source.kind == "ltx" {
+            return try await LTXClient.detail(
+                source: source, video: video)
+        }
+        if source.kind == "javdb" {
+            return try await JavDBClient.detail(
                 source: source, video: video)
         }
         return video
@@ -970,6 +1029,12 @@ enum SourceClients {
                 .search(source: source, keyword: keyword)
         case "jable":
             return try await JableClient
+                .search(source: source, keyword: keyword)
+        case "ltx":
+            return try await LTXClient
+                .search(source: source, keyword: keyword)
+        case "javdb":
+            return try await JavDBClient
                 .search(source: source, keyword: keyword)
         case "html":
             return try await HTMLSourceClient

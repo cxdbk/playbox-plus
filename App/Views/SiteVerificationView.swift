@@ -1,0 +1,149 @@
+import SwiftUI
+import WebKit
+
+/// App 内过验证 (v1.8.96): opens the gated site
+/// (LTX / JavDB) in a WKWebView so the USER passes
+/// Cloudflare/Turnstile verification or logs in
+/// themselves — nothing is bypassed or solved
+/// automatically. "保存验证 cookie" copies the web
+/// view's cookies for that host into the Keychain;
+/// source requests then reuse them with the same UA.
+/// Cookie values are never shown, logged or stored
+/// anywhere else.
+struct SiteVerificationView: View {
+    let source: VideoSource
+    var onSaved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var holder = WebViewHolder()
+    @State private var toast: PBToast?
+    @State private var saved = false
+
+    private var host: String {
+        SourceClients.baseURL(source.apiBase)?.host ?? ""
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Text("在下方网页里自己过验证 / 登录，完成后点"
+                     + "「保存验证 cookie」。之后该源请求会"
+                     + "复用这份 cookie（存钥匙串，不回显）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                    .padding(12)
+                if let url = SourceClients.baseURL(
+                    source.apiBase) {
+                    SiteWebView(holder: holder, url: url)
+                        .accessibilityIdentifier(
+                            "site-verify-webview")
+                } else {
+                    Text("站点地址无效，先在源管理填域名。")
+                        .foregroundStyle(.orange)
+                        .padding()
+                    Spacer()
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        saveCookies()
+                    } label: {
+                        Label(saved
+                              ? "已保存，可重新保存"
+                              : "保存验证 cookie",
+                              systemImage: "key.fill")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.pbProminent())
+                    .accessibilityIdentifier(
+                        "site-verify-save")
+                    Button(role: .destructive) {
+                        SiteCookieStore.clear(host: host)
+                        saved = false
+                        toast = .ok("已清除保存的 cookie")
+                    } label: {
+                        Label("清除", systemImage: "trash")
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.pbBordered())
+                    .accessibilityIdentifier(
+                        "site-verify-clear")
+                }
+                .padding(12)
+            }
+            .pbToast($toast)
+            .navigationTitle("\(source.name) 过验证")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(
+                    placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .accessibilityIdentifier(
+                            "site-verify-done")
+                }
+            }
+            .onAppear {
+                saved = SiteCookieStore.hasSaved(
+                    host: host)
+            }
+        }
+    }
+
+    private func saveCookies() {
+        guard !host.isEmpty,
+              let webView = holder.webView else {
+            toast = .warn("网页还没加载好，稍等再保存")
+            return
+        }
+        let host = self.host
+        webView.configuration.websiteDataStore
+            .httpCookieStore.getAllCookies { cookies in
+                let header = SiteCookieStore.header(
+                    cookies: cookies.map {
+                        (name: $0.name, value: $0.value,
+                         domain: $0.domain)
+                    },
+                    host: host)
+                DispatchQueue.main.async {
+                    guard !header.isEmpty else {
+                        toast = .warn(
+                            "没拿到该站点的 cookie，"
+                            + "先在网页里过完验证再保存")
+                        return
+                    }
+                    SiteCookieStore.save(
+                        header: header, host: host)
+                    saved = true
+                    PBHaptics.success()
+                    toast = .ok(
+                        "验证 cookie 已保存到钥匙串，"
+                        + "回视频源刷新试试")
+                    onSaved()
+                }
+            }
+    }
+}
+
+final class WebViewHolder: ObservableObject {
+    var webView: WKWebView?
+}
+
+private struct SiteWebView: UIViewRepresentable {
+    let holder: WebViewHolder
+    let url: URL
+
+    func makeUIView(context: Context) -> WKWebView {
+        let webView = WKWebView()
+        // Same UA as source requests: clearance cookies
+        // are bound to the UA that earned them.
+        webView.customUserAgent =
+            SiteCookieStore.browserUA
+        holder.webView = webView
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView,
+                      context: Context) {}
+}

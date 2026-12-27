@@ -17,6 +17,13 @@ struct SiteVerificationView: View {
     @StateObject private var holder = WebViewHolder()
     @State private var toast: PBToast?
     @State private var saved = false
+    @State private var hostIndex = 0
+    @State private var loadState: LoadState = .loading
+    @State private var attempt = 0
+
+    enum LoadState: Equatable {
+        case loading, loaded, allFailed
+    }
 
     /// JavDB opens its effective domain (custom domain
     /// from 源管理 first, else the source address) so
@@ -28,8 +35,75 @@ struct SiteVerificationView: View {
             : SourceClients.baseURL(source.apiBase)
     }
 
+    /// Domains the verification page can rotate
+    /// through: JavDB gets custom > working > source
+    /// address > backend mirrors > built-ins (same
+    /// order requests use); other sources just their
+    /// own address.
+    private var candidateURLs: [URL] {
+        if source.kind == "javdb" {
+            let hosts = JavDBClient.candidateHosts(
+                source: source)
+            if !hosts.isEmpty {
+                return hosts.compactMap {
+                    URL(string: "https://\($0)")
+                }
+            }
+        }
+        return baseURL.map { [$0] } ?? []
+    }
+
+    private var currentURL: URL? {
+        let urls = candidateURLs
+        guard !urls.isEmpty else { return nil }
+        return urls[min(hostIndex, urls.count - 1)]
+    }
+
     private var host: String {
-        baseURL?.host ?? ""
+        currentURL?.host ?? ""
+    }
+
+    private var statusText: String {
+        let total = candidateURLs.count
+        switch loadState {
+        case .loading:
+            return "正在打开 \(host)"
+                + (total > 1
+                   ? "（第 \(hostIndex + 1)/\(total) 个域名）…"
+                   : "…")
+        case .loaded:
+            return "已打开 \(host)，在下方过验证 / 登录"
+        case .allFailed:
+            return "域名都打不开（白屏/加载失败）。"
+                + "换个节点地区，或点「换域名」重试，"
+                + "或回源管理填自定义域名。"
+        }
+    }
+
+    /// White screen / load failure / timeout: move to
+    /// the next domain automatically; after the last
+    /// one, stop and say so instead of spinning.
+    private func rotateOrFail(reason: String) {
+        let total = candidateURLs.count
+        if hostIndex + 1 < total {
+            hostIndex += 1
+            attempt += 1
+            loadState = .loading
+            saved = SiteCookieStore.hasSaved(host: host)
+            toast = .warn(
+                "\(reason)，自动换域名 \(host)")
+        } else {
+            loadState = .allFailed
+        }
+    }
+
+    private func manualRotate() {
+        let total = candidateURLs.count
+        guard total > 1 else { return }
+        hostIndex = (hostIndex + 1) % total
+        attempt += 1
+        loadState = .loading
+        saved = SiteCookieStore.hasSaved(host: host)
     }
 
     // Split out of body (CI #139): the inline
@@ -58,10 +132,25 @@ struct SiteVerificationView: View {
                     .frame(maxWidth: .infinity,
                            alignment: .leading)
                     .padding(12)
-                if let url = baseURL {
-                    SiteWebView(holder: holder, url: url)
-                        .accessibilityIdentifier(
-                            "site-verify-webview")
+                statusRow
+                if let url = currentURL {
+                    ZStack {
+                        SiteWebView(
+                            holder: holder, url: url,
+                            attempt: attempt,
+                            onEvent: handleEvent)
+                            .accessibilityIdentifier(
+                                "site-verify-webview")
+                        if loadState == .loading {
+                            ProgressView()
+                                .controlSize(.large)
+                                .padding(16)
+                                .background(
+                                    .ultraThinMaterial,
+                                    in: RoundedRectangle(
+                                        cornerRadius: 14))
+                        }
+                    }
                 } else {
                     Text("站点地址无效，先在源管理填域名。")
                         .foregroundStyle(.orange)
@@ -91,6 +180,68 @@ struct SiteVerificationView: View {
                 saved = SiteCookieStore.hasSaved(
                     host: host)
             }
+            .task(id: attempt) {
+                // Stuck white screen: no finish event
+                // within 15s counts as failed domain.
+                try? await Task.sleep(
+                    nanoseconds: 15_000_000_000)
+                guard !Task.isCancelled,
+                      loadState == .loading else {
+                    return
+                }
+                rotateOrFail(reason: "加载超时")
+            }
+        }
+    }
+
+    private var statusRow: some View {
+        HStack(spacing: 8) {
+            if loadState == .loading {
+                ProgressView()
+                    .controlSize(.small)
+            }
+            Text(statusText)
+                .font(.caption)
+                .foregroundStyle(
+                    loadState == .allFailed
+                        ? .orange : .secondary)
+                .lineLimit(2)
+            Spacer()
+            if candidateURLs.count > 1 {
+                Button {
+                    manualRotate()
+                } label: {
+                    Label("换域名",
+                          systemImage:
+                            "arrow.triangle.2.circlepath")
+                        .font(.caption)
+                }
+                .buttonStyle(.pbBordered())
+                .accessibilityIdentifier(
+                    "site-verify-rotate")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private func handleEvent(_ event: SiteWebEvent) {
+        switch event {
+        case .started:
+            if loadState != .allFailed {
+                loadState = .loading
+            }
+        case .loaded:
+            loadState = .loaded
+            // Remember the domain that actually
+            // opened so requests try it early.
+            if source.kind == "javdb", !host.isEmpty {
+                JavDBClient.workingHost = host
+            }
+        case .blank:
+            rotateOrFail(reason: "页面白屏")
+        case .failed:
+            rotateOrFail(reason: "加载失败")
         }
     }
 
@@ -203,9 +354,19 @@ final class WebViewHolder: ObservableObject {
     var webView: WKWebView?
 }
 
+enum SiteWebEvent {
+    case started, loaded, blank, failed
+}
+
 private struct SiteWebView: UIViewRepresentable {
     let holder: WebViewHolder
     let url: URL
+    let attempt: Int
+    var onEvent: (SiteWebEvent) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onEvent: onEvent)
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -216,11 +377,106 @@ private struct SiteWebView: UIViewRepresentable {
         // are bound to the UA that earned them.
         webView.customUserAgent =
             SiteCookieStore.browserUA
+        webView.navigationDelegate = context.coordinator
         holder.webView = webView
+        context.coordinator.loadedAttempt = attempt
         webView.load(URLRequest(url: url))
         return webView
     }
 
     func updateUIView(_ webView: WKWebView,
-                      context: Context) {}
+                      context: Context) {
+        context.coordinator.onEvent = onEvent
+        if context.coordinator.loadedAttempt != attempt {
+            context.coordinator.loadedAttempt = attempt
+            context.coordinator.blankChecked = false
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    final class Coordinator: NSObject,
+        WKNavigationDelegate {
+        var onEvent: (SiteWebEvent) -> Void
+        var loadedAttempt = -1
+        var blankChecked = false
+
+        init(onEvent: @escaping (SiteWebEvent) -> Void) {
+            self.onEvent = onEvent
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didStartProvisionalNavigation
+                navigation: WKNavigation!) {
+            onEvent(.started)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFinish navigation: WKNavigation!) {
+            // White screen = finished loading but the
+            // body has (almost) no text or markup.
+            // Recheck once after 2s: challenge widgets
+            // can render late and must not be rotated
+            // away while the user is solving them.
+            checkBlank(webView, retry: true)
+        }
+
+        private func checkBlank(
+            _ webView: WKWebView, retry: Bool) {
+            let js = "[(document.body?"
+                + "document.body.innerText.length:0),"
+                + "(document.body?"
+                + "document.body.innerHTML.length:0)]"
+            webView.evaluateJavaScript(js) {
+                [weak self] value, _ in
+                guard let self else { return }
+                let nums = (value as? [NSNumber])?
+                    .map(\.intValue) ?? []
+                let text = nums.first ?? 0
+                let html = nums.count > 1 ? nums[1] : 0
+                if text >= 20 || html >= 500 {
+                    self.onEvent(.loaded)
+                } else if retry {
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 2) {
+                        [weak self, weak webView] in
+                        guard let self, let webView
+                        else { return }
+                        self.checkBlank(
+                            webView, retry: false)
+                    }
+                } else if !self.blankChecked {
+                    self.blankChecked = true
+                    self.onEvent(.blank)
+                }
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFail navigation: WKNavigation!,
+            withError error: Error) {
+            reportFailure(error)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation
+                navigation: WKNavigation!,
+            withError error: Error) {
+            reportFailure(error)
+        }
+
+        private func reportFailure(_ error: Error) {
+            // Our own rotation cancels the previous
+            // load; that is not a domain failure.
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain,
+               ns.code == NSURLErrorCancelled {
+                return
+            }
+            onEvent(.failed)
+        }
+    }
 }

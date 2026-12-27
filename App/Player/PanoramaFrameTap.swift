@@ -130,7 +130,11 @@ final class BGRAPixelBufferPool {
 func panoramaTapSize(videoWidth: Int,
                      videoHeight: Int) -> (width: Int,
                                             height: Int) {
-    let maxWidth = 2048
+    // 1920, not 2048: the mpv SW render / VLC vmem
+    // conversion is CPU work per pixel, and a 90° FOV
+    // slice of a 1920-wide equirect is ~480px across —
+    // already past the capped drawable's needs.
+    let maxWidth = 1920
     guard videoWidth > 0, videoHeight > 0 else { return (0, 0) }
     var width = videoWidth
     var height = videoHeight
@@ -143,6 +147,31 @@ func panoramaTapSize(videoWidth: Int,
     width = max(2, width & ~1)
     height = max(2, height & ~1)
     return (width, height)
+}
+
+/// Metal drawable size for the panorama layer: bounds ×
+/// native scale, capped so the fragment shader (atan2/asin
+/// per pixel) never runs at full iPad native resolution
+/// (2732×2048 ≈ 5.6Mpx/frame — the iPad black/lag path).
+/// 1920 on the long side is visually lossless for a
+/// re-projected FOV slice and ~3× fewer fragments.
+/// Zero/tiny bounds (view created at .zero, mid-rotation)
+/// return .zero so callers skip the draw instead of
+/// baking a degenerate drawable.
+func panoramaDrawableSize(bounds: CGSize,
+                          scale: CGFloat) -> CGSize {
+    guard bounds.width > 1, bounds.height > 1,
+          scale > 0 else { return .zero }
+    let maxSide: CGFloat = 1920
+    var width = bounds.width * scale
+    var height = bounds.height * scale
+    let longest = max(width, height)
+    if longest > maxSide {
+        width *= maxSide / longest
+        height *= maxSide / longest
+    }
+    return CGSize(width: max(2, width.rounded()),
+                  height: max(2, height.rounded()))
 }
 
 // MARK: - VLC vmem tap

@@ -69,8 +69,26 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     private let renderLock = NSLock()
     private var renderReady = false
     private let framePool = BGRAPixelBufferPool()
+    /// Async tap render: the SW render (scale + colour
+    /// conversion, CPU) used to run on the main thread
+    /// inside the Metal draw — every rendered frame
+    /// blocked touch/UI for tens of ms ("全景可以但是
+    /// 很卡"). Now panoramaPixelBuffer() only vends the
+    /// last completed buffer and schedules the next
+    /// render on this queue; the draw never waits.
+    private let tapRenderQueue = DispatchQueue(
+        label: "playbox.mpv.tap-render",
+        qos: .userInitiated)
+    /// Guards lastTapBuffer / tapRenderScheduled /
+    /// lastTapRenderAt. Lock order: renderLock ->
+    /// tapStateLock, never the reverse.
+    private let tapStateLock = NSLock()
     private var lastTapBuffer: CVPixelBuffer?
+    private var tapRenderScheduled = false
     private var lastTapRenderAt: TimeInterval = 0
+    /// "bgr0" for MPV_RENDER_PARAM_SW_FORMAT, allocated
+    /// once instead of strdup/free per rendered frame.
+    private var tapFormat: [CChar] = [98, 103, 114, 48, 0]
 
     init(panoramaTap: Bool = false) {
         self.panoramaTap = panoramaTap
@@ -310,7 +328,10 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         renderLock.lock()
         let context = renderContext
         renderContext = nil
+        tapStateLock.lock()
         lastTapBuffer = nil
+        tapRenderScheduled = false
+        tapStateLock.unlock()
         framePool.reset()
         if let context {
             mpv_render_context_free(context)
@@ -324,48 +345,70 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// Latest decoded frame for the panorama shader, via
     /// the render API into a BGRA pixel buffer (bgr0 memory
     /// layout; the 4th byte is undefined, the shader forces
-    /// alpha to 1). Called on the main thread at draw rate;
-    /// rendering is CPU work (scale + colour conversion,
-    /// capped at 2048 wide) so it is throttled to ~20 fps
-    /// and the previous buffer is re-vended between frames
-    /// and while paused. Subtitles/OSD are part of the
-    /// rendered frame, as with any mpv VO.
+    /// alpha to 1). Called on the main thread at draw rate:
+    /// never renders here — vends the last completed buffer
+    /// and schedules the next SW render (scale + colour
+    /// conversion, CPU) on tapRenderQueue at ~30 fps.
+    /// Subtitles/OSD are part of the rendered frame, as
+    /// with any mpv VO.
     func panoramaPixelBuffer() -> CVPixelBuffer? {
         guard panoramaTap else { return nil }
+        let now = CACurrentMediaTime()
+        tapStateLock.lock()
+        let latest = lastTapBuffer
+        let due = !tapRenderScheduled
+            && (latest == nil
+                || now - lastTapRenderAt >= 1.0 / 30.0)
+        if due { tapRenderScheduled = true }
+        tapStateLock.unlock()
+        if due {
+            tapRenderQueue.async { [weak self] in
+                self?.renderTapFrame()
+            }
+        }
+        return latest
+    }
+
+    /// One SW render on tapRenderQueue. renderLock
+    /// serialises against freeRenderContext(); a render
+    /// scheduled before teardown sees a nil context and
+    /// drops out.
+    private func renderTapFrame() {
+        defer {
+            tapStateLock.lock()
+            tapRenderScheduled = false
+            tapStateLock.unlock()
+        }
         renderLock.lock()
         defer { renderLock.unlock() }
         guard let context = renderContext, handle != nil
-        else { return nil }
+        else { return }
         let size = panoramaTapSize(
             videoWidth: Int(getDouble("dwidth")),
             videoHeight: Int(getDouble("dheight")))
-        guard size.width > 0, size.height > 0 else {
-            return lastTapBuffer
-        }
-        let now = CACurrentMediaTime()
+        guard size.width > 0, size.height > 0 else { return }
         let flags = mpv_render_context_update(context)
         let hasNewFrame = flags
             & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue) != 0
-        if let last = lastTapBuffer,
+        tapStateLock.lock()
+        let last = lastTapBuffer
+        tapStateLock.unlock()
+        if let last,
            CVPixelBufferGetWidth(last) == size.width,
            CVPixelBufferGetHeight(last) == size.height,
-           !hasNewFrame || now - lastTapRenderAt < 1.0 / 20.0 {
-            return last
+           !hasNewFrame {
+            return
         }
         guard let buffer = framePool.makeBuffer(
             width: size.width, height: size.height)
-        else { return lastTapBuffer }
+        else { return }
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let base = CVPixelBufferGetBaseAddress(buffer)
-        else { return lastTapBuffer }
+        else { return }
         var dimensions: [Int32] = [Int32(size.width),
                                    Int32(size.height)]
         var stride = UInt(CVPixelBufferGetBytesPerRow(buffer))
-        guard let format = strdup("bgr0") else {
-            return lastTapBuffer
-        }
-        defer { free(format) }
         // Target size matches the video aspect exactly, so
         // mpv adds no letterbox bars into the equirect
         // frame. Panscan/aspect override are never applied
@@ -374,33 +417,38 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             .withUnsafeMutableBufferPointer { dimensionBuffer in
                 withUnsafeMutablePointer(to: &stride) {
                     stridePointer in
-                    var params = [
-                        mpv_render_param(
-                            type: MPV_RENDER_PARAM_SW_SIZE,
-                            data: UnsafeMutableRawPointer(
-                                dimensionBuffer.baseAddress)),
-                        mpv_render_param(
-                            type: MPV_RENDER_PARAM_SW_FORMAT,
-                            data: UnsafeMutableRawPointer(format)),
-                        mpv_render_param(
-                            type: MPV_RENDER_PARAM_SW_STRIDE,
-                            data: UnsafeMutableRawPointer(
-                                stridePointer)),
-                        mpv_render_param(
-                            type: MPV_RENDER_PARAM_SW_POINTER,
-                            data: base),
-                        mpv_render_param(
-                            type: MPV_RENDER_PARAM_INVALID,
-                            data: nil),
-                    ]
-                    return mpv_render_context_render(
-                        context, &params) >= 0
+                    tapFormat.withUnsafeMutableBufferPointer {
+                        formatBuffer in
+                        var params = [
+                            mpv_render_param(
+                                type: MPV_RENDER_PARAM_SW_SIZE,
+                                data: UnsafeMutableRawPointer(
+                                    dimensionBuffer.baseAddress)),
+                            mpv_render_param(
+                                type: MPV_RENDER_PARAM_SW_FORMAT,
+                                data: UnsafeMutableRawPointer(
+                                    formatBuffer.baseAddress)),
+                            mpv_render_param(
+                                type: MPV_RENDER_PARAM_SW_STRIDE,
+                                data: UnsafeMutableRawPointer(
+                                    stridePointer)),
+                            mpv_render_param(
+                                type: MPV_RENDER_PARAM_SW_POINTER,
+                                data: base),
+                            mpv_render_param(
+                                type: MPV_RENDER_PARAM_INVALID,
+                                data: nil),
+                        ]
+                        return mpv_render_context_render(
+                            context, &params) >= 0
+                    }
                 }
             }
-        guard rendered else { return lastTapBuffer }
+        guard rendered else { return }
+        tapStateLock.lock()
         lastTapBuffer = buffer
-        lastTapRenderAt = now
-        return buffer
+        lastTapRenderAt = CACurrentMediaTime()
+        tapStateLock.unlock()
     }
 
     private func setOption(_ handle: OpaquePointer,

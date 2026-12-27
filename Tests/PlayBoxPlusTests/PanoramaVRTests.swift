@@ -102,6 +102,40 @@ final class PanoramaVRTests: XCTestCase {
             CGRect(x: 0, y: 100, width: 400, height: 200))
     }
 
+    // MARK: - Performance caps
+
+    func testTapSizeCappedAt1920() {
+        let big = panoramaTapSize(videoWidth: 3840,
+                                  videoHeight: 1920)
+        XCTAssertEqual(big.width, 1920)
+        XCTAssertEqual(big.height, 960)
+        let small = panoramaTapSize(videoWidth: 1280,
+                                    videoHeight: 640)
+        XCTAssertEqual(small.width, 1280)
+        XCTAssertEqual(small.height, 640)
+    }
+
+    func testDrawableSizeCappedForIPad() {
+        // iPad Pro 11" landscape native: 2388×1668.
+        let size = panoramaDrawableSize(
+            bounds: CGSize(width: 1194, height: 834),
+            scale: 2)
+        XCTAssertEqual(size.width, 1920, accuracy: 1)
+        XCTAssertLessThan(size.height, 1400)
+        // Phone native stays under the cap, untouched.
+        let phone = panoramaDrawableSize(
+            bounds: CGSize(width: 852, height: 393),
+            scale: 3)
+        XCTAssertEqual(phone.width, 1920, accuracy: 1)
+        let small = panoramaDrawableSize(
+            bounds: CGSize(width: 400, height: 300),
+            scale: 2)
+        XCTAssertEqual(small, CGSize(width: 800, height: 600))
+        // Degenerate bounds never bake a drawable.
+        XCTAssertEqual(panoramaDrawableSize(
+            bounds: .zero, scale: 2), .zero)
+    }
+
     // MARK: - Frame-capture failure fallback
 
     func testFallbackAutoSwitchesOnceFromVLCMpv() {

@@ -773,6 +773,10 @@ final class AVBackend: NSObject, PlayerBackend,
     /// Lazily attached on first panorama use so normal
     /// playback pays nothing for the VR frame tap.
     private var videoOutput: AVPlayerItemVideoOutput?
+    /// Last vended panorama frame: copyPixelBuffer on
+    /// every 60 fps draw copied/allocated even when the
+    /// decoder had no new frame (30 fps content, paused).
+    private var lastPanoramaBuffer: CVPixelBuffer?
 
     override init() {
         super.init()
@@ -795,9 +799,16 @@ final class AVBackend: NSObject, PlayerBackend,
         guard let output = videoOutput else { return nil }
         let itemTime = output.itemTime(
             forHostTime: CACurrentMediaTime())
-        guard itemTime.isValid else { return nil }
-        return output.copyPixelBuffer(
-            forItemTime: itemTime, itemTimeForDisplay: nil)
+        guard itemTime.isValid else { return lastPanoramaBuffer }
+        if lastPanoramaBuffer != nil,
+           !output.hasNewPixelBuffer(forItemTime: itemTime) {
+            return lastPanoramaBuffer
+        }
+        if let buffer = output.copyPixelBuffer(
+            forItemTime: itemTime, itemTimeForDisplay: nil) {
+            lastPanoramaBuffer = buffer
+        }
+        return lastPanoramaBuffer
     }
 
     var hasVideoOutput: Bool {

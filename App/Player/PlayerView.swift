@@ -2692,9 +2692,18 @@ private struct PanoramaView: UIViewRepresentable {
         view.framebufferOnly = true
         view.enableSetNeedsDisplay = false
         view.isPaused = false
-        // 30 fps is plenty for look-around; tap backends
-        // throttle their frame production below that.
-        view.preferredFramesPerSecond = 30
+        // Drawable size is managed explicitly (capped,
+        // see syncDrawableSize): MTKView's automatic
+        // resize uses bounds × native scale, which on
+        // iPad is 2732×2048 — 5.6M fragment-shader
+        // invocations per frame, and a view created at
+        // .zero could keep a degenerate drawable and
+        // stay black on iPad while the phone worked.
+        view.autoResizeDrawable = false
+        // 60 fps look-around; frame taps vend at ≤30 fps
+        // and unchanged buffers skip texture creation,
+        // so the extra draws are one capped quad.
+        view.preferredFramesPerSecond = 60
         view.isAccessibilityElement = true
         view.accessibilityIdentifier = "player-vr-panorama"
         coordinator.configure(from: self, view: view)
@@ -2703,6 +2712,7 @@ private struct PanoramaView: UIViewRepresentable {
 
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.configure(from: self, view: uiView)
+        context.coordinator.syncDrawableSize(uiView)
     }
 
     static func dismantleUIView(_ uiView: MTKView,
@@ -2719,6 +2729,13 @@ private struct PanoramaView: UIViewRepresentable {
         private var pipeline: MTLRenderPipelineState?
         private var textureCache: CVMetalTextureCache?
         private var texture: MTLTexture?
+        /// Identity of the pixel buffer `texture` was made
+        /// from: taps re-vend the same buffer between
+        /// frames (30 fps tap, 60 fps draw, paused), and
+        /// recreating the CVMetalTexture every draw was
+        /// pure allocation churn.
+        private var textureBufferID: ObjectIdentifier?
+        private var retainedCVTexture: CVMetalTexture?
         private var reportedState: VRFrameState = .waiting
         private var failed = false
         /// Once a real frame has landed the capture
@@ -2778,6 +2795,8 @@ private struct PanoramaView: UIViewRepresentable {
                 backend = parent.backend
                 backendID = ObjectIdentifier(parent.backend)
                 texture = nil
+                textureBufferID = nil
+                retainedCVTexture = nil
                 failed = false
                 hasBeenLive = false
                 waitingSince = nil
@@ -2821,6 +2840,8 @@ private struct PanoramaView: UIViewRepresentable {
 
         func teardown() {
             texture = nil
+            textureBufferID = nil
+            retainedCVTexture = nil
             backend = nil
             backendID = nil
         }
@@ -2838,19 +2859,38 @@ private struct PanoramaView: UIViewRepresentable {
             report(.failed)
         }
 
+        /// Keep the drawable at the capped size for the
+        /// view's current bounds (rotation / resize /
+        /// first real layout after a .zero creation).
+        /// Writing only on a real change: every
+        /// drawableSize write reallocates the drawable.
+        func syncDrawableSize(_ view: MTKView) {
+            let scale = view.window?.screen.nativeScale
+                ?? UIScreen.main.nativeScale
+            let target = panoramaDrawableSize(
+                bounds: view.bounds.size, scale: scale)
+            guard target.width > 0, target.height > 0
+            else { return }
+            if abs(view.drawableSize.width - target.width) > 1
+                || abs(view.drawableSize.height
+                       - target.height) > 1 {
+                view.drawableSize = target
+            }
+        }
+
         func mtkView(_ view: MTKView,
                      drawableSizeWillChange size: CGSize) {}
 
         func draw(in view: MTKView) {
-            guard let queue, let pipeline,
+            syncDrawableSize(view)
+            guard view.drawableSize.width > 1,
+                  view.drawableSize.height > 1,
+                  let queue, let pipeline,
                   let drawable = view.currentDrawable,
                   let pass = view.currentRenderPassDescriptor
             else { return }
-            // Retains the CVMetalTexture (system kernel)
-            // until the GPU is done with it.
-            var retainedFrame: CVMetalTexture?
             if !failed {
-                retainedFrame = acquireFrame()
+                acquireFrame()
             }
             guard let commandBuffer = queue.makeCommandBuffer(),
                   let encoder = commandBuffer
@@ -2865,13 +2905,25 @@ private struct PanoramaView: UIViewRepresentable {
                     ? view.drawableSize.width
                         / view.drawableSize.height
                     : 1
+                // Rotation precomputed on CPU: the old
+                // shader ran sin/cos ×4 per pixel on top
+                // of atan2/asin. Matrix = Ry(yaw)·Rx(pitch)
+                // applied to the camera ray, matching the
+                // old pitch-then-yaw order.
+                let cp = Float(cos(pitch))
+                let sp = Float(sin(pitch))
+                let cy = Float(cos(yaw))
+                let sy = Float(sin(yaw))
                 var uniforms = Uniforms(
                     params: SIMD4<Float>(
-                        Float(yaw), Float(pitch),
-                        Float(tanHalf), Float(aspectRatio)),
+                        Float(tanHalf), Float(aspectRatio),
+                        0, 0),
                     uvRect: SIMD4<Float>(
                         Float(uv.minX), Float(uv.minY),
-                        Float(uv.width), Float(uv.height)))
+                        Float(uv.width), Float(uv.height)),
+                    rot0: SIMD4<Float>(cy, sp * sy, cp * sy, 0),
+                    rot1: SIMD4<Float>(0, cp, -sp, 0),
+                    rot2: SIMD4<Float>(-sy, sp * cy, cp * cy, 0))
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setFragmentTexture(texture, index: 0)
                 encoder.setFragmentBytes(
@@ -2883,9 +2935,11 @@ private struct PanoramaView: UIViewRepresentable {
                     vertexCount: 3)
             }
             encoder.endEncoding()
-            if let retainedFrame {
+            // Keep the CVMetalTexture alive until the GPU
+            // finishes sampling it.
+            if let retainedCVTexture {
                 commandBuffer.addCompletedHandler { _ in
-                    _ = retainedFrame
+                    _ = retainedCVTexture
                 }
             }
             commandBuffer.present(drawable)
@@ -2895,13 +2949,16 @@ private struct PanoramaView: UIViewRepresentable {
         private struct Uniforms {
             var params: SIMD4<Float>
             var uvRect: SIMD4<Float>
+            var rot0: SIMD4<Float>
+            var rot1: SIMD4<Float>
+            var rot2: SIMD4<Float>
         }
 
-        /// Refresh `texture` from the backend. Returns the
-        /// CVMetalTexture to retain for this frame on the
-        /// system-kernel path, nil otherwise.
-        private func acquireFrame() -> CVMetalTexture? {
-            guard let backend else { return nil }
+        /// Refresh `texture` from the backend, reusing
+        /// the existing Metal texture while the tap
+        /// re-vends the same pixel buffer.
+        private func acquireFrame() {
+            guard let backend else { return }
             if !hasBeenLive {
                 // First-frame deadline, only while playing
                 // and no switch is in flight (a paused /
@@ -2913,7 +2970,7 @@ private struct PanoramaView: UIViewRepresentable {
                         if now - since
                             > Self.firstFrameTimeout {
                             failCapture()
-                            return nil
+                            return
                         }
                     } else {
                         waitingSince = now
@@ -2933,7 +2990,13 @@ private struct PanoramaView: UIViewRepresentable {
                   let pixelBuffer =
                     provider.panoramaPixelBuffer(),
                   device != nil, let textureCache
-            else { return nil }
+            else { return }
+            if texture != nil,
+               textureBufferID
+                   == ObjectIdentifier(pixelBuffer) {
+                report(.live)
+                return
+            }
             var cvTexture: CVMetalTexture?
             let width = CVPixelBufferGetWidth(pixelBuffer)
             let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -2946,16 +3009,23 @@ private struct PanoramaView: UIViewRepresentable {
                   let cvTexture,
                   let metalTexture =
                     CVMetalTextureGetTexture(cvTexture)
-            else { return nil }
+            else { return }
             texture = metalTexture
+            textureBufferID = ObjectIdentifier(pixelBuffer)
+            retainedCVTexture = cvTexture
+            // Release the cache's hold on replaced frames
+            // so pooled buffers recycle instead of piling.
+            CVMetalTextureCacheFlush(textureCache, 0)
             report(.live)
-            return cvTexture
         }
 
         private static let shaderSource = """
         #include <metal_stdlib>
         using namespace metal;
-        struct Uniforms { float4 params; float4 uvRect; };
+        struct Uniforms {
+            float4 params; float4 uvRect;
+            float4 rot0; float4 rot1; float4 rot2;
+        };
         struct VOut {
             float4 position [[position]];
             float2 ndc;
@@ -2971,21 +3041,16 @@ private struct PanoramaView: UIViewRepresentable {
             VOut in [[stage_in]],
             texture2d<float> tex [[texture(0)]],
             constant Uniforms &u [[buffer(0)]]) {
-            float yaw = u.params.x;
-            float pitch = u.params.y;
-            float tanHalf = u.params.z;
-            float aspect = u.params.w;
-            float3 dir = normalize(float3(
+            float tanHalf = u.params.x;
+            float aspect = u.params.y;
+            float3 ray = normalize(float3(
                 in.ndc.x * aspect * tanHalf,
                 in.ndc.y * tanHalf, -1.0));
-            float cp = cos(pitch), sp = sin(pitch);
-            dir = float3(dir.x,
-                         dir.y * cp - dir.z * sp,
-                         dir.y * sp + dir.z * cp);
-            float cy = cos(yaw), sy = sin(yaw);
-            dir = float3(dir.x * cy + dir.z * sy,
-                         dir.y,
-                         -dir.x * sy + dir.z * cy);
+            // Ry(yaw)·Rx(pitch), precomputed on CPU.
+            float3 dir = float3(
+                dot(u.rot0.xyz, ray),
+                dot(u.rot1.xyz, ray),
+                dot(u.rot2.xyz, ray));
             float lon = atan2(dir.x, -dir.z);
             float lat = asin(clamp(dir.y, -1.0, 1.0));
             float2 uv = float2(

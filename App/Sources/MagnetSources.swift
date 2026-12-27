@@ -351,6 +351,30 @@ enum LTXClient {
                                   name: $0.value) }
     }
 
+
+    static func fetchViaBackend(path: String)
+        async throws -> String {
+        var comps = URLComponents(
+            string: AdminBackend.baseURLString
+                + "/api/javdb/page")
+        comps?.queryItems = [
+            URLQueryItem(name: "path", value: path)]
+        guard let url = comps?.url else {
+            throw invalidBase()
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 25
+        let (data, resp) = try await URLSession.shared
+            .data(for: req)
+        guard (resp as? HTTPURLResponse)?
+            .statusCode == 200,
+              let body = String(
+                data: data, encoding: .utf8),
+              body.contains("<html")
+        else { throw invalidBase() }
+        return body
+    }
+
     static func list(source: VideoSource,
                      categoryID: String, page: Int)
         async throws
@@ -1143,6 +1167,17 @@ enum JavDBClient {
             hosts.insert(
                 host,
                 at: customDomain == nil ? 0 : 1)
+        }
+        // Backend proxy first: user proxies are
+        // region-blocked on every JavDB domain, the
+        // admin server is not (anonymous fetch, no
+        // captcha bypass). Direct rotation below is
+        // the fallback when the backend is down.
+        if let body = try? await fetchViaBackend(
+            path: path),
+           !isRegionBlocked(html: body),
+           accept?(body) ?? true {
+            return body
         }
         guard !hosts.isEmpty else { throw invalidBase() }
         var regionTried: [String] = []

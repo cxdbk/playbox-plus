@@ -101,6 +101,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/config":
             src = [s for s in sorted(d["sources"], key=lambda x: x.get("sort", 0)) if s.get("enabled")]
             return self.json(200, {"ok": True, "sources": src, "updated": d.get("updated", 0)})
+        if p == "/api/javdb/page": return self.javdb_page(q)
         if p == "/api/announcements":
             ann = [a for a in d["announcements"] if a.get("enabled")]
             return self.json(200, {"ok": True, "announcements": ann})
@@ -124,6 +125,40 @@ class H(BaseHTTPRequestHandler):
                     "image/png" if name.endswith(".png") else "text/plain; charset=utf-8"
             with open(fp, "rb") as f: return self.send_body(200, f.read(), ctype)
         return self.json(404, {"ok": False, "error": "not found"})
+
+
+    # JavDB backend proxy: server fetches javdb.com
+    # (user proxies are region-blocked; server is not).
+    # Anonymous only, fixed host, whitelisted paths,
+    # cached, rate-limited. No captcha bypass, no
+    # stored login cookie.
+    JAVDB_CACHE = {}
+    def javdb_page(self, q):
+        path = (q.get("path") or [""])[0]
+        if not re.fullmatch(r"/(search\?q=[^&]{1,80}&f=all|v/[A-Za-z0-9_-]{1,32}|censored(\?page=\d{1,3})?|uncensored(\?page=\d{1,3})?|\?page=\d{1,3})?", path):
+            return self.json(400, {"ok": False, "error": "bad path"})
+        ip = self.headers.get("CF-Connecting-IP") or self.client_address[0]
+        now = time.time()
+        RATE.setdefault("javdb:"+ip, [])
+        RATE["javdb:"+ip] = [t for t in RATE["javdb:"+ip] if now-t < 60]
+        if len(RATE["javdb:"+ip]) >= 30:
+            return self.json(429, {"ok": False, "error": "too many"})
+        RATE["javdb:"+ip].append(now)
+        hit = self.JAVDB_CACHE.get(path)
+        if hit and now-hit[0] < 600:
+            return self.send_body(200, hit[1], "text/html; charset=utf-8")
+        req = urllib.request.Request("https://javdb.com"+path, headers={
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Mobile/15E148 Safari/604.1",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Cookie": "over18=1"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                body = r.read(2*1024*1024)
+        except Exception as e:
+            return self.json(502, {"ok": False, "error": str(e)[:120]})
+        self.JAVDB_CACHE[path] = (now, body)
+        if len(self.JAVDB_CACHE) > 200: self.JAVDB_CACHE.clear()
+        return self.send_body(200, body, "text/html; charset=utf-8")
 
     def admin_html(self, d):
         src = ""

@@ -86,6 +86,11 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     private var lastTapBuffer: CVPixelBuffer?
     private var tapRenderScheduled = false
     private var lastTapRenderAt: TimeInterval = 0
+    /// Measured SW-render cost; the schedule interval
+    /// adapts to it so a slow render cannot saturate
+    /// every core and starve the decoder (mpv VR非常卡:
+    /// fixed 60fps scheduling of a ~40ms render).
+    private var tapRenderCost: TimeInterval = 0
     /// "bgr0" for MPV_RENDER_PARAM_SW_FORMAT, allocated
     /// once instead of strdup/free per rendered frame.
     private var tapFormat: [CChar] = [98, 103, 114, 48, 0]
@@ -200,6 +205,11 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             // Presentation is driven by our render calls at
             // panorama draw rate, not by a display vsync.
             setOption(handle, "video-sync", "audio")
+            // SW render scales 4K equirect down on CPU
+            // every frame; fast-bilinear is the cheapest
+            // scaler and the FOV slice hides the quality
+            // difference.
+            setOption(handle, "sws-scaler", "fast-bilinear")
         } else {
             // Hand mpv the metal layer to render into (wid
             // option). MPV_FORMAT_INT64 wants an int64_t*: pass
@@ -356,9 +366,16 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         let now = CACurrentMediaTime()
         tapStateLock.lock()
         let latest = lastTapBuffer
+        // At most 60fps, and never faster than the
+        // render itself can sustain (interval >= cost,
+        // floored at 20fps): drag stays 60fps in the
+        // shader, frame updates degrade gracefully
+        // instead of choking playback.
+        let interval = min(1.0 / 20.0,
+                           max(1.0 / 60.0, tapRenderCost))
         let due = !tapRenderScheduled
             && (latest == nil
-                || now - lastTapRenderAt >= 1.0 / 60.0)
+                || now - lastTapRenderAt >= interval)
         if due { tapRenderScheduled = true }
         tapStateLock.unlock()
         if due {
@@ -374,6 +391,15 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// scheduled before teardown sees a nil context and
     /// drops out.
     private func renderTapFrame() {
+        let renderStartedAt = CACurrentMediaTime()
+        defer {
+            let cost = CACurrentMediaTime() - renderStartedAt
+            tapStateLock.lock()
+            tapRenderCost = tapRenderCost == 0
+                ? cost
+                : tapRenderCost * 0.7 + cost * 0.3
+            tapStateLock.unlock()
+        }
         defer {
             tapStateLock.lock()
             tapRenderScheduled = false

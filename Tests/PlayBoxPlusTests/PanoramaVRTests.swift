@@ -104,15 +104,66 @@ final class PanoramaVRTests: XCTestCase {
 
     // MARK: - Performance caps
 
-    func testTapSizeCappedAt2560() {
+    func testTapSizeCappedAt2048() {
         let big = panoramaTapSize(videoWidth: 3840,
                                   videoHeight: 1920)
-        XCTAssertEqual(big.width, 2560)
-        XCTAssertEqual(big.height, 1280)
+        XCTAssertEqual(big.width, 2048)
+        XCTAssertEqual(big.height, 1024)
         let small = panoramaTapSize(videoWidth: 1280,
                                     videoHeight: 640)
         XCTAssertEqual(small.width, 1280)
         XCTAssertEqual(small.height, 640)
+    }
+
+    /// VLC vmem: libvlc may display the same picture
+    /// twice (paused redraw); the repeat must not
+    /// over-release lockBuffer's retain (VLC VR闪退).
+    func testVMemDoubleDisplayDoesNotOverRelease() {
+        let tap = VLCVMemTap()
+        var chroma: [CChar] = [0, 0, 0, 0]
+        var width: UInt32 = 3840
+        var height: UInt32 = 1920
+        var pitches: [UInt32] = [9, 9, 9, 9]
+        var lines: [UInt32] = [9, 9, 9, 9]
+        let count = chroma.withUnsafeMutableBufferPointer {
+            chromaBuffer in
+            pitches.withUnsafeMutableBufferPointer {
+                pitchBuffer in
+                lines.withUnsafeMutableBufferPointer {
+                    lineBuffer in
+                    tap.setupFormat(
+                        chroma: chromaBuffer.baseAddress,
+                        width: &width, height: &height,
+                        pitches: pitchBuffer.baseAddress,
+                        lines: lineBuffer.baseAddress)
+                }
+            }
+        }
+        XCTAssertEqual(count, 3)
+        // RV32, capped size, other planes cleared.
+        XCTAssertEqual(chroma, [82, 86, 51, 50])
+        XCTAssertEqual(width, 2048)
+        XCTAssertEqual(height, 1024)
+        XCTAssertEqual(Array(pitches[1...]), [0, 0, 0])
+        XCTAssertEqual(Array(lines[1...]), [0, 0, 0])
+        var planes: [UnsafeMutableRawPointer?] =
+            [nil, nil, nil, nil]
+        let picture = planes.withUnsafeMutableBufferPointer {
+            tap.lockBuffer(planes: $0.baseAddress)
+        }
+        XCTAssertNotNil(picture)
+        XCTAssertNotNil(planes[0])
+        XCTAssertNil(planes[1])
+        tap.unlockBuffer(picture: picture)
+        tap.display(picture: picture)
+        XCTAssertTrue(tap.hasFrame)
+        // Repeat display/unlock of the retired picture:
+        // no-ops, no over-release, frame stays.
+        tap.display(picture: picture)
+        tap.unlockBuffer(picture: picture)
+        XCTAssertTrue(tap.hasFrame)
+        tap.invalidate()
+        XCTAssertFalse(tap.hasFrame)
     }
 
     func testDrawableSizeCappedForIPad() {

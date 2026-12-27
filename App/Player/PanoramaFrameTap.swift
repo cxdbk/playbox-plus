@@ -130,11 +130,14 @@ final class BGRAPixelBufferPool {
 func panoramaTapSize(videoWidth: Int,
                      videoHeight: Int) -> (width: Int,
                                             height: Int) {
-    // 1920, not 2048: the mpv SW render / VLC vmem
-    // conversion is CPU work per pixel, and a 90° FOV
-    // slice of a 1920-wide equirect is ~480px across —
-    // already past the capped drawable's needs.
-    let maxWidth = 2560
+    // 2048: the mpv SW render / VLC vmem conversion is
+    // CPU work per pixel. 2560 (1.8.111, for画质) made
+    // mpv VR非常卡 and VLC VR crash on device — the
+    // conversion saturated the CPU / memory bandwidth
+    // next to a 4K hardware decode. 2048 is 36% fewer
+    // pixels; a 90° FOV slice is ~512px across, still
+    // past the capped drawable's needs.
+    let maxWidth = 2048
     guard videoWidth > 0, videoHeight > 0 else { return (0, 0) }
     var width = videoWidth
     var height = videoHeight
@@ -219,8 +222,13 @@ final class VLCVMemTap {
             videoWidth: Int(width.pointee),
             videoHeight: Int(height.pointee))
         guard size.width > 0, size.height > 0 else { return 0 }
-        // FourCC, not NUL-terminated: "BGRA".
-        let fourCC: [CChar] = [66, 71, 82, 65]
+        // FourCC, not NUL-terminated. "RV32" is libvlc's
+        // documented vmem chroma (BGRX in memory on
+        // little-endian, matching our BGRA pool; alpha is
+        // undefined and the shader forces it to 1).
+        // "BGRA" is not a vmem chroma libvlc negotiates —
+        // opening VR on VLC crashed immediately.
+        let fourCC: [CChar] = [82, 86, 51, 50]
         for index in 0..<4 { chroma[index] = fourCC[index] }
         lock.lock()
         negotiatedSize = CGSize(width: size.width,
@@ -233,6 +241,13 @@ final class VLCVMemTap {
         height.pointee = UInt32(size.height)
         pitches[0] = UInt32(pitch)
         lines[0] = UInt32(size.height)
+        // Single-plane format: clear the rest of the
+        // tables so libvlc never reads uninitialised
+        // pitch/line values for planes 1-3.
+        for index in 1..<4 {
+            pitches[index] = 0
+            lines[index] = 0
+        }
         return 3
     }
 
@@ -253,12 +268,27 @@ final class VLCVMemTap {
         planes: UnsafeMutablePointer<UnsafeMutableRawPointer?>?)
         -> UnsafeMutableRawPointer? {
         guard let planes else { return nil }
+        for index in 0..<4 { planes[index] = nil }
         lock.lock()
         let size = negotiatedSize
-        let buffer = size.width > 0
+        var buffer = size.width > 0
             ? pool.makeBuffer(width: Int(size.width),
                               height: Int(size.height))
             : nil
+        if buffer == nil {
+            // Pool exhausted under memory pressure (4K
+            // decode + two backends alive during the VR
+            // recreate): hand libvlc the latest frame's
+            // buffer to overwrite instead of a nil plane,
+            // which it would write through and crash.
+            // Tearing for one frame beats闪退.
+            if let latest,
+               CVPixelBufferGetWidth(latest) == Int(size.width),
+               CVPixelBufferGetHeight(latest)
+                   == Int(size.height) {
+                buffer = latest
+            }
+        }
         lock.unlock()
         guard let buffer else { return nil }
         CVPixelBufferLockBaseAddress(buffer, [])
@@ -287,6 +317,14 @@ final class VLCVMemTap {
     /// its contents cannot be recycled under the renderer.
     func unlockBuffer(picture: UnsafeMutableRawPointer?) {
         guard let picture else { return }
+        // Only unlock pictures lockBuffer actually handed
+        // out and display/cleanup have not retired: a
+        // stray unlock for a retired picture would deref
+        // a released buffer.
+        lock.lock()
+        let known = inFlight.contains(picture)
+        lock.unlock()
+        guard known else { return }
         let buffer = Unmanaged<CVPixelBuffer>
             .fromOpaque(picture).takeUnretainedValue()
         CVPixelBufferUnlockBaseAddress(buffer, [])
@@ -296,10 +334,19 @@ final class VLCVMemTap {
     /// publish it as the panorama source.
     func display(picture: UnsafeMutableRawPointer?) {
         guard let picture else { return }
+        lock.lock()
+        // libvlc can display the same picture again
+        // (paused redraw, first-frame repeat on seek).
+        // Only the first display owns lockBuffer's
+        // retain; a repeat must not release it again —
+        // that over-release crashed VLC VR on open.
+        guard inFlight.contains(picture) else {
+            lock.unlock()
+            return
+        }
+        inFlight.removeAll { $0 == picture }
         let buffer = Unmanaged<CVPixelBuffer>
             .fromOpaque(picture).takeUnretainedValue()
-        lock.lock()
-        inFlight.removeAll { $0 == picture }
         latest = buffer
         lock.unlock()
         // Balance lockBuffer's passRetained; `latest` now
@@ -493,7 +540,7 @@ enum VLCVMemInstaller {
                     .release()
                 return nil
             }
-            "BGRA".withCString { chroma in
+            "RV32".withCString { chroma in
                 setFormat(playerPointer, chroma,
                           UInt32(width), UInt32(height),
                           UInt32(pitch))

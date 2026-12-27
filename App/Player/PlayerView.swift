@@ -346,8 +346,15 @@ struct PlayerView: View {
             }
         }
         .overlay(alignment: .bottom) {
+            // Keep the bottom bar on a kernel error too
+            // (CI #121): hiding it removed rate/aspect/
+            // fullscreen exactly when the user needs a way
+            // out, and after switching back to a working
+            // kernel the bar only returned once the new
+            // backend produced picture. The error card is
+            // centred, the bar is its own bottom strip.
             if controlsVisible, !locked,
-               resolveError == nil, controller.errorText == nil {
+               resolveError == nil {
                 bottomBar
             }
         }

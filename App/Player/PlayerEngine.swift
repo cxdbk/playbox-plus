@@ -260,6 +260,14 @@ final class PlayerController: ObservableObject {
     @Published private(set) var switchingToLabel = ""
     private(set) var incomingBackend: PlayerBackend?
     private var incomingKernel: PlayerKernel?
+    /// Latest kernel requested while a switch was already in
+    /// flight (CI #121: tapping 系统内核 while the mpv switch
+    /// was still loading was silently dropped by the
+    /// isSwitchingKernel guard, so the player stayed on the
+    /// errored/loading kernel and the bottom bar — rate menu
+    /// included — never came back). Queued, not dropped: run
+    /// it as soon as the in-flight switch settles.
+    private var pendingKernel: PlayerKernel?
     private var switchStartedAt = Date()
     private var wasPlayingBeforeSwitch = false
     private var noPictureSince: Date?
@@ -330,7 +338,11 @@ final class PlayerController: ObservableObject {
     }
 
     func switchKernel(_ next: PlayerKernel) {
-        guard let url, !isSwitchingKernel else { return }
+        guard let url else { return }
+        if isSwitchingKernel {
+            pendingKernel = next
+            return
+        }
         autoMode = next == .auto
         let resolved = autoMode
             ? PlayerKernel.resolved(url: url, title: title) : next
@@ -397,6 +409,7 @@ final class PlayerController: ObservableObject {
             else { incoming.pause() }
             old?.teardown()
             objectWillChange.send()
+            drainPendingKernel()
         } else if incoming.errorText != nil
                     || Date().timeIntervalSince(switchStartedAt) > 10 {
             incoming.teardown()
@@ -406,7 +419,16 @@ final class PlayerController: ObservableObject {
             stallHint = "内核切换失败，已恢复原内核"
             if wasPlayingBeforeSwitch { backend?.play() }
             objectWillChange.send()
+            drainPendingKernel()
         }
+    }
+
+    private func drainPendingKernel() {
+        guard let pending = pendingKernel else { return }
+        pendingKernel = nil
+        // switchKernel itself no-ops when the queued kernel
+        // resolves to the one now active.
+        switchKernel(pending)
     }
 
     private func activate(_ kernel: PlayerKernel, startAt: Double) {
@@ -620,6 +642,8 @@ final class PlayerController: ObservableObject {
         timer = nil
         incomingBackend?.teardown()
         incomingBackend = nil
+        incomingKernel = nil
+        pendingKernel = nil
         isSwitchingKernel = false
         backend?.teardown()
         backend = nil

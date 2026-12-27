@@ -382,11 +382,20 @@ final class SmokeUITests: XCTestCase {
         if let system = hittableMenuItem(app, "player-kernel-system") {
             system.tap()
         } else {
-            // Never leave a menu open: the next tap would only
-            // dismiss it instead of opening the rate menu.
+            // Never leave a panel open: the next tap would
+            // only dismiss it instead of opening the rate
+            // menu. Tap the dim layer lower-left, clear of
+            // the card (CI #120), and prove it closed.
             app.coordinate(withNormalizedOffset:
-                CGVector(dx: 0.5, dy: 0.5)).tap()
-            Thread.sleep(forTimeInterval: 0.6)
+                CGVector(dx: 0.08, dy: 0.82)).tap()
+            let kernelPanelGone = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == false"),
+                object: element(app, "player-kernel-notes"))
+            XCTAssertEqual(
+                XCTWaiter().wait(for: [kernelPanelGone],
+                                 timeout: 5),
+                .completed,
+                "kernel panel should close")
         }
 
         // mpv kernel switch (v1.8.19): manual mpv must either
@@ -413,12 +422,29 @@ final class SmokeUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 1)
         } else {
             app.coordinate(withNormalizedOffset:
-                CGVector(dx: 0.5, dy: 0.5)).tap()
-            Thread.sleep(forTimeInterval: 0.6)
+                CGVector(dx: 0.08, dy: 0.82)).tap()
+            let kernelPanelGone = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == false"),
+                object: element(app, "player-kernel-notes"))
+            XCTAssertEqual(
+                XCTWaiter().wait(for: [kernelPanelGone],
+                                 timeout: 5),
+                .completed,
+                "kernel panel should close")
         }
-
+        // CI #121: rate menu never appeared within 5s after
+        // mpv -> system. The switch back can queue behind
+        // the in-flight mpv switch (10s timeout) and the
+        // error state used to hide the bottom bar entirely.
+        // Wait for any switching indicator to settle, then
+        // give the bar a realistic window.
+        let switchingGone = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"),
+            object: element(app, "player-switching"))
+        _ = XCTWaiter().wait(for: [switchingGone], timeout: 15)
+        screenshot(app, "07-rate-before")
         let rate = element(app, "player-rate-menu")
-        XCTAssertTrue(rate.waitForExistence(timeout: 5),
+        XCTAssertTrue(rate.waitForExistence(timeout: 15),
                       "rate menu should exist")
         rate.tap()
         let rate15 = hittableMenuItem(app, "player-rate-1.5")

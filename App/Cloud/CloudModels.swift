@@ -162,7 +162,35 @@ enum CloudFileDownloader {
     private static let pendingKey = "pb-bg-downloads"
     private static var backgroundCompletion:
         [String: () -> Void] = [:]
+    /// Identifiers with a live session in this process
+    /// (runner-owned or reconnected). Creating a second
+    /// URLSession with the same background identifier makes
+    /// BOTH delegates receive didFinishDownloadingTo for
+    /// the same CFNetworkDownload tmp file: the first moves
+    /// it into place, the second then fails opening it
+    /// ("couldn't be opened because you don't have
+    /// permission to view it") and the queue reports a
+    /// 100% download as failed even though the file landed
+    /// (真机 8.2GB). One session per identifier, ever.
+    private static var liveIdentifiers: Set<String> = []
     private static let lock = NSLock()
+
+    /// Claim the right to own the session for `identifier`.
+    /// False when another session already owns it here.
+    static func claimSession(identifier: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if liveIdentifiers.contains(identifier) {
+            return false
+        }
+        liveIdentifiers.insert(identifier)
+        return true
+    }
+
+    static func releaseSession(identifier: String) {
+        lock.lock()
+        liveIdentifiers.remove(identifier)
+        lock.unlock()
+    }
 
     static func download(
         request: URLRequest, to destination: URL,
@@ -203,9 +231,18 @@ enum CloudFileDownloader {
     }
 
     private static func reconnect(identifier: String) {
+        // reconnectPending() at launch and
+        // handleBackgroundEvents() right after it both land
+        // here; only the first may create the session.
+        guard claimSession(identifier: identifier) else {
+            return
+        }
         guard let record = pending()[identifier],
               let destination = record["destination"]
-                .map(resolvedDestination) else { return }
+                .map(resolvedDestination) else {
+            releaseSession(identifier: identifier)
+            return
+        }
         let delegate = DownloadDelegate(
             identifier: identifier, destination: destination,
             expectedSize: Int64(record["expected"] ?? "") ?? 0,
@@ -368,6 +405,12 @@ private final class DownloadRunner: @unchecked Sendable {
 
     private func attempt() async throws {
         let identifier = "pb-dl-" + UUID().uuidString
+        _ = CloudFileDownloader.claimSession(
+            identifier: identifier)
+        defer {
+            CloudFileDownloader.releaseSession(
+                identifier: identifier)
+        }
         CloudFileDownloader.registerPending(
             identifier: identifier, destination: destination,
             expectedSize: expectedSize)
@@ -483,7 +526,27 @@ private final class DownloadRunner: @unchecked Sendable {
 /// fresh, then Application Support) so a 100% download is
 /// never lost. Returns where the file actually landed.
 enum DownloadLanding {
-    static func land(tmp: URL, destination: URL) throws -> URL {
+    /// Serializes landing across delegates: if two ever
+    /// race for the same tmp file, the second runs after
+    /// the first and sees the file already at destination
+    /// instead of failing to open the moved tmp.
+    private static let landLock = NSLock()
+
+    static func land(tmp: URL, destination: URL,
+                     expectedSize: Int64 = 0) throws -> URL {
+        landLock.lock()
+        defer { landLock.unlock() }
+        // Another delegate already landed this download:
+        // tmp is gone/unreadable but the destination holds
+        // the full file. That is success, not permission
+        // failure.
+        if !FileManager.default.isReadableFile(
+            atPath: tmp.path),
+           let landed = alreadyLanded(
+               destination: destination,
+               expectedSize: expectedSize) {
+            return landed
+        }
         // Re-activate security scope in case the destination
         // is (or becomes) a mounted/bookmarked folder; for
         // sandbox paths this returns false and is a no-op.
@@ -513,6 +576,11 @@ enum DownloadLanding {
                 $0.appendingPathComponent(
                     destination.lastPathComponent)
             }
+            if let landed = alreadyLanded(
+                destination: destination,
+                expectedSize: expectedSize) {
+                return landed
+            }
             for target in candidates {
                 if let landed = try? land(tmp: tmp, at: target) {
                     AppLog.log(
@@ -532,6 +600,37 @@ enum DownloadLanding {
                     + "（\(primaryError.localizedDescription)）。"
                     + "请检查存储空间后重新下载"])
         }
+    }
+
+    /// Destination (or a uniquified sibling from an earlier
+    /// fallback landing) already holds the complete file.
+    private static func alreadyLanded(
+        destination: URL, expectedSize: Int64) -> URL? {
+        let fm = FileManager.default
+        var candidates = [destination]
+        let dir = destination.deletingLastPathComponent()
+        let base = destination.deletingPathExtension()
+            .lastPathComponent
+        let ext = destination.pathExtension
+        for n in 1...3 {
+            candidates.append(dir.appendingPathComponent(
+                ext.isEmpty ? "\(base)-\(n)"
+                    : "\(base)-\(n).\(ext)"))
+        }
+        for candidate in candidates {
+            guard let attrs = try? fm.attributesOfItem(
+                atPath: candidate.path),
+                  let size = attrs[.size] as? NSNumber
+            else { continue }
+            if expectedSize > 0 {
+                if size.int64Value == expectedSize {
+                    return candidate
+                }
+            } else if size.int64Value > 0 {
+                return candidate
+            }
+        }
+        return nil
     }
 
     private static func fallbackDirectories(
@@ -582,11 +681,48 @@ enum DownloadLanding {
             // Move can refuse across volumes / protection
             // classes where a copy still works. The tmp file
             // only lives until the delegate returns, so copy
-            // synchronously here.
-            try fm.copyItem(at: tmp, to: target)
+            // synchronously here. Chunked stream copy is the
+            // last resort (8GB files must not load into RAM);
+            // it also stamps a protection class the app can
+            // read while the device is locked after first
+            // unlock, so playback never hits permission walls.
+            do {
+                try fm.copyItem(at: tmp, to: target)
+            } catch {
+                try streamCopy(from: tmp, to: target)
+            }
             try? fm.removeItem(at: tmp)
         }
+        try? fm.setAttributes(
+            [.protectionKey:
+                FileProtectionType
+                    .completeUntilFirstUserAuthentication],
+            ofItemAtPath: target.path)
         return target
+    }
+
+    private static func streamCopy(from tmp: URL,
+                                   to target: URL) throws {
+        let fm = FileManager.default
+        guard fm.createFile(atPath: target.path,
+                            contents: nil) else {
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileWriteNoPermissionError,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "无法创建目标文件"])
+        }
+        let reader = try FileHandle(forReadingFrom: tmp)
+        defer { try? reader.close() }
+        let writer = try FileHandle(forWritingTo: target)
+        defer { try? writer.close() }
+        while true {
+            let chunk = try reader.read(
+                upToCount: 8 * 1024 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            try writer.write(contentsOf: chunk)
+        }
+        try writer.synchronize()
     }
 
     private static func ensureWritableDirectory(_ dir: URL)
@@ -692,7 +828,8 @@ private final class DownloadDelegate: NSObject,
             // fallback) before returning: the system deletes
             // the CFNetworkDownload tmp file afterwards.
             let landed = try DownloadLanding.land(
-                tmp: location, destination: destination)
+                tmp: location, destination: destination,
+                expectedSize: expectedSize)
             if landed.standardizedFileURL
                 != destination.standardizedFileURL {
                 AppLog.log(
@@ -732,6 +869,8 @@ private final class DownloadDelegate: NSObject,
     func urlSessionDidFinishEvents(
         forBackgroundURLSession session: URLSession) {
         CloudFileDownloader.finishBackgroundEvents(
+            identifier: identifier)
+        CloudFileDownloader.releaseSession(
             identifier: identifier)
         session.finishTasksAndInvalidate()
     }

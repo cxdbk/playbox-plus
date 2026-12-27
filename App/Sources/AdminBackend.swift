@@ -90,7 +90,8 @@ struct AdminRemoteSource: Equatable, Decodable, Sendable {
 
     init(id: String, name: String, type: String,
          url: String, note: String, sort: Int = 0,
-         enabled: Bool = true) {
+         enabled: Bool = true,
+         mirrors: [String] = []) {
         self.id = id
         self.name = name
         self.type = type

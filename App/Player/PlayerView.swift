@@ -3179,13 +3179,22 @@ private struct PanoramaView: UIViewRepresentable {
             if diagNow - diagSince >= 2 {
                 let fps = Double(diagFrames)
                     / (diagNow - diagSince)
-                AppLog.log(
-                    "VR panorama \(width)x\(height) "
-                    + "\(isNV12 ? "NV12-GPU" : "BGRA") "
-                    + "backend=\(backend.map { String(describing: type(of: $0)) } ?? "?") "
-                    + "thermal=\(ProcessInfo.processInfo.thermalState.rawValue) "
-                    + "present \(Int(fps.rounded()))fps",
-                    category: "player")
+                let backendName: String
+                if let backend {
+                    backendName = String(
+                        describing: type(of: backend))
+                } else {
+                    backendName = "?"
+                }
+                let thermal = ProcessInfo.processInfo
+                    .thermalState.rawValue
+                let format = isNV12 ? "NV12-GPU" : "BGRA"
+                var diag = "VR panorama "
+                diag += "\(width)x\(height) \(format) "
+                diag += "backend=\(backendName) "
+                diag += "thermal=\(thermal) "
+                diag += "present \(Int(fps.rounded()))fps"
+                AppLog.log(diag, category: "player")
                 diagFrames = 0
                 diagSince = diagNow
             }

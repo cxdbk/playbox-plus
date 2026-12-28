@@ -414,3 +414,27 @@ final class VRKernelRouteTests: XCTestCase {
             VRKernelRoute.route(codec: ""), .systemGPU)
     }
 }
+
+final class PinchZoomTests: XCTestCase {
+    func testScaleClamps() {
+        XCTAssertEqual(ZoomMath.clampedScale(0.5), 1)
+        XCTAssertEqual(ZoomMath.clampedScale(2), 2)
+        XCTAssertEqual(ZoomMath.clampedScale(9), 4)
+    }
+
+    func testOffsetClampsToOverflow() {
+        let size = CGSize(width: 400, height: 800)
+        // 2x: overflow half is 200 x 400.
+        XCTAssertEqual(
+            ZoomMath.clampedOffset(
+                CGSize(width: 999, height: -999),
+                scale: 2, viewSize: size),
+            CGSize(width: 200, height: -400))
+        // 1x: no pan allowed.
+        XCTAssertEqual(
+            ZoomMath.clampedOffset(
+                CGSize(width: 50, height: 50),
+                scale: 1, viewSize: size),
+            .zero)
+    }
+}

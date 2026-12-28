@@ -195,6 +195,14 @@ struct PlayerView: View {
     /// not resume afterwards: its cumulative translation
     /// would jump the viewpoint / scrub position.
     @State private var vrSuppressDrag = false
+    /// Normal (non-VR) pinch zoom: scale 1...4, kept
+    /// after release, one-finger drag pans the enlarged
+    /// picture, double-tap resets (double-tap seek/pause
+    /// only applies at 1x, so the two never conflict).
+    @State private var zoomScale: CGFloat = 1
+    @State private var zoomOffset: CGSize = .zero
+    @State private var pinchAnchorScale: CGFloat?
+    @State private var zoomPanAnchorOffset: CGSize?
     @State private var autoAdvancedFrom = -1
     @State private var subtitleTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
@@ -256,6 +264,8 @@ struct PlayerView: View {
                 BackendView(backend: incoming, hasPicture: false)
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity)
+                    .scaleEffect(vrEnabled ? 1 : zoomScale)
+                    .offset(vrEnabled ? .zero : zoomOffset)
                     .ignoresSafeArea()
             }
             if let backend = controller.backend {
@@ -263,6 +273,8 @@ struct PlayerView: View {
                             hasPicture: controller.hasVideoOutput)
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity)
+                    .scaleEffect(vrEnabled ? 1 : zoomScale)
+                    .offset(vrEnabled ? .zero : zoomOffset)
                     .ignoresSafeArea()
                 if vrEnabled {
                     // 360 panorama layer over the backend
@@ -811,7 +823,8 @@ struct PlayerView: View {
         GestureLayer(
             lockZoneActive: controlsVisible || locked,
             onSingleTap: {
-                guard !locked, vrPinchAnchorFOV == nil
+                guard !locked, vrPinchAnchorFOV == nil,
+                      pinchAnchorScale == nil
                 else { return }
                 withAnimation(.easeInOut(duration: 0.2)) {
                     controlsVisible.toggle()
@@ -819,8 +832,18 @@ struct PlayerView: View {
                 if controlsVisible { scheduleHideControls() }
             },
             onDoubleTap: { x in
-                guard !locked, vrPinchAnchorFOV == nil
+                guard !locked, vrPinchAnchorFOV == nil,
+                      pinchAnchorScale == nil
                 else { return }
+                // Zoomed in: double-tap resets the picture
+                // instead of seek/pause. At 1x the old
+                // left/right seek, centre pause applies.
+                if !vrEnabled, zoomScale > 1.01 {
+                    resetZoom(animated: true)
+                    flashHUD("画面已复位")
+                    scheduleHideControls()
+                    return
+                }
                 let width = UIScreen.main.bounds.width
                 if x < width / 3 {
                     seekFlashHUD(by: -10)
@@ -834,7 +857,8 @@ struct PlayerView: View {
                 // Only the start is blocked while pinching:
                 // the end must always restore the rate.
                 guard !locked else { return }
-                if began, vrPinchAnchorFOV != nil { return }
+                if began, (vrPinchAnchorFOV != nil
+                    || pinchAnchorScale != nil) { return }
                 if began {
                     boostRate = controller.rate
                     controller.setRate(2)
@@ -851,27 +875,55 @@ struct PlayerView: View {
                         "倍速 \(String(format: "%g", previous))x")
                 }
             },
-            onPinch: { scale, _, ended in
-                guard vrEnabled, !locked else {
+            onPinch: { scale, viewSize, ended in
+                guard !locked else {
                     vrPinchAnchorFOV = nil
+                    pinchAnchorScale = nil
                     if ended { vrSuppressDrag = false }
                     return
                 }
-                if vrPinchAnchorFOV == nil {
-                    vrPinchAnchorFOV = vrFOV
-                    // Pinch takes over: cancel any in-flight
-                    // drag without committing its scrub, and
-                    // swallow the rest of that pan.
+                if vrEnabled {
+                    // VR panorama: pinch changes FOV.
+                    if vrPinchAnchorFOV == nil {
+                        vrPinchAnchorFOV = vrFOV
+                        dragAnchor = nil
+                        scrubPreview = nil
+                        vrSuppressDrag = true
+                    }
+                    if let anchorFOV = vrPinchAnchorFOV {
+                        // Pinch out = zoom in = narrower FOV.
+                        vrFOV = VRMath.clampedFOV(
+                            anchorFOV / Double(scale))
+                    }
+                    if ended { vrPinchAnchorFOV = nil }
+                    return
+                }
+                // Normal playback: pinch zooms the picture,
+                // kept after release.
+                if pinchAnchorScale == nil {
+                    pinchAnchorScale = zoomScale
                     dragAnchor = nil
                     scrubPreview = nil
+                    zoomPanAnchorOffset = nil
                     vrSuppressDrag = true
                 }
-                if let anchorFOV = vrPinchAnchorFOV {
-                    // Pinch out = zoom in = narrower FOV.
-                    vrFOV = VRMath.clampedFOV(
-                        anchorFOV / Double(scale))
+                if let anchor = pinchAnchorScale {
+                    zoomScale = ZoomMath.clampedScale(
+                        anchor * scale)
+                    zoomOffset = ZoomMath.clampedOffset(
+                        zoomOffset, scale: zoomScale,
+                        viewSize: viewSize)
                 }
-                if ended { vrPinchAnchorFOV = nil }
+                if ended {
+                    pinchAnchorScale = nil
+                    if zoomScale < 1.05 {
+                        resetZoom(animated: true)
+                    } else {
+                        flashHUD(String(
+                            format: "画面 %.1fx · 双击复位",
+                            Double(zoomScale)))
+                    }
+                }
             },
             onDrag: { translation, start, viewSize, ended in
                 guard !locked else { return }
@@ -881,6 +933,25 @@ struct PlayerView: View {
                         dragAnchor = nil
                         scrubPreview = nil
                     }
+                    return
+                }
+                // Zoomed picture: one-finger drag pans it
+                // (scrub/brightness/volume return at 1x).
+                if !vrEnabled, zoomScale > 1.01 {
+                    if zoomPanAnchorOffset == nil {
+                        zoomPanAnchorOffset = zoomOffset
+                    }
+                    if let anchor = zoomPanAnchorOffset {
+                        zoomOffset = ZoomMath.clampedOffset(
+                            CGSize(
+                                width: anchor.width
+                                    + translation.width,
+                                height: anchor.height
+                                    + translation.height),
+                            scale: zoomScale,
+                            viewSize: viewSize)
+                    }
+                    if ended { zoomPanAnchorOffset = nil }
                     return
                 }
                 if ended, shortDramaMode, !vrEnabled,
@@ -1264,6 +1335,7 @@ struct PlayerView: View {
     private var aspectButton: some View {
         Button {
             let next = controller.aspect.next
+            resetZoom(animated: false)
             controller.setAspect(next)
             PBHaptics.tap()
             flashHUD("画面比例：\(next.label)")
@@ -2153,6 +2225,7 @@ struct PlayerView: View {
         // v1.8.59: previous episode's subtitle dies with it;
         // the new episode auto-mounts its own below.
         SubtitleStore.shared.clearIfOwner(displayTitle)
+        resetZoom(animated: false)
         episodeIndex = index
         episodeTitle = episode.name
         autoMountSubtitle()
@@ -2181,6 +2254,20 @@ struct PlayerView: View {
         scheduleHideControls()
     }
 
+    private func resetZoom(animated: Bool) {
+        if animated {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                zoomScale = 1
+                zoomOffset = .zero
+            }
+        } else {
+            zoomScale = 1
+            zoomOffset = .zero
+        }
+        pinchAnchorScale = nil
+        zoomPanAnchorOffset = nil
+    }
+
     private func resetVRViewpoint() {
         vrYaw = 0
         vrPitch = 0
@@ -2188,6 +2275,7 @@ struct PlayerView: View {
     }
 
     private func toggleVR() {
+        resetZoom(animated: false)
         vrEnabled.toggle()
         // Entering starts looking at the panorama centre;
         // leaving removes the panorama layer entirely, so
@@ -2442,6 +2530,29 @@ enum VRLayout: CaseIterable {
 /// clamps short of the poles (the equirect poles pinch
 /// to a point, so looking straight up/down is useless
 /// and numerically touchy).
+/// Normal-playback pinch zoom maths.
+enum ZoomMath {
+    static let minScale: CGFloat = 1
+    static let maxScale: CGFloat = 4
+
+    static func clampedScale(_ scale: CGFloat) -> CGFloat {
+        min(max(scale, minScale), maxScale)
+    }
+
+    /// Keep the enlarged picture covering the view:
+    /// offset may not exceed half the overflow.
+    static func clampedOffset(_ offset: CGSize,
+                              scale: CGFloat,
+                              viewSize: CGSize) -> CGSize {
+        let s = clampedScale(scale)
+        let maxX = max(viewSize.width * (s - 1) / 2, 0)
+        let maxY = max(viewSize.height * (s - 1) / 2, 0)
+        return CGSize(
+            width: min(max(offset.width, -maxX), maxX),
+            height: min(max(offset.height, -maxY), maxY))
+    }
+}
+
 enum VRMath {
     static let defaultFOV: Double = 90
     static let minFOV: Double = 30

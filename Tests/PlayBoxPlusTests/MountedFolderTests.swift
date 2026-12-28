@@ -92,6 +92,7 @@ final class MountedFolderTests: XCTestCase {
     }
 }
 
+@MainActor
 final class MountImportCopyTests: XCTestCase {
     func testCopyIntoSandbox() throws {
         let fm = FileManager.default

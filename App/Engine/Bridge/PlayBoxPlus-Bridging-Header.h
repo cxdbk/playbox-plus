@@ -1,2 +1,2 @@
 #import "LibtorrentBridge.h"
-#import "../Player/VRFFmpegPlayer.h"
+#import "../../Player/VRFFmpegPlayer.h"

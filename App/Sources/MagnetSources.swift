@@ -310,6 +310,51 @@ enum MagnetLinkEpisodes {
             : url
     }
 
+    /// A download link that is actually usable, not a
+    /// site-masked placeholder. LTX gated sessions
+    /// serve the literal text "ed2k://|file|..." in
+    /// the item link (device report v1.8.137: 复制ed2k
+    /// copied exactly that, and 首页解析 rejected
+    /// it). Prefix checks alone accepted it as a real
+    /// link, so copying "succeeded" with garbage and
+    /// the JavDB fallback never ran. Completeness:
+    /// ed2k must parse as a file link (name/size/
+    /// 32-hex hash); magnet must carry a full btih
+    /// (40 hex or 32 base32); cloudlink wraps http.
+    static func isCompleteDownloadLink(
+        _ url: String) -> Bool {
+        let link = rawLink(url)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        let lower = link.lowercased()
+        if lower.hasPrefix("ed2k://") {
+            guard let parsed = try? Ed2kLinkParser
+                .parse(link) else { return false }
+            return parsed.kind == .file
+                && !(parsed.fileName ?? "").isEmpty
+                && (parsed.fileSize ?? 0) > 0
+                && parsed.fileHash?.count == 32
+        }
+        if lower.hasPrefix("magnet:") {
+            guard let range = lower.range(
+                of: "urn:btih:") else { return false }
+            let hash = lower[range.upperBound...]
+                .prefix { $0.isLetter || $0.isNumber }
+            if hash.count == 40 {
+                return hash.allSatisfy { $0.isHexDigit }
+            }
+            if hash.count == 32 {
+                return hash.allSatisfy {
+                    ("a"..."z").contains($0)
+                        || ("2"..."7").contains($0)
+                }
+            }
+            return false
+        }
+        return lower.hasPrefix("http://")
+            || lower.hasPrefix("https://")
+    }
+
     /// Wrap a raw magnet/ed2k/http download link as an
     /// episode; http links get the cloudlink:// marker so
     /// they are never handed to the player as a stream.
@@ -510,10 +555,16 @@ enum LTXClient {
             }
         }
         // Already carrying a real magnet: done.
+        // Complete links only: a gated LTX item can
+        // carry the masked placeholder
+        // "ed2k://|file|..." as its link — treating
+        // that as a real link copied garbage and
+        // skipped the JavDB fallback (v1.8.137).
         let hasMagnet = result.lines
             .flatMap({ $0.episodes })
             .contains {
-                MagnetLinkEpisodes.isDownloadLink($0.url)
+                MagnetLinkEpisodes
+                    .isCompleteDownloadLink($0.url)
             }
         if hasMagnet { return result }
         // LTX gated sessions do not replay outside the
@@ -768,7 +819,7 @@ enum LTXClient {
         let javdbURL = stringValue(item["url"])
             .trimmingCharacters(in: .whitespaces)
         let lines: [PlayLine]
-        if !link.isEmpty {
+        if MagnetLinkEpisodes.isCompleteDownloadLink(link) {
             let label = ["磁链", size, subtitle]
                 .filter { !$0.isEmpty }
                 .joined(separator: " · ")
@@ -1524,6 +1575,11 @@ enum JavDBClient {
                     .trimmingCharacters(
                         in: CharacterSet(
                             charactersIn: "\"'<>"))
+                // Masked/truncated links on the page
+                // (ed2k://|file|...) are not copyable.
+                guard MagnetLinkEpisodes
+                    .isCompleteDownloadLink(link)
+                else { continue }
                 // Dedupe magnets by btih hash: the same
                 // torrent may repeat with a different dn.
                 let lower = link.lowercased()

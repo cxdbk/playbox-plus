@@ -144,6 +144,56 @@ final class POVMagnetTests: XCTestCase {
                                  requestedCode: "WAAA-697"))
     }
 
+    /// Device report v1.8.137: LTX gated items serve
+    /// the masked placeholder "ed2k://|file|..." as
+    /// the link; copying it filled 首页 with garbage
+    /// 解析 rejected. Masked/truncated links must
+    /// never be copied — magnet fallback wins, and
+    /// placeholder-only means 取不到.
+    func testMaskedEd2kPlaceholderNeverCopied() {
+        let magnet = "magnet:?xt=urn:btih:"
+            + "0123456789abcdef0123456789abcdef01234567"
+        let masked = video(vodID: "WAAA-697", episodes: [
+            Episode(name: "ed2k",
+                    url: "ed2k://|file|..."),
+            Episode(name: "磁链", url: magnet),
+        ])
+        XCTAssertEqual(
+            POVMagnet.magnetLink(from: masked,
+                                 requestedCode: "WAAA-697"),
+            magnet)
+        let maskedOnly = video(
+            vodID: "WAAA-697", episodes: [
+                Episode(name: "ed2k",
+                        url: "ed2k://|file|..."),
+            ])
+        XCTAssertNil(
+            POVMagnet.magnetLink(
+                from: maskedOnly,
+                requestedCode: "WAAA-697"))
+        // Completeness rules themselves.
+        XCTAssertFalse(MagnetLinkEpisodes
+            .isCompleteDownloadLink("ed2k://|file|..."))
+        XCTAssertFalse(MagnetLinkEpisodes
+            .isCompleteDownloadLink(
+                "ed2k://|file|a.mp4|123|short|/"))
+        XCTAssertTrue(MagnetLinkEpisodes
+            .isCompleteDownloadLink(
+                "ed2k://|file|a.mp4|123|"
+                + "0123456789abcdef0123456789abcdef|/"))
+        XCTAssertFalse(MagnetLinkEpisodes
+            .isCompleteDownloadLink(
+                "magnet:?xt=urn:btih:abc"))
+        XCTAssertTrue(MagnetLinkEpisodes
+            .isCompleteDownloadLink(magnet))
+        // Copied ed2k must round-trip through the
+        // 首页 parser.
+        let ed2k = "ed2k://|file|a.mp4|123|"
+            + "0123456789abcdef0123456789abcdef|/"
+        XCTAssertNoThrow(
+            try Ed2kLinkParser.parse(ed2k))
+    }
+
     func testFailureMessageAlwaysNamesVerification() {
         let bare = NSError(
             domain: "x", code: -1,

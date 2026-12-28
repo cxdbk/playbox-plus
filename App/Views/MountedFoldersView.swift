@@ -79,6 +79,16 @@ final class FolderPickerPresenter: NSObject,
     func documentPicker(
         _ controller: UIDocumentPickerViewController,
         didPickDocumentsAt urls: [URL]) {
+        // Dismiss explicitly: with formSheet +
+        // isModalInPresentation on iPad the picker
+        // could stay on screen after 打开， reading
+        // as "点打开没反应" even though the pick
+        // was delivered (device report v1.8.137).
+        controller.dismiss(animated: true)
+        AppLog.log(
+            "folder picker picked: "
+            + (urls.first?.lastPathComponent ?? "none"),
+            category: "files")
         if let url = urls.first {
             finish(.picked(url))
         } else {

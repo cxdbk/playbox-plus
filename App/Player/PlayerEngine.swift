@@ -1438,6 +1438,16 @@ final class VLCBackend: NSObject, PlayerBackend,
             return
         }
         var options: [String: Any] = ["network-caching": 1500]
+        if vmem != nil {
+            // Panorama tap: VideoToolbox hardware
+            // frames reach vmem as NV12 surfaces the
+            // RV32 conversion mishandles on device
+            // (uniform purple panorama, v1.8.137).
+            // Software decode feeds vmem plain
+            // planar frames it converts correctly;
+            // VR tap width is capped at 2048 anyway.
+            options["avcodec-hw"] = "none"
+        }
         if let ua = headers["User-Agent"] {
             options["http-user-agent"] = ua
         }

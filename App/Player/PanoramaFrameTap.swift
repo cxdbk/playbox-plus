@@ -344,6 +344,10 @@ final class VLCVMemTap {
         }
         lock.unlock()
         guard let pitch, pitch >= size.width * 4 else { return 0 }
+        AppLog.log(
+            "VLC vmem format: RV32 \(size.width)x"
+            + "\(size.height) pitch=\(pitch)",
+            category: "player")
         width.pointee = UInt32(size.width)
         height.pointee = UInt32(size.height)
         pitches[0] = UInt32(pitch)
@@ -693,6 +697,19 @@ enum VLCVMemInstaller {
             "libvlc_video_set_format_callbacks",
             as: VLCSetFormatCallbacks.self)
         tap.cleanupSignalAvailable = setFormatCallbacks != nil
+        // Callbacks first, format second (libvlc docs
+        // order): registering format callbacks before
+        // the lock/unlock/display callbacks left the
+        // vout negotiating against a half-installed
+        // tap on device — frames arrived in the
+        // decoder's native chroma instead of RV32 and
+        // the panorama sampled YUV planes as BGRA
+        // (uniform purple, v1.8.137 device report).
+        setCallbacks(playerPointer,
+                     vlcVMemLock,
+                     vlcVMemUnlock,
+                     vlcVMemDisplay,
+                     opaque)
         if let setFormatCallbacks {
             setFormatCallbacks(playerPointer,
                                vlcVMemFormat,
@@ -719,11 +736,6 @@ enum VLCVMemInstaller {
             Unmanaged<VLCVMemTap>.fromOpaque(opaque).release()
             return nil
         }
-        setCallbacks(playerPointer,
-                     vlcVMemLock,
-                     vlcVMemUnlock,
-                     vlcVMemDisplay,
-                     opaque)
         return VLCVMemInstallation(
             tap: tap, opaque: opaque,
             playerPointer: playerPointer,

@@ -105,8 +105,8 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// Adaptive tap width levels (panoramaTapLevel):
     /// start at the proven 2048, earn 2560画质 only with
     /// measured headroom, drop to 1600 rather than卡.
-    private static let tapWidthLevels = [1600, 2048, 2560]
-    private var tapWidthLevel = 1
+    private static let tapWidthLevels = [1280, 1600, 2048, 2560]
+    private var tapWidthLevel = 2
     private var tapRendersSinceLevelChange = 0
     /// Decoded size/fps cached on the main thread by
     /// panoramaPixelBuffer(): calling the mpv property
@@ -253,10 +253,20 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             // interpolation + accurate rounding) on every
             // conversion — the sw-fast profile's whole
             // point. The FOV slice hides the difference.
-            setOption(handle, "sws-scaler", "fast-bilinear")
-            setOption(handle, "sws-fast", "yes")
-            setOption(handle, "zimg-scaler", "bilinear")
-            setOption(handle, "zimg-dither", "no")
+            // sw-fast profile (mpv render.h recommends
+            // it for the SW renderer): bilinear +
+            // sws-fast + zimg bilinear/no-dither in
+            // one switch. The SW conversion is CPU
+            // single-threaded, so every HQ flag left
+            // on is frame rate lost (v1.8.137 device:
+            // mpv VR卡/帧率非常低).
+            setOption(handle, "profile", "sw-fast")
+            // No OSD/subtitle compositing into tap
+            // frames: another full-frame CPU pass.
+            setOption(handle, "osc", "no")
+            setOption(handle, "osd-level", "0")
+            setOption(handle, "sid", "no")
+            setOption(handle, "interpolation", "no")
         } else {
             // Hand mpv the metal layer to render into (wid
             // option). MPV_FORMAT_INT64 wants an int64_t*: pass
@@ -292,6 +302,12 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         // frames every format can upload; it is also the
         // only hwdec the SW render API can consume.
         setOption(handle, "hwdec", "videotoolbox-copy")
+        if panoramaTap {
+            // NV12 copy-back is half the bytes of a
+            // BGRA copy and feeds swscale directly.
+            setOption(handle, "hwdec-image-format",
+                      "nv12")
+        }
         // iOS has no coreaudio AO; without this mpv can fail
         // audio init and abort playback on some files.
         setOption(handle, "ao", "avfoundation,audiounit")
@@ -482,7 +498,10 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             tapStateLock.unlock()
             return
         }
-        let interval = min(1.0 / 20.0,
+        // Cap the gate at 30fps, not 20: with the
+        // old floor a 25ms render locked VR to
+        // 20fps even when the source is 30.
+        let interval = min(1.0 / 30.0,
                            max(1.0 / 60.0, tapRenderCost))
         let wait = lastTapBuffer == nil
             ? 0

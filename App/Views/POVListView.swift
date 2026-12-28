@@ -451,8 +451,10 @@ enum POVMagnet {
         let episodes = video.lines
             .flatMap({ $0.episodes })
             .filter {
+                // Complete only: never copy a masked
+                // placeholder (ed2k://|file|...).
                 MagnetLinkEpisodes
-                    .isDownloadLink($0.url)
+                    .isCompleteDownloadLink($0.url)
             }
         guard let episode = episodes.first(where: {
             isEd2kLink(

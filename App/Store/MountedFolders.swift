@@ -51,55 +51,84 @@ final class MountedFolderStore: ObservableObject {
             if scoped { url.stopAccessingSecurityScopedResource() }
             return nil
         }
+        // The picker URL itself is the authorization
+        // the user just granted: if it lists, the
+        // mount must succeed now. v1.8.137 gated the
+        // mount on a bookmark round-trip resolving to
+        // a readable folder; on device that read
+        // failed for picker folders outside the
+        // sandbox, so tapping 打开 in the picker
+        // appeared to do nothing (device report).
+        // The bookmark is only for relaunch; it must
+        // never veto a live, readable picker grant.
+        guard Self.isReadableDirectory(url) else {
+            AppLog.log(
+                "mount add: picker folder unreadable "
+                + url.lastPathComponent,
+                category: "files")
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            return "挂载失败：选中的文件夹读不到内容，"
+                + "请进入要挂载的文件夹后再点右上角「打开」。"
+        }
         do {
             let bookmark = try url.bookmarkData(
                 options: .minimalBookmark,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil)
-            // Round-trip the bookmark before mounting:
-            // a bookmark that does not resolve back to
-            // a readable folder would mount a dead row
-            // that lists nothing now and reads as
-            // 授权失效 after relaunch. Fail here, while
-            // the picker choice is still fresh, with a
-            // message the user can act on.
-            var stale = false
-            let resolvedURL = try URL(
-                resolvingBookmarkData: bookmark,
-                options: [.withoutUI],
-                relativeTo: nil,
-                bookmarkDataIsStale: &stale)
-            let resolvedScoped = resolvedURL
-                .startAccessingSecurityScopedResource()
-            guard Self.isReadableDirectory(resolvedURL)
-            else {
-                if resolvedScoped {
-                    resolvedURL
-                        .stopAccessingSecurityScopedResource()
-                }
-                if scoped {
-                    url.stopAccessingSecurityScopedResource()
-                }
-                return "挂载失败：选中的文件夹读不到内容，"
-                    + "请重新点「挂载文件夹」再选一次。"
-            }
             let folder = MountedFolder(
                 id: UUID(),
                 name: url.lastPathComponent.isEmpty
                     ? "文件夹" : url.lastPathComponent,
                 bookmark: bookmark)
             folders.append(folder)
-            // Keep the resolved scope open: it is the
-            // authorization the bookmark encodes, and
-            // listing / playback need it open. The
-            // picker's own scope is then redundant.
-            resolved[folder.id] = resolvedURL
-            if scoped {
-                url.stopAccessingSecurityScopedResource()
+            // Prefer the bookmark-resolved URL (its
+            // scope is the one that survives relaunch
+            // semantics); fall back to the picker URL
+            // with its scope kept open when resolution
+            // does not read back — listing/playback
+            // this session must work either way, and
+            // resolveAll retries the bookmark at next
+            // launch.
+            var liveURL = url
+            var liveScoped = scoped
+            var stale = false
+            if let resolvedURL = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [.withoutUI],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale) {
+                let resolvedScoped = resolvedURL
+                    .startAccessingSecurityScopedResource()
+                if Self.isReadableDirectory(resolvedURL) {
+                    liveURL = resolvedURL
+                    liveScoped = resolvedScoped
+                    if scoped {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                } else {
+                    if resolvedScoped {
+                        resolvedURL
+                            .stopAccessingSecurityScopedResource()
+                    }
+                    AppLog.log(
+                        "mount add: bookmark round-trip "
+                        + "unreadable, keeping picker URL",
+                        category: "files")
+                }
             }
+            _ = liveScoped
+            resolved[folder.id] = liveURL
             persist()
+            AppLog.log(
+                "mount add ok: \(folder.name) videos="
+                + "\(videos(in: folder).count)",
+                category: "files")
             return nil
         } catch {
+            AppLog.log(
+                "mount add failed: "
+                + error.localizedDescription,
+                category: "files")
             if scoped { url.stopAccessingSecurityScopedResource() }
             return "挂载失败：\(error.localizedDescription)"
         }

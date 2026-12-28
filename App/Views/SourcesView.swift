@@ -557,7 +557,7 @@ struct SourcesView: View {
                     .flatMap({ $0.episodes })
                     .first(where: {
                         MagnetLinkEpisodes
-                            .isDownloadLink($0.url)
+                            .isCompleteDownloadLink($0.url)
                     }) {
                     let link = MagnetLinkEpisodes
                         .rawLink(magnet.url)
@@ -1177,7 +1177,7 @@ struct SourceDetailView: View {
                     .flatMap({ $0.episodes })
                     .first(where: {
                         MagnetLinkEpisodes
-                            .isDownloadLink($0.url)
+                            .isCompleteDownloadLink($0.url)
                     }) {
                     // Stay on the detail page: copy the
                     // first magnet and pre-fill 首页's

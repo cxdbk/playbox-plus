@@ -7,6 +7,7 @@
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <stdatomic.h>
 
@@ -14,6 +15,9 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
                                         const enum AVPixelFormat *fmts) {
     for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
         if (*p == AV_PIX_FMT_VIDEOTOOLBOX) {
+            // Reuse the device on renegotiation instead
+            // of leaking a new hw context per get_format.
+            if (ctx->hw_device_ctx) return *p;
             AVBufferRef *dev = NULL;
             if (av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
                                        NULL, NULL, 0) >= 0) {
@@ -26,13 +30,17 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     // below stays a plain plane copy + UV interleave.
     for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
         if (*p == AV_PIX_FMT_YUV420P || *p == AV_PIX_FMT_NV12 ||
-            *p == AV_PIX_FMT_YUVJ420P) return *p;
+            *p == AV_PIX_FMT_YUVJ420P ||
+            *p == AV_PIX_FMT_YUV420P10LE ||
+            *p == AV_PIX_FMT_P010LE) return *p;
     }
     return fmts[0];
 }
 
 @interface PBVRFrameBox : NSObject
 @property (nonatomic) double pts;
+@property (nonatomic) long long seq;
+@property (nonatomic) long long bytes;
 @property (nonatomic) CVPixelBufferRef buffer;
 @end
 @implementation PBVRFrameBox
@@ -69,6 +77,10 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     VTPixelTransferSessionRef _transfer;
     CVPixelBufferPoolRef _scalePool;
     int _scaleW, _scaleH;
+    OSType _scaleFormat;
+    long long _frameSeqCounter;   // decode thread
+    long long _currentFrameSeq;   // guarded by _lock
+    int _bytesPerPixelX2;         // 3 = NV12, 6 = P010
     // Frame-economy policy (1.8.166). Caps are widths,
     // 0 = no cap; the effective cap is the narrowest
     // nonzero constraint. Guarded by _lock.
@@ -105,6 +117,11 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
 /// 12-frame queue was ~600MB and jetsammed in ~15s.
 static const int kPBVRResidentFrames = 3;
 static const NSUInteger kPBVRQueueCap = 2;
+/// 1.8.170: 8K first run relaunched after ~14s at
+/// 29-30fps (later runs sustained). Resident estimate
+/// ignored VT decoder DPB surfaces + old backend +
+/// Metal drawable, so large frames queue only 1
+/// (1 queued + 1 current = 2 resident ~96MB at 8K).
 
 - (instancetype)init {
     if ((self = [super init])) {
@@ -122,6 +139,7 @@ static const NSUInteger kPBVRQueueCap = 2;
         _appliedPresentFPS = -1;
         _lastKeptPTS = -1;
         _queueByteCap = 192LL * 1024 * 1024;
+        _bytesPerPixelX2 = 3;
         // Memory pressure: drop queued frames at once and
         // escalate the width-cap tier for the session.
         // 8K NV12 is ~50MB/frame; a professional VR
@@ -156,6 +174,10 @@ static const NSUInteger kPBVRQueueCap = 2;
 - (long long)framesDecoded { return _framesDecoded; }
 - (long long)framesDropped { return _framesDropped; }
 - (BOOL)hardwareDecoded { return _hardwareDecoded; }
+- (long long)currentFrameSequence {
+    [_lock lock]; long long seq = _currentFrameSeq;
+    [_lock unlock]; return seq;
+}
 - (int)scaleCapWidth {
     [_lock lock]; int cap = _scaleCapWidth; [_lock unlock];
     return cap;
@@ -269,6 +291,16 @@ static int PBVRInterrupt(void *opaque) {
           cap, reason, _qualityNotice ?: @"-");
 }
 
+- (NSUInteger)queueCap {
+    // P010 planes are 16-bit: 3 bytes/px, double the
+    // NV12 estimate the old code used for every format
+    // (8K frame ~100MB, not ~50MB — jetsam math).
+    long long frameBytes = (long long)_videoWidth
+        * _videoHeight * _bytesPerPixelX2 / 2;
+    return frameBytes > 25LL * 1024 * 1024
+        ? 1 : kPBVRQueueCap;
+}
+
 /// Pre-decode memory budget: estimate resident bytes
 /// (w*h*1.5*3) before the decode loop starts and pick
 /// the width tier up front instead of reacting to a
@@ -281,23 +313,26 @@ static int PBVRInterrupt(void *opaque) {
     _budgetDone = YES;
     unsigned long long phys =
         NSProcessInfo.processInfo.physicalMemory;
-    long long budget = (long long)(phys / 24);
+    long long budget = (long long)(phys / 32);
     budget = MAX(128LL * 1024 * 1024,
-                 MIN(256LL * 1024 * 1024, budget));
+                 MIN(192LL * 1024 * 1024, budget));
     [_lock lock];
     _queueByteCap = budget;
+    // scaleCapWithWidth estimates NV12 (1.5B/px); scale
+    // the budget down for P010 (3B/px) so the tier
+    // choice sees the real resident size.
     _budgetCapWidth = [PBVRFFmpegPlayer
-        scaleCapWithWidth:w height:h budgetBytes:budget];
+        scaleCapWithWidth:w height:h
+              budgetBytes:budget * 3 / _bytesPerPixelX2];
     [self refreshScaleCapLocked:@"内存预算预估超限"];
     [_lock unlock];
-    long long est = [PBVRFFmpegPlayer
-        residentBytesWithWidth:w height:h
-                        frames:kPBVRResidentFrames];
+    long long est = (long long)w * h
+        * _bytesPerPixelX2 / 2 * kPBVRResidentFrames;
     NSLog(@"[PBVR] budget %dx%d fps%.2f frame%.1fMB "
           @"resident%d est%.1fMB budget%.1fMB cap%d "
           @"present%d",
           w, h, _frameRate,
-          (double)w * h * 1.5 / 1048576.0,
+          (double)w * h * _bytesPerPixelX2 / 2 / 1048576.0,
           kPBVRResidentFrames, est / 1048576.0,
           budget / 1048576.0, _budgetCapWidth,
           atomic_load(&_presentFPS));
@@ -354,14 +389,21 @@ static int PBVRInterrupt(void *opaque) {
         VTPixelTransferSessionCreate(kCFAllocatorDefault,
                                      &_transfer);
     if (!_transfer) return src;
-    if (!_scalePool || _scaleW != tw || _scaleH != th) {
+    OSType srcFormat = CVPixelBufferGetPixelFormatType(src);
+    if (!_scalePool || _scaleW != tw || _scaleH != th
+        || _scaleFormat != srcFormat) {
         if (_scalePool) CFRelease(_scalePool);
         _scalePool = NULL; _scaleW = tw; _scaleH = th;
+        _scaleFormat = srcFormat;
+        // Same format as the source (P010 stays P010,
+        // limited stays limited): converting to 8-bit
+        // full-range here while the shader negotiated
+        // from attachments was a colour-shift path.
         NSDictionary *attrs = @{
             (id)kCVPixelBufferWidthKey: @(tw),
             (id)kCVPixelBufferHeightKey: @(th),
             (id)kCVPixelBufferPixelFormatTypeKey:
-                @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+                @(srcFormat),
             (id)kCVPixelBufferMetalCompatibilityKey: @YES,
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
         };
@@ -375,6 +417,7 @@ static int PBVRInterrupt(void *opaque) {
             kCFAllocatorDefault, _scalePool, &dst)
             != kCVReturnSuccess || !dst)
         return src;
+    CVBufferPropagateAttachments(src, dst);
     if (VTPixelTransferSessionTransferImage(
             _transfer, src, dst) != noErr) {
         CVPixelBufferRelease(dst);
@@ -421,7 +464,7 @@ static int PBVRInterrupt(void *opaque) {
     if (avcodec_parameters_to_context(ctx, stream->codecpar) < 0) {
         avcodec_free_context(&ctx); return NULL;
     }
-    ctx->thread_count = video ? 2 : 0; // hw decode: frame threading only piles up 8K surfaces
+    ctx->thread_count = video ? (stream->codecpar->width >= 6144 ? 1 : 2) : 0; // hw decode: frame threading only piles up 8K surfaces
     if (video) ctx->get_format = PBVRGetFormat;
     if (avcodec_open2(ctx, codec, NULL) < 0) {
         avcodec_free_context(&ctx); return NULL;
@@ -563,6 +606,21 @@ static int PBVRInterrupt(void *opaque) {
     _frameRate = fr.den ? (double)fr.num / fr.den : 0;
     const char *cn = avcodec_get_name(vs->codecpar->codec_id);
     _codecName = cn ? @(cn) : nil;
+    // Bit depth drives every memory estimate: 10-bit
+    // sources decode to P010 (3B/px), not NV12 (1.5B/px).
+    const AVPixFmtDescriptor *desc =
+        av_pix_fmt_desc_get(vs->codecpar->format);
+    if (desc && desc->comp[0].depth > 8)
+        _bytesPerPixelX2 = 6;
+    NSLog(@"[PBVR] source %dx%d pixfmt=%d depth=%d "
+          @"range=%d primaries=%d trc=%d colorspace=%d",
+          _videoWidth, _videoHeight,
+          vs->codecpar->format,
+          desc ? desc->comp[0].depth : 0,
+          vs->codecpar->color_range,
+          vs->codecpar->color_primaries,
+          vs->codecpar->color_trc,
+          vs->codecpar->color_space);
     // Budget estimate + tier choice BEFORE decoding.
     [self computeBudgetForWidth:_videoWidth
                          height:_videoHeight];
@@ -669,7 +727,7 @@ static int PBVRInterrupt(void *opaque) {
             // handleVideoFrame) or the master clock
             // stalls and nothing can advance.
             double videoAhead = queued ? lastPTS - clock : 0;
-            if ((queued >= kPBVRQueueCap ||
+            if ((queued >= [self queueCap] ||
                  videoAhead > 0.10) &&
                 audioAhead > 0.25) {
                 [NSThread sleepForTimeInterval:0.005];
@@ -775,6 +833,20 @@ static int PBVRInterrupt(void *opaque) {
     buffer = [self downscaleIfNeeded:buffer];
     PBVRFrameBox *box = [PBVRFrameBox new];
     box.pts = pts; box.buffer = buffer;
+    box.seq = ++_frameSeqCounter;
+    long long actualBytes = 0;
+    size_t planeCount = CVPixelBufferGetPlaneCount(buffer);
+    if (planeCount) {
+        for (size_t i = 0; i < planeCount; i++)
+            actualBytes += (long long)
+                CVPixelBufferGetBytesPerRowOfPlane(buffer, i)
+                * CVPixelBufferGetHeightOfPlane(buffer, i);
+    } else {
+        actualBytes = (long long)
+            CVPixelBufferGetBytesPerRow(buffer)
+            * CVPixelBufferGetHeight(buffer);
+    }
+    box.bytes = actualBytes;
     [_lock lock];
     [_frames addObject:box];
     // Resident cap: 2 queued + 1 current = 3 frames.
@@ -782,15 +854,14 @@ static int PBVRInterrupt(void *opaque) {
     // net behind it. Drop oldest first; the old
     // 12-frame queue at 8192x4096 meant ~600MB of
     // queued IOSurfaces -> jetsam after ~15s.
-    while (_frames.count > kPBVRQueueCap) {
+    while (_frames.count > [self queueCap]) {
         [_frames removeObjectAtIndex:0];
         _framesDropped++;
     }
     while (_frames.count > 1) {
         long long bytes = 0;
         for (PBVRFrameBox *f in _frames)
-            bytes += (long long)CVPixelBufferGetWidth(f.buffer)
-                   * CVPixelBufferGetHeight(f.buffer) * 3 / 2;
+            bytes += f.bytes;
         if (bytes <= _queueByteCap) break;
         [_frames removeObjectAtIndex:0];
         _framesDropped++;
@@ -806,24 +877,64 @@ static int PBVRInterrupt(void *opaque) {
 - (CVPixelBufferRef)packNV12:(AVFrame *)frame {
     int w = frame->width, h = frame->height;
     if (w <= 0 || h <= 0) return NULL;
+    BOOL tenBit = frame->format == AV_PIX_FMT_YUV420P10LE
+        || frame->format == AV_PIX_FMT_P010LE;
+    BOOL fullRange = frame->color_range == AVCOL_RANGE_JPEG;
+    OSType formatType = tenBit
+        ? (fullRange
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        : (fullRange
+            ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     NSDictionary *attrs = @{
         (id)kCVPixelBufferMetalCompatibilityKey: @YES,
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
     CVPixelBufferRef buffer = NULL;
     if (CVPixelBufferCreate(kCFAllocatorDefault, w, h,
-            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            formatType,
             (__bridge CFDictionaryRef)attrs, &buffer) != kCVReturnSuccess)
         return NULL;
     CVPixelBufferLockBaseAddress(buffer, 0);
     uint8_t *yDst = CVPixelBufferGetBaseAddressOfPlane(buffer, 0);
     size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+    // 10-bit planes are 16-bit samples: copying w bytes
+    // (the old code) packed half a row of garbage — the
+    // software-path twin of the P010-as-NV12花屏.
+    int sampleBytes = tenBit ? 2 : 1;
     for (int row = 0; row < h; row++)
         memcpy(yDst + row * yStride,
-               frame->data[0] + row * frame->linesize[0], w);
+               frame->data[0] + row * frame->linesize[0],
+               w * sampleBytes);
     uint8_t *uvDst = CVPixelBufferGetBaseAddressOfPlane(buffer, 1);
     size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
-    if (frame->format == AV_PIX_FMT_NV12) {
+    if (frame->format == AV_PIX_FMT_P010LE) {
+        for (int row = 0; row < h / 2; row++)
+            memcpy(uvDst + row * uvStride,
+                   frame->data[1] + row * frame->linesize[1],
+                   w * 2);
+    } else if (frame->format == AV_PIX_FMT_YUV420P10LE
+               && frame->data[1] && frame->data[2]) {
+        // Planar 10-bit (low bits) -> P010 (high bits).
+        for (int row = 0; row < h / 2; row++) {
+            uint16_t *u = (uint16_t *)(frame->data[1]
+                + row * frame->linesize[1]);
+            uint16_t *v = (uint16_t *)(frame->data[2]
+                + row * frame->linesize[2]);
+            uint16_t *d = (uint16_t *)(uvDst + row * uvStride);
+            for (int col = 0; col < w / 2; col++) {
+                d[col * 2] = u[col] << 6;
+                d[col * 2 + 1] = v[col] << 6;
+            }
+        }
+        // Luma likewise needs the <<6 shift into P010.
+        for (int row = 0; row < h; row++) {
+            uint16_t *d = (uint16_t *)(yDst + row * yStride);
+            for (int col = 0; col < w; col++)
+                d[col] = d[col] << 6;
+        }
+    } else if (frame->format == AV_PIX_FMT_NV12) {
         for (int row = 0; row < h / 2; row++)
             memcpy(uvDst + row * uvStride,
                    frame->data[1] + row * frame->linesize[1], w);
@@ -868,12 +979,14 @@ static int PBVRInterrupt(void *opaque) {
     while (_frames.count &&
            _frames.firstObject.pts <= clock + 0.04) {
         _currentFrame = _frames.firstObject;
+        _currentFrameSeq = _currentFrame.seq;
         [_frames removeObjectAtIndex:0];
     }
     if (!_currentFrame && _frames.count) {
         // Nothing due yet (start/seek): show the first frame
         // rather than a transparent layer.
         _currentFrame = _frames.firstObject;
+        _currentFrameSeq = _currentFrame.seq;
         [_frames removeObjectAtIndex:0];
     }
     CVPixelBufferRef buffer = _currentFrame.buffer;

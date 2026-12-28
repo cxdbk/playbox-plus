@@ -27,7 +27,8 @@ final class MountedFolderTests: XCTestCase {
         let contentTypes = types.flatMap {
             $0["LSItemContentTypes"] as? [String] ?? []
         }
-        for expected in ["public.movie", "public.video",
+        for expected in ["public.folder",
+                         "public.movie", "public.video",
                          "public.audio",
                          "org.matroska.mkv"] {
             XCTAssertTrue(

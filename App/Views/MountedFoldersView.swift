@@ -122,6 +122,10 @@ final class FolderPickerPresenter: NSObject,
                 "文件夹选择器没能打开，请回到本页再点一次「挂载文件夹」。"))
             return
         }
+        // No popover anchor either (1.8.170 review):
+        // the working import picker sets none, and
+        // every extra presentation knob has correlated
+        // with 打开 arriving as cancelled on device.
         presentedPicker = picker
         presentedAt = Date()
         // Present on the next runloop turn: a tap

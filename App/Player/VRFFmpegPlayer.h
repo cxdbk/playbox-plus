@@ -41,6 +41,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// thinning + queue overflow), for diagnostics.
 @property (nonatomic, readonly) long long framesDropped;
 @property (nonatomic, readonly) BOOL hardwareDecoded;
+/// Monotonic sequence of the current frame (0 = none).
+/// VT recycles CVPixelBuffer objects, so identity alone
+/// cannot distinguish a re-vended frame from a recycled
+/// surface carrying a new frame.
+@property (nonatomic, readonly) long long currentFrameSequence;
 /// Active width cap tier: 0 = full source width (default),
 /// otherwise 4096/3072/2048 fallback tier.
 @property (nonatomic, readonly) int scaleCapWidth;

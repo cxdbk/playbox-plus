@@ -2877,6 +2877,12 @@ private struct PanoramaView: UIViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .invalid
         view.framebufferOnly = true
+        // Triple-buffered drawable: at the 60fps tier a
+        // 2-deep queue stalls the draw on compositor
+        // latency and judders (rPlayer presents off
+        // CADisplayLink with a full drawable queue).
+        (view.layer as? CAMetalLayer)?
+            .maximumDrawableCount = 3
         view.enableSetNeedsDisplay = false
         view.isPaused = false
         // Drawable size is managed explicitly (capped,
@@ -2920,6 +2926,15 @@ private struct PanoramaView: UIViewRepresentable {
         private var texture: MTLTexture?
         private var textureUV: MTLTexture?
         private var isNV12 = false
+        /// Negotiated biplanar layout/colour for the
+        /// current texture (8/10-bit, range, matrix).
+        private var colorConversion:
+            PanoramaColorConversion?
+        /// VR pipeline frame sequence: VT recycles
+        /// pixel-buffer objects, so buffer identity
+        /// alone cannot tell a re-vended frame from a
+        /// recycled new one (present-skip froze on it).
+        private var frameSequence: Int64 = 0
         /// Presented-frame diagnostics for device
         /// verification (fps + source size), logged
         /// once per second while live.
@@ -2958,6 +2973,7 @@ private struct PanoramaView: UIViewRepresentable {
 
         private struct PresentKey: Equatable {
             var bufferID: ObjectIdentifier?
+            var frameSequence: Int64
             var yaw: Double
             var pitch: Double
             var fovDegrees: Double
@@ -3035,6 +3051,8 @@ private struct PanoramaView: UIViewRepresentable {
                 texture = nil
                 textureUV = nil
                 isNV12 = false
+                colorConversion = nil
+                frameSequence = 0
                 textureBufferID = nil
                 retainedCVTexture = nil
                 retainedUVTexture = nil
@@ -3126,7 +3144,19 @@ private struct PanoramaView: UIViewRepresentable {
                 .thermalState
             let hot = thermal == .serious
                 || thermal == .critical
-            view.preferredFramesPerSecond = hot ? 20 : 30
+            // Presentation tier follows the source rate
+            // (rPlayer renderFpsLimit / 流畅度档位): a
+            // 59fps 8K source presented at a hard 30 cap
+            // threw away half the decoded frames and
+            // still paid their decode cost (1.8.169 log:
+            // decoded 30 dropped ~35 per 5s window at
+            // present 29fps). 60 tier only when the
+            // source actually runs >40fps and the device
+            // is not hot; thermal still sheds to 20.
+            let sourceFPS = (backend as? VRBackend)?
+                .videoInfo?.frameRate ?? 0
+            let tier = hot ? 20 : (sourceFPS > 40 ? 60 : 30)
+            view.preferredFramesPerSecond = tier
             // Link decode to the presentation tier: the
             // FF VR pipeline thins/skips non-reference
             // frames to match (59fps source, 30/20 tier)
@@ -3135,7 +3165,7 @@ private struct PanoramaView: UIViewRepresentable {
             // the drawable pixel cap below, which is why
             // the source frame needs no default downscale.
             (backend as? VRBackend)?
-                .setPresentationFPS(hot ? 20 : 30)
+                .setPresentationFPS(tier)
             let target = panoramaDrawableSize(
                 bounds: view.bounds.size,
                 scale: hot ? scale * 0.66 : scale)
@@ -3170,7 +3200,8 @@ private struct PanoramaView: UIViewRepresentable {
             // contents (background/foreground) while
             // nothing else changes.
             let key = PresentKey(
-                bufferID: textureBufferID, yaw: yaw,
+                bufferID: textureBufferID,
+                frameSequence: frameSequence, yaw: yaw,
                 pitch: pitch, fovDegrees: fovDegrees,
                 layout: layout,
                 drawableWidth: view.drawableSize.width,
@@ -3208,10 +3239,14 @@ private struct PanoramaView: UIViewRepresentable {
                 let sp = Float(sin(pitch))
                 let cy = Float(cos(yaw))
                 let sy = Float(sin(yaw))
+                let cc = colorConversion
                 var uniforms = Uniforms(
                     params: SIMD4<Float>(
                         Float(tanHalf), Float(aspectRatio),
                         isNV12 ? 1 : 0, 0),
+                    colorR: cc?.rowR ?? SIMD4<Float>(1, 0, 0, 0),
+                    colorG: cc?.rowG ?? SIMD4<Float>(1, 0, 0, 0),
+                    colorB: cc?.rowB ?? SIMD4<Float>(1, 0, 0, 0),
                     uvRect: SIMD4<Float>(
                         Float(uv.minX), Float(uv.minY),
                         Float(uv.width), Float(uv.height)),
@@ -3250,6 +3285,9 @@ private struct PanoramaView: UIViewRepresentable {
 
         private struct Uniforms {
             var params: SIMD4<Float>
+            var colorR: SIMD4<Float>
+            var colorG: SIMD4<Float>
+            var colorB: SIMD4<Float>
             var uvRect: SIMD4<Float>
             var rot0: SIMD4<Float>
             var rot1: SIMD4<Float>
@@ -3293,12 +3331,21 @@ private struct PanoramaView: UIViewRepresentable {
                     provider.panoramaPixelBuffer(),
                   device != nil, let textureCache
             else { return }
+            let sequence = (backend as? VRBackend)?
+                .frameSequence ?? 0
             if texture != nil,
                textureBufferID
                    == ObjectIdentifier(pixelBuffer) {
+                // Same buffer object: either the same
+                // frame re-vended (skip) or VT recycled
+                // the surface for a new frame (sequence
+                // moved — texture already wraps this
+                // IOSurface, only the present must run).
+                frameSequence = sequence
                 report(.live)
                 return
             }
+            frameSequence = sequence
             var cvTexture: CVMetalTexture?
             let width = CVPixelBufferGetWidth(pixelBuffer)
             let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -3306,12 +3353,37 @@ private struct PanoramaView: UIViewRepresentable {
                 pixelBuffer)
             guard width > 0, height > 0 else { return }
             if planes >= 2 {
-                // NV12 zero-copy (system kernel): Y
-                // plane + UV plane, GPU converts.
+                // Biplanar zero-copy, format negotiated
+                // from the buffer itself: 8-bit NV12
+                // samples r8/rg8, 10-bit P010 (8K60 HEVC)
+                // r16/rg16 with range/matrix conversion
+                // in the shader. Assuming 8-bit for P010
+                // was the green/purple mosaic花屏.
+                let matrixName = CVBufferCopyAttachment(
+                    pixelBuffer,
+                    kCVImageBufferYCbCrMatrixKey, nil)
+                    as? String
+                guard let conversion =
+                    panoramaColorConversion(
+                        pixelFormat:
+                            CVPixelBufferGetPixelFormatType(
+                                pixelBuffer),
+                        matrixName: matrixName)
+                else {
+                    AppLog.log(
+                        "VR panorama unsupported biplanar "
+                        + "format "
+                        + "\(CVPixelBufferGetPixelFormatType(pixelBuffer))",
+                        category: "player",
+                        level: .warning)
+                    return
+                }
+                let tenBit = conversion.bitDepth == 10
                 var uvTexture: CVMetalTexture?
                 guard CVMetalTextureCacheCreateTextureFromImage(
                         kCFAllocatorDefault, textureCache,
-                        pixelBuffer, nil, .r8Unorm,
+                        pixelBuffer, nil,
+                        tenBit ? .r16Unorm : .r8Unorm,
                         width, height, 0,
                         &cvTexture) == kCVReturnSuccess,
                       let cvTexture,
@@ -3319,7 +3391,8 @@ private struct PanoramaView: UIViewRepresentable {
                         CVMetalTextureGetTexture(cvTexture),
                       CVMetalTextureCacheCreateTextureFromImage(
                         kCFAllocatorDefault, textureCache,
-                        pixelBuffer, nil, .rg8Unorm,
+                        pixelBuffer, nil,
+                        tenBit ? .rg16Unorm : .rg8Unorm,
                         width / 2, height / 2, 1,
                         &uvTexture) == kCVReturnSuccess,
                       let uvTexture,
@@ -3329,6 +3402,7 @@ private struct PanoramaView: UIViewRepresentable {
                 texture = yTexture
                 textureUV = chromaTexture
                 isNV12 = true
+                colorConversion = conversion
                 retainedCVTexture = cvTexture
                 retainedUVTexture = uvTexture
             } else {
@@ -3344,6 +3418,7 @@ private struct PanoramaView: UIViewRepresentable {
                 texture = metalTexture
                 textureUV = nil
                 isNV12 = false
+                colorConversion = nil
                 retainedCVTexture = cvTexture
                 retainedUVTexture = nil
             }
@@ -3362,7 +3437,10 @@ private struct PanoramaView: UIViewRepresentable {
                     describing: type(of: backend))
                 let thermal = ProcessInfo.processInfo
                     .thermalState.rawValue
-                let format = isNV12 ? "NV12-GPU" : "BGRA"
+                let format = isNV12
+                    ? (colorConversion?.label ?? "NV12")
+                        + "-GPU"
+                    : "BGRA"
                 var diag = "VR panorama "
                 diag += "\(width)x\(height) \(format) "
                 diag += "backend=\(backendName) "
@@ -3384,7 +3462,9 @@ private struct PanoramaView: UIViewRepresentable {
         #include <metal_stdlib>
         using namespace metal;
         struct Uniforms {
-            float4 params; float4 uvRect;
+            float4 params;
+            float4 colorR; float4 colorG; float4 colorB;
+            float4 uvRect;
             float4 rot0; float4 rot1; float4 rot2;
         };
         struct VOut {
@@ -3424,13 +3504,17 @@ private struct PanoramaView: UIViewRepresentable {
                 s_address::repeat,
                 t_address::clamp_to_edge);
             if (u.params.z > 0.5) {
-                // NV12 full-range BT.709, GPU convert.
-                float y = tex.sample(s, uv).r;
-                float2 c = texUV.sample(s, uv).rg - 0.5;
+                // Biplanar YCbCr (NV12/P010): matrix +
+                // range offset negotiated on CPU from
+                // the buffer format/attachments, like
+                // rPlayer's yuvToBGRMatrix+colorOffset.
+                float3 yuv = float3(
+                    tex.sample(s, uv).r,
+                    texUV.sample(s, uv).rg);
                 float3 rgb = float3(
-                    y + 1.5748 * c.y,
-                    y - 0.1873 * c.x - 0.4681 * c.y,
-                    y + 1.8556 * c.x);
+                    dot(u.colorR.xyz, yuv) + u.colorR.w,
+                    dot(u.colorG.xyz, yuv) + u.colorG.w,
+                    dot(u.colorB.xyz, yuv) + u.colorB.w);
                 return float4(rgb, 1.0);
             }
             // Alpha forced opaque: mpv's bgr0 tap leaves

@@ -67,3 +67,26 @@ XCFramework，project.yml 已锚定 avformat_open_input/avcodec_send_frame
   帧率/画质/发热。
 - 批 2：陀螺仪、180/鱼眼、双眼畸变、流畅度档位。
 - mpv/VLC VR 取帧路径保留为兜底（新管线失败自动切回并提示）。
+
+## 深挖补充（2026-12-29，1.8.170 本地批）
+
+rPlayer metallib 实证：offscreenNV12/YUV/RGB 三变体 +
+yuvToBGRMatrix/colorOffset/leftShift uniform（leftShift 即
+10-bit 平面移位处理）、OffscreenRenderer 两段式、
+ObjectQueue+CapacityProtocol+CodecCapacityDelegate 容量
+协商、renderFpsLimit/resolveRenderFps 流畅度档位、
+DisplayLink 呈现、pixelBufferPool 格式协商日志。
+
+对照 1.8.169 真机：8K60 HEVC 为 10-bit P010 limited
+BT.2020，我们 shader 固定 8-bit full-range 709 r8/rg8
+采样 = 绿紫马赛克花屏；呈现硬 cap 30 丢一半帧；
+内存估算按 NV12 1.5B/px，P010 实为 3B/px（8K 帧
+~100MB）= 首次闪退；VT 表面回收后 buffer identity
+不变，present-skip 误判同帧。
+
+1.8.170 套用：格式感知平面纹理（r8/rg8 或 r16/rg16）+
+CPU 协商色彩矩阵/范围 uniform、源 >40fps 呈现 60 档
+（热降 20）、drawable 三缓冲、帧序号区分回收表面、
+实际平面字节数队列上限、降采样池同格式+附件传播、
+软解 10-bit 平面正确打包 P010、get_format 复用 hw
+device。未推送，等用户确认再编译。

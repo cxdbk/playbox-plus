@@ -292,6 +292,52 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertFalse(tap.hasFrame)
     }
 
+    func testPanoramaColorConversionFormats() {
+        // P010 limited BT.2020 (8K60 HEVC): black and
+        // white code values must land on 0 and 1 — the
+        // old fixed full-range 709 8-bit shader turned
+        // this into a green/purple mosaic.
+        let p010 = panoramaColorConversion(
+            pixelFormat:
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            matrixName: "ITU_R_2020")
+        XCTAssertEqual(p010?.bitDepth, 10)
+        XCTAssertEqual(p010?.fullRange, false)
+        func rgb(_ c: PanoramaColorConversion,
+                 _ y: Float, _ u: Float, _ v: Float)
+            -> (Float, Float, Float) {
+            (c.rowR.x * y + c.rowR.y * u + c.rowR.z * v
+                + c.rowR.w,
+             c.rowG.x * y + c.rowG.y * u + c.rowG.z * v
+                + c.rowG.w,
+             c.rowB.x * y + c.rowB.y * u + c.rowB.z * v
+                + c.rowB.w)
+        }
+        let black = rgb(p010!, 64.0 / 1023, 512.0 / 1023,
+                        512.0 / 1023)
+        XCTAssertEqual(black.0, 0, accuracy: 0.01)
+        XCTAssertEqual(black.1, 0, accuracy: 0.01)
+        XCTAssertEqual(black.2, 0, accuracy: 0.01)
+        let white = rgb(p010!, 940.0 / 1023, 512.0 / 1023,
+                        512.0 / 1023)
+        XCTAssertEqual(white.0, 1, accuracy: 0.01)
+        XCTAssertEqual(white.1, 1, accuracy: 0.01)
+        XCTAssertEqual(white.2, 1, accuracy: 0.01)
+        // 8-bit full-range NV12 stays full-range.
+        let nv12 = panoramaColorConversion(
+            pixelFormat:
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            matrixName: "ITU_R_709_2")
+        XCTAssertEqual(nv12?.bitDepth, 8)
+        XCTAssertEqual(nv12?.fullRange, true)
+        let grey = rgb(nv12!, 0.5, 128.0 / 255, 128.0 / 255)
+        XCTAssertEqual(grey.0, 0.5, accuracy: 0.01)
+        // Unknown biplanar layout: refuse, never guess.
+        XCTAssertNil(panoramaColorConversion(
+            pixelFormat: kCVPixelFormatType_32BGRA,
+            matrixName: nil))
+    }
+
     func testDrawableSizeCappedForIPad() {
         // iPad Pro 11" landscape native: 2388×1668.
         // Pixel budget caps it well under native.

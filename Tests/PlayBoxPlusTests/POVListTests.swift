@@ -281,8 +281,20 @@ final class POVMagnetTests: XCTestCase {
         XCTAssertTrue(hook.contains("window.fetch"))
         XCTAssertTrue(hook.contains("XMLHttpRequest"))
         XCTAssertTrue(hook.contains("pbLTXCopy"))
+        // Diag dedupe+cap: mutation repeats flooded
+        // the 1.8.169 device log; complete-ed2k
+        // forwarding stays before the diag branch.
+        XCTAssertTrue(hook.contains("diagCount < 12"))
+        XCTAssertTrue(hook.contains("diagSeen"))
         XCTAssertTrue(LTXVerifiedPage.clickCopyScript
             .contains("复制 ed2k"))
+        // Speed: in-page watcher taps as soon as the
+        // button is stable instead of native waiting
+        // for didFinish + 3 scans (waited=21s log).
+        let early = LTXVerifiedPage.earlyClickScript
+        XCTAssertTrue(early.contains("复制 ed2k"))
+        XCTAssertTrue(early.contains("early-click"))
+        XCTAssertTrue(early.contains("250"))
     }
 }
 

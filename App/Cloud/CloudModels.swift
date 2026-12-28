@@ -635,6 +635,24 @@ enum DownloadLanding {
                 $0.appendingPathComponent(
                     destination.lastPathComponent)
             }
+            // 1.8.170: all same-name candidates failed
+            // 513 on device. Last resort: short ASCII
+            // name in Caches (bypasses long/special
+            // filename + protection-class walls); the
+            // queue row keeps the display name.
+            if let caches = FileManager.default.urls(
+                for: .cachesDirectory,
+                in: .userDomainMask).first {
+                let ext = destination.pathExtension
+                candidates.append(caches
+                    .appendingPathComponent(
+                        "PlayBoxDownloads",
+                        isDirectory: true)
+                    .appendingPathComponent(
+                        "download-"
+                        + "\(Int(Date().timeIntervalSince1970))"
+                        + (ext.isEmpty ? "" : ".\(ext)")))
+            }
             if let landed = alreadyLanded(
                 destination: destination,
                 expectedSize: expectedSize) {
@@ -700,11 +718,12 @@ enum DownloadLanding {
                 atPath: candidate.path),
                   let size = attrs[.size] as? NSNumber
             else { continue }
-            if expectedSize > 0 {
-                if size.int64Value == expectedSize {
-                    return candidate
-                }
-            } else if size.int64Value > 0 {
+            // Tmp already moved by the twin delegate:
+            // a non-empty destination is the landed
+            // file even if cloud-reported expectedSize
+            // differs (jpg size mismatch made every
+            // candidate retry against a gone tmp -> 513).
+            if size.int64Value > 0 {
                 return candidate
             }
         }
@@ -790,17 +809,24 @@ enum DownloadLanding {
                 userInfo: [NSLocalizedDescriptionKey:
                     "无法创建目标文件"])
         }
-        let reader = try FileHandle(forReadingFrom: tmp)
-        defer { try? reader.close() }
-        let writer = try FileHandle(forWritingTo: target)
-        defer { try? writer.close() }
-        while true {
-            let chunk = try reader.read(
-                upToCount: 8 * 1024 * 1024) ?? Data()
-            if chunk.isEmpty { break }
-            try writer.write(contentsOf: chunk)
+        do {
+            let reader = try FileHandle(forReadingFrom: tmp)
+            defer { try? reader.close() }
+            let writer = try FileHandle(forWritingTo: target)
+            defer { try? writer.close() }
+            while true {
+                let chunk = try reader.read(
+                    upToCount: 8 * 1024 * 1024) ?? Data()
+                if chunk.isEmpty { break }
+                try writer.write(contentsOf: chunk)
+            }
+            try writer.synchronize()
+        } catch {
+            // Never leave a partial/empty file that
+            // alreadyLanded could mistake for success.
+            try? fm.removeItem(at: target)
+            throw error
         }
-        try writer.synchronize()
     }
 
     private static func ensureWritableDirectory(_ dir: URL)

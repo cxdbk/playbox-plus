@@ -110,6 +110,11 @@ struct POVListView: View {
         .navigationTitle("主观视角片单")
         .navigationBarTitleDisplayMode(.inline)
         .task {
+            // 预热 LTX 会话：片单打开时先在后台把
+            // 安全会话/连接建好，用户点复制ed2k 时
+            // 不用再从冷启动等页面握手（21s 日志）。
+            LTXVerifiedPage.prewarm(
+                base: POVMagnet.ltxSource().apiBase)
             // 打开片单时检查远程更新；有新版下载缓存
             // 后重载，没网/失败保持缓存或内置兜底。
             if await POVRemoteUpdate.checkAndUpdate(),
@@ -1177,6 +1182,66 @@ final class LTXVerifiedPage: NSObject,
     private var host = ""
     private var clickedCopy = false
     private var reloadedForSession = false
+    private var scanLoopStarted = false
+    private var lastScanLogKey = ""
+
+    /// Shared process pool: every 取链 used to spin a
+    /// fresh web process + TLS + session handshake
+    /// (device waited=21s, most of it page load).
+    /// Reusing the pool and prewarming the LTX home
+    /// page when the 片单 opens keeps the 安全会话
+    /// and connection alive for the actual fetch.
+    private static let processPool = WKProcessPool()
+    private static var prewarmView: WKWebView?
+    private static var lastPrewarm: [String: Date] = [:]
+
+    @MainActor
+    static func prewarm(base: String) {
+        let trimmed = base.hasSuffix("/")
+            ? String(base.dropLast()) : base
+        guard let url = URL(string: trimmed + "/"),
+              let host = url.host else { return }
+        if let last = lastPrewarm[host],
+           Date().timeIntervalSince(last) < 300 {
+            return
+        }
+        lastPrewarm[host] = Date()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.processPool = processPool
+        let view = WKWebView(
+            frame: CGRect(x: 0, y: 0,
+                          width: 390, height: 844),
+            configuration: config)
+        view.customUserAgent = SiteCookieStore.browserUA
+        view.alpha = 0.01
+        view.isUserInteractionEnabled = false
+        if let window = UIApplication.shared
+            .connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow) {
+            window.insertSubview(view, at: 0)
+        }
+        prewarmView?.removeFromSuperview()
+        prewarmView = view
+        Task { @MainActor in
+            await SiteCookieStore.seedWebViewStore(
+                host: host)
+            view.load(URLRequest(url: url))
+            // Keep it alive briefly so the session
+            // handshake finishes, then drop the view;
+            // cookies/connection stay in the shared
+            // store + process pool.
+            try? await Task.sleep(
+                nanoseconds: 20_000_000_000)
+            if prewarmView === view {
+                view.stopLoading()
+                view.removeFromSuperview()
+                prewarmView = nil
+            }
+        }
+    }
 
     /// Why a scan ended, so callers stop blaming
     /// verification for every failure: gated =
@@ -1266,6 +1331,7 @@ final class LTXVerifiedPage: NSObject,
           .replace(/&amp;/g, '&'));
         return out;
       }
+      var diagSeen = {}, diagCount = 0;
       function scan(text, via) {
         try {
           var t = String(text || '');
@@ -1281,12 +1347,21 @@ final class LTXVerifiedPage: NSObject,
           // Destination diagnostics (no content):
           // where did the copy result go, how big,
           // did it mention ed2k at all.
-          if (t.length > 0) {
-            window.webkit.messageHandlers
-              .pbLTXCopy.postMessage('diag:' + via
-                + ' len=' + t.length
-                + ' ed2k=' + (t.split('ed2k').length - 1)
-                + ' pipe=' + (t.split('|').length - 1));
+          // 1.8.170: diag dedupe + cap (device log was
+          // flooded by mutation diag repeats). Complete
+          // ed2k above is forwarded before this, always.
+          if (t.length > 0 && diagCount < 12) {
+            var key = via + ':' + t.length + ':'
+              + (t.split('ed2k').length - 1) + ':'
+              + (t.split('|').length - 1);
+            if (!diagSeen[key]) {
+              diagSeen[key] = true; diagCount++;
+              window.webkit.messageHandlers
+                .pbLTXCopy.postMessage('diag:' + via
+                  + ' len=' + t.length
+                  + ' ed2k=' + (t.split('ed2k').length - 1)
+                  + ' pipe=' + (t.split('|').length - 1));
+            }
           }
         } catch (e) {}
       }
@@ -1428,6 +1503,46 @@ final class LTXVerifiedPage: NSObject,
     })()
     """
 
+    /// Early in-page tap (1.8.170 speed): native used
+    /// to wait for didFinish (~17s in the 21s log)
+    /// plus 3 scans at 1.5s before tapping. This
+    /// watcher runs from document start, polls every
+    /// 250ms, and taps LTX's own 复制 ed2k once the
+    /// button has been present ~1.2s (session
+    /// handshake gets a head start; if it still
+    /// answers 安全会话, native reloads once and the
+    /// watcher re-arms on the fresh page). Only in
+    /// the automatic fetch view — the manual page
+    /// keeps the user's own tap. Single title only.
+    nonisolated static let earlyClickScript = """
+    (function () {
+      if (window.__pbLTXEarlyClick) return;
+      window.__pbLTXEarlyClick = true;
+      var seenAt = 0, tries = 0;
+      var timer = setInterval(function () {
+        tries++;
+        if (tries > 160) { clearInterval(timer); return; }
+        var els = document.querySelectorAll(
+          'button,a,[role=button]');
+        for (var i = 0; i < els.length; i++) {
+          var label = String(els[i].textContent || '');
+          if (label.indexOf('复制 ed2k') >= 0
+              || label.indexOf('复制ed2k') >= 0) {
+            if (!seenAt) { seenAt = Date.now(); return; }
+            if (Date.now() - seenAt < 1200) return;
+            clearInterval(timer);
+            try {
+              window.webkit.messageHandlers.pbLTXCopy
+                .postMessage('diag:early-click len=0 ed2k=0 pipe=0');
+            } catch (e) {}
+            els[i].click();
+            return;
+          }
+        }
+      }, 250);
+    })();
+    """
+
     /// First complete ed2k among raw candidates,
     /// after HTML-entity and percent decoding.
     /// Masked placeholders never pass.
@@ -1473,6 +1588,7 @@ final class LTXVerifiedPage: NSObject,
             host = url.host ?? ""
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .default()
+            config.processPool = Self.processPool
             config.userContentController.add(
                 self, name: "pbLTXCopy")
             config.userContentController.addUserScript(
@@ -1480,6 +1596,11 @@ final class LTXVerifiedPage: NSObject,
                     source: Self.copyHookScript,
                     injectionTime: .atDocumentStart,
                     forMainFrameOnly: false))
+            config.userContentController.addUserScript(
+                WKUserScript(
+                    source: Self.earlyClickScript,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true))
             let view = WKWebView(
                 frame: CGRect(x: 0, y: 0,
                               width: 390, height: 844),
@@ -1563,8 +1684,24 @@ final class LTXVerifiedPage: NSObject,
         cont?.resume(returning: value)
     }
 
+    /// Start scanning at didCommit, not didFinish:
+    /// the 21s log spent ~17s waiting for full load
+    /// before the first scan, while the copy button
+    /// (and the hook) were ready seconds in.
+    func webView(_ webView: WKWebView,
+                 didCommit navigation: WKNavigation!) {
+        startScanLoop(webView)
+    }
+
     func webView(_ webView: WKWebView,
                  didFinish navigation: WKNavigation!) {
+        startScanLoop(webView)
+    }
+
+    private func startScanLoop(_ webView: WKWebView) {
+        guard !scanLoopStarted,
+              continuation != nil else { return }
+        scanLoopStarted = true
         scan(webView)
     }
 
@@ -1593,16 +1730,27 @@ final class LTXVerifiedPage: NSObject,
             let hostPath = URL(string: href).map {
                 "\($0.host ?? "?")\($0.path)"
             } ?? "?"
-            AppLog.log(
-                "LTX verified page scan "
-                + "#\(self.attempts) at \(hostPath) "
-                + "titleLen=\((dict["title"] as? String ?? "").count) "
-                + "ed2kCount=\(dict["ed2kCount"] as? Int ?? -1) "
-                + "candidates=\(links.count) "
-                + "lengths=\(links.map(\.count)) "
-                + "gated=\(dict["gated"] as? Bool ?? false) "
-                + "loginHint=\(dict["loginHint"] as? Bool ?? false)",
-                category: "sources")
+            // Log only on state change (fast polling
+            // would otherwise flood the log).
+            let logKey = "\(hostPath)|"
+                + "\(dict["ed2kCount"] as? Int ?? -1)|"
+                + "\(links.count)|"
+                + "\(dict["gated"] as? Bool ?? false)|"
+                + "\(dict["secureHint"] as? Bool ?? false)|"
+                + "\(dict["hasCopyButton"] as? Bool ?? false)"
+            if logKey != self.lastScanLogKey {
+                self.lastScanLogKey = logKey
+                AppLog.log(
+                    "LTX verified page scan "
+                    + "#\(self.attempts) at \(hostPath) "
+                    + "titleLen=\((dict["title"] as? String ?? "").count) "
+                    + "ed2kCount=\(dict["ed2kCount"] as? Int ?? -1) "
+                    + "candidates=\(links.count) "
+                    + "lengths=\(links.map(\.count)) "
+                    + "gated=\(dict["gated"] as? Bool ?? false) "
+                    + "loginHint=\(dict["loginHint"] as? Bool ?? false)",
+                    category: "sources")
+            }
             let gated = dict["gated"] as? Bool ?? false
             let secureHint =
                 dict["secureHint"] as? Bool ?? false
@@ -1614,19 +1762,26 @@ final class LTXVerifiedPage: NSObject,
             // page says 安全会话未建立, reload once so
             // the page re-handshakes in this same
             // (now un-overwritten) session, then tap.
+            let elapsed = Date()
+                .timeIntervalSince(self.startedAt)
             if secureHint, !self.reloadedForSession,
-               self.attempts >= 3 {
+               self.clickedCopy, elapsed >= 2 {
                 self.reloadedForSession = true
                 self.clickedCopy = false
                 self.attempts = 0
+                self.scanLoopStarted = false
+                self.lastScanLogKey = ""
                 AppLog.log(
                     "LTX secure session hint, reload once",
                     category: "sources")
                 webView.reload()
                 return
             }
+            // Fallback tap only: the in-page watcher
+            // normally taps seconds earlier and sets
+            // clickedCopy via its diag message.
             if !gated, hasCopyButton,
-               !self.clickedCopy, self.attempts >= 3 {
+               !self.clickedCopy, elapsed >= 5 {
                 self.clickedCopy = true
                 AppLog.log(
                     "LTX tapping page copy button",
@@ -1646,11 +1801,11 @@ final class LTXVerifiedPage: NSObject,
                         category: "sources")
                 }
             }
-            if gated, self.attempts >= 4 {
+            if gated, elapsed >= 8 {
                 self.finish(.gated, reason: "gated")
                 return
             }
-            if self.attempts >= 16 {
+            if elapsed >= 35 {
                 self.finish(
                     gated ? .gated : .noLink,
                     reason: secureHint
@@ -1659,8 +1814,13 @@ final class LTXVerifiedPage: NSObject,
                 return
             }
             Task { @MainActor [weak self] in
+                // 400ms while the page settles (was
+                // 1.5s: three scans alone cost ~4.5s),
+                // then 1s. Success returns via the
+                // hook immediately, never waits here.
                 try? await Task.sleep(
-                    nanoseconds: 1_500_000_000)
+                    nanoseconds: elapsed < 15
+                        ? 400_000_000 : 1_000_000_000)
                 guard let self,
                       let view = self.webView,
                       self.continuation != nil
@@ -1676,6 +1836,9 @@ final class LTXVerifiedPage: NSObject,
         guard let text = message.body as? String
         else { return }
         if text.hasPrefix("diag:") {
+            if text.hasPrefix("diag:early-click") {
+                clickedCopy = true
+            }
             AppLog.log("LTX copy " + text,
                        category: "sources")
             return

@@ -135,6 +135,95 @@ final class BGRAPixelBufferPool {
     }
 }
 
+/// Biplanar YCbCr plane layout + colour conversion for the
+/// panorama shader, negotiated from the pixel buffer's
+/// actual format — the rPlayer pipeline does exactly this
+/// (offscreenNV12/YUV/RGB shader variants with a
+/// yuvToBGRMatrix + colorOffset + leftShift uniform set).
+/// The old code assumed every biplanar frame was 8-bit
+/// full-range BT.709 NV12 and sampled it as r8/rg8: an
+/// 8K60 10-bit HEVC source decodes to P010 (16-bit
+/// planes, limited range, BT.2020), so the shader read
+/// every second byte as a sample — the green/purple
+/// mosaic花屏 in the 1.8.169 device screenshot, at a
+/// perfectly healthy-looking 29fps.
+struct PanoramaColorConversion: Equatable {
+    /// 8 or 10; 10-bit planes are sampled as r16/rg16.
+    var bitDepth: Int
+    var fullRange: Bool
+    /// Rows of rgb = M · (y, u, v) + offset, with the
+    /// range expansion folded in. Sampled values are
+    /// normalised: 8-bit by /255, P010 by its 16-bit
+    /// container (10-bit code << 6, so /65535 ≈ /1023).
+    var rowR: SIMD4<Float>
+    var rowG: SIMD4<Float>
+    var rowB: SIMD4<Float>
+    var label: String {
+        "\(bitDepth == 10 ? "P010" : "NV12")-"
+            + "\(bitDepth)\(fullRange ? "F" : "V")"
+    }
+}
+
+/// Nil for formats the shader cannot sample correctly
+/// (422, RGB biplanar, …): showing nothing and falling
+/// back beats sampling planes with the wrong layout.
+func panoramaColorConversion(
+    pixelFormat: OSType,
+    matrixName: String?) -> PanoramaColorConversion? {
+    let bitDepth: Int
+    let fullRange: Bool
+    switch pixelFormat {
+    case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+        bitDepth = 8; fullRange = false
+    case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+        bitDepth = 8; fullRange = true
+    case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+        bitDepth = 10; fullRange = false
+    case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+        bitDepth = 10; fullRange = true
+    default:
+        return nil
+    }
+    let kr: Double, kb: Double
+    switch matrixName {
+    case "ITU_R_601_4", "SMPTE_240M_1995":
+        kr = 0.299; kb = 0.114
+    case "ITU_R_2020":
+        kr = 0.2627; kb = 0.0593
+    default: // ITU_R_709_2 and untagged
+        kr = 0.2126; kb = 0.0722
+    }
+    let kg = 1 - kr - kb
+    // Normalised code ranges.
+    let maxCode = bitDepth == 10 ? 1023.0 : 255.0
+    let yLo = fullRange ? 0.0
+        : (bitDepth == 10 ? 64.0 : 16.0) / maxCode
+    let yHi = fullRange ? 1.0
+        : (bitDepth == 10 ? 940.0 : 235.0) / maxCode
+    let uvLo = fullRange ? 0.0
+        : (bitDepth == 10 ? 64.0 : 16.0) / maxCode
+    let uvHi = fullRange ? 1.0
+        : (bitDepth == 10 ? 960.0 : 240.0) / maxCode
+    let uvMid = (bitDepth == 10 ? 512.0 : 128.0) / maxCode
+    let yS = 1 / (yHi - yLo)
+    let uvS = 1 / (uvHi - uvLo)
+    // R = Y' + (1-kr)/0.5 · V', B = Y' + (1-kb)/0.5 · U',
+    // G = Y' - kr(1-kr)/(0.5kg) · V' - kb(1-kb)/(0.5kg) · U'
+    // with Y' = (y-yLo)·yS, U'/V' = (u-uvMid)·uvS.
+    let rV = (1 - kr) / 0.5 * uvS
+    let bU = (1 - kb) / 0.5 * uvS
+    let gV = -kr * (1 - kr) / (0.5 * kg) * uvS
+    let gU = -kb * (1 - kb) / (0.5 * kg) * uvS
+    func row(_ u: Double, _ v: Double) -> SIMD4<Float> {
+        SIMD4<Float>(Float(yS), Float(u), Float(v),
+                     Float(-yS * yLo - u * uvMid - v * uvMid))
+    }
+    return PanoramaColorConversion(
+        bitDepth: bitDepth, fullRange: fullRange,
+        rowR: row(0, rV), rowG: row(gU, gV),
+        rowB: row(bU, 0))
+}
+
 /// Cap for panorama tap frames: equirect sources are commonly
 /// 3840x1920 or larger; the SW/vmem conversion and the Metal
 /// upload both scale with pixels, and 2048 wide is already

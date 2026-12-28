@@ -177,3 +177,25 @@ final class DownloadQueueTests: XCTestCase {
             "movie.mp4")
     }
 }
+
+final class DownloadLandingTests: XCTestCase {
+    /// Twin delegate already moved tmp; destination
+    /// holds file but cloud expectedSize differs.
+    /// Must succeed, not retry candidates -> 513.
+    func testTmpGoneDestinationLanded() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-land-\(UUID().uuidString)",
+                isDirectory: true)
+        try fm.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let dest = dir.appendingPathComponent("a.jpg")
+        try Data(repeating: 1, count: 100).write(to: dest)
+        let landed = try DownloadLanding.land(
+            tmp: dir.appendingPathComponent("gone.tmp"),
+            destination: dest, expectedSize: 999)
+        XCTAssertEqual(landed, dest)
+    }
+}

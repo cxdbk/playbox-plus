@@ -1,4 +1,5 @@
 import CoreVideo
+import Darwin
 import UIKit
 
 /// VR-only backend (rPlayer route, batch 1): own FFmpeg
@@ -18,6 +19,40 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     private var lastDecoded: Int64 = 0
     private var lastQualityNotice: String?
 
+    private var memoryObserver: NSObjectProtocol?
+    init() {
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication
+                .didReceiveMemoryWarningNotification,
+            object: nil, queue: .main) { _ in
+            AppLog.log(
+                "VR memory warning footprint="
+                + "\(Self.footprintMB())MB",
+                category: "player", level: .warning)
+        }
+    }
+    deinit {
+        if let memoryObserver {
+            NotificationCenter.default
+                .removeObserver(memoryObserver)
+        }
+    }
+    static func footprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size
+            / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(
+                to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_,
+                          task_flavor_t(TASK_VM_INFO),
+                          $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return -1 }
+        return Int(info.phys_footprint / 1_048_576)
+    }
     var view: UIView { blankView }
     var currentTime: Double { player.currentTime }
     var duration: Double { player.duration }
@@ -69,6 +104,9 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     /// Presentation tier from PanoramaView (30 normal,
     /// 20 thermal): decode thinning follows it, so a
     /// 59fps source is not decoded in full for 30fps.
+    /// Sequence of the frame last vended (recycled
+    /// buffer objects are indistinguishable by identity).
+    var frameSequence: Int64 { player.currentFrameSequence }
     func setPresentationFPS(_ fps: Int) {
         player.setPresentationFPS(Int32(fps))
     }
@@ -111,7 +149,8 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 + "dropped=\(player.framesDropped) "
                 + "cap=\(player.scaleCapWidth) "
                 + "hw=\(player.hardwareDecoded) "
-                + "t=\(Int(player.currentTime))s",
+                + "t=\(Int(player.currentTime))s "
+                + "footprint=\(Self.footprintMB())MB",
                 category: "player")
             lastFrameLogAt = now
             lastDecoded = decoded

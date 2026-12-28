@@ -68,8 +68,9 @@ final class BGRAPixelBufferPool {
             // now returns nil: VLC falls to scratch,
             // mpv skips the frame.
             let poolAttributes: [String: Any] = [
-                kCVPixelBufferPoolMaximumBufferCountKey
-                    as String: 6,
+                // Literal key: the C constant is not
+                // imported into Swift (CI #184).
+                "CVPixelBufferPoolMaximumBufferCount": 6,
             ]
             guard CVPixelBufferPoolCreate(
                 kCFAllocatorDefault,

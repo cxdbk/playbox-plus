@@ -719,7 +719,7 @@ final class LTXVerifiedPage: NSObject,
     /// and percent-decoded natively afterwards.
     /// Diagnostics are counts and lengths only —
     /// never link contents.
-    static let scanScript = #"""
+    nonisolated static let scanScript = #"""
     (function () {
       var parts = [];
       if (document.documentElement) {
@@ -756,7 +756,7 @@ final class LTXVerifiedPage: NSObject,
     /// First complete ed2k among raw candidates,
     /// after HTML-entity and percent decoding.
     /// Masked placeholders never pass.
-    static func completeEd2k(
+    nonisolated static func completeEd2k(
         from candidates: [String]) -> String? {
         for raw in candidates {
             var link = raw

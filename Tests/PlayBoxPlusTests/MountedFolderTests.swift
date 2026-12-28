@@ -92,21 +92,3 @@ final class MountedFolderTests: XCTestCase {
     }
 }
 
-@MainActor
-final class MountImportCopyTests: XCTestCase {
-    func testCopyIntoSandbox() throws {
-        let fm = FileManager.default
-        let src = fm.temporaryDirectory
-            .appendingPathComponent(
-                "pb-import-\(UUID().uuidString).mp4")
-        try Data(repeating: 1, count: 32).write(to: src)
-        defer { try? fm.removeItem(at: src) }
-        let dest = try MountImportCopy
-            .copyIntoSandbox(src)
-        defer { try? fm.removeItem(at: dest) }
-        XCTAssertTrue(fm.fileExists(atPath: dest.path))
-        XCTAssertTrue(dest.path.contains("MountedImports"))
-        XCTAssertTrue(
-            MountedFolderStore.isReadableMount(dest))
-    }
-}

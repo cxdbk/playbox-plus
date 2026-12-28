@@ -61,17 +61,18 @@ final class FolderPickerPresenter: NSObject,
             asCopy: false)
         picker.delegate = self
         picker.allowsMultipleSelection = false
-        // Full-screen, non-interactive-dismiss:
-        // the form-sheet presentation's swipe /
-        // presentation-controller dismissal raced
-        // the nav-bar 打开 tap on device and the
-        // pick arrived as cancelled (log 16:09
-        // presented -> cancelled in 7s while the
-        // user tapped 打开). Audio Edit's working
-        // picker presents full-screen from the top
-        // controller; match it.
-        picker.modalPresentationStyle = .fullScreen
-        picker.isModalInPresentation = true
+        // Match the working import picker exactly
+        // (Audio Edit route, log 18:19 import
+        // picked fine): automatic presentation,
+        // interactive dismiss allowed. The
+        // fullScreen + isModalInPresentation
+        // variant kept arriving as delegate
+        // cancelled on device when the user
+        // tapped 打开 inside a folder (1.8.156
+        // log 18:19/18:20 presented -> cancelled
+        // (delegate), never picked).
+        picker.modalPresentationStyle = .automatic
+        picker.isModalInPresentation = false
         AppLog.log(
             "folder picker presenting "
             + "folderOnly=\(folderOnly)",
@@ -216,7 +217,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     presentPicker(folderOnly: true) { result in
                         switch result {
                         case .cancelled:
-                            break
+                            toast = .warn("没挂载上：点进要挂载的文件夹后，点右上角「打开」完成授权，不要点取消。")
                         case .failed(let message):
                             PBHaptics.warning()
                             toast = .warn(message)
@@ -244,23 +245,13 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 }
                 .buttonStyle(.pbPlain)
                 .accessibilityIdentifier("mount-folder-add")
-                Button {
-                    PBHaptics.tap()
-                    importVideoCopy()
-                } label: {
-                    Label("导入视频",
-                          systemImage: "film")
-                        .font(.subheadline)
-                }
-                .buttonStyle(.pbPlain)
-                .accessibilityIdentifier("mount-file-add")
             }
             .padding(.horizontal, 20)
             .padding(.top, 16)
             .padding(.bottom, 6)
 
             if mounts.folders.isEmpty {
-                Text("「挂载文件夹」选手机里的文件夹原地播放，不用拷贝：进入该文件夹再点右上角「打开」。「导入视频」选单个视频文件拷贝进 App 内播放（占一份空间，但最稳）。授权会记住，重启 App 还在。")
+                Text("选手机里的文件夹原地播放，不用拷贝：点进要挂载的文件夹，再点右上角「打开」完成授权。授权会记住，重启 App 还在。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 20)
@@ -293,57 +284,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
             Text("将移除「\(removeTarget?.name ?? "")」的挂载授权，文件夹和里面的文件不会被删除，之后可重新挂载。")
         }
     }
-
-    /// 导入视频 (v1.8.151, Audio Edit route):
-    /// asCopy picker, then move the sandbox copy
-    /// into Documents/MountedImports and mount
-    /// that. The security-scoped in-place file
-    /// pick kept dying on device (presented, no
-    /// picked callback, app relaunched — log
-    /// 16:09); a copy in our own sandbox cannot
-    /// lose its grant. 明示拷贝占空间.
-    private func importVideoCopy() {
-        DocumentPickerPresenter.shared.present(
-            types: [.movie, .video,
-                    .audiovisualContent, .audio]
-        ) { result in
-            switch result {
-            case .cancelled:
-                break
-            case .failed(let message):
-                PBHaptics.warning()
-                toast = .warn(message)
-            case .picked(let urls):
-                guard let url = urls.first else {
-                    toast = .warn("没选到视频，请再点一次「导入视频」。")
-                    return
-                }
-                do {
-                    let dest = try MountImportCopy
-                        .copyIntoSandbox(url)
-                    if let error = mounts.add(url: dest) {
-                        PBHaptics.warning()
-                        toast = .warn(error)
-                    } else {
-                        PBHaptics.success()
-                        toast = .ok(
-                            "已导入「\(dest.lastPathComponent)」到 App 内（拷贝，占一份空间）")
-                    }
-                } catch {
-                    PBHaptics.warning()
-                    let message = "导入视频失败："
-                        + error.localizedDescription
-                    toast = .warn(message)
-                    AppLog.log(
-                        "mount import copy failed: "
-                        + error.localizedDescription,
-                        category: "files",
-                        level: .warning)
-                }
-            }
-        }
-    }
-
 
     private func presentPicker(
         folderOnly: Bool,
@@ -569,26 +509,3 @@ struct MountedFolderDetailView: View {
     }
 }
 
-/// asCopy 导入视频的沙盒落点（Audio Edit 路线）。
-enum MountImportCopy {
-    static func copyIntoSandbox(_ url: URL) throws
-        -> URL {
-        let documents = FileManager.default.urls(
-            for: .documentDirectory,
-            in: .userDomainMask).first!
-        let dir = documents.appendingPathComponent(
-            "MountedImports", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent(
-            UUID().uuidString.prefix(8) + "-"
-            + url.lastPathComponent)
-        try FileManager.default.copyItem(
-            at: url, to: dest)
-        AppLog.log(
-            "mount import copied: "
-            + dest.lastPathComponent,
-            category: "files")
-        return dest
-    }
-}

@@ -2212,17 +2212,32 @@ struct PlayerView: View {
         // convert. mpv SW render and VLC vmem both
         // crashed VR on iPhone (v1.8.139); they remain
         // for formats the system kernel cannot play.
-        let ext = (url?.pathExtension ?? "").lowercased()
-        let gpuCompatible = ["mp4", "mov", "m4v",
-                             "m3u8"].contains(ext)
-            || (url?.absoluteString.contains(".m3u8")
-                ?? false)
-        if vrEnabled, gpuCompatible,
-           controller.kernel != .system {
+        // v1.8.143: ALWAYS try the system GPU path
+        // first on VR entry, whatever the extension.
+        // The extension gate left cloud/stream URLs
+        // (no .mp4 suffix) on the VLC vmem software
+        // pipeline, which still crashed and heated
+        // the phone (log 13:37 RV32 1600x800, app
+        // relaunched 6s later). If the system kernel
+        // cannot play the format, the switch rolls
+        // back and VR turns itself off with a clear
+        // HUD instead of silently cooking on VLC.
+        if vrEnabled, controller.kernel != .system {
+            vrAutoSwitchedToSystem = true
+            controller.markPanoramaMode(true)
+            AppLog.log(
+                "VR entry: forcing system GPU path "
+                + "from \(controller.kernel)",
+                category: "player")
             controller.switchKernel(.system)
             flashHUD("VR全景360：GPU实时渲染（系统内核零拷贝），上拖看四周")
             scheduleHideControls()
             return
+        }
+        if vrEnabled {
+            controller.markPanoramaMode(true)
+            AppLog.log("VR entry: system GPU path",
+                       category: "player")
         }
         controller.setPanoramaMode(vrEnabled)
         if vrEnabled, controller.kernel != .system {
@@ -2719,10 +2734,12 @@ private struct PanoramaView: UIViewRepresentable {
         // .zero could keep a degenerate drawable and
         // stay black on iPad while the phone worked.
         view.autoResizeDrawable = false
-        // 60 fps look-around; frame taps vend at ≤30 fps
-        // and unchanged buffers skip texture creation,
-        // so the extra draws are one capped quad.
-        view.preferredFramesPerSecond = 60
+        // 30 fps cap (v1.8.143 heat fix): sources
+        // vend ≤30fps, and 60fps full-screen fragment
+        // passes beside a 4K decode heated the phone
+        // badly on device. Thermal state drops it
+        // further in syncDrawableSize.
+        view.preferredFramesPerSecond = 30
         view.isAccessibilityElement = true
         view.accessibilityIdentifier = "player-vr-panorama"
         coordinator.configure(from: self, view: view)
@@ -2940,8 +2957,18 @@ private struct PanoramaView: UIViewRepresentable {
         func syncDrawableSize(_ view: MTKView) {
             let scale = view.window?.screen.nativeScale
                 ?? UIScreen.main.nativeScale
+            // Thermal downshift: serious/critical
+            // heat halves the drawable and caps fps,
+            // so VR degrades gracefully instead of
+            // throttling the decoder into stutter.
+            let thermal = ProcessInfo.processInfo
+                .thermalState
+            let hot = thermal == .serious
+                || thermal == .critical
+            view.preferredFramesPerSecond = hot ? 20 : 30
             let target = panoramaDrawableSize(
-                bounds: view.bounds.size, scale: scale)
+                bounds: view.bounds.size,
+                scale: hot ? scale * 0.66 : scale)
             guard target.width > 0, target.height > 0
             else { return }
             if abs(view.drawableSize.width - target.width) > 1

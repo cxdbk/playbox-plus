@@ -19,6 +19,16 @@ struct POVListView: View {
     @State private var isLoading = true
     @State private var loadFailed = false
     @State private var reloadToken = 0
+    /// JavDB magnet held back for explicit choice:
+    /// never auto-copied in place of LTX ed2k.
+    @State private var pendingMagnet: PendingMagnet?
+    @State private var manualLTXCode: String?
+
+    struct PendingMagnet: Identifiable {
+        let code: String
+        let link: String
+        var id: String { code + link }
+    }
 
     /// Bundled page location; nil only if the resource
     /// failed to ship, which the unit test guards.
@@ -50,6 +60,40 @@ struct POVListView: View {
             }
         }
         .pbToast($toast)
+        .alert(item: $pendingMagnet) { pending in
+            Alert(
+                title: Text("没取到 LTX 的 ed2k"),
+                message: Text(
+                    "\(pending.code) 在 LTX 页没读到完整 "
+                    + "ed2k（可能要重新过验证）。"
+                    + "可打开 LTX 详情页手动点它自己的"
+                    + "复制按钮，或改复制 JavDB 磁链"
+                    + "（不是 ed2k）。"),
+                primaryButton: .default(
+                    Text("打开LTX详情页")) {
+                    manualLTXCode = pending.code
+                },
+                secondaryButton: .default(
+                    Text("复制JavDB磁链")) {
+                    UIPasteboard.general.string =
+                        pending.link
+                    taskStore.pendingParseText =
+                        pending.link
+                    toast = .warn(
+                        "已复制 JavDB 磁链，不是 ed2k")
+                })
+        }
+        .sheet(item: Binding(
+            get: { manualLTXCode.map {
+                PendingMagnet(code: $0, link: "") } },
+            set: { manualLTXCode = $0?.code })) { item in
+            LTXManualPageView(code: item.code) { link in
+                UIPasteboard.general.string = link
+                taskStore.pendingParseText = link
+                toast = .ok(
+                    "ed2k 链接已复制，已填到首页解析框")
+            }
+        }
         .navigationTitle("主观视角片单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -86,25 +130,25 @@ struct POVListView: View {
             do {
                 let link = try await POVMagnet
                     .fetchLink(code: code)
-                UIPasteboard.general.string = link
-                taskStore.pendingParseText = link
-                PBHaptics.success()
                 if POVMagnet.isEd2kLink(link) {
+                    UIPasteboard.general.string = link
+                    taskStore.pendingParseText = link
+                    PBHaptics.success()
                     toast = .ok(
                         POVMagnet.copiedMessage(for: link))
+                    done("ed2k")
                 } else {
-                    // Never pass a JavDB magnet off as
-                    // LTX ed2k (v1.8.139 device report):
-                    // name it, and say why ed2k was not
-                    // available.
+                    // Never silently hand over a JavDB
+                    // magnet for an ed2k button
+                    // (v1.8.139/142 device reports):
+                    // hold it back and let the user
+                    // choose the LTX page or the
+                    // labelled magnet.
                     PBHaptics.warning()
-                    toast = .warn(
-                        "LTX 的 ed2k 没取到（多半要先在"
-                        + "源管理对 LTX 过验证），已复制"
-                        + " JavDB 磁链，不是 ed2k")
+                    pendingMagnet = PendingMagnet(
+                        code: code, link: link)
+                    done("")
                 }
-                done(POVMagnet.isEd2kLink(link)
-                     ? "ed2k" : "magnet")
             } catch {
                 PBHaptics.warning()
                 toast = .warn(
@@ -648,7 +692,17 @@ enum POVMagnet {
 /// session (same default WKWebsiteDataStore as the
 /// 源管理 过验证 view). Returns nil when the page
 /// is still gated or shows no complete ed2k; the
-/// caller then falls back with explicit labelling.
+/// caller then offers the in-app LTX page for
+/// manual copy instead of silently giving JavDB.
+///
+/// v1.8.143 root cause of "已验证还是 JavDB": the
+/// scan regex was /ed2k:\/\/|file\|.../ — an
+/// alternation matching the fragments "ed2k://" or
+/// "|file|..." separately, never a whole link, so
+/// the completeness check rejected every candidate
+/// on every verified page (device log 13:36:19).
+/// The scan now matches whole links, polls while
+/// JS renders, and logs masked diagnostics.
 @MainActor
 final class LTXVerifiedPage: NSObject,
     WKNavigationDelegate {
@@ -656,11 +710,82 @@ final class LTXVerifiedPage: NSObject,
     private var continuation:
         CheckedContinuation<String?, Never>?
     private var timeout: Task<Void, Never>?
+    private var attempts = 0
+    private var startedAt = Date()
+
+    /// Whole-link scan: innerHTML (SSR blob),
+    /// visible text, and every attribute value
+    /// (href / data-* / value / onclick), entity-
+    /// and percent-decoded natively afterwards.
+    /// Diagnostics are counts and lengths only —
+    /// never link contents.
+    static let scanScript = #"""
+    (function () {
+      var parts = [];
+      if (document.documentElement) {
+        parts.push(document.documentElement.innerHTML || '');
+      }
+      if (document.body) {
+        parts.push(document.body.innerText || '');
+      }
+      var els = document.querySelectorAll('*');
+      for (var i = 0; i < els.length && i < 4000; i++) {
+        var attrs = els[i].attributes;
+        if (!attrs) continue;
+        for (var j = 0; j < attrs.length; j++) {
+          var v = attrs[j].value || '';
+          if (v.indexOf('ed2k') >= 0) parts.push(v);
+        }
+      }
+      var text = parts.join('\n');
+      var found = text.match(
+        /ed2k:\/\/\|file\|[^"'<>\s\\]+/gi) || [];
+      var lower = text.toLowerCase();
+      return {
+        links: found.slice(0, 20),
+        ed2kCount: (lower.match(/ed2k/g) || []).length,
+        gated: lower.indexOf('turnstile') >= 0
+          || lower.indexOf('cloudflare') >= 0
+          || text.indexOf('验证') >= 0,
+        title: document.title || '',
+        href: location.href || ''
+      };
+    })()
+    """#
+
+    /// First complete ed2k among raw candidates,
+    /// after HTML-entity and percent decoding.
+    /// Masked placeholders never pass.
+    static func completeEd2k(
+        from candidates: [String]) -> String? {
+        for raw in candidates {
+            var link = raw
+                .replacingOccurrences(of: "&amp;",
+                                      with: "&")
+                .replacingOccurrences(of: "&#124;",
+                                      with: "|")
+                .replacingOccurrences(of: "&quot;",
+                                      with: "\"")
+            if let decoded = link.removingPercentEncoding,
+               decoded.contains("|file|") {
+                link = decoded
+            }
+            link = link.trimmingCharacters(
+                in: CharacterSet(charactersIn: "\"'<>"))
+            if MagnetLinkEpisodes
+                .isCompleteDownloadLink(link) {
+                return MagnetLinkEpisodes.rawLink(link)
+            }
+        }
+        return nil
+    }
 
     static func fetchEd2k(base: String, code: String)
         async -> String? {
+        let trimmed = base.hasSuffix("/")
+            ? String(base.dropLast()) : base
         guard let url = URL(
-            string: base + "/movie/" + code)
+            string: trimmed + "/movie/" + code)
         else { return nil }
         let page = LTXVerifiedPage()
         return await page.load(url: url)
@@ -669,6 +794,7 @@ final class LTXVerifiedPage: NSObject,
     private func load(url: URL) async -> String? {
         await withCheckedContinuation { cont in
             continuation = cont
+            startedAt = Date()
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .default()
             let view = WKWebView(
@@ -681,14 +807,20 @@ final class LTXVerifiedPage: NSObject,
             webView = view
             timeout = Task { [weak self] in
                 try? await Task.sleep(
-                    nanoseconds: 20_000_000_000)
-                self?.finish(nil)
+                    nanoseconds: 25_000_000_000)
+                self?.finish(nil, reason: "timeout")
             }
+            AppLog.log(
+                "LTX verified page loading "
+                + "\(url.host ?? "?")\(url.path)",
+                category: "sources")
             view.load(URLRequest(url: url))
         }
     }
 
-    private func finish(_ value: String?) {
+    private func finish(_ value: String?,
+                        reason: String) {
+        guard continuation != nil else { return }
         timeout?.cancel()
         timeout = nil
         webView?.stopLoading()
@@ -696,56 +828,214 @@ final class LTXVerifiedPage: NSObject,
         webView = nil
         let cont = continuation
         continuation = nil
+        let waited = Int(Date()
+            .timeIntervalSince(startedAt))
+        AppLog.log(
+            "LTX verified page done: \(reason) "
+            + "attempts=\(attempts) waited=\(waited)s",
+            category: "sources")
         cont?.resume(returning: value)
     }
 
     func webView(_ webView: WKWebView,
                  didFinish navigation: WKNavigation!) {
-        // The SSR init blob and the rendered page both
-        // carry the link once verified; scan both.
-        // Only a complete ed2k (name|size|32-hex hash)
-        // counts — masked placeholders are rejected
-        // natively by isCompleteDownloadLink.
-        let script = #"""
-        (function () {
-          var text = document.documentElement
-            ? document.documentElement.innerHTML : '';
-          var found = text.match(
-            /ed2k:\/\/|file\|[^"'<>\s]+/g) || [];
-          return found.slice(0, 20);
-        })()
-        """#
-        webView.evaluateJavaScript(script) {
+        scan(webView)
+    }
+
+    /// Poll the rendered page: LTX may inject the
+    /// link via JS after didFinish, or redirect
+    /// through a verification interstitial first.
+    private func scan(_ webView: WKWebView) {
+        attempts += 1
+        webView.evaluateJavaScript(Self.scanScript) {
             [weak self] result, _ in
-            let links = (result as? [String]) ?? []
-            let complete = links.first {
-                MagnetLinkEpisodes
-                    .isCompleteDownloadLink($0)
-            }
-            if let complete {
+            guard let self,
+                  self.continuation != nil else { return }
+            let dict = result as? [String: Any] ?? [:]
+            let links = dict["links"] as? [String] ?? []
+            if let complete = Self.completeEd2k(
+                from: links) {
                 AppLog.log(
-                    "LTX verified page ed2k ok",
+                    "LTX verified page ed2k ok "
+                    + "candidates=\(links.count)",
                     category: "sources")
-            } else {
-                AppLog.log(
-                    "LTX verified page: no complete "
-                    + "ed2k (gated or not carried)",
-                    category: "sources")
+                self.finish(complete, reason: "ok")
+                return
             }
-            self?.finish(complete)
+            let href = dict["href"] as? String ?? ""
+            let hostPath = URL(string: href).map {
+                "\($0.host ?? "?")\($0.path)"
+            } ?? "?"
+            AppLog.log(
+                "LTX verified page scan "
+                + "#\(self.attempts) at \(hostPath) "
+                + "titleLen=\((dict["title"] as? String ?? "").count) "
+                + "ed2kCount=\(dict["ed2kCount"] as? Int ?? -1) "
+                + "candidates=\(links.count) "
+                + "lengths=\(links.map(\.count)) "
+                + "gated=\(dict["gated"] as? Bool ?? false)",
+                category: "sources")
+            if self.attempts >= 8 {
+                self.finish(nil, reason: "no-complete-ed2k")
+                return
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(
+                    nanoseconds: 1_500_000_000)
+                guard let self,
+                      let view = self.webView,
+                      self.continuation != nil
+                else { return }
+                self.scan(view)
+            }
         }
     }
 
     func webView(_ webView: WKWebView,
                  didFail navigation: WKNavigation!,
                  withError error: Error) {
-        finish(nil)
+        finish(nil, reason: "nav-fail")
     }
 
     func webView(_ webView: WKWebView,
                  didFailProvisionalNavigation
                     navigation: WKNavigation!,
                  withError error: Error) {
-        finish(nil)
+        finish(nil, reason: "nav-fail-provisional")
+    }
+}
+
+/// LTX detail page inside the app, in the user's
+/// own verified session, for manual copy when the
+/// automatic scan cannot read the ed2k. The page's
+/// own 复制 button writes via navigator.clipboard,
+/// which WKWebView may deny on this origin; the
+/// injected hook forwards that exact user-tapped
+/// copy to the native pasteboard. Nothing is read
+/// without the user's tap.
+struct LTXManualPageView: View {
+    let code: String
+    var onCopied: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var toast: PBToast?
+
+    var body: some View {
+        NavigationStack {
+            LTXManualWebView(code: code,
+                             base: POVMagnet.ltxSource().apiBase) { link in
+                onCopied(link)
+                toast = .ok("已复制页面上的链接")
+            }
+            .navigationTitle("LTX 详情 · \(code)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .safeAreaInset(edge: .top) {
+                Text("在下方页面里点 LTX 自己的「复制 ed2k」按钮，链接会复制到剪贴板。若页面要求验证，先在这里过验证再点复制。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                    .padding(12)
+                    .background(.ultraThinMaterial)
+            }
+            .pbToast($toast)
+        }
+    }
+}
+
+private struct LTXManualWebView: UIViewRepresentable {
+    let code: String
+    let base: String
+    var onCopied: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCopied: onCopied)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.userContentController.add(
+            context.coordinator, name: "pbLTXCopy")
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: Self.clipboardHook,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false))
+        let webView = WKWebView(frame: .zero,
+                                configuration: config)
+        webView.customUserAgent =
+            SiteCookieStore.browserUA
+        let trimmed = base.hasSuffix("/")
+            ? String(base.dropLast()) : base
+        if let url = URL(
+            string: trimmed + "/movie/" + code) {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView,
+                      context: Context) {
+        context.coordinator.onCopied = onCopied
+    }
+
+    static func dismantleUIView(
+        _ webView: WKWebView,
+        coordinator: Coordinator) {
+        webView.stopLoading()
+        webView.configuration.userContentController
+            .removeScriptMessageHandler(
+                forName: "pbLTXCopy")
+    }
+
+    private static let clipboardHook = """
+    (function () {
+      if (window.__pbLTXCopyHook) return;
+      window.__pbLTXCopyHook = true;
+      function forward(text) {
+        try {
+          window.webkit.messageHandlers.pbLTXCopy
+            .postMessage(String(text || ''));
+        } catch (e) {}
+      }
+      if (navigator.clipboard
+          && navigator.clipboard.writeText) {
+        var orig = navigator.clipboard.writeText
+          .bind(navigator.clipboard);
+        navigator.clipboard.writeText = function (t) {
+          forward(t);
+          return orig(t).catch(function () {});
+        };
+      }
+      document.addEventListener('copy', function () {
+        var sel = String(window.getSelection() || '');
+        if (sel.indexOf('ed2k://') >= 0) forward(sel);
+      }, true);
+    })();
+    """
+
+    final class Coordinator: NSObject,
+        WKScriptMessageHandler {
+        var onCopied: (String) -> Void
+        init(onCopied: @escaping (String) -> Void) {
+            self.onCopied = onCopied
+        }
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage) {
+            guard let text = message.body as? String,
+                  !text.isEmpty else { return }
+            AppLog.log(
+                "LTX manual page copy tapped, "
+                + "len=\(text.count) "
+                + "ed2k=\(text.hasPrefix("ed2k://"))",
+                category: "sources")
+            onCopied(text)
+        }
     }
 }

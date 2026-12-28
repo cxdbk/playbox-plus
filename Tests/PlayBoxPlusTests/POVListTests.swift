@@ -194,6 +194,31 @@ final class POVMagnetTests: XCTestCase {
             try Ed2kLinkParser.parse(ed2k))
     }
 
+    /// v1.8.143: the verified-page scan regex was an
+    /// alternation matching fragments, so a verified
+    /// LTX page never yielded a complete ed2k and the
+    /// button fell back to JavDB. Lock the whole-link
+    /// pattern and candidate decoding.
+    func testLTXScanScriptMatchesWholeEd2k() {
+        XCTAssertTrue(LTXVerifiedPage.scanScript
+            .contains(#"ed2k:\/\/|file\|"#) == false)
+        XCTAssertTrue(LTXVerifiedPage.scanScript
+            .contains(#"ed2k:\/\/\|file\|"#))
+        let complete = "ed2k://|file|a.mp4|123|"
+            + "0123456789abcdef0123456789abcdef|/"
+        XCTAssertEqual(
+            LTXVerifiedPage.completeEd2k(
+                from: ["ed2k://", "|file|...", complete]),
+            complete)
+        XCTAssertNil(LTXVerifiedPage.completeEd2k(
+            from: ["ed2k://|file|..."]))
+        XCTAssertEqual(
+            LTXVerifiedPage.completeEd2k(from: [
+                "ed2k://|file|a.mp4|123|"
+                + "0123456789abcdef0123456789abcdef|/&amp;x=1"
+            ])?.hasPrefix("ed2k://|file|"), true)
+    }
+
     func testFailureMessageAlwaysNamesVerification() {
         let bare = NSError(
             domain: "x", code: -1,

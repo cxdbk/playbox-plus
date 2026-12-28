@@ -27,10 +27,14 @@ final class FolderPickerPresenter: NSObject,
     /// delegate callback (interactive swipe-dismiss
     /// of the form sheet); that stale state must not
     /// block every later tap with 已打开 forever.
-    private weak var presentedPicker:
+    /// Strong: a weak picker deallocated before the
+    /// delegate callback would eat the pick silently
+    /// (点打开没反应, no log). Released in finish().
+    private var presentedPicker:
         UIDocumentPickerViewController?
 
-    func present(completion: @escaping (Result) -> Void) {
+    func present(folderOnly: Bool = true,
+                 completion: @escaping (Result) -> Void) {
         if self.completion != nil,
            presentedPicker == nil {
             self.completion = nil
@@ -40,22 +44,29 @@ final class FolderPickerPresenter: NSObject,
             return
         }
         self.completion = completion
-        // Folder AND video files: with .folder only,
-        // tapping a file inside a folder left the
-        // 打开 button dead with no callback and no
-        // log (iPhone device report v1.8.139).
-        // Picking a video mounts that single file.
+        // Folder and file pickers are separate
+        // entries with separate type lists
+        // (v1.8.143): mixing .folder with file types
+        // made the nav-bar 打开 button unreliable on
+        // device — taps produced a cancelled
+        // callback or nothing at all (log 13:41).
+        // .folder alone is the documented shape for
+        // "enter folder, tap 打开 to select it".
+        let types: [UTType] = folderOnly
+            ? [.folder]
+            : [.movie, .video, .audiovisualContent,
+               .audio]
         let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: [
-                .folder, .movie, .video,
-                .audiovisualContent, .audio,
-            ], asCopy: false)
+            forOpeningContentTypes: types,
+            asCopy: false)
         picker.delegate = self
         picker.allowsMultipleSelection = false
         picker.modalPresentationStyle = .automatic
         picker.isModalInPresentation = false
-        AppLog.log("folder picker presenting",
-                   category: "files")
+        AppLog.log(
+            "folder picker presenting "
+            + "folderOnly=\(folderOnly)",
+            category: "files")
         picker.presentationController?.delegate = self
         guard let top = Self.topViewController(),
               !(top is UIDocumentPickerViewController) else {
@@ -73,7 +84,15 @@ final class FolderPickerPresenter: NSObject,
                   self.presentedPicker === picker,
                   picker.presentingViewController == nil
             else { return }
-            top.present(picker, animated: true)
+            AppLog.log(
+                "folder picker present from "
+                + "\(type(of: top))",
+                category: "files")
+            top.present(picker, animated: true) {
+                AppLog.log(
+                    "folder picker presented",
+                    category: "files")
+            }
         }
     }
 
@@ -181,7 +200,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 Spacer()
                 Button {
                     PBHaptics.tap()
-                    FolderPickerPresenter.shared.present { result in
+                    presentPicker(folderOnly: true) { result in
                         switch result {
                         case .cancelled:
                             break
@@ -212,6 +231,16 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 }
                 .buttonStyle(.pbPlain)
                 .accessibilityIdentifier("mount-folder-add")
+                Button {
+                    PBHaptics.tap()
+                    presentPicker(folderOnly: false)
+                } label: {
+                    Label("挂载视频",
+                          systemImage: "film")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityIdentifier("mount-file-add")
             }
             .padding(.horizontal, 20)
             .padding(.top, 16)
@@ -249,6 +278,38 @@ struct MountedFoldersSection<Route: Hashable>: View {
             Button("取消", role: .cancel) { removeTarget = nil }
         } message: {
             Text("将移除「\(removeTarget?.name ?? "")」的挂载授权，文件夹和里面的文件不会被删除，之后可重新挂载。")
+        }
+    }
+
+    private func presentPicker(
+        folderOnly: Bool,
+        completion: ((FolderPickerPresenter.Result)
+            -> Void)? = nil) {
+        FolderPickerPresenter.shared.present(
+            folderOnly: folderOnly) { result in
+            if let completion {
+                completion(result)
+                return
+            }
+            switch result {
+            case .cancelled:
+                break
+            case .failed(let message):
+                PBHaptics.warning()
+                toast = .warn(message)
+            case .picked(let url):
+                if let error = mounts.add(url: url) {
+                    PBHaptics.warning()
+                    toast = .warn(error)
+                } else {
+                    PBHaptics.success()
+                    let count = mounts.folders.last.map {
+                        mounts.videos(in: $0).count
+                    } ?? 0
+                    toast = .ok(
+                        "已挂载「\(url.lastPathComponent)」，\(count) 个视频")
+                }
+            }
         }
     }
 

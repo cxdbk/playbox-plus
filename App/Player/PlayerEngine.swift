@@ -356,6 +356,15 @@ final class PlayerController: ObservableObject {
     /// switch machinery — old picture stays up until the
     /// tap backend has frames, and a failure rolls back to
     /// the original picture instead of black.
+    /// Set the panorama flag only, without recreating
+    /// the current backend — used when VR entry is
+    /// about to switch kernels anyway (v1.8.143:
+    /// forcing the system GPU path), so no queued
+    /// same-kernel recreate switches back afterwards.
+    func markPanoramaMode(_ enabled: Bool) {
+        panoramaMode = enabled
+    }
+
     func setPanoramaMode(_ enabled: Bool) {
         guard panoramaMode != enabled else { return }
         panoramaMode = enabled

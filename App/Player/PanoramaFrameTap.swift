@@ -314,9 +314,15 @@ final class VLCVMemTap {
         lines: UnsafeMutablePointer<UInt32>?) -> UInt32 {
         guard let chroma, let width, let height,
               let pitches, let lines else { return 0 }
+        // 1600 cap for VLC vmem: the RV32 conversion
+        // is CPU per pixel; 2048 + software decode
+        // crashed on iPhone (v1.8.139). Hardware
+        // decode is back on and the Metal shader
+        // upscales the FOV slice.
         let size = panoramaTapSize(
             videoWidth: Int(width.pointee),
-            videoHeight: Int(height.pointee))
+            videoHeight: Int(height.pointee),
+            maxWidth: 1600)
         guard size.width > 0, size.height > 0 else { return 0 }
         // FourCC, not NUL-terminated. "RV32" is libvlc's
         // documented vmem chroma (BGRX in memory on

@@ -40,14 +40,22 @@ final class FolderPickerPresenter: NSObject,
             return
         }
         self.completion = completion
+        // Folder AND video files: with .folder only,
+        // tapping a file inside a folder left the
+        // 打开 button dead with no callback and no
+        // log (iPhone device report v1.8.139).
+        // Picking a video mounts that single file.
         let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: [.folder], asCopy: false)
+            forOpeningContentTypes: [
+                .folder, .movie, .video,
+                .audiovisualContent, .audio,
+            ], asCopy: false)
         picker.delegate = self
         picker.allowsMultipleSelection = false
-        picker.modalPresentationStyle = .formSheet
-        // Swipe-dismiss must go through the cancel
-        // path, not silently strand the completion.
-        picker.isModalInPresentation = true
+        picker.modalPresentationStyle = .automatic
+        picker.isModalInPresentation = false
+        AppLog.log("folder picker presenting",
+                   category: "files")
         picker.presentationController?.delegate = self
         guard let top = Self.topViewController(),
               !(top is UIDocumentPickerViewController) else {
@@ -98,6 +106,8 @@ final class FolderPickerPresenter: NSObject,
 
     func documentPickerWasCancelled(
         _ controller: UIDocumentPickerViewController) {
+        AppLog.log("folder picker cancelled",
+                   category: "files")
         finish(.cancelled)
     }
 
@@ -208,7 +218,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
             .padding(.bottom, 6)
 
             if mounts.folders.isEmpty {
-                Text("选手机里的文件夹挂载进来，直接列出里面的视频播放，不用拷贝。点「挂载文件夹」后进入要挂载的文件夹，再点右上角「打开」。授权会记住，重启 App 还在。")
+                Text("选手机里的文件夹挂载进来，直接列出里面的视频播放，不用拷贝；也可以直接选单个视频文件挂载。选文件夹时进入该文件夹再点右上角「打开」，选文件直接点文件。授权会记住，重启 App 还在。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 20)

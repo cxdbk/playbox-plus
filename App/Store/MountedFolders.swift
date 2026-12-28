@@ -61,14 +61,14 @@ final class MountedFolderStore: ObservableObject {
         // appeared to do nothing (device report).
         // The bookmark is only for relaunch; it must
         // never veto a live, readable picker grant.
-        guard Self.isReadableDirectory(url) else {
+        guard Self.isReadableMount(url) else {
             AppLog.log(
                 "mount add: picker folder unreadable "
                 + url.lastPathComponent,
                 category: "files")
             if scoped { url.stopAccessingSecurityScopedResource() }
-            return "挂载失败：选中的文件夹读不到内容，"
-                + "请进入要挂载的文件夹后再点右上角「打开」。"
+            return "挂载失败：选中的文件夹或文件读不到，"
+                + "请换一个文件夹或视频文件再试。"
         }
         do {
             let bookmark = try url.bookmarkData(
@@ -99,7 +99,7 @@ final class MountedFolderStore: ObservableObject {
                 bookmarkDataIsStale: &stale) {
                 let resolvedScoped = resolvedURL
                     .startAccessingSecurityScopedResource()
-                if Self.isReadableDirectory(resolvedURL) {
+                if Self.isReadableMount(resolvedURL) {
                     liveURL = resolvedURL
                     liveScoped = resolvedScoped
                     if scoped {
@@ -151,6 +151,14 @@ final class MountedFolderStore: ObservableObject {
     /// relative path. Empty when the mount is unavailable.
     func videos(in folder: MountedFolder) -> [URL] {
         guard let root = resolved[folder.id] else { return [] }
+        // Single-file mount: the mount itself is the video.
+        var rootIsDirectory: ObjCBool = false
+        if FileManager.default.fileExists(
+            atPath: root.path, isDirectory: &rootIsDirectory),
+           !rootIsDirectory.boolValue {
+            return Self.mediaExtensions.contains(
+                root.pathExtension.lowercased()) ? [root] : []
+        }
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey],
@@ -229,6 +237,19 @@ final class MountedFolderStore: ObservableObject {
                 includingPropertiesForKeys: nil)) != nil
     }
 
+    /// Folder mount must list; single-file mount must
+    /// exist and be a media file.
+    static func isReadableMount(_ url: URL) -> Bool {
+        if isReadableDirectory(url) { return true }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(
+            atPath: url.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue
+        else { return false }
+        return mediaExtensions.contains(
+            url.pathExtension.lowercased())
+    }
+
     private func resolveAll() {
         var refreshed = false
         for index in folders.indices {
@@ -241,7 +262,7 @@ final class MountedFolderStore: ObservableObject {
             else { continue }
             let scoped = url
                 .startAccessingSecurityScopedResource()
-            guard Self.isReadableDirectory(url) else {
+            guard Self.isReadableMount(url) else {
                 // Bookmark resolves but the folder is
                 // gone/unreadable: leave the row listed
                 // as unavailable （授权失效） instead of

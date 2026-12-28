@@ -65,4 +65,29 @@ final class MountedFolderTests: XCTestCase {
         XCTAssertFalse(
             MountedFolderStore.isReadableDirectory(missing))
     }
+
+    /// Single video file mount (picker allows files
+    /// as well as folders, v1.8.140).
+    @MainActor
+    func testMountSingleVideoFile() throws {
+        let fm = FileManager.default
+        let file = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-mount-file-\(UUID().uuidString).mp4")
+        try Data(repeating: 0, count: 16).write(to: file)
+        defer { try? fm.removeItem(at: file) }
+        XCTAssertTrue(
+            MountedFolderStore.isReadableMount(file))
+        let store = MountedFolderStore.shared
+        XCTAssertNil(store.add(url: file))
+        let folder = try XCTUnwrap(
+            store.folders.first {
+                $0.name == file.lastPathComponent
+            })
+        defer { store.remove(folder) }
+        XCTAssertEqual(
+            store.videos(in: folder)
+                .map(\.lastPathComponent),
+            [file.lastPathComponent])
+    }
 }

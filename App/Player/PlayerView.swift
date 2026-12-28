@@ -2205,6 +2205,25 @@ struct PlayerView: View {
         // kernel. The controller keeps the old picture up
         // until the tap backend has frames and rolls back
         // on failure. System kernel needs no recreate.
+        // GPU path first: for AVPlayer-compatible
+        // sources (mp4/mov/m4v/HLS) the system kernel
+        // vends NV12 zero-copy frames straight to the
+        // Metal panorama shader — no CPU copy/scale/
+        // convert. mpv SW render and VLC vmem both
+        // crashed VR on iPhone (v1.8.139); they remain
+        // for formats the system kernel cannot play.
+        let ext = (url?.pathExtension ?? "").lowercased()
+        let gpuCompatible = ["mp4", "mov", "m4v",
+                             "m3u8"].contains(ext)
+            || (url?.absoluteString.contains(".m3u8")
+                ?? false)
+        if vrEnabled, gpuCompatible,
+           controller.kernel != .system {
+            controller.switchKernel(.system)
+            flashHUD("VR全景360：GPU实时渲染（系统内核零拷贝），上拖看四周")
+            scheduleHideControls()
+            return
+        }
         controller.setPanoramaMode(vrEnabled)
         if vrEnabled, controller.kernel != .system {
             flashHUD("VR全景360：正在切换取帧，上拖看四周·下拖进度·双指缩放")
@@ -2729,6 +2748,13 @@ private struct PanoramaView: UIViewRepresentable {
         private var pipeline: MTLRenderPipelineState?
         private var textureCache: CVMetalTextureCache?
         private var texture: MTLTexture?
+        private var textureUV: MTLTexture?
+        private var isNV12 = false
+        /// Presented-frame diagnostics for device
+        /// verification (fps + source size), logged
+        /// once per second while live.
+        private var diagFrames = 0
+        private var diagSince: TimeInterval = 0
         /// Identity of the pixel buffer `texture` was made
         /// from: taps re-vend the same buffer between
         /// frames (30 fps tap, 60 fps draw, paused), and
@@ -2831,6 +2857,8 @@ private struct PanoramaView: UIViewRepresentable {
                 backend = parent.backend
                 backendID = ObjectIdentifier(parent.backend)
                 texture = nil
+                textureUV = nil
+                isNV12 = false
                 textureBufferID = nil
                 retainedCVTexture = nil
                 retainedPixelBuffer = nil
@@ -2882,6 +2910,7 @@ private struct PanoramaView: UIViewRepresentable {
 
         func teardown() {
             texture = nil
+            textureUV = nil
             textureBufferID = nil
             retainedCVTexture = nil
             retainedPixelBuffer = nil
@@ -2985,7 +3014,7 @@ private struct PanoramaView: UIViewRepresentable {
                 var uniforms = Uniforms(
                     params: SIMD4<Float>(
                         Float(tanHalf), Float(aspectRatio),
-                        0, 0),
+                        isNV12 ? 1 : 0, 0),
                     uvRect: SIMD4<Float>(
                         Float(uv.minX), Float(uv.minY),
                         Float(uv.width), Float(uv.height)),
@@ -2994,6 +3023,8 @@ private struct PanoramaView: UIViewRepresentable {
                     rot2: SIMD4<Float>(-sy, sp * cy, cp * cy, 0))
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setFragmentTexture(texture, index: 0)
+                encoder.setFragmentTexture(
+                    textureUV ?? texture, index: 1)
                 encoder.setFragmentBytes(
                     &uniforms,
                     length: MemoryLayout<Uniforms>.stride,
@@ -3071,19 +3102,65 @@ private struct PanoramaView: UIViewRepresentable {
             var cvTexture: CVMetalTexture?
             let width = CVPixelBufferGetWidth(pixelBuffer)
             let height = CVPixelBufferGetHeight(pixelBuffer)
-            guard width > 0, height > 0,
-                  CVMetalTextureCacheCreateTextureFromImage(
-                    kCFAllocatorDefault, textureCache,
-                    pixelBuffer, nil, .bgra8Unorm,
-                    width, height, 0,
-                    &cvTexture) == kCVReturnSuccess,
-                  let cvTexture,
-                  let metalTexture =
-                    CVMetalTextureGetTexture(cvTexture)
-            else { return }
-            texture = metalTexture
+            let planes = CVPixelBufferGetPlaneCount(
+                pixelBuffer)
+            guard width > 0, height > 0 else { return }
+            if planes >= 2 {
+                // NV12 zero-copy (system kernel): Y
+                // plane + UV plane, GPU converts.
+                var uvTexture: CVMetalTexture?
+                guard CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, textureCache,
+                        pixelBuffer, nil, .r8Unorm,
+                        width, height, 0,
+                        &cvTexture) == kCVReturnSuccess,
+                      let cvTexture,
+                      let yTexture =
+                        CVMetalTextureGetTexture(cvTexture),
+                      CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, textureCache,
+                        pixelBuffer, nil, .rg8Unorm,
+                        width / 2, height / 2, 1,
+                        &uvTexture) == kCVReturnSuccess,
+                      let uvTexture,
+                      let chromaTexture =
+                        CVMetalTextureGetTexture(uvTexture)
+                else { return }
+                texture = yTexture
+                textureUV = chromaTexture
+                isNV12 = true
+                retainedCVTexture = cvTexture
+            } else {
+                guard CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, textureCache,
+                        pixelBuffer, nil, .bgra8Unorm,
+                        width, height, 0,
+                        &cvTexture) == kCVReturnSuccess,
+                      let cvTexture,
+                      let metalTexture =
+                        CVMetalTextureGetTexture(cvTexture)
+                else { return }
+                texture = metalTexture
+                textureUV = nil
+                isNV12 = false
+                retainedCVTexture = cvTexture
+            }
+            // Diagnostics: presented fps + frame size.
+            diagFrames += 1
+            let diagNow = CACurrentMediaTime()
+            if diagSince == 0 { diagSince = diagNow }
+            if diagNow - diagSince >= 2 {
+                let fps = Double(diagFrames)
+                    / (diagNow - diagSince)
+                AppLog.log(
+                    "VR panorama \(width)x\(height) "
+                    + "\(isNV12 ? "NV12-GPU" : "BGRA") "
+                    + "present \(Int(fps.rounded()))fps",
+                    category: "player")
+                diagFrames = 0
+                diagSince = diagNow
+            }
             textureBufferID = ObjectIdentifier(pixelBuffer)
-            retainedCVTexture = cvTexture
             retainedPixelBuffer = pixelBuffer
             // Release the cache's hold on replaced frames
             // so pooled buffers recycle instead of piling.
@@ -3112,6 +3189,7 @@ private struct PanoramaView: UIViewRepresentable {
         fragment float4 vr_fragment(
             VOut in [[stage_in]],
             texture2d<float> tex [[texture(0)]],
+            texture2d<float> texUV [[texture(1)]],
             constant Uniforms &u [[buffer(0)]]) {
             float tanHalf = u.params.x;
             float aspect = u.params.y;
@@ -3133,6 +3211,16 @@ private struct PanoramaView: UIViewRepresentable {
                 coord::normalized, filter::linear,
                 s_address::repeat,
                 t_address::clamp_to_edge);
+            if (u.params.z > 0.5) {
+                // NV12 full-range BT.709, GPU convert.
+                float y = tex.sample(s, uv).r;
+                float2 c = texUV.sample(s, uv).rg - 0.5;
+                float3 rgb = float3(
+                    y + 1.5748 * c.y,
+                    y - 0.1873 * c.x - 0.4681 * c.y,
+                    y + 1.8556 * c.x);
+                return float4(rgb, 1.0);
+            }
             // Alpha forced opaque: mpv's bgr0 tap leaves
             // the 4th byte undefined (often 0), which made
             // the whole panorama transparent over the

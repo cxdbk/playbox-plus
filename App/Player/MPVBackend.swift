@@ -106,7 +106,10 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// start at the proven 2048, earn 2560画质 only with
     /// measured headroom, drop to 1600 rather than卡.
     private static let tapWidthLevels = [1280, 1600, 2048, 2560]
-    private var tapWidthLevel = 2
+    // Start at 1600, earn up: starting at 2048 with
+    // the 30fps gate crashed mpv VR outright on
+    // iPhone (v1.8.139 device report).
+    private var tapWidthLevel = 1
     private var tapRendersSinceLevelChange = 0
     /// Decoded size/fps cached on the main thread by
     /// panoramaPixelBuffer(): calling the mpv property

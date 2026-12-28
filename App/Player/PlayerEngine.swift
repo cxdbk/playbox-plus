@@ -796,10 +796,16 @@ final class AVBackend: NSObject, PlayerBackend,
     func panoramaPixelBuffer() -> CVPixelBuffer? {
         guard let item else { return nil }
         if videoOutput == nil {
+            // NV12 biplanar, zero-copy: VideoToolbox
+            // hands the decoder's own IOSurface to the
+            // Metal panorama shader (Y + UV textures,
+            // GPU YUV->RGB). The old BGRA request made
+            // AVFoundation convert every 4K frame on
+            // CPU before the shader ever saw it.
             let output = AVPlayerItemVideoOutput(
                 pixelBufferAttributes: [
                     kCVPixelBufferPixelFormatTypeKey as String:
-                        kCVPixelFormatType_32BGRA,
+                        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                     kCVPixelBufferMetalCompatibilityKey as String:
                         true,
                 ])
@@ -1439,14 +1445,17 @@ final class VLCBackend: NSObject, PlayerBackend,
         }
         var options: [String: Any] = ["network-caching": 1500]
         if vmem != nil {
-            // Panorama tap: VideoToolbox hardware
-            // frames reach vmem as NV12 surfaces the
-            // RV32 conversion mishandles on device
-            // (uniform purple panorama, v1.8.137).
-            // Software decode feeds vmem plain
-            // planar frames it converts correctly;
-            // VR tap width is capped at 2048 anyway.
-            options["avcodec-hw"] = "none"
+            // Hardware decode stays ON in VR tap mode:
+            // v1.8.138/139 forced software decode and
+            // 4K equirect software decode + vmem CPU
+            // conversion saturated CPU/memory — blue
+            // screen then crash on iPhone (v1.8.139
+            // device report + log: vmem format
+            // negotiated, app relaunched 8s later).
+            // The purple-frame cause was callback
+            // order, fixed in the installer; the
+            // shader forces alpha opaque.
+            options["avcodec-hw"] = "videotoolbox"
         }
         if let ua = headers["User-Agent"] {
             options["http-user-agent"] = ua

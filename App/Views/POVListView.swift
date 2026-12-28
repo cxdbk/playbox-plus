@@ -80,7 +80,7 @@ struct POVListView: View {
     /// flipped back through `done`.
     private func fetchMagnet(
         code: String,
-        done: @escaping (Bool) -> Void) {
+        done: @escaping (String) -> Void) {
         toast = .ok("正在取 \(code) 的 ed2k 链接…")
         Task { @MainActor in
             do {
@@ -89,14 +89,27 @@ struct POVListView: View {
                 UIPasteboard.general.string = link
                 taskStore.pendingParseText = link
                 PBHaptics.success()
-                toast = .ok(
-                    POVMagnet.copiedMessage(for: link))
-                done(true)
+                if POVMagnet.isEd2kLink(link) {
+                    toast = .ok(
+                        POVMagnet.copiedMessage(for: link))
+                } else {
+                    // Never pass a JavDB magnet off as
+                    // LTX ed2k (v1.8.139 device report):
+                    // name it, and say why ed2k was not
+                    // available.
+                    PBHaptics.warning()
+                    toast = .warn(
+                        "LTX 的 ed2k 没取到（多半要先在"
+                        + "源管理对 LTX 过验证），已复制"
+                        + " JavDB 磁链，不是 ed2k")
+                }
+                done(POVMagnet.isEd2kLink(link)
+                     ? "ed2k" : "magnet")
             } catch {
                 PBHaptics.warning()
                 toast = .warn(
                     POVMagnet.failureMessage(for: error))
-                done(false)
+                done("")
             }
         }
     }
@@ -157,8 +170,8 @@ private struct POVWebView: UIViewRepresentable {
     /// (code, done) — done flips the injected button
     /// to 已复制ed2k ✓ / 取不到.
     var onMagnetRequest: (String,
-                          @escaping (Bool) -> Void)
-        -> Void = { _, done in done(false) }
+                          @escaping (String) -> Void)
+        -> Void = { _, done in done("") }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(isLoading: $isLoading,
@@ -258,7 +271,7 @@ private struct POVWebView: UIViewRepresentable {
         @Binding var isLoading: Bool
         @Binding var loadFailed: Bool
         var onMagnetRequest: (String,
-                              @escaping (Bool) -> Void)
+                              @escaping (String) -> Void)
             -> Void
         weak var webView: WKWebView?
         var loadedToken = -1
@@ -266,7 +279,7 @@ private struct POVWebView: UIViewRepresentable {
         init(isLoading: Binding<Bool>,
              loadFailed: Binding<Bool>,
              onMagnetRequest: @escaping (String,
-                 @escaping (Bool) -> Void) -> Void) {
+                 @escaping (String) -> Void) -> Void) {
             _isLoading = isLoading
             _loadFailed = loadFailed
             self.onMagnetRequest = onMagnetRequest
@@ -290,13 +303,14 @@ private struct POVWebView: UIViewRepresentable {
                   let code = body["code"] as? String,
                   POVMagnet.isPlausibleCode(code)
             else { return }
-            onMagnetRequest(code) { [weak self] ok in
-                // id is an Int from our own script;
-                // interpolating it cannot inject JS.
+            onMagnetRequest(code) { [weak self] kind in
+                // id is an Int and kind is one of our
+                // own literals; interpolating them
+                // cannot inject JS.
                 self?.webView?.evaluateJavaScript(
                     "window.__pbMagnetResult && "
                     + "window.__pbMagnetResult("
-                    + "\(id), \(ok))")
+                    + "\(id), '\(kind)')")
             }
         }
 
@@ -512,6 +526,22 @@ enum POVMagnet {
             remarks: "", year: "", area: "",
             typeName: "LTX", intro: "", lines: [],
             sourceKind: "ltx")
+        // User-verified session first: LTX's gated
+        // session does not replay outside the web
+        // view (saved-cookie requests still read
+        // gated=true), so a user who already passed
+        // verification in-app still got the JavDB
+        // magnet fallback (v1.8.139 device report).
+        // Load the detail page in a hidden web view
+        // sharing the verification view's data store
+        // and read the complete ed2k the page itself
+        // displays. No verification is bypassed and
+        // no cookie is harvested: the page runs in
+        // the user's own verified session.
+        if let ed2k = await LTXVerifiedPage
+            .fetchEd2k(base: source.apiBase, code: code) {
+            return ed2k
+        }
         let detail = try await LTXClient.detail(
             source: source, video: stub)
         guard let link = magnetLink(
@@ -599,15 +629,123 @@ enum POVMagnet {
           window.webkit.messageHandlers.pbMagnet
             .postMessage({ id: id, code: code });
         } catch (err) {
-          window.__pbMagnetResult(id, false);
+          window.__pbMagnetResult(id, '');
           return;
         }
         setTimeout(function () {
           if (pending[id]) {
-            window.__pbMagnetResult(id, false);
+            window.__pbMagnetResult(id, '');
           }
         }, 120000);
       }, true);
     })();
     """
+}
+
+
+/// Reads the complete ed2k link from an LTX detail
+/// page loaded in the user's own verified web
+/// session (same default WKWebsiteDataStore as the
+/// 源管理 过验证 view). Returns nil when the page
+/// is still gated or shows no complete ed2k; the
+/// caller then falls back with explicit labelling.
+@MainActor
+final class LTXVerifiedPage: NSObject,
+    WKNavigationDelegate {
+    private var webView: WKWebView?
+    private var continuation:
+        CheckedContinuation<String?, Never>?
+    private var timeout: Task<Void, Never>?
+
+    static func fetchEd2k(base: String, code: String)
+        async -> String? {
+        guard let url = URL(
+            string: base + "/movie/" + code)
+        else { return nil }
+        let page = LTXVerifiedPage()
+        return await page.load(url: url)
+    }
+
+    private func load(url: URL) async -> String? {
+        await withCheckedContinuation { cont in
+            continuation = cont
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            let view = WKWebView(
+                frame: CGRect(x: 0, y: 0,
+                              width: 390, height: 844),
+                configuration: config)
+            view.customUserAgent =
+                SiteCookieStore.browserUA
+            view.navigationDelegate = self
+            webView = view
+            timeout = Task { [weak self] in
+                try? await Task.sleep(
+                    nanoseconds: 20_000_000_000)
+                self?.finish(nil)
+            }
+            view.load(URLRequest(url: url))
+        }
+    }
+
+    private func finish(_ value: String?) {
+        timeout?.cancel()
+        timeout = nil
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView = nil
+        let cont = continuation
+        continuation = nil
+        cont?.resume(returning: value)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFinish navigation: WKNavigation!) {
+        // The SSR init blob and the rendered page both
+        // carry the link once verified; scan both.
+        // Only a complete ed2k (name|size|32-hex hash)
+        // counts — masked placeholders are rejected
+        // natively by isCompleteDownloadLink.
+        let script = """
+        (function () {
+          var text = document.documentElement
+            ? document.documentElement.innerHTML : '';
+          var found = text.match(
+            /ed2k:\/\/|file\|[^"'<>\s]+/g) || [];
+          return found.slice(0, 20);
+        })()
+        """
+        webView.evaluateJavaScript(script) {
+            [weak self] result, _ in
+            let links = (result as? [String]) ?? []
+            let complete = links.first {
+                MagnetLinkEpisodes
+                    .isCompleteDownloadLink($0)
+            }
+            if let complete {
+                AppLog.log(
+                    "LTX verified page ed2k ok",
+                    category: "sources")
+            } else {
+                AppLog.log(
+                    "LTX verified page: no complete "
+                    + "ed2k (gated or not carried)",
+                    category: "sources")
+            }
+            self?.finish(complete)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFail navigation: WKNavigation!,
+                 withError error: Error) {
+        finish(nil)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation
+                    navigation: WKNavigation!,
+                 withError error: Error) {
+        finish(nil)
+    }
 }

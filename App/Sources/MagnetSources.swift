@@ -141,7 +141,14 @@ enum SiteCookieStore {
         host: String) -> [HTTPCookie] {
         guard let header = savedHeader(host: host)
         else { return [] }
-        return parseHeader(header).compactMap { pair in
+        return webViewCookies(
+            header: header, host: host)
+    }
+
+    static func webViewCookies(
+        header: String, host: String)
+        -> [HTTPCookie] {
+        parseHeader(header).compactMap { pair in
             HTTPCookie(properties: [
                 .name: pair.name,
                 .value: pair.value,

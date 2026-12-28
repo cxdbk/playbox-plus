@@ -378,14 +378,12 @@ final class MagnetSourcesTests: XCTestCase {
         XCTAssertEqual(pairs.map(\.name),
                        ["cf_clearance", "session"])
         XCTAssertEqual(pairs.first?.value, "abc=def")
-        SiteCookieStore.save(
-            header: "cf_clearance=abc; session=xyz",
-            host: "ltxlib.dpdns.org")
-        defer {
-            SiteCookieStore.clear(
-                host: "ltxlib.dpdns.org")
-        }
+        // Header-direct overload: the Keychain is
+        // unavailable in the unsigned simulator
+        // (CI #192), and this test is about cookie
+        // construction, not Keychain persistence.
         let cookies = SiteCookieStore.webViewCookies(
+            header: "cf_clearance=abc; session=xyz",
             host: "ltxlib.dpdns.org")
         XCTAssertEqual(
             Set(cookies.map(\.name)),

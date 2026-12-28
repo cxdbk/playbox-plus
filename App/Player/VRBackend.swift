@@ -54,8 +54,9 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
 
     func load(url: URL, headers: [String: String], startAt: Double) {
         blankView.backgroundColor = .black
+        let scheme = url.scheme ?? "?"
         AppLog.log(
-            "VR pipeline load scheme=\(url.scheme ?? \"?\") "
+            "VR pipeline load scheme=\(scheme) "
             + "startAt=\(Int(startAt))s",
             category: "player")
         player.load(url, headers: headers, startAt: startAt)
@@ -84,10 +85,11 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
             loggedFirstFrame = true
             lastFrameLogAt = Date()
             lastDecoded = player.framesDecoded
+            let codec = player.codecName ?? "?"
             AppLog.log(
                 "VR pipeline first frame "
                 + "\(player.videoWidth)x\(player.videoHeight) "
-                + "codec=\(player.codecName ?? \"?\") "
+                + "codec=\(codec) "
                 + "hw=\(player.hardwareDecoded) "
                 + "fps=\(Int(player.frameRate))",
                 category: "player")

@@ -10,8 +10,7 @@ import UniformTypeIdentifiers
 /// the visible window always shows; asCopy=false keeps
 /// the security-scoped authorization for the bookmark.
 final class FolderPickerPresenter: NSObject,
-    UIDocumentPickerDelegate,
-    UIAdaptivePresentationControllerDelegate {
+    UIDocumentPickerDelegate {
     static let shared = FolderPickerPresenter()
 
     enum Result {
@@ -61,23 +60,34 @@ final class FolderPickerPresenter: NSObject,
             asCopy: false)
         picker.delegate = self
         picker.allowsMultipleSelection = false
-        // Match the working import picker exactly
-        // (Audio Edit route, log 18:19 import
-        // picked fine): automatic presentation,
-        // interactive dismiss allowed. The
-        // fullScreen + isModalInPresentation
-        // variant kept arriving as delegate
-        // cancelled on device when the user
-        // tapped 打开 inside a folder (1.8.156
-        // log 18:19/18:20 presented -> cancelled
-        // (delegate), never picked).
-        picker.modalPresentationStyle = .automatic
-        picker.isModalInPresentation = false
+        picker.shouldShowFileExtensions = true
+        // Match the working Audio Edit import
+        // picker EXACTLY (v1.8.161): it sets no
+        // modalPresentationStyle, no
+        // isModalInPresentation and no
+        // presentationController delegate — just
+        // delegate + present. Every extra knob we
+        // added (fullScreen, isModal, adaptive
+        // presentation delegate) correlated with
+        // 打开 arriving as cancelled or not at
+        // all on device (1.8.150/1.8.156/1.8.160
+        // iPad video: inside a folder, 打开 blue
+        // but dead). The other half of the fix is
+        // Info.plist LSSupportsOpeningDocuments-
+        // InPlace=true: folder mount is in-place
+        // security-scoped access (asCopy=false),
+        // and declaring false told the system this
+        // app cannot open documents in place —
+        // Audio Edit import worked only because
+        // asCopy=true needs no in-place grant.
+        let inPlace = Bundle.main.infoDictionary?[
+            "LSSupportsOpeningDocumentsInPlace"]
+            as? Bool ?? false
         AppLog.log(
             "folder picker presenting "
-            + "folderOnly=\(folderOnly)",
+            + "folderOnly=\(folderOnly) "
+            + "asCopy=false inPlace=\(inPlace)",
             category: "files")
-        picker.presentationController?.delegate = self
         guard let top = Self.topViewController(),
               !(top is UIDocumentPickerViewController) else {
             self.completion = nil
@@ -140,19 +150,6 @@ final class FolderPickerPresenter: NSObject,
         finish(.cancelled)
     }
 
-    /// Interactive dismissal (if it ever happens
-    /// despite isModalInPresentation) still releases
-    /// the pending completion as a cancel.
-    func presentationControllerDidDismiss(
-        _ presentationController:
-            UIPresentationController) {
-        guard completion != nil else { return }
-        AppLog.log(
-            "folder picker cancelled "
-            + "(presentation dismiss)",
-            category: "files")
-        finish(.cancelled)
-    }
 
     private static func topViewController()
         -> UIViewController? {

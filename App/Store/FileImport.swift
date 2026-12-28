@@ -10,9 +10,11 @@ import UniformTypeIdentifiers
 ///    选完文件点打开没反应、失败也不提示。
 /// 2. 外部打开三路接住：AppDelegate open URL +
 ///    SwiftUI onOpenURL 双路（5 秒去重），再加
-///    Documents/Inbox 扫描兜底（Info.plist
-///    LSSupportsOpeningDocumentsInPlace=false，系统把
-///    分享文件拷贝进 Inbox，回调丢了文件也不丢）。
+///    Documents/Inbox 扫描兜底（v1.8.161 起
+///    LSSupportsOpeningDocumentsInPlace=true——挂载
+///    文件夹的原地授权需要它；分享文件改为原地
+///    URL 回调，FileImportReader 带安全作用域读取，
+///    Inbox 扫描保留作旧拷贝兜底）。
 /// 3. 每一步写 AppLog（category "import"，我的页日志
 ///    可导出），失败给用户可见提示写明原因，不静默。
 

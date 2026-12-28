@@ -36,6 +36,20 @@ def check_pw(pw, rec):
 
 def esc(s): return html.escape(str(s or ""), quote=True)
 
+def pov_info():
+    # 片单远程更新：数据文件 BASE/pov-index.html，
+    # 版本号 = SHA-256 前 16 位，换文件即换版本，
+    # 每周更新只需替换该文件（scp 或登录后 POST
+    # /api/pov/upload 原始 HTML），不用重编译 IPA。
+    fp = os.path.join(BASE, "pov-index.html")
+    if not os.path.isfile(fp): return None
+    with open(fp, "rb") as f: body = f.read()
+    digest = hashlib.sha256(body).hexdigest()
+    return {"version": digest[:16], "size": len(body),
+            "sha256": digest,
+            "updated": int(os.path.getmtime(fp)),
+            "url": "/api/pov/index.html"}
+
 PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>PlayBox+ 后台</title><style>
@@ -105,6 +119,16 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/announcements":
             ann = [a for a in d["announcements"] if a.get("enabled")]
             return self.json(200, {"ok": True, "announcements": ann})
+        if p == "/api/pov/version":
+            info = pov_info()
+            if not info: return self.json(404, {"ok": False, "error": "no pov data"})
+            return self.json(200, {"ok": True, **info})
+        if p == "/api/pov/index.html":
+            fp = os.path.join(BASE, "pov-index.html")
+            if not os.path.isfile(fp): return self.json(404, {"ok": False})
+            with open(fp, "rb") as f: body = f.read()
+            return self.send_body(200, body, "text/html; charset=utf-8",
+                extra={"Cache-Control": "no-cache"})
         if p == "/":
             if not d["password"]:
                 return self.send_body(200, PAGE.replace("__BODY__","""
@@ -215,6 +239,19 @@ class H(BaseHTTPRequestHandler):
         try:
             if p == "/api/feedback": return self.feedback_in()
             if p == "/api/py-spider": return self.py_spider_in()
+            if p == "/api/pov/upload":
+                if not self.authed():
+                    return self.json(401, {"ok": False})
+                body = self.read_body(20 * 1024 * 1024)
+                if len(body) < 100_000 or \
+                        "主观视角片单".encode() not in body[:8192]:
+                    return self.json(400, {"ok": False,
+                        "error": "not a pov page"})
+                os.makedirs(BASE, exist_ok=True)
+                tmp = os.path.join(BASE, "pov-index.html.tmp")
+                with open(tmp, "wb") as fh: fh.write(body)
+                os.replace(tmp, os.path.join(BASE, "pov-index.html"))
+                return self.json(200, {"ok": True, **pov_info()})
             f = self.form()
             with LOCK:
                 d = load()

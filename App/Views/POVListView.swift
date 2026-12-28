@@ -23,6 +23,10 @@ struct POVListView: View {
     /// never auto-copied in place of LTX ed2k.
     @State private var pendingMagnet: PendingMagnet?
     @State private var manualLTXCode: String?
+    /// Remote-updated cache wins over the bundled page;
+    /// offline keeps cache, no cache keeps bundled.
+    @State private var pageURL: URL? =
+        POVRemoteUpdate.cachedURL ?? POVListView.bundledURL
 
     struct PendingMagnet: Identifiable {
         let code: String
@@ -39,7 +43,7 @@ struct POVListView: View {
 
     var body: some View {
         ZStack {
-            if let url = Self.bundledURL {
+            if let url = pageURL {
                 POVWebView(url: url,
                            reloadToken: reloadToken,
                            isLoading: $isLoading,
@@ -105,6 +109,18 @@ struct POVListView: View {
         }
         .navigationTitle("主观视角片单")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            // 打开片单时检查远程更新；有新版下载缓存
+            // 后重载，没网/失败保持缓存或内置兜底。
+            if await POVRemoteUpdate.checkAndUpdate(),
+               let cached = POVRemoteUpdate.cachedURL {
+                pageURL = cached
+                loadFailed = false
+                isLoading = true
+                reloadToken += 1
+                toast = .ok("片单已更新到最新版")
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {

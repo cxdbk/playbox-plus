@@ -213,31 +213,65 @@ struct PlayBoxPlusApp: App {
     /// magnet: / ed2k:// links and .torrent files opened from other apps
     /// land on 首页's parse section for preview instead of starting silently.
     private func handleIncoming(_ url: URL) {
-        if url.isFileURL {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url) {
-                if url.pathExtension.lowercased() == "torrent" {
-                    store.pendingTorrent = (name: url.lastPathComponent, data: data)
+        // Launch-path hardening (v1.8.140): signing
+        // tools that "repair file import" rewrite
+        // Info.plist/entitlements; whatever they do,
+        // import handling must never take launch
+        // down. Read off-main with a size cap (the
+        // old synchronous Data(contentsOf:) on an
+        // arbitrary shared file could jetsam/crash
+        // at open), log every step, fail silent.
+        AppLog.log(
+            "incoming url: \(url.scheme ?? "?") "
+            + url.lastPathComponent,
+            category: "app")
+        guard url.isFileURL else {
+            store.pendingParseText = url.absoluteString
+            store.requestedTab = 0
+            return
+        }
+        let store = self.store
+        Task.detached(priority: .userInitiated) {
+            let scoped = url
+                .startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            let size = (try? url.resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            guard size > 0, size <= 10 * 1024 * 1024,
+                  let data = try? Data(contentsOf: url)
+            else {
+                AppLog.log(
+                    "incoming file skipped size=\(size)",
+                    category: "app")
+                return
+            }
+            await MainActor.run {
+                if url.pathExtension.lowercased()
+                    == "torrent" {
+                    store.pendingTorrent = (
+                        name: url.lastPathComponent,
+                        data: data)
                     store.requestedTab = 0
-                } else if let imported = try? SourceConfigImport
-                    .parse(data: data,
-                           sourceURL: url.lastPathComponent),
+                } else if let imported = try?
+                    SourceConfigImport.parse(
+                        data: data,
+                        sourceURL: url.lastPathComponent),
                     !imported.isEmpty {
-                    // Shared-in source config (Files / share
-                    // sheet): import and land on 视频源.
                     VideoSourceStore.shared.sources
                         .append(contentsOf: imported)
                     store.requestedTab = 2
                 } else {
-                    store.pendingTorrent = (name: url.lastPathComponent, data: data)
+                    store.pendingTorrent = (
+                        name: url.lastPathComponent,
+                        data: data)
                     store.requestedTab = 0
                 }
             }
-            return
         }
-        store.pendingParseText = url.absoluteString
-        store.requestedTab = 0
     }
 }
 

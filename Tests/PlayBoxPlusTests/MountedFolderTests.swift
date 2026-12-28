@@ -2,6 +2,17 @@ import XCTest
 @testable import PlayBoxPlus
 
 final class MountedFolderTests: XCTestCase {
+    /// Folder mount is in-place security-scoped
+    /// access (picker asCopy=false); declaring
+    /// LSSupportsOpeningDocumentsInPlace=false
+    /// made the picker's 打开 dead on device.
+    func testSupportsOpeningDocumentsInPlace() {
+        XCTAssertEqual(
+            Bundle.main.infoDictionary?[
+                "LSSupportsOpeningDocumentsInPlace"]
+                as? Bool, true)
+    }
+
     @MainActor
     func testMountListAndRemove() throws {
         let fm = FileManager.default

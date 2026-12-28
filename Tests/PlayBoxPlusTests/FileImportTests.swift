@@ -38,9 +38,19 @@ final class FileImportTests: XCTestCase {
             FileImportKind.classify(
                 URL(fileURLWithPath: "/tmp/src.txt")),
             .sourceConfig)
+        // Media opened in place mounts, never goes
+        // through the 10MB torrent/config reader.
         XCTAssertEqual(
             FileImportKind.classify(
                 URL(fileURLWithPath: "/tmp/movie.mp4")),
+            .media)
+        XCTAssertEqual(
+            FileImportKind.classify(
+                URL(fileURLWithPath: "/tmp/movie.mkv")),
+            .media)
+        XCTAssertEqual(
+            FileImportKind.classify(
+                URL(fileURLWithPath: "/tmp/note.pdf")),
             .other)
     }
 

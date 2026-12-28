@@ -31,12 +31,31 @@ final class FolderPickerPresenter: NSObject,
     /// (点打开没反应, no log). Released in finish().
     private var presentedPicker:
         UIDocumentPickerViewController?
+    private var presentedAt: Date?
 
     func present(folderOnly: Bool = true,
                  completion: @escaping (Result) -> Void) {
-        if self.completion != nil,
-           presentedPicker == nil {
-            self.completion = nil
+        // Stale-state recovery: a pending completion
+        // whose picker never actually presented (dropped
+        // presentation, swipe-dismiss without delegate)
+        // must not block every later tap forever — that
+        // reads as 点打开没反应 with no error at all.
+        if self.completion != nil {
+            let pickerGone = presentedPicker == nil
+                || (presentedPicker?
+                        .presentingViewController == nil
+                    && !(presentedPicker?
+                            .isBeingPresented ?? false)
+                    && Date().timeIntervalSince(
+                        presentedAt ?? .distantPast) > 2)
+            if pickerGone {
+                AppLog.log(
+                    "folder picker stale state reset",
+                    category: "files", level: .warning)
+                self.completion = nil
+                presentedPicker = nil
+                presentedAt = nil
+            }
         }
         guard self.completion == nil else {
             completion(.failed("文件夹选择器已打开，请先完成选择。"))
@@ -51,10 +70,18 @@ final class FolderPickerPresenter: NSObject,
         // callback or nothing at all (log 13:41).
         // .folder alone is the documented shape for
         // "enter folder, tap 打开 to select it".
+        // File pick also names the container types
+        // iOS has no system UTType for (declared as
+        // imported types in Info.plist): without them
+        // mkv/rmvb/flv files are greyed out and the
+        // 选视频挂载 fallback cannot select them.
+        let mediaTypes: [UTType] =
+            [.movie, .video, .audiovisualContent, .audio]
+            + ["mkv", "webm", "flv", "wmv", "rmvb",
+               "rm", "ts", "m2ts", "avi"]
+                .compactMap { UTType(filenameExtension: $0) }
         let types: [UTType] = folderOnly
-            ? [.folder]
-            : [.movie, .video, .audiovisualContent,
-               .audio]
+            ? [.folder] : mediaTypes
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: types,
             asCopy: false)
@@ -96,6 +123,7 @@ final class FolderPickerPresenter: NSObject,
             return
         }
         presentedPicker = picker
+        presentedAt = Date()
         // Present on the next runloop turn: a tap
         // landing mid navigation/sheet transition
         // otherwise drops the presentation silently.
@@ -109,6 +137,22 @@ final class FolderPickerPresenter: NSObject,
                 + "\(type(of: top))",
                 category: "files")
             top.present(picker, animated: true) {
+                [weak self] in
+                // Verify the presentation actually took:
+                // a dropped present (mid-transition top
+                // VC) otherwise leaves a pending
+                // completion and every later tap dead.
+                guard picker.presentingViewController
+                        != nil else {
+                    AppLog.log(
+                        "folder picker presentation "
+                        + "dropped, failing visibly",
+                        category: "files",
+                        level: .warning)
+                    self?.finish(.failed(
+                        "文件夹选择器没能打开，请再点一次「挂载文件夹」。"))
+                    return
+                }
                 AppLog.log(
                     "folder picker presented",
                     category: "files")
@@ -120,6 +164,7 @@ final class FolderPickerPresenter: NSObject,
         let done = completion
         completion = nil
         presentedPicker = nil
+        presentedAt = nil
         done?(result)
     }
 

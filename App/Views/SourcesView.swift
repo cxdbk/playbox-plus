@@ -1301,22 +1301,28 @@ struct SourceDetailView: View {
                 // 100%. No pre-delete either: the old file
                 // stays until the new one has landed
                 // (DownloadLanding replaces / uniquifies).
-                let safeName = "\(video.title)-\(episode.name)"
-                    .replacingOccurrences(of: "/", with: "_")
-                    .replacingOccurrences(of: ":", with: "_")
-                let dest = downloads.appendingPathComponent(
-                    "\(safeName).\(ext)")
+                let safeName = CloudFileDownloader
+                    .safeFileName(
+                        "\(video.title)-\(episode.name)"
+                        + ".\(ext)")
+                let dest = downloads
+                    .appendingPathComponent(safeName)
                 // Through the download queue (v1.8.66): waits
                 // its turn, 任务 tab shows speed/size/ETA.
-                try await DownloadQueue.shared.perform(
-                    title: dest.lastPathComponent, totalBytes: 0
-                ) { report, control in
-                    try await CloudFileDownloader.download(
-                        request: URLRequest(url: url),
-                        to: dest, expectedSize: 0,
-                        control: control, progress: report)
-                }
-                toast = .ok("已下载到本地：\(dest.lastPathComponent)")
+                let landed = try await DownloadQueue.shared
+                    .perform(
+                        title: dest.lastPathComponent,
+                        totalBytes: 0
+                    ) { report, control in
+                        try await CloudFileDownloader
+                            .download(
+                                request: URLRequest(url: url),
+                                to: dest, expectedSize: 0,
+                                control: control,
+                                progress: report)
+                    }
+                toast = .ok(
+                    "已下载到本地：\(landed.lastPathComponent)")
             } catch is CancellationError {
                 // Deleted from the queue: already toasted.
             } catch {

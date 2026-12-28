@@ -3127,6 +3127,15 @@ private struct PanoramaView: UIViewRepresentable {
             let hot = thermal == .serious
                 || thermal == .critical
             view.preferredFramesPerSecond = hot ? 20 : 30
+            // Link decode to the presentation tier: the
+            // FF VR pipeline thins/skips non-reference
+            // frames to match (59fps source, 30/20 tier)
+            // instead of decoding frames never shown.
+            // Presentation cost itself stays bounded by
+            // the drawable pixel cap below, which is why
+            // the source frame needs no default downscale.
+            (backend as? VRBackend)?
+                .setPresentationFPS(hot ? 20 : 30)
             let target = panoramaDrawableSize(
                 bounds: view.bounds.size,
                 scale: hot ? scale * 0.66 : scale)

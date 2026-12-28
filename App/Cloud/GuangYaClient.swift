@@ -372,7 +372,7 @@ final class GuangYaClient: ObservableObject {
         let url = try await downloadURL(fileID: file.fileID)
         try FileManager.default.createDirectory(at: downloadsDirectory,
                                                 withIntermediateDirectories: true)
-        let safeName = file.name.replacingOccurrences(of: "/", with: "_")
+        let safeName = CloudFileDownloader.safeFileName(file.name)
         var destination = downloadsDirectory.appendingPathComponent(safeName)
         if FileManager.default.fileExists(atPath: destination.path) {
             let base = (safeName as NSString).deletingPathExtension
@@ -382,11 +382,12 @@ final class GuangYaClient: ObservableObject {
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
-        try await CloudFileDownloader.download(
+        // Landing may uniquify/relocate: return the
+        // actual path, not the intended destination.
+        return try await CloudFileDownloader.download(
             request: request, to: destination,
             expectedSize: file.size, control: control,
             progress: progress)
-        return destination
     }
 
     // MARK: - File management (v1.7 drive grid)

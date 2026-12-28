@@ -309,7 +309,7 @@ final class Pan115Client: ObservableObject {
         }
         try FileManager.default.createDirectory(at: downloadsDirectory,
                                                 withIntermediateDirectories: true)
-        let safeName = file.name.replacingOccurrences(of: "/", with: "_")
+        let safeName = CloudFileDownloader.safeFileName(file.name)
         var destination = downloadsDirectory.appendingPathComponent(safeName)
         if FileManager.default.fileExists(atPath: destination.path) {
             let base = (safeName as NSString).deletingPathExtension
@@ -317,11 +317,10 @@ final class Pan115Client: ObservableObject {
             destination = downloadsDirectory.appendingPathComponent(
                 ext.isEmpty ? "\(base)-115" : "\(base)-115.\(ext)")
         }
-        try await CloudFileDownloader.download(
+        return try await CloudFileDownloader.download(
             request: request, to: destination,
             expectedSize: file.size, control: control,
             progress: progress)
-        return destination
     }
 
     // MARK: - HTTP plumbing

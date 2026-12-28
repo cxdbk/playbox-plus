@@ -455,3 +455,115 @@ final class PinchZoomTests: XCTestCase {
             start: CGPoint(x: 400, y: 380), viewSize: .zero))
     }
 }
+
+/// FF VR frame-economy policy (1.8.166): pre-decode
+/// memory budget tiers + presentation thinning. Pure
+/// ObjC class methods, exercised here off device; the
+/// decode loop itself needs real 8K material on device.
+final class VRFFmpegPolicyTests: XCTestCase {
+    func testResidentBytesEstimate() {
+        // 8192x4096 NV12 = 50,331,648 B/frame; 3 resident.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.residentBytes(
+                withWidth: 8192, height: 4096, frames: 3),
+            150_994_944)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.residentBytes(
+                withWidth: 0, height: 4096, frames: 3), 0)
+    }
+
+    func testScaleCapBudgetTiers() {
+        let mb: Int64 = 1024 * 1024
+        // 8K fits full-width on a 256MB budget (6GB
+        // device) and 192MB (4GB): no default downscale.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.scaleCap(
+                withWidth: 8192, height: 4096,
+                budgetBytes: 256 * mb), 0)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.scaleCap(
+                withWidth: 8192, height: 4096,
+                budgetBytes: 192 * mb), 0)
+        // 128MB budget (low-memory device): 4096 tier.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.scaleCap(
+                withWidth: 8192, height: 4096,
+                budgetBytes: 128 * mb), 4096)
+        // 16K source drops to 4096 even on 256MB.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.scaleCap(
+                withWidth: 15360, height: 7680,
+                budgetBytes: 256 * mb), 4096)
+        // Small sources never capped.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.scaleCap(
+                withWidth: 1920, height: 960,
+                budgetBytes: 128 * mb), 0)
+        // Degenerate input: no cap.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.scaleCap(
+                withWidth: 0, height: 0,
+                budgetBytes: 128 * mb), 0)
+    }
+
+    private func keptCount(sourceFPS: Double,
+                           presentFPS: Double,
+                           rate: Double = 1,
+                           seconds: Double = 2) -> Int {
+        var kept = 0
+        var lastKept = -1.0
+        let total = Int(sourceFPS * seconds)
+        for i in 0..<total {
+            let pts = Double(i) / sourceFPS
+            if PBVRFFmpegPlayer.shouldDropFrame(
+                withPTS: pts, lastKeptPTS: lastKept,
+                presentFPS: presentFPS, rate: rate) {
+                continue
+            }
+            kept += 1
+            lastKept = pts
+        }
+        return kept
+    }
+
+    func testThinning59To30KeepsHalf() {
+        // 59.94 source on the 30 tier: ~30/s kept.
+        let kept = keptCount(sourceFPS: 59.94,
+                             presentFPS: 30)
+        XCTAssertTrue((58...62).contains(kept),
+                      "kept \(kept) of ~120 in 2s")
+    }
+
+    func testThinning59To20ThermalKeepsThird() {
+        let kept = keptCount(sourceFPS: 59.94,
+                             presentFPS: 20)
+        XCTAssertTrue((38...42).contains(kept),
+                      "kept \(kept) of ~120 in 2s")
+    }
+
+    func testThinning30To30KeepsAll() {
+        XCTAssertEqual(
+            keptCount(sourceFPS: 30, presentFPS: 30), 60)
+        XCTAssertEqual(
+            keptCount(sourceFPS: 25, presentFPS: 30), 50)
+    }
+
+    func testThinningRateAndSeekBack() {
+        // 2x playback: content interval doubles, so a
+        // 59.94 source keeps ~15 content fps = 30 shown.
+        let kept = keptCount(sourceFPS: 59.94,
+                             presentFPS: 30, rate: 2)
+        XCTAssertTrue((28...32).contains(kept),
+                      "kept \(kept) of ~120 in 2s")
+        // Seek backwards never thins the landing frame.
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldDropFrame(
+                withPTS: 5, lastKeptPTS: 100,
+                presentFPS: 30, rate: 1))
+        // No kept frame yet: never drop.
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldDropFrame(
+                withPTS: 0, lastKeptPTS: -1,
+                presentFPS: 30, rate: 1))
+    }
+}

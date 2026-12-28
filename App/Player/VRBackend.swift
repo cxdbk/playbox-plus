@@ -16,6 +16,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     private var loggedFirstFrame = false
     private var lastFrameLogAt = Date()
     private var lastDecoded: Int64 = 0
+    private var lastQualityNotice: String?
 
     var view: UIView { blankView }
     var currentTime: Double { player.currentTime }
@@ -65,6 +66,12 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     func pause() { player.pause() }
     func seek(to seconds: Double) { player.seek(to: seconds) }
     func setRate(_ rate: Float) { player.setRate(rate) }
+    /// Presentation tier from PanoramaView (30 normal,
+    /// 20 thermal): decode thinning follows it, so a
+    /// 59fps source is not decoded in full for 30fps.
+    func setPresentationFPS(_ fps: Int) {
+        player.setPresentationFPS(Int32(fps))
+    }
     func setAspect(_ aspect: PlayerAspect) {}
     func audioTracks() -> [PlayerTrack] {
         zip(player.audioTrackIDs, player.audioTrackNames).map {
@@ -101,11 +108,22 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
             AppLog.log(
                 "VR pipeline fps decoded="
                 + "\(Int(Double(decoded - lastDecoded) / dt)) "
+                + "dropped=\(player.framesDropped) "
+                + "cap=\(player.scaleCapWidth) "
                 + "hw=\(player.hardwareDecoded) "
                 + "t=\(Int(player.currentTime))s",
                 category: "player")
             lastFrameLogAt = now
             lastDecoded = decoded
+        }
+        // Quality-tier notice (budget estimate / thermal
+        // or memory downgrade): log once per change so a
+        // device log shows why width changed, if it did.
+        if let notice = player.qualityNotice,
+           notice != lastQualityNotice {
+            lastQualityNotice = notice
+            AppLog.log("VR pipeline quality: \(notice)",
+                       category: "player")
         }
         return frame
     }

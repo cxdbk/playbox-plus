@@ -209,17 +209,60 @@ enum CloudFileDownloader {
         lock.unlock()
     }
 
+    /// Filename safe to land in Documents/Downloads:
+    /// path separators and ':' would nest/invalidate
+    /// the destination, a leading dot hides the file
+    /// from the local list, and >255 UTF-8 bytes makes
+    /// moveItem fail ENAMETOOLONG at 100% (long cloud
+    /// release names hit all three). Extension kept.
+    static func safeFileName(_ name: String) -> String {
+        var cleaned = name
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\0", with: "_")
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+        }
+        if cleaned.isEmpty { cleaned = "download" }
+        let rawExt = (cleaned as NSString).pathExtension
+        // A dot in a long release name can make the
+        // "extension" hundreds of bytes; only a short
+        // suffix is a real extension worth keeping.
+        let ext = rawExt.utf8.count <= 16 ? rawExt : ""
+        let suffix = ext.isEmpty ? "" : ".\(ext)"
+        var base = ext.isEmpty
+            ? cleaned
+            : (cleaned as NSString)
+                .deletingPathExtension
+        if ext.isEmpty {
+            base = base.replacingOccurrences(
+                of: ".", with: "_")
+        }
+        let budget = 200 - suffix.utf8.count
+        while base.utf8.count > budget, !base.isEmpty {
+            base.removeLast()
+        }
+        if base.isEmpty { base = "download" }
+        return base + suffix
+    }
+
+    /// Returns where the file actually landed (the
+    /// landing fallback may uniquify / relocate);
+    /// callers must not assume `destination`.
+    @discardableResult
     static func download(
         request: URLRequest, to destination: URL,
         expectedSize: Int64,
         control: DownloadControl? = nil,
         progress: @escaping @Sendable (DownloadProgressInfo) -> Void
-    ) async throws {
+    ) async throws -> URL {
         let runner = DownloadRunner(
             request: request, destination: destination,
             expectedSize: expectedSize, control: control,
             progress: progress)
-        try await runner.run()
+        return try await runner.run()
     }
 
     // MARK: Background relaunch
@@ -387,7 +430,7 @@ private final class DownloadRunner: @unchecked Sendable {
         self.progress = progress
     }
 
-    func run() async throws {
+    func run() async throws -> URL {
         control?.register(
             onPause: { [weak self] in self?.pauseTask() },
             onResume: { [weak self] in self?.wake() },
@@ -404,8 +447,7 @@ private final class DownloadRunner: @unchecked Sendable {
                 continue
             }
             do {
-                try await attempt()
-                return
+                return try await attempt()
             } catch {
                 if control?.state == .cancelled {
                     throw CancellationError()
@@ -420,7 +462,7 @@ private final class DownloadRunner: @unchecked Sendable {
         }
     }
 
-    private func attempt() async throws {
+    private func attempt() async throws -> URL {
         let identifier = "pb-dl-" + UUID().uuidString
         _ = CloudFileDownloader.claimSession(
             identifier: identifier)
@@ -464,9 +506,9 @@ private final class DownloadRunner: @unchecked Sendable {
             lock.unlock()
         }
         do {
-            try await withTaskCancellationHandler {
+            return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {
-                (cont: CheckedContinuation<Void, Error>) in
+                (cont: CheckedContinuation<URL, Error>) in
                 delegate.continuation = cont
                 task.resume()
                 // Pause/delete tapped between register and
@@ -599,7 +641,8 @@ enum DownloadLanding {
                 return landed
             }
             for target in candidates {
-                if let landed = try? land(tmp: tmp, at: target) {
+                do {
+                    let landed = try land(tmp: tmp, at: target)
                     AppLog.log(
                         "download landing fell back: "
                         + "\(destination.lastPathComponent) -> "
@@ -607,14 +650,32 @@ enum DownloadLanding {
                         + "(\(primaryError.localizedDescription))",
                         category: "download", level: .warning)
                     return landed
+                } catch {
+                    let nsError = error as NSError
+                    AppLog.log(
+                        "download landing candidate failed: "
+                        + "target=\(target.path) "
+                        + "error=\(nsError.domain)"
+                        + "#\(nsError.code) "
+                        + nsError.localizedDescription,
+                        category: "download",
+                        level: .warning)
                 }
             }
+            let primary = primaryError as NSError
+            AppLog.log(
+                "download landing exhausted: "
+                + "dest=\(destination.path) "
+                + "tmp=\(tmp.path) "
+                + "error=\(primary.domain)#\(primary.code)",
+                category: "download", level: .warning)
             throw NSError(
                 domain: "CloudFileDownloader", code: -2,
                 userInfo: [NSLocalizedDescriptionKey:
                     "下载已完成，但保存文件失败："
                     + "无法写入下载文件夹"
-                    + "（\(primaryError.localizedDescription)）。"
+                    + "（\(primary.domain) \(primary.code)："
+                    + "\(primary.localizedDescription)）。"
                     + "请检查存储空间后重新下载"])
         }
     }
@@ -799,7 +860,7 @@ private final class DownloadDelegate: NSObject,
     let destination: URL
     let expectedSize: Int64
     let progress: @Sendable (DownloadProgressInfo) -> Void
-    var continuation: CheckedContinuation<Void, Error>?
+    var continuation: CheckedContinuation<URL, Error>?
     weak var session: URLSession?
     private var finished = false
     private let lock = NSLock()
@@ -831,6 +892,10 @@ private final class DownloadDelegate: NSObject,
         if let http = downloadTask.response
             as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
+            AppLog.log(
+                "download HTTP \(http.statusCode): "
+                + "dest=\(destination.path)",
+                category: "download", level: .warning)
             CloudFileDownloader.clearPending(
                 identifier: identifier)
             finish(.failure(NSError(
@@ -859,8 +924,20 @@ private final class DownloadDelegate: NSObject,
             progress(DownloadProgressInfo(
                 downloadedBytes: max(expectedSize, 0),
                 totalBytes: max(expectedSize, 0)))
-            finish(.success(()))
+            AppLog.log(
+                "download landed: \(landed.path) "
+                + "size=\(expectedSize)",
+                category: "download")
+            finish(.success(landed))
         } catch {
+            let nsError = error as NSError
+            AppLog.log(
+                "download landing failed: "
+                + "dest=\(destination.path) "
+                + "tmp=\(location.path) "
+                + "error=\(nsError.domain)#\(nsError.code) "
+                + nsError.localizedDescription,
+                category: "download", level: .warning)
             CloudFileDownloader.clearPending(
                 identifier: identifier)
             finish(.failure(error))
@@ -877,6 +954,11 @@ private final class DownloadDelegate: NSObject,
         // a dead session forever.
         let nsError = error as NSError
         if nsError.code != NSURLErrorCancelled {
+            AppLog.log(
+                "download failed: dest=\(destination.path) "
+                + "error=\(nsError.domain)#\(nsError.code) "
+                + nsError.localizedDescription,
+                category: "download", level: .warning)
             CloudFileDownloader.clearPending(
                 identifier: identifier)
         }
@@ -925,7 +1007,7 @@ private final class DownloadDelegate: NSObject,
             userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    private func finish(_ result: Result<Void, Error>) {
+    private func finish(_ result: Result<URL, Error>) {
         lock.lock()
         guard !finished else { lock.unlock(); return }
         finished = true

@@ -11,6 +11,37 @@ final class MountedFolderTests: XCTestCase {
             Bundle.main.infoDictionary?[
                 "LSSupportsOpeningDocumentsInPlace"]
                 as? Bool, true)
+        XCTAssertEqual(
+            Bundle.main.infoDictionary?[
+                "UIFileSharingEnabled"] as? Bool, true)
+    }
+
+    /// In-place opening also needs the document
+    /// types declared: without video/audio types
+    /// the picker grant had no shape and Files
+    /// never offered the app for videos.
+    func testDocumentTypesDeclareVideoAudio() {
+        let types = Bundle.main.infoDictionary?[
+            "CFBundleDocumentTypes"]
+            as? [[String: Any]] ?? []
+        let contentTypes = types.flatMap {
+            $0["LSItemContentTypes"] as? [String] ?? []
+        }
+        for expected in ["public.movie", "public.video",
+                         "public.audio",
+                         "org.matroska.mkv"] {
+            XCTAssertTrue(
+                contentTypes.contains(expected),
+                "missing document type \(expected)")
+        }
+        let imported = Bundle.main.infoDictionary?[
+            "UTImportedTypeDeclarations"]
+            as? [[String: Any]] ?? []
+        let importedIDs = imported.compactMap {
+            $0["UTTypeIdentifier"] as? String
+        }
+        XCTAssertTrue(
+            importedIDs.contains("org.matroska.mkv"))
     }
 
     @MainActor

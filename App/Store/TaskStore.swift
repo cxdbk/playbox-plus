@@ -486,9 +486,12 @@ final class TaskStore: ObservableObject {
             includingPropertiesForKeys: [.fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
-        let mediaExtensions: Set<String> = [
-            "mp4", "m4v", "mov", "mkv", "avi", "mp3", "m4a", "aac", "flac", "wav"
-        ]
+        // Same set as mounted folders: a narrower
+        // list here made finished ts/flv/wmv/rmvb/
+        // webm downloads land in Downloads yet never
+        // appear in 本地文件 (下载完存不回本地).
+        let mediaExtensions =
+            MountedFolderStore.mediaExtensions
         return enumerator.compactMap { item in
             guard let url = item as? URL,
                   mediaExtensions.contains(url.pathExtension.lowercased()),

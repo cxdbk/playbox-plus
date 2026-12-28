@@ -329,12 +329,95 @@ def test_project_files():
         print("[skip] PyYAML not installed; YAML syntax not machine-checked")
 
 
+
+# ---------------------------------------------------------------- VR FF policy
+# Mirror of PBVRFFmpegPlayer policy helpers (1.8.166) and the
+# Info.plist document declarations behind folder mount.
+
+def resident_bytes(w, h, frames):
+    if w <= 0 or h <= 0 or frames <= 0:
+        return 0
+    return w * h * 3 // 2 * frames
+
+def scale_cap(w, h, budget):
+    if w <= 0 or h <= 0 or budget <= 0:
+        return 0
+    if resident_bytes(w, h, 3) <= budget:
+        return 0
+    for cap in (4096, 3072, 2048):
+        if cap >= w:
+            continue
+        if resident_bytes(cap, max(2, h * cap // w), 3) <= budget:
+            return cap
+    return 2048 if w > 2048 else 0
+
+def should_drop(pts, last_kept, present_fps, rate):
+    if last_kept < 0 or present_fps <= 0 or pts < last_kept:
+        return False
+    return pts - last_kept < max(rate, 0.1) / present_fps * 0.85
+
+def kept_count(source_fps, present_fps, rate=1.0, seconds=2.0):
+    kept, last = 0, -1.0
+    for i in range(int(source_fps * seconds)):
+        pts = i / source_fps
+        if should_drop(pts, last, present_fps, rate):
+            continue
+        kept += 1
+        last = pts
+    return kept
+
+def test_vr_ff_policy():
+    mb = 1024 * 1024
+    check("VR resident bytes 8Kx3",
+          resident_bytes(8192, 4096, 3) == 150_994_944)
+    check("VR 8K full width on 256MB budget",
+          scale_cap(8192, 4096, 256 * mb) == 0)
+    check("VR 8K full width on 192MB budget",
+          scale_cap(8192, 4096, 192 * mb) == 0)
+    check("VR 8K drops to 4096 on 128MB budget",
+          scale_cap(8192, 4096, 128 * mb) == 4096)
+    check("VR 16K drops to 4096",
+          scale_cap(15360, 7680, 256 * mb) == 4096)
+    check("VR small source uncapped",
+          scale_cap(1920, 960, 128 * mb) == 0)
+    check("VR thinning 59.94->30 keeps half",
+          58 <= kept_count(59.94, 30) <= 62,
+          str(kept_count(59.94, 30)))
+    check("VR thinning 59.94->20 keeps third",
+          38 <= kept_count(59.94, 20) <= 42,
+          str(kept_count(59.94, 20)))
+    check("VR thinning 30->30 keeps all",
+          kept_count(30, 30) == 60)
+    check("VR thinning 2x rate",
+          28 <= kept_count(59.94, 30, rate=2) <= 32,
+          str(kept_count(59.94, 30, rate=2)))
+    check("VR thinning seek-back keeps frame",
+          not should_drop(5, 100, 30, 1))
+    root = Path(__file__).resolve().parent.parent
+    plist = plistlib.loads((root / "App/Info.plist").read_bytes())
+    check("Info.plist in-place opening",
+          plist.get("LSSupportsOpeningDocumentsInPlace") is True)
+    check("Info.plist file sharing",
+          plist.get("UIFileSharingEnabled") is True)
+    content = [t for d in plist.get("CFBundleDocumentTypes", [])
+               for t in d.get("LSItemContentTypes", [])]
+    for expected in ("public.movie", "public.video",
+                     "public.audio", "org.matroska.mkv"):
+        check(f"Info.plist document type {expected}",
+              expected in content)
+    imported = [d.get("UTTypeIdentifier")
+                for d in plist.get("UTImportedTypeDeclarations", [])]
+    check("Info.plist imported mkv type",
+          "org.matroska.mkv" in imported)
+
+
 def main():
     test_md4()
     test_magnet()
     test_ed2k()
     test_torrent()
     test_project_files()
+    test_vr_ff_policy()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED: {FAILURES}")
         return 1

@@ -21,16 +21,23 @@ import UniformTypeIdentifiers
 enum FileImportKind: Equatable {
     case torrent
     case sourceConfig
+    case media
     case other
 
     static func classify(_ url: URL) -> FileImportKind {
-        switch url.pathExtension.lowercased() {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
         case "torrent":
             return .torrent
         case "json", "txt":
             return .sourceConfig
         default:
-            return .other
+            // Video/audio opened from the Files app
+            // (declared document types, in-place):
+            // mount in place, never read into memory
+            // through the 10MB torrent/config reader.
+            return MountedFolderStore.mediaExtensions
+                .contains(ext) ? .media : .other
         }
     }
 
@@ -183,6 +190,22 @@ final class FileImportCoordinator: ObservableObject {
         guard url.isFileURL else {
             store.pendingParseText = url.absoluteString
             store.requestedTab = 0
+            return
+        }
+        if FileImportKind.classify(url) == .media {
+            // In-place media open: keep the security
+            // scope via a single-file mount so it
+            // plays from 任务 tab's mounted section
+            // and survives relaunch via bookmark.
+            if let error = MountedFolderStore.shared
+                .add(url: url) {
+                store.pendingImportMessage = error
+            } else {
+                store.pendingImportMessage =
+                    "已挂载「\(url.lastPathComponent)」，"
+                    + "在任务页挂载区点开播放"
+            }
+            store.requestedTab = 2
             return
         }
         importFile(at: url, source: source,

@@ -154,4 +154,26 @@ final class DownloadQueueTests: XCTestCase {
         XCTAssertEqual(DownloadQueue.Item.durationText(3725),
                        "约 1 小时 2 分")
     }
+
+    /// Landing filename safety: separators, leading
+    /// dot (hidden from local list) and the 255-byte
+    /// filesystem limit that failed moveItem at 100%.
+    func testSafeFileName() {
+        XCTAssertEqual(
+            CloudFileDownloader.safeFileName("a/b:c.mp4"),
+            "a_b_c.mp4")
+        XCTAssertEqual(
+            CloudFileDownloader.safeFileName(".hidden.mkv"),
+            "hidden.mkv")
+        XCTAssertEqual(
+            CloudFileDownloader.safeFileName("  "), "download")
+        let long = String(repeating: "长", count: 200)
+            + ".mp4"
+        let safe = CloudFileDownloader.safeFileName(long)
+        XCTAssertTrue(safe.hasSuffix(".mp4"))
+        XCTAssertLessThanOrEqual(safe.utf8.count, 200)
+        XCTAssertEqual(
+            CloudFileDownloader.safeFileName("movie.mp4"),
+            "movie.mp4")
+    }
 }

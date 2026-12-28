@@ -69,6 +69,19 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     VTPixelTransferSessionRef _transfer;
     CVPixelBufferPoolRef _scalePool;
     int _scaleW, _scaleH;
+    // Frame-economy policy (1.8.166). Caps are widths,
+    // 0 = no cap; the effective cap is the narrowest
+    // nonzero constraint. Guarded by _lock.
+    atomic_int _presentFPS;   // presentation tier, default 30
+    int _appliedPresentFPS;   // decode thread only
+    int _budgetCapWidth;      // pre-decode budget estimate
+    int _thermalCapWidth;     // serious/critical heat
+    int _memoryCapWidth;      // memory-warning escalation
+    int _scaleCapWidth;       // effective cap
+    long long _queueByteCap;  // queue safety net (bytes)
+    BOOL _budgetDone;
+    double _lastKeptPTS;      // thinning, decode thread
+    double _wallStart;        // no-audio clock fallback
 }
 @end
 
@@ -82,8 +95,16 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     NSArray<NSString *> *_audioTrackNames;
     BOOL _hasVideoOutput;
     long long _framesDecoded;
+    long long _framesDropped;
     BOOL _hardwareDecoded;
+    NSString *_qualityNotice;
 }
+
+/// Resident-frame target: 2 queued + 1 current. An 8K
+/// NV12 frame is ~50MB, so 3 resident ≈ 150MB; the old
+/// 12-frame queue was ~600MB and jetsammed in ~15s.
+static const int kPBVRResidentFrames = 3;
+static const NSUInteger kPBVRQueueCap = 2;
 
 - (instancetype)init {
     if ((self = [super init])) {
@@ -97,7 +118,12 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
         atomic_init(&_playing, false);
         atomic_init(&_buffering, true);
         atomic_init(&_eof, false);
-        // Memory pressure: drop queued frames at once.
+        atomic_init(&_presentFPS, 30);
+        _appliedPresentFPS = -1;
+        _lastKeptPTS = -1;
+        _queueByteCap = 192LL * 1024 * 1024;
+        // Memory pressure: drop queued frames at once and
+        // escalate the width-cap tier for the session.
         // 8K NV12 is ~50MB/frame; a professional VR
         // pipeline (rPlayer class) keeps a tiny bounded
         // queue and sheds frames under pressure instead
@@ -107,6 +133,11 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
             addObserver:self
                selector:@selector(memoryWarning)
                    name:UIApplicationDidReceiveMemoryWarningNotification
+                 object:nil];
+        [[NSNotificationCenter defaultCenter]
+            addObserver:self
+               selector:@selector(thermalChanged)
+                   name:NSProcessInfoThermalStateDidChangeNotification
                  object:nil];
     }
     return self;
@@ -123,12 +154,69 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
 - (NSString *)codecName { return _codecName; }
 - (long long)bytesRead { return _bytesRead; }
 - (long long)framesDecoded { return _framesDecoded; }
+- (long long)framesDropped { return _framesDropped; }
 - (BOOL)hardwareDecoded { return _hardwareDecoded; }
+- (int)scaleCapWidth {
+    [_lock lock]; int cap = _scaleCapWidth; [_lock unlock];
+    return cap;
+}
+- (NSString *)qualityNotice { return _qualityNotice; }
+
++ (long long)residentBytesWithWidth:(int)width
+                             height:(int)height
+                             frames:(int)frames {
+    if (width <= 0 || height <= 0 || frames <= 0) return 0;
+    return (long long)width * height * 3 / 2 * frames;
+}
+
++ (int)scaleCapWithWidth:(int)width
+                  height:(int)height
+             budgetBytes:(long long)budgetBytes {
+    if (width <= 0 || height <= 0 || budgetBytes <= 0)
+        return 0;
+    if ([self residentBytesWithWidth:width height:height
+                              frames:kPBVRResidentFrames]
+            <= budgetBytes)
+        return 0; // full source width fits the budget
+    const int tiers[] = {4096, 3072, 2048};
+    for (int i = 0; i < 3; i++) {
+        int cap = tiers[i];
+        if (cap >= width) continue;
+        int th = MAX(2, height * cap / width);
+        if ([self residentBytesWithWidth:cap height:th
+                                  frames:kPBVRResidentFrames]
+                <= budgetBytes)
+            return cap;
+    }
+    return width > 2048 ? 2048 : 0;
+}
+
++ (BOOL)shouldDropFrameWithPTS:(double)pts
+                 lastKeptPTS:(double)lastKeptPTS
+                  presentFPS:(double)presentFPS
+                        rate:(double)rate {
+    if (lastKeptPTS < 0 || presentFPS <= 0) return NO;
+    if (pts < lastKeptPTS) return NO; // seeked backwards
+    // Display interval in content seconds; 0.85 slack so
+    // a source at exactly the presentation rate (30->30)
+    // keeps every frame while 59.94->30 keeps every 2nd
+    // and 59.94->20 (thermal) every 3rd.
+    double interval = MAX(rate, 0.1) / presentFPS;
+    return pts - lastKeptPTS < interval * 0.85;
+}
 - (NSArray<NSNumber *> *)audioTrackIDs { return _audioTrackIDs; }
 - (NSArray<NSString *> *)audioTrackNames { return _audioTrackNames; }
 
 - (double)audioClock {
-    if (!_hasAudioClock || !_node) return _pausedClock;
+    if (!_hasAudioClock || !_node) {
+        // No audio track: wall-clock fallback so frame
+        // selection and backpressure still advance
+        // instead of freezing on the paused clock.
+        if (!atomic_load(&_playing) || _wallStart <= 0)
+            return _pausedClock;
+        double now = [NSDate timeIntervalSinceReferenceDate];
+        return _clockBasePTS + (now - _wallStart) * _rate;
+    }
     AVAudioTime *t = _node.lastRenderTime;
     if (!t || !t.isSampleTimeValid) return _clockBasePTS;
     AVAudioTime *pt = [_node playerTimeForNodeTime:t];
@@ -147,25 +235,121 @@ static int PBVRInterrupt(void *opaque) {
     return atomic_load(&self->_abort) ? 1 : 0;
 }
 
+/// Recompute the effective width cap from the budget /
+/// thermal / memory constraints (narrowest nonzero wins)
+/// and refresh the quality notice. Caller holds _lock,
+/// except the notice/log which are safe to do inside.
+- (void)refreshScaleCapLocked:(NSString *)reason {
+    int cap = 0;
+    const int constraints[] = {_budgetCapWidth,
+                               _thermalCapWidth,
+                               _memoryCapWidth};
+    for (int i = 0; i < 3; i++) {
+        if (constraints[i] > 0 &&
+            (cap == 0 || constraints[i] < cap))
+            cap = constraints[i];
+    }
+    if (cap == _scaleCapWidth && _qualityNotice) return;
+    _scaleCapWidth = cap;
+    if (cap > 0) {
+        _qualityNotice = [NSString stringWithFormat:
+            @"VR画质兜底档：%@，宽度上限%d（源%dx%d）",
+            reason, cap, _videoWidth, _videoHeight];
+    } else if (_videoWidth > 0) {
+        long long est = [PBVRFFmpegPlayer
+            residentBytesWithWidth:_videoWidth
+                            height:_videoHeight
+                            frames:kPBVRResidentFrames];
+        _qualityNotice = [NSString stringWithFormat:
+            @"VR原画直采 %dx%d，驻留%d帧预估%.0fMB",
+            _videoWidth, _videoHeight, kPBVRResidentFrames,
+            est / 1048576.0];
+    }
+    NSLog(@"[PBVR] scale cap %d (%@) notice=%@",
+          cap, reason, _qualityNotice ?: @"-");
+}
+
+/// Pre-decode memory budget: estimate resident bytes
+/// (w*h*1.5*3) before the decode loop starts and pick
+/// the width tier up front instead of reacting to a
+/// jetsam. Budget scales with physical memory, clamped
+/// so 8K stays full-width on 4-6GB devices (144MiB est.)
+/// and only low-memory devices / larger sources drop a
+/// tier. Runs once, when dimensions are first known.
+- (void)computeBudgetForWidth:(int)w height:(int)h {
+    if (_budgetDone || w <= 0 || h <= 0) return;
+    _budgetDone = YES;
+    unsigned long long phys =
+        NSProcessInfo.processInfo.physicalMemory;
+    long long budget = (long long)(phys / 24);
+    budget = MAX(128LL * 1024 * 1024,
+                 MIN(256LL * 1024 * 1024, budget));
+    [_lock lock];
+    _queueByteCap = budget;
+    _budgetCapWidth = [PBVRFFmpegPlayer
+        scaleCapWithWidth:w height:h budgetBytes:budget];
+    [self refreshScaleCapLocked:@"内存预算预估超限"];
+    [_lock unlock];
+    long long est = [PBVRFFmpegPlayer
+        residentBytesWithWidth:w height:h
+                        frames:kPBVRResidentFrames];
+    NSLog(@"[PBVR] budget %dx%d fps%.2f frame%.1fMB "
+          @"resident%d est%.1fMB budget%.1fMB cap%d "
+          @"present%d",
+          w, h, _frameRate,
+          (double)w * h * 1.5 / 1048576.0,
+          kPBVRResidentFrames, est / 1048576.0,
+          budget / 1048576.0, _budgetCapWidth,
+          atomic_load(&_presentFPS));
+}
+
 - (void)memoryWarning {
     [_lock lock];
     if (_frames.count > 1)
         [_frames removeObjectsInRange:
             NSMakeRange(0, _frames.count - 1)];
+    // Escalate one tier for the rest of the session:
+    // full -> 4096 -> 3072 -> 2048. Never de-escalate
+    // after a warning; the next load re-estimates.
+    int cur = _scaleCapWidth;
+    if (_videoWidth > 2048 || _videoWidth == 0) {
+        _memoryCapWidth = cur == 0 ? 4096
+            : cur > 3072 ? 3072 : 2048;
+    }
+    [self refreshScaleCapLocked:@"内存警告"];
     [_lock unlock];
-    NSLog(@"[PBVR] memory warning: frame queue trimmed");
+    NSLog(@"[PBVR] memory warning: queue trimmed, "
+          @"cap escalated to %d", _memoryCapWidth);
 }
 
-/// Cap the panorama texture at 4096 wide (rPlayer-class
-/// pipelines do not sample 8K textures on a phone GPU:
-/// bandwidth + decoder pool pressure). Downscale via
-/// VTPixelTransferSession into a pooled NV12 buffer;
-/// 8192x4096 -> 4096x2048 quarters frame memory.
+- (void)thermalChanged {
+    NSProcessInfoThermalState state =
+        NSProcessInfo.processInfo.thermalState;
+    [_lock lock];
+    // Heat is a fallback tier only (the drawable cap +
+    // 20fps presentation already shed GPU cost); when
+    // the device cools, full width returns unless the
+    // budget/memory tiers still bind.
+    _thermalCapWidth = state == NSProcessInfoThermalStateCritical
+        ? 3072
+        : state == NSProcessInfoThermalStateSerious
+            ? 4096 : 0;
+    [self refreshScaleCapLocked:@"设备发热"];
+    [_lock unlock];
+}
+
+/// Downscale ONLY in a fallback tier (budget/thermal/
+/// memory). Default is full source width zero-copy:
+/// rPlayer-class pipelines do not hard-cap at 4096 —
+/// presentation cost is bounded by the capped Metal
+/// drawable, and memory by the 3-frame resident limit.
+/// VTPixelTransferSession into a pooled NV12 buffer.
 - (CVPixelBufferRef)downscaleIfNeeded:(CVPixelBufferRef)src {
     int w = (int)CVPixelBufferGetWidth(src);
     int h = (int)CVPixelBufferGetHeight(src);
-    if (w <= 4096) return src;
-    int tw = 4096, th = MAX(2, h * 4096 / w);
+    [_lock lock]; int cap = _scaleCapWidth; [_lock unlock];
+    if (cap <= 0 || w <= cap) return src;
+    int tw = cap, th = MAX(2, (h * cap / w) & ~1);
     if (!_transfer)
         VTPixelTransferSessionCreate(kCFAllocatorDefault,
                                      &_transfer);
@@ -205,6 +389,7 @@ static int PBVRInterrupt(void *opaque) {
         startAt:(double)startAt {
     _pausedClock = startAt;
     _clockBasePTS = startAt;
+    _wallStart = [NSDate timeIntervalSinceReferenceDate];
     _started = YES;
     atomic_store(&_playing, true);
     NSString *path = url.isFileURL ? url.path : url.absoluteString;
@@ -378,6 +563,9 @@ static int PBVRInterrupt(void *opaque) {
     _frameRate = fr.den ? (double)fr.num / fr.den : 0;
     const char *cn = avcodec_get_name(vs->codecpar->codec_id);
     _codecName = cn ? @(cn) : nil;
+    // Budget estimate + tier choice BEFORE decoding.
+    [self computeBudgetForWidth:_videoWidth
+                         height:_videoHeight];
     if (_audioStream >= 0) {
         if (![self setupAudio:_fmt->streams[_audioStream]]) {
             _audioStream = -1; _hasAudioClock = NO;
@@ -402,6 +590,8 @@ static int PBVRInterrupt(void *opaque) {
     [_node stop];
     _clockBasePTS = seconds;
     _pausedClock = seconds;
+    _wallStart = [NSDate timeIntervalSinceReferenceDate];
+    _lastKeptPTS = -1;
     atomic_store(&_eof, false);
     if (atomic_load(&_playing) && _node) [_node play];
 }
@@ -425,23 +615,66 @@ static int PBVRInterrupt(void *opaque) {
             seek = [self currentTime];
         }
         if (seek >= 0) { [self doSeek:seek]; nodePlaying = atomic_load(&_playing); }
-        if (!atomic_load(&_playing)) {
-            if (nodePlaying) { [_node pause]; nodePlaying = NO; }
-            [NSThread sleepForTimeInterval:0.05];
-            continue;
+        // Presentation-tier decode policy: when the
+        // source rate far exceeds what will be shown
+        // (59.94 -> 30, or -> 20 thermal), tell the
+        // decoder to skip non-reference frames outright
+        // instead of decoding frames presentation will
+        // discard. Reference frames still decode, so
+        // the prediction chain stays intact; post-decode
+        // thinning in handleVideoFrame covers the rest.
+        int presentFPS = atomic_load(&_presentFPS);
+        if (_vctx && presentFPS != _appliedPresentFPS) {
+            _appliedPresentFPS = presentFPS;
+            BOOL thin = _frameRate > presentFPS * 1.4;
+            _vctx->skip_frame = thin
+                ? AVDISCARD_NONREF : AVDISCARD_NONE;
+            NSLog(@"[PBVR] present %dfps source %.2ffps "
+                  @"skipNonRef=%d",
+                  presentFPS, _frameRate, thin);
         }
-        if (!nodePlaying && _node) { [_node play]; nodePlaying = YES; }
-        // Backpressure: don't run minutes ahead of the clock.
+        double clock = [self currentTime];
         [_lock lock];
         NSUInteger queued = _frames.count;
+        BOOL hasCurrent = _currentFrame != nil;
+        double lastPTS = queued
+            ? _frames.lastObject.pts : clock;
         long long scheduled = _scheduledFrames;
         [_lock unlock];
-        double ahead = _hasAudioClock
+        double audioAhead = _hasAudioClock
             ? (double)scheduled / 48000.0 -
-              ([self audioClock] - _clockBasePTS) : 0;
-        if (queued > 4 || ahead > 1.0) {
-            [NSThread sleepForTimeInterval:0.01];
-            continue;
+              (clock - _clockBasePTS) : 999;
+        if (!atomic_load(&_playing)) {
+            if (nodePlaying) { [_node pause]; nodePlaying = NO; }
+            // Paused: still decode one poster frame
+            // (seek preview / first frame), then stop.
+            // Audio prefetch is capped so a sparse video
+            // track cannot run the demux away.
+            if (queued >= 1 || hasCurrent ||
+                audioAhead > 1.0) {
+                [NSThread sleepForTimeInterval:0.05];
+                continue;
+            }
+        } else {
+            if (!nodePlaying && _node) {
+                [_node play]; nodePlaying = YES;
+            }
+            // Backpressure by consumption + audio clock:
+            // produce only what presentation is about to
+            // consume (<=2 queued, <=0.10s ahead of the
+            // clock; +1 current = 3 resident). Exception:
+            // never starve audio for the video queue —
+            // if scheduled audio runs low, keep demuxing
+            // (overflow frames are thinned/dropped in
+            // handleVideoFrame) or the master clock
+            // stalls and nothing can advance.
+            double videoAhead = queued ? lastPTS - clock : 0;
+            if ((queued >= kPBVRQueueCap ||
+                 videoAhead > 0.10) &&
+                audioAhead > 0.25) {
+                [NSThread sleepForTimeInterval:0.005];
+                continue;
+            }
         }
         int ret = av_read_frame(_fmt, pkt);
         if (ret < 0) {
@@ -513,21 +746,54 @@ static int PBVRInterrupt(void *opaque) {
         buffer = [self packNV12:frame];
         if (!buffer) return;
     }
+    // Dimensions may only be known from the first frame
+    // (codecpar 0): run the budget estimate then.
+    if (!_budgetDone) {
+        _videoWidth = frame->width;
+        _videoHeight = frame->height;
+        [self computeBudgetForWidth:frame->width
+                             height:frame->height];
+    }
+    // Presentation thinning BEFORE downscale/enqueue:
+    // a 59.94fps source on the 30fps tier keeps every
+    // 2nd frame (20fps thermal: every 3rd), so queue,
+    // transfer and GPU costs match what is shown.
+    // Never thin into an empty queue (stall/seek must
+    // always have a frame to show).
+    [_lock lock]; NSUInteger queuedNow = _frames.count;
+    [_lock unlock];
+    if (queuedNow > 0 &&
+        [PBVRFFmpegPlayer shouldDropFrameWithPTS:pts
+                                   lastKeptPTS:_lastKeptPTS
+                                    presentFPS:atomic_load(&_presentFPS)
+                                          rate:_rate]) {
+        CVPixelBufferRelease(buffer);
+        _framesDropped++;
+        return;
+    }
+    _lastKeptPTS = pts;
     buffer = [self downscaleIfNeeded:buffer];
     PBVRFrameBox *box = [PBVRFrameBox new];
     box.pts = pts; box.buffer = buffer;
     [_lock lock];
     [_frames addObject:box];
-    // Byte-capped queue (~96MB): drop oldest first.
-    // The old 12-frame cap at 8192x4096 meant ~600MB
-    // of queued IOSurfaces -> jetsam after ~15s.
+    // Resident cap: 2 queued + 1 current = 3 frames.
+    // Byte cap (the pre-decode budget) is the safety
+    // net behind it. Drop oldest first; the old
+    // 12-frame queue at 8192x4096 meant ~600MB of
+    // queued IOSurfaces -> jetsam after ~15s.
+    while (_frames.count > kPBVRQueueCap) {
+        [_frames removeObjectAtIndex:0];
+        _framesDropped++;
+    }
     while (_frames.count > 1) {
         long long bytes = 0;
         for (PBVRFrameBox *f in _frames)
             bytes += (long long)CVPixelBufferGetWidth(f.buffer)
                    * CVPixelBufferGetHeight(f.buffer) * 3 / 2;
-        if (bytes <= 96LL * 1024 * 1024) break;
+        if (bytes <= _queueByteCap) break;
         [_frames removeObjectAtIndex:0];
+        _framesDropped++;
     }
     [_lock unlock];
     _hasVideoOutput = YES;
@@ -617,6 +883,11 @@ static int PBVRInterrupt(void *opaque) {
 }
 
 - (void)play {
+    // Rebase only the no-audio wall clock at the resume
+    // point; the audio clock's base must not move (the
+    // node's sample time already froze during pause).
+    if (!_hasAudioClock) _clockBasePTS = _pausedClock;
+    _wallStart = [NSDate timeIntervalSinceReferenceDate];
     atomic_store(&_playing, true);
     atomic_store(&_eof, false);
 }
@@ -624,11 +895,19 @@ static int PBVRInterrupt(void *opaque) {
     _pausedClock = [self currentTime];
     atomic_store(&_playing, false);
 }
+- (void)setPresentationFPS:(int)fps {
+    atomic_store(&_presentFPS, MAX(10, MIN(60, fps)));
+}
 - (void)seekTo:(double)seconds {
     [_lock lock]; _seekRequest = MAX(0, seconds); [_lock unlock];
     _pausedClock = MAX(0, seconds);
 }
 - (void)setRate:(float)rate {
+    if (!_hasAudioClock && atomic_load(&_playing)) {
+        _pausedClock = [self currentTime];
+        _clockBasePTS = _pausedClock;
+        _wallStart = [NSDate timeIntervalSinceReferenceDate];
+    }
     _rate = rate;
     if (_pitch) _pitch.rate = rate;
 }

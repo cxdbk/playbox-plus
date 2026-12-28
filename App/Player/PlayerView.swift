@@ -3179,13 +3179,10 @@ private struct PanoramaView: UIViewRepresentable {
             if diagNow - diagSince >= 2 {
                 let fps = Double(diagFrames)
                     / (diagNow - diagSince)
-                let backendName: String
-                if let backend {
-                    backendName = String(
-                        describing: type(of: backend))
-                } else {
-                    backendName = "?"
-                }
+                // backend is the non-optional shadow
+                // from acquireFrame's guard above.
+                let backendName = String(
+                    describing: type(of: backend))
                 let thermal = ProcessInfo.processInfo
                     .thermalState.rawValue
                 let format = isNV12 ? "NV12-GPU" : "BGRA"

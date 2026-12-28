@@ -3182,6 +3182,8 @@ private struct PanoramaView: UIViewRepresentable {
                 AppLog.log(
                     "VR panorama \(width)x\(height) "
                     + "\(isNV12 ? "NV12-GPU" : "BGRA") "
+                    + "backend=\(backend.map { String(describing: type(of: $0)) } ?? "?") "
+                    + "thermal=\(ProcessInfo.processInfo.thermalState.rawValue) "
                     + "present \(Int(fps.rounded()))fps",
                     category: "player")
                 diagFrames = 0

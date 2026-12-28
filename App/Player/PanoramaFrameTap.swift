@@ -59,8 +59,21 @@ final class BGRAPixelBufferPool {
                     [String: Any](),
             ]
             var created: CVPixelBufferPool?
+            // Cap the pool (v1.8.143): uncapped, a
+            // GPU/compositor backlog retained frame
+            // after frame through completed handlers
+            // and latest/in-flight holds — memory and
+            // heat climbed until the app died seconds
+            // into VLC/mpv VR on device. Exhaustion
+            // now returns nil: VLC falls to scratch,
+            // mpv skips the frame.
+            let poolAttributes: [String: Any] = [
+                kCVPixelBufferPoolMaximumBufferCountKey
+                    as String: 6,
+            ]
             guard CVPixelBufferPoolCreate(
-                kCFAllocatorDefault, nil,
+                kCFAllocatorDefault,
+                poolAttributes as CFDictionary,
                 attributes as CFDictionary,
                 &created) == kCVReturnSuccess,
                 let created else {
@@ -314,7 +327,7 @@ final class VLCVMemTap {
         lines: UnsafeMutablePointer<UInt32>?) -> UInt32 {
         guard let chroma, let width, let height,
               let pitches, let lines else { return 0 }
-        // 1600 cap for VLC vmem: the RV32 conversion
+        // 1280 cap for VLC vmem: the RV32 conversion
         // is CPU per pixel; 2048 + software decode
         // crashed on iPhone (v1.8.139). Hardware
         // decode is back on and the Metal shader
@@ -322,7 +335,7 @@ final class VLCVMemTap {
         let size = panoramaTapSize(
             videoWidth: Int(width.pointee),
             videoHeight: Int(height.pointee),
-            maxWidth: 1600)
+            maxWidth: 1280)
         guard size.width > 0, size.height > 0 else { return 0 }
         // FourCC, not NUL-terminated. "RV32" is libvlc's
         // documented vmem chroma (BGRX in memory on

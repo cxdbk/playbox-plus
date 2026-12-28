@@ -445,6 +445,10 @@ final class PlayerController: ObservableObject {
         // keeps its last frame on screen meanwhile.
         isSwitchingKernel = true
         switchingToLabel = resolved.label
+        AppLog.log(
+            "kernel switch -> \(resolved.label) "
+            + "panorama=\(panoramaMode)",
+            category: "player")
         switchStartedAt = Date()
         wasPlayingBeforeSwitch = isPlaying
         let startAt = currentTime

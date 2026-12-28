@@ -105,10 +105,10 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// Adaptive tap width levels (panoramaTapLevel):
     /// start at the proven 2048, earn 2560画质 only with
     /// measured headroom, drop to 1600 rather than卡.
-    private static let tapWidthLevels = [1280, 1600, 2048, 2560]
-    // Start at 1600, earn up: starting at 2048 with
-    // the 30fps gate crashed mpv VR outright on
-    // iPhone (v1.8.139 device report).
+    private static let tapWidthLevels = [960, 1280, 1600, 2048]
+    // Start at 1280, earn up: 2048/30fps crashed
+    // mpv VR outright on iPhone (v1.8.139), and
+    // 1600 still crashed/heated (v1.8.142).
     private var tapWidthLevel = 1
     private var tapRendersSinceLevelChange = 0
     /// Decoded size/fps cached on the main thread by
@@ -504,7 +504,15 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         // Cap the gate at 30fps, not 20: with the
         // old floor a 25ms render locked VR to
         // 20fps even when the source is 30.
-        let interval = min(1.0 / 30.0,
+        // 24fps cap, 15 under serious heat: SW
+        // render + 4K decode + Metal at 30fps
+        // saturated the phone (v1.8.142 heat/crash).
+        let thermal = ProcessInfo.processInfo
+            .thermalState
+        let fpsCap = (thermal == .serious
+                      || thermal == .critical)
+            ? 15.0 : 24.0
+        let interval = min(1.0 / fpsCap,
                            max(1.0 / 60.0, tapRenderCost))
         let wait = lastTapBuffer == nil
             ? 0

@@ -159,15 +159,38 @@ enum SiteCookieStore {
         }
     }
 
-    /// Keychain -> shared web-view store.
+    /// Cookies to seed: never overwrite a cookie the
+    /// live web-view store already holds. LTX's 安全会话
+    /// is bound to the session the page itself just
+    /// established (ltx_pass/ltx_crypto rotate in the
+    /// store); replaying the older Keychain copy over
+    /// it made every detail page answer
+    /// 请重新建立安全会话 (device log 2026-12-28,
+    /// gated=false, copy button present, no link).
+    /// Keychain only fills gaps (store cleared).
+    nonisolated static func cookiesToSeed(
+        saved: [HTTPCookie],
+        existingNames: Set<String>) -> [HTTPCookie] {
+        saved.filter { !existingNames.contains($0.name) }
+    }
+
+    /// Keychain -> shared web-view store (gap-fill only).
     @MainActor
     static func seedWebViewStore(host: String) async {
         let store = WKWebsiteDataStore.default()
             .httpCookieStore
-        let cookies = webViewCookies(host: host)
+        let existing = await store.allCookies()
+        let existingNames = Set(existing
+            .filter { $0.domain.lowercased()
+                .hasSuffix(host.lowercased()) }
+            .map(\.name))
+        let cookies = cookiesToSeed(
+            saved: webViewCookies(host: host),
+            existingNames: existingNames)
         AppLog.log(
             "site cookie seed host=\(host) "
             + "count=\(cookies.count) "
+            + "keptLive=\(existingNames.count) "
             + "names=\(cookies.map(\.name).joined(separator: ","))",
             category: "sources")
         for cookie in cookies {

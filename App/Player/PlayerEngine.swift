@@ -488,8 +488,14 @@ final class PlayerController: ObservableObject {
     private func finishSwitchIfReady() {
         guard isSwitchingKernel, let incoming = incomingBackend,
               let target = incomingKernel else { return }
+        // VR pipeline: a decoded frame is proof enough
+        // (live/HLS duration may stay 0, paused clock
+        // may sit at startAt); requiring duration/time
+        // left it un-swapped until silent rollback.
         let ready = incoming.hasVideoOutput
-            && (incoming.duration > 0 || incoming.currentTime > 0
+            && (incoming is VRBackend
+                || incoming.duration > 0
+                || incoming.currentTime > 0
                 || incoming.isPlaying)
         if ready {
             let old = backend
@@ -507,18 +513,43 @@ final class PlayerController: ObservableObject {
             if wasPlayingBeforeSwitch { incoming.play() }
             else { incoming.pause() }
             old?.teardown()
+            AppLog.log(
+                "kernel switch ready -> \(target.label) "
+                + "panorama=\(panoramaMode) "
+                + "vrPipeline=\(incoming is VRBackend)",
+                category: "player")
             objectWillChange.send()
             drainPendingKernel()
         } else if incoming.errorText != nil
-                    || Date().timeIntervalSince(switchStartedAt) > 10 {
+                    || Date().timeIntervalSince(switchStartedAt)
+                        > (incoming is VRBackend ? 25 : 10) {
+            // Never fail silently (device 2026-12-28:
+            // VR entry then instant VLC, no reason):
+            // log it, and a failed VR pipeline marks
+            // itself failed and recreates the original
+            // kernel in tap mode so VR still shows.
+            let reason = incoming.errorText
+                ?? "timeout no frame"
+            let wasVRPipeline = incoming is VRBackend
+            AppLog.log(
+                "kernel switch failed vrPipeline="
+                + "\(wasVRPipeline) reason=\(reason)",
+                category: "player")
             incoming.teardown()
             incomingBackend = nil
             incomingKernel = nil
             isSwitchingKernel = false
-            stallHint = "内核切换失败，已恢复原内核"
-            if wasPlayingBeforeSwitch { backend?.play() }
-            objectWillChange.send()
-            drainPendingKernel()
+            if wasVRPipeline, panoramaMode {
+                vrPipelineFailed = true
+                stallHint = "VR管线打不开，已回退\(kernel.label)内核取帧"
+                objectWillChange.send()
+                switchKernel(kernel, forceRecreate: true)
+            } else {
+                stallHint = "内核切换失败，已恢复原内核"
+                if wasPlayingBeforeSwitch { backend?.play() }
+                objectWillChange.send()
+                drainPendingKernel()
+            }
         }
     }
 

@@ -395,6 +395,13 @@ final class MagnetSourcesTests: XCTestCase {
         // No saved header -> no seed cookies.
         XCTAssertTrue(SiteCookieStore.webViewCookies(
             host: "no-such-host.example").isEmpty)
+        // Live session wins: seeding must not
+        // overwrite cookies the store already holds
+        // (LTX 安全会话 rotation).
+        let toSeed = SiteCookieStore.cookiesToSeed(
+            saved: cookies,
+            existingNames: ["cf_clearance"])
+        XCTAssertEqual(toSeed.map(\.name), ["session"])
     }
 
     func testLTXGatedFlagAndPosterFallback() throws {

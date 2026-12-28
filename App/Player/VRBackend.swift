@@ -13,6 +13,9 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     private var lastBytes: Int64 = 0
     private var lastBytesAt = Date()
     private var speed: Double = 0
+    private var loggedFirstFrame = false
+    private var lastFrameLogAt = Date()
+    private var lastDecoded: Int64 = 0
 
     var view: UIView { blankView }
     var currentTime: Double { player.currentTime }
@@ -51,6 +54,10 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
 
     func load(url: URL, headers: [String: String], startAt: Double) {
         blankView.backgroundColor = .black
+        AppLog.log(
+            "VR pipeline load scheme=\(url.scheme ?? \"?\") "
+            + "startAt=\(Int(startAt))s",
+            category: "player")
         player.load(url, headers: headers, startAt: startAt)
     }
     func play() { player.play() }
@@ -72,6 +79,32 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     func recoverVideoOutput() {}
     func relayout() {}
     func panoramaPixelBuffer() -> CVPixelBuffer? {
-        player.nextPanoramaFrame()
+        let frame = player.nextPanoramaFrame()
+        if frame != nil, !loggedFirstFrame {
+            loggedFirstFrame = true
+            lastFrameLogAt = Date()
+            lastDecoded = player.framesDecoded
+            AppLog.log(
+                "VR pipeline first frame "
+                + "\(player.videoWidth)x\(player.videoHeight) "
+                + "codec=\(player.codecName ?? \"?\") "
+                + "hw=\(player.hardwareDecoded) "
+                + "fps=\(Int(player.frameRate))",
+                category: "player")
+        } else if frame != nil,
+                  Date().timeIntervalSince(lastFrameLogAt) >= 5 {
+            let now = Date()
+            let dt = now.timeIntervalSince(lastFrameLogAt)
+            let decoded = player.framesDecoded
+            AppLog.log(
+                "VR pipeline fps decoded="
+                + "\(Int(Double(decoded - lastDecoded) / dt)) "
+                + "hw=\(player.hardwareDecoded) "
+                + "t=\(Int(player.currentTime))s",
+                category: "player")
+            lastFrameLogAt = now
+            lastDecoded = decoded
+        }
+        return frame
     }
 }

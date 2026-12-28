@@ -268,6 +268,21 @@ final class POVMagnetTests: XCTestCase {
         XCTAssertTrue(script.contains(
             "ed2k://|file|..."))
         XCTAssertTrue(script.contains("loginHint"))
+        XCTAssertTrue(script.contains("secureHint"))
+        XCTAssertTrue(script.contains("hasCopyButton"))
+    }
+
+    /// Link is not in DOM: copy hook must intercept
+    /// clipboard + fetch/XHR results, click script
+    /// taps LTX's own button.
+    func testLTXCopyHookInterceptsResult() {
+        let hook = LTXVerifiedPage.copyHookScript
+        XCTAssertTrue(hook.contains("clipboard.writeText"))
+        XCTAssertTrue(hook.contains("window.fetch"))
+        XCTAssertTrue(hook.contains("XMLHttpRequest"))
+        XCTAssertTrue(hook.contains("pbLTXCopy"))
+        XCTAssertTrue(LTXVerifiedPage.clickCopyScript
+            .contains("复制 ed2k"))
     }
 }
 

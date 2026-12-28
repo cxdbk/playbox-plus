@@ -76,6 +76,8 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     NSArray<NSNumber *> *_audioTrackIDs;
     NSArray<NSString *> *_audioTrackNames;
     BOOL _hasVideoOutput;
+    long long _framesDecoded;
+    BOOL _hardwareDecoded;
 }
 
 - (instancetype)init {
@@ -104,6 +106,8 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
 - (double)frameRate { return _frameRate; }
 - (NSString *)codecName { return _codecName; }
 - (long long)bytesRead { return _bytesRead; }
+- (long long)framesDecoded { return _framesDecoded; }
+- (BOOL)hardwareDecoded { return _hardwareDecoded; }
 - (NSArray<NSNumber *> *)audioTrackIDs { return _audioTrackIDs; }
 - (NSArray<NSString *> *)audioTrackNames { return _audioTrackNames; }
 
@@ -396,7 +400,9 @@ static int PBVRInterrupt(void *opaque) {
 - (void)handleVideoFrame:(AVFrame *)frame {
     double pts = [self ptsOf:frame stream:_videoStream];
     CVPixelBufferRef buffer = NULL;
+    _framesDecoded++;
     if (frame->format == AV_PIX_FMT_VIDEOTOOLBOX && frame->data[3]) {
+        _hardwareDecoded = YES;
         // Zero-copy: the decoder's NV12 IOSurface as-is.
         buffer = (CVPixelBufferRef)frame->data[3];
         CVPixelBufferRetain(buffer);

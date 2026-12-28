@@ -1151,7 +1151,7 @@ enum POVDetail {
 /// JS renders, and logs masked diagnostics.
 @MainActor
 final class LTXVerifiedPage: NSObject,
-    WKNavigationDelegate {
+    WKNavigationDelegate, WKScriptMessageHandler {
     private var webView: WKWebView?
     private var continuation:
         CheckedContinuation<Outcome, Never>?
@@ -1159,6 +1159,8 @@ final class LTXVerifiedPage: NSObject,
     private var attempts = 0
     private var startedAt = Date()
     private var host = ""
+    private var clickedCopy = false
+    private var reloadedForSession = false
 
     /// Why a scan ended, so callers stop blaming
     /// verification for every failure: gated =
@@ -1210,11 +1212,103 @@ final class LTXVerifiedPage: NSObject,
         loginHint: text.indexOf('登录后') >= 0
           || text.indexOf('请先登录') >= 0
           || lower.indexOf('/login') >= 0,
+        secureHint: text.indexOf('安全会话') >= 0,
+        hasCopyButton: Array.prototype.some.call(
+          document.querySelectorAll('button,a,[role=button]'),
+          function (el) {
+            return String(el.textContent || '')
+              .indexOf('复制 ed2k') >= 0
+              || String(el.textContent || '')
+              .indexOf('复制ed2k') >= 0;
+          }),
         title: document.title || '',
         href: location.href || ''
       };
     })()
     """#
+
+
+    /// The complete ed2k is NOT in the DOM (device
+    /// 2026-12-28: gated=false, ed2kCount=2,
+    /// candidates=0, 复制 ed2k button visible): LTX
+    /// requests it only when its copy button is
+    /// tapped, inside its 安全会话, then writes it to
+    /// the clipboard. So intercept exactly that
+    /// page-issued result — clipboard write, fetch /
+    /// XHR response — and forward a complete ed2k.
+    /// Single user-requested title only, never bulk.
+    nonisolated static let copyHookScript = """
+    (function () {
+      if (window.__pbLTXCopyHook) return;
+      window.__pbLTXCopyHook = true;
+      var re = /ed2k:\\/\\/\\|file\\|[^|<>"'\\s]+\\|\\d+\\|[0-9a-fA-F]{32}\\|\\//;
+      function scan(text) {
+        try {
+          var m = String(text || '').match(re);
+          if (m) window.webkit.messageHandlers
+            .pbLTXCopy.postMessage(m[0]);
+        } catch (e) {}
+      }
+      if (navigator.clipboard
+          && navigator.clipboard.writeText) {
+        var orig = navigator.clipboard.writeText
+          .bind(navigator.clipboard);
+        navigator.clipboard.writeText = function (t) {
+          scan(t);
+          return orig(t).catch(function () {});
+        };
+      }
+      if (window.fetch) {
+        var origFetch = window.fetch.bind(window);
+        window.fetch = function () {
+          return origFetch.apply(null, arguments)
+            .then(function (resp) {
+              try {
+                resp.clone().text().then(scan)
+                  .catch(function () {});
+              } catch (e) {}
+              return resp;
+            });
+        };
+      }
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function () {
+        this.__pbLTX = true;
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function () {
+        if (this.__pbLTX) {
+          this.addEventListener('load', function () {
+            try { scan(this.responseText); }
+            catch (e) {}
+          });
+        }
+        return origSend.apply(this, arguments);
+      };
+      document.addEventListener('copy', function () {
+        scan(String(window.getSelection() || ''));
+      }, true);
+    })();
+    """
+
+    /// Tap LTX's own 复制 ed2k button once (the only
+    /// action that makes the page request the link).
+    nonisolated static let clickCopyScript = """
+    (function () {
+      var els = document.querySelectorAll(
+        'button,a,[role=button]');
+      for (var i = 0; i < els.length; i++) {
+        var label = String(els[i].textContent || '');
+        if (label.indexOf('复制 ed2k') >= 0
+            || label.indexOf('复制ed2k') >= 0) {
+          els[i].click();
+          return true;
+        }
+      }
+      return false;
+    })()
+    """
 
     /// First complete ed2k among raw candidates,
     /// after HTML-entity and percent decoding.
@@ -1261,6 +1355,13 @@ final class LTXVerifiedPage: NSObject,
             host = url.host ?? ""
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .default()
+            config.userContentController.add(
+                self, name: "pbLTXCopy")
+            config.userContentController.addUserScript(
+                WKUserScript(
+                    source: Self.copyHookScript,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: false))
             let view = WKWebView(
                 frame: CGRect(x: 0, y: 0,
                               width: 390, height: 844),
@@ -1286,7 +1387,7 @@ final class LTXVerifiedPage: NSObject,
             }
             timeout = Task { [weak self] in
                 try? await Task.sleep(
-                    nanoseconds: 25_000_000_000)
+                    nanoseconds: 45_000_000_000)
                 self?.finish(.network,
                              reason: "timeout")
             }
@@ -1316,6 +1417,9 @@ final class LTXVerifiedPage: NSObject,
         timeout?.cancel()
         timeout = nil
         webView?.stopLoading()
+        webView?.configuration.userContentController
+            .removeScriptMessageHandler(
+                forName: "pbLTXCopy")
         webView?.navigationDelegate = nil
         webView?.removeFromSuperview()
         webView = nil
@@ -1382,18 +1486,46 @@ final class LTXVerifiedPage: NSObject,
                 + "loginHint=\(dict["loginHint"] as? Bool ?? false)",
                 category: "sources")
             let gated = dict["gated"] as? Bool ?? false
-            // Gated pages will not reveal the link
-            // to a scan: stop early and let the
-            // caller open the visible page (user
-            // confirms / logs in / taps copy).
+            let secureHint =
+                dict["secureHint"] as? Bool ?? false
+            let hasCopyButton =
+                dict["hasCopyButton"] as? Bool ?? false
+            // Link is requested on copy tap, not in
+            // DOM: tap LTX's own button once and let
+            // the hook forward the result. If the
+            // page says 安全会话未建立, reload once so
+            // the page re-handshakes in this same
+            // (now un-overwritten) session, then tap.
+            if secureHint, !self.reloadedForSession,
+               self.attempts >= 3 {
+                self.reloadedForSession = true
+                self.clickedCopy = false
+                self.attempts = 0
+                AppLog.log(
+                    "LTX secure session hint, reload once",
+                    category: "sources")
+                webView.reload()
+                return
+            }
+            if !gated, hasCopyButton,
+               !self.clickedCopy, self.attempts >= 3 {
+                self.clickedCopy = true
+                AppLog.log(
+                    "LTX tapping page copy button",
+                    category: "sources")
+                webView.evaluateJavaScript(
+                    Self.clickCopyScript)
+            }
             if gated, self.attempts >= 4 {
                 self.finish(.gated, reason: "gated")
                 return
             }
-            if self.attempts >= 8 {
+            if self.attempts >= 16 {
                 self.finish(
                     gated ? .gated : .noLink,
-                    reason: "no-complete-ed2k")
+                    reason: secureHint
+                        ? "secure-session"
+                        : "no-complete-ed2k")
                 return
             }
             Task { @MainActor [weak self] in
@@ -1406,6 +1538,18 @@ final class LTXVerifiedPage: NSObject,
                 self.scan(view)
             }
         }
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage) {
+        guard let text = message.body as? String,
+              let complete = Self.completeEd2k(
+                from: [text]) else { return }
+        AppLog.log(
+            "LTX copy result intercepted len=\(text.count)",
+            category: "sources")
+        finish(.found(complete), reason: "copy-hook")
     }
 
     func webView(_ webView: WKWebView,
@@ -1436,10 +1580,11 @@ struct LTXManualPageView: View {
     var onCopied: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var toast: PBToast?
+    @State private var reloadToken = 0
 
     var body: some View {
         NavigationStack {
-            LTXManualWebView(code: code,
+            LTXManualWebView(code: code, reloadToken: reloadToken,
                              base: POVMagnet.ltxSource().apiBase) { link in
                 onCopied(link)
                 toast = .ok("已复制页面上的链接")
@@ -1447,12 +1592,18 @@ struct LTXManualPageView: View {
             .navigationTitle("LTX 详情 · \(code)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("重新建立会话") {
+                        reloadToken += 1
+                        toast = .ok("正在重新建立安全会话…")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
                 }
             }
             .safeAreaInset(edge: .top) {
-                Text("在下方页面里点 LTX 自己的「复制 ed2k」按钮，链接会复制到剪贴板。若页面要求验证或登录，先在这里过验证 / 登录账号再点复制，登录态会保存复用。")
+                Text("在下方页面里点 LTX 自己的「复制 ed2k」按钮，链接会自动复制并填到首页。若页面提示请重新建立安全会话，点左上角「重新建立会话」等页面刷新完再点复制；要求验证或登录时先在这里完成，登录态会保存复用。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity,
@@ -1467,6 +1618,7 @@ struct LTXManualPageView: View {
 
 private struct LTXManualWebView: UIViewRepresentable {
     let code: String
+    var reloadToken: Int = 0
     let base: String
     var onCopied: (String) -> Void
 
@@ -1512,6 +1664,12 @@ private struct LTXManualWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView,
                       context: Context) {
         context.coordinator.onCopied = onCopied
+        if context.coordinator.reloadToken != reloadToken {
+            context.coordinator.reloadToken = reloadToken
+            AppLog.log("LTX manual page reload for session",
+                       category: "sources")
+            webView.reload()
+        }
     }
 
     static func dismantleUIView(
@@ -1533,71 +1691,13 @@ private struct LTXManualWebView: UIViewRepresentable {
                 forName: "pbLTXCopy")
     }
 
-    private static let clipboardHook = """
-    (function () {
-      if (window.__pbLTXCopyHook) return;
-      window.__pbLTXCopyHook = true;
-      function forward(text) {
-        try {
-          window.webkit.messageHandlers.pbLTXCopy
-            .postMessage(String(text || ''));
-        } catch (e) {}
-      }
-      if (navigator.clipboard
-          && navigator.clipboard.writeText) {
-        var orig = navigator.clipboard.writeText
-          .bind(navigator.clipboard);
-        navigator.clipboard.writeText = function (t) {
-          forward(t);
-          return orig(t).catch(function () {});
-        };
-      }
-      document.addEventListener('copy', function () {
-        var sel = String(window.getSelection() || '');
-        if (sel.indexOf('ed2k://') >= 0) forward(sel);
-      }, true);
-      // LTX's copy may go through a temporary
-      // textarea + execCommand('copy'), which
-      // neither clipboard.writeText nor the copy
-      // event selection reliably exposes.
-      if (document.execCommand) {
-        var origExec = document.execCommand
-          .bind(document);
-        document.execCommand = function (cmd) {
-          if (String(cmd).toLowerCase() === 'copy') {
-            var ae = document.activeElement;
-            var val = ae && (ae.value || ae.textContent);
-            if (val && String(val).indexOf('ed2k://') >= 0)
-              forward(String(val));
-          }
-          return origExec.apply(null, arguments);
-        };
-      }
-      // Last resort, only after the user's own tap
-      // on a 复制 button: forward the complete
-      // ed2k the page itself displays.
-      document.addEventListener('click', function (e) {
-        var t = e.target && e.target.closest
-          ? e.target.closest('button,a,[role=button]')
-          : null;
-        if (!t) return;
-        var label = String(t.textContent || '');
-        if (label.indexOf('复制') < 0) return;
-        setTimeout(function () {
-          var text = document.documentElement
-            ? document.documentElement.innerHTML : '';
-          var m = text.match(
-            /ed2k:\\/\\/\\|file\\|[^|<>"]+\\|\\d+\\|[0-9a-fA-F]{32}\\|\\//);
-          if (m) forward(m[0]);
-        }, 300);
-      }, true);
-    })();
-    """
-
+    private static let clipboardHook =
+        LTXVerifiedPage.copyHookScript
     final class Coordinator: NSObject,
         WKScriptMessageHandler {
         var onCopied: (String) -> Void
         var host = ""
+        var reloadToken = 0
         init(onCopied: @escaping (String) -> Void) {
             self.onCopied = onCopied
         }

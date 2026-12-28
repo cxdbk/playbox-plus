@@ -23,6 +23,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) double frameRate;
 @property (nonatomic, readonly, nullable) NSString *codecName;
 @property (nonatomic, readonly) long long bytesRead;
+@property (nonatomic, readonly) long long framesDecoded;
+@property (nonatomic, readonly) BOOL hardwareDecoded;
 /// Audio track ids are stream indices; names for the menu.
 @property (nonatomic, readonly) NSArray<NSNumber *> *audioTrackIDs;
 @property (nonatomic, readonly) NSArray<NSString *> *audioTrackNames;

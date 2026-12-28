@@ -2222,17 +2222,44 @@ struct PlayerView: View {
         // cannot play the format, the switch rolls
         // back and VR turns itself off with a clear
         // HUD instead of silently cooking on VLC.
-        if vrEnabled, controller.kernel != .system {
-            vrAutoSwitchedToSystem = true
-            controller.markPanoramaMode(true)
+        if vrEnabled {
+            // Codec-aware routing (v1.8.151): MPEG-4
+            // Part 2 (mpg4/mp4v, the user's VR
+            // sources) and VP9/AV1 are not decodable
+            // by AVPlayer — forcing the system
+            // kernel there produced no frames, heat
+            // and a crash (log 16:06 forcing -> no
+            // diag -> relaunch). Those go to the
+            // mpv tap (VideoToolbox-copy hwdec where
+            // the codec allows, capped width/fps,
+            // thermal downshift). H.264/HEVC and
+            // unknown codecs keep the system
+            // zero-copy GPU path.
+            let codec = controller.videoInfo?.codec
+            let route = VRKernelRoute.route(codec: codec)
             AppLog.log(
-                "VR entry: forcing system GPU path "
-                + "from \(controller.kernel)",
+                "VR entry: codec=\(codec ?? "unknown") "
+                + "route=\(route) "
+                + "from=\(controller.kernel) "
+                + "thermal=\(ProcessInfo.processInfo.thermalState.rawValue)",
                 category: "player")
-            controller.switchKernel(.system)
-            flashHUD("VR全景360：GPU实时渲染（系统内核零拷贝），上拖看四周")
-            scheduleHideControls()
-            return
+            if route == .mpvTap,
+               controller.kernel != .mpv {
+                controller.markPanoramaMode(true)
+                controller.switchKernel(.mpv)
+                flashHUD("VR全景360：mpv硬解取帧（\(codec ?? "")系统内核解不了），上拖看四周")
+                scheduleHideControls()
+                return
+            }
+            if route == .systemGPU,
+               controller.kernel != .system {
+                vrAutoSwitchedToSystem = true
+                controller.markPanoramaMode(true)
+                controller.switchKernel(.system)
+                flashHUD("VR全景360：GPU实时渲染（系统内核零拷贝），上拖看四周")
+                scheduleHideControls()
+                return
+            }
         }
         if vrEnabled {
             controller.markPanoramaMode(true)
@@ -2356,6 +2383,28 @@ enum VRFrameState: Equatable {
 /// kernel from VLC/mpv, otherwise keep the original
 /// picture with a prompt. Never switch twice, never
 /// pile onto an in-flight kernel switch.
+/// Which kernel serves VR for a codec (unit-tested).
+/// AVPlayer decodes H.264/HEVC only in practice;
+/// MPEG-4 Part 2 / VP9 / AV1 / WMV / RealVideo must
+/// not be forced onto it.
+enum VRKernelRoute: Equatable {
+    case systemGPU
+    case mpvTap
+
+    static func route(codec: String?) -> VRKernelRoute {
+        guard let codec, !codec.isEmpty else {
+            return .systemGPU
+        }
+        switch codec.uppercased() {
+        case "H.264", "HEVC", "H265", "AVC1",
+             "HVC1", "HEV1":
+            return .systemGPU
+        default:
+            return .mpvTap
+        }
+    }
+}
+
 enum VRFrameFallback {
     enum Action: Equatable {
         case autoSwitchToSystem
@@ -2779,6 +2828,12 @@ private struct PanoramaView: UIViewRepresentable {
         /// pure allocation churn.
         private var textureBufferID: ObjectIdentifier?
         private var retainedCVTexture: CVMetalTexture?
+        /// NV12 chroma CVMetalTexture, retained for
+        /// the same reason as retainedCVTexture:
+        /// releasing it while the GPU samples the UV
+        /// plane is undefined (v1.8.150 VR crash
+        /// after forcing system GPU path, no diag).
+        private var retainedUVTexture: CVMetalTexture?
         /// The pixel buffer behind `texture`, retained
         /// until the GPU finishes sampling it. Without
         /// this, a tap pool (VLC vmem / mpv frame pool)
@@ -2878,6 +2933,7 @@ private struct PanoramaView: UIViewRepresentable {
                 isNV12 = false
                 textureBufferID = nil
                 retainedCVTexture = nil
+                retainedUVTexture = nil
                 retainedPixelBuffer = nil
                 // Force one present of the transparent
                 // layer so the old kernel's last frame
@@ -2930,6 +2986,7 @@ private struct PanoramaView: UIViewRepresentable {
             textureUV = nil
             textureBufferID = nil
             retainedCVTexture = nil
+            retainedUVTexture = nil
             retainedPixelBuffer = nil
             lastPresentedKey = nil
             backend = nil
@@ -3065,9 +3122,12 @@ private struct PanoramaView: UIViewRepresentable {
             // buffer alive until the GPU finishes sampling:
             // the buffer retain is what stops a tap pool
             // recycling/overwriting the IOSurface mid-read.
-            if let retainedCVTexture, let retainedPixelBuffer {
+            if let retainedPixelBuffer {
+                let yTex = retainedCVTexture
+                let uvTex = retainedUVTexture
                 commandBuffer.addCompletedHandler { _ in
-                    _ = retainedCVTexture
+                    _ = yTex
+                    _ = uvTex
                     _ = retainedPixelBuffer
                 }
             }
@@ -3157,6 +3217,7 @@ private struct PanoramaView: UIViewRepresentable {
                 textureUV = chromaTexture
                 isNV12 = true
                 retainedCVTexture = cvTexture
+                retainedUVTexture = uvTexture
             } else {
                 guard CVMetalTextureCacheCreateTextureFromImage(
                         kCFAllocatorDefault, textureCache,
@@ -3171,14 +3232,17 @@ private struct PanoramaView: UIViewRepresentable {
                 textureUV = nil
                 isNV12 = false
                 retainedCVTexture = cvTexture
+                retainedUVTexture = nil
             }
             // Diagnostics: presented fps + frame size.
             diagFrames += 1
             let diagNow = CACurrentMediaTime()
-            if diagSince == 0 { diagSince = diagNow }
-            if diagNow - diagSince >= 2 {
-                let fps = Double(diagFrames)
-                    / (diagNow - diagSince)
+            let firstFrame = diagSince == 0
+            if firstFrame { diagSince = diagNow }
+            if firstFrame || diagNow - diagSince >= 2 {
+                let fps = firstFrame ? 0
+                    : Double(diagFrames)
+                        / (diagNow - diagSince)
                 // backend is the non-optional shadow
                 // from acquireFrame's guard above.
                 let backendName = String(

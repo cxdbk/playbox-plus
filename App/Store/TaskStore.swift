@@ -22,6 +22,10 @@ final class TaskStore: ObservableObject {
     @Published var pendingParseText: String?
     /// .torrent data handed over for preview in the 首页 parse section (name, data).
     @Published var pendingTorrent: (name: String, data: Data)?
+    /// 文件导入结果提示（成功导入源数/失败原因），
+    /// 首页解析区消费后以 toast+错误卡可见呈现，
+    /// 不再静默没反应。
+    @Published var pendingImportMessage: String?
     /// Tab the UI should switch to (0 home, 1 parse, 2 tasks, 3 me).
     @Published var requestedTab: Int?
     /// Magnet/ed2k found on the clipboard when the app

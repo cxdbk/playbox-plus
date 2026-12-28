@@ -410,7 +410,17 @@ private struct SiteWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         holder.webView = webView
         context.coordinator.loadedAttempt = attempt
-        webView.load(URLRequest(url: url))
+        // Seed Keychain-saved cookies into the
+        // shared store so this page, the 片单
+        // hidden page and the LTX manual page all
+        // run one session.
+        Task { @MainActor in
+            if let host = url.host {
+                await SiteCookieStore
+                    .seedWebViewStore(host: host)
+            }
+            webView.load(URLRequest(url: url))
+        }
         return webView
     }
 

@@ -1939,7 +1939,6 @@ struct SubtitleSheetView: View {
     var onAdjustPosition: (() -> Void)?
     @ObservedObject private var store = SubtitleStore.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var importing = false
     @State private var keyword: String
     @State private var results: [OnlineSubtitle] = []
     @State private var searching = false
@@ -1973,7 +1972,47 @@ struct SubtitleSheetView: View {
                             .foregroundStyle(.secondary)
                     }
                     Button {
-                        importing = true
+                        // UIKit 选择器 asCopy，不用
+                        // fileImporter（回调会被吞）。
+                        DocumentPickerPresenter.shared.present(
+                            types: [
+                                UTType(filenameExtension: "srt")
+                                    ?? .data,
+                                UTType(filenameExtension: "ass")
+                                    ?? .data,
+                                UTType(filenameExtension: "vtt")
+                                    ?? .data,
+                                .data,
+                            ]) { result in
+                            switch result {
+                            case .picked(let urls):
+                                guard let url = urls.first
+                                else { return }
+                                do {
+                                    let data = try FileImportReader
+                                        .readData(at: url)
+                                    if store.load(
+                                        data: data,
+                                        filename: url
+                                            .lastPathComponent,
+                                        owner: videoTitle) {
+                                        message = "已加载 "
+                                            + url.lastPathComponent
+                                    } else {
+                                        message = "字幕解析失败，"
+                                            + "换个文件试试"
+                                    }
+                                } catch {
+                                    message = "导入字幕失败："
+                                        + error
+                                            .localizedDescription
+                                }
+                            case .cancelled:
+                                break
+                            case .failed(let failure):
+                                message = failure
+                            }
+                        }
                     } label: {
                         Label("导入字幕文件（srt/ass/vtt）",
                               systemImage: "folder")
@@ -2205,36 +2244,6 @@ struct SubtitleSheetView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
                         .accessibilityIdentifier("subtitle-done")
-                }
-            }
-            .fileImporter(
-                isPresented: $importing,
-                allowedContentTypes: [
-                    UTType(filenameExtension: "srt") ?? .data,
-                    UTType(filenameExtension: "ass") ?? .data,
-                    UTType(filenameExtension: "vtt") ?? .data,
-                    .data,
-                ]
-            ) { result in
-                switch result {
-                case .success(let url):
-                    let scoped = url
-                        .startAccessingSecurityScopedResource()
-                    defer {
-                        if scoped {
-                            url.stopAccessingSecurityScopedResource()
-                        }
-                    }
-                    if let data = try? Data(contentsOf: url),
-                       store.load(data: data,
-                                  filename: url.lastPathComponent,
-                                  owner: videoTitle) {
-                        message = "已加载 \(url.lastPathComponent)"
-                    } else {
-                        message = "字幕解析失败，换个文件试试"
-                    }
-                case .failure(let error):
-                    message = error.localizedDescription
                 }
             }
         }

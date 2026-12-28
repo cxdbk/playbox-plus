@@ -47,6 +47,14 @@ struct POVListView: View {
                            onMagnetRequest: { code, done in
                                fetchMagnet(code: code,
                                            done: done)
+                           },
+                           onLTXDetailRequest: { code in
+                               // Same sheet as the
+                               // 没取到 ed2k alert:
+                               // LTXManualPageView's
+                               // clipboard hook fills
+                               // 首页解析框 on copy.
+                               manualLTXCode = code
                            })
                     .accessibilityIdentifier("pov-webview")
             } else {
@@ -65,7 +73,8 @@ struct POVListView: View {
                 title: Text("没取到 LTX 的 ed2k"),
                 message: Text(
                     "\(pending.code) 在 LTX 页没读到完整 "
-                    + "ed2k（可能要重新过验证）。"
+                    + "ed2k（这部可能只有磁链，或 LTX "
+                    + "还没收录 ed2k）。"
                     + "可打开 LTX 详情页手动点它自己的"
                     + "复制按钮，或改复制 JavDB 磁链"
                     + "（不是 ed2k）。"),
@@ -151,8 +160,23 @@ struct POVListView: View {
                 }
             } catch {
                 PBHaptics.warning()
-                toast = .warn(
-                    POVMagnet.failureMessage(for: error))
+                if POVMagnet.isGatedError(error) {
+                    // Verified in 源管理 yet LTX
+                    // still withholds the link until
+                    // its in-page check runs: open
+                    // the detail page so the user
+                    // taps copy there, instead of
+                    // sending them back to re-verify
+                    // (2026-12-28 device report).
+                    toast = .warn(
+                        "LTX 这页还要在页面里确认一次，"
+                        + "已打开详情页，点复制即可")
+                    manualLTXCode = code
+                } else {
+                    toast = .warn(
+                        POVMagnet.failureMessage(
+                            for: error))
+                }
                 done("")
             }
         }
@@ -203,9 +227,12 @@ struct POVListView: View {
 /// origin, so taps are intercepted (capture phase) and
 /// the code is handed to UIPasteboard natively; the
 /// button still flips to 已复制 ✓ exactly as the page
-/// does. External http(s) links (LTX 详情 etc.) open in
-/// the system browser instead of trapping the user in
-/// the bundled page with no address bar.
+/// does. The detail sheet's 去 LTX 取链接 crosses the
+/// pbLTXDetail bridge into the in-app LTX page
+/// (verified session, copy auto-fills 首页解析框）;
+/// remaining external http(s) links (JavDB etc.) open
+/// in the system browser instead of trapping the user
+/// in the bundled page with no address bar.
 private struct POVWebView: UIViewRepresentable {
     let url: URL
     let reloadToken: Int
@@ -216,11 +243,16 @@ private struct POVWebView: UIViewRepresentable {
     var onMagnetRequest: (String,
                           @escaping (String) -> Void)
         -> Void = { _, done in done("") }
+    /// 番号 from the detail sheet's 去 LTX 取链接：
+    /// opens LTXManualPageView in-app.
+    var onLTXDetailRequest: (String) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(isLoading: $isLoading,
                     loadFailed: $loadFailed,
-                    onMagnetRequest: onMagnetRequest)
+                    onMagnetRequest: onMagnetRequest,
+                    onLTXDetailRequest:
+                        onLTXDetailRequest)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -232,10 +264,17 @@ private struct POVWebView: UIViewRepresentable {
         controller.add(context.coordinator, name: "pbCopy")
         controller.add(context.coordinator,
                        name: "pbMagnet")
+        controller.add(context.coordinator,
+                       name: POVDetail.ltxBridgeName)
         controller.addUserScript(Self.copyBridgeScript)
         controller.addUserScript(
             WKUserScript(
                 source: POVMagnet.bridgeScript,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true))
+        controller.addUserScript(
+            WKUserScript(
+                source: POVDetail.bridgeScript,
                 injectionTime: .atDocumentEnd,
                 forMainFrameOnly: true))
         let webView = WKWebView(frame: .zero,
@@ -256,6 +295,8 @@ private struct POVWebView: UIViewRepresentable {
                       context: Context) {
         context.coordinator.onMagnetRequest =
             onMagnetRequest
+        context.coordinator.onLTXDetailRequest =
+            onLTXDetailRequest
         guard context.coordinator.loadedToken != reloadToken
         else { return }
         context.coordinator.loadedToken = reloadToken
@@ -272,6 +313,8 @@ private struct POVWebView: UIViewRepresentable {
         controller.removeScriptMessageHandler(forName: "pbCopy")
         controller.removeScriptMessageHandler(
             forName: "pbMagnet")
+        controller.removeScriptMessageHandler(
+            forName: POVDetail.ltxBridgeName)
         controller.removeAllUserScripts()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -317,16 +360,21 @@ private struct POVWebView: UIViewRepresentable {
         var onMagnetRequest: (String,
                               @escaping (String) -> Void)
             -> Void
+        var onLTXDetailRequest: (String) -> Void
         weak var webView: WKWebView?
         var loadedToken = -1
 
         init(isLoading: Binding<Bool>,
              loadFailed: Binding<Bool>,
              onMagnetRequest: @escaping (String,
-                 @escaping (String) -> Void) -> Void) {
+                 @escaping (String) -> Void) -> Void,
+             onLTXDetailRequest: @escaping (String)
+                 -> Void) {
             _isLoading = isLoading
             _loadFailed = loadFailed
             self.onMagnetRequest = onMagnetRequest
+            self.onLTXDetailRequest =
+                onLTXDetailRequest
         }
 
         func userContentController(
@@ -337,6 +385,13 @@ private struct POVWebView: UIViewRepresentable {
                       !code.isEmpty else { return }
                 UIPasteboard.general.string = code
                 PBHaptics.success()
+                return
+            }
+            if message.name == POVDetail.ltxBridgeName {
+                guard let code = message.body as? String,
+                      POVMagnet.isPlausibleCode(code)
+                else { return }
+                onLTXDetailRequest(code)
                 return
             }
             guard message.name == "pbMagnet",
@@ -401,9 +456,11 @@ private struct POVWebView: UIViewRepresentable {
                 decisionHandler(.allow)
                 return
             }
-            // External link (LTX 详情 / 资源库）: hand it
+            // External link (JavDB / 资源库）: hand it
             // to the system browser, keep the bundled
-            // page where it is.
+            // page where it is. (The detail sheet's
+            // LTX action is a bridge button, not a
+            // link, so it never reaches here.)
             if scheme == "http" || scheme == "https" {
                 UIApplication.shared.open(target)
             }
@@ -521,29 +578,52 @@ enum POVMagnet {
         return MagnetLinkEpisodes.rawLink(episode.url)
     }
 
-    /// Failure copy always names the fix: pass
-    /// verification in 源管理. Existing LTX/JavDB
-    /// errors already say so; anything else (network,
-    /// not carried, gated with no JavDB page) gets
-    /// the guidance appended instead of a bare error.
+    /// LTX withholds the link until its in-page
+    /// check runs in a visible page. Distinct from
+    /// "never verified": the UI opens the in-app
+    /// LTX page instead of telling the user to
+    /// re-verify in 源管理.
+    static func gatedError(code: String) -> NSError {
+        NSError(
+            domain: "POVMagnet", code: -2,
+            userInfo: [NSLocalizedDescriptionKey:
+                "LTX 详情页还没放行 \(code) 的链接，"
+                + "需要在页面里确认一次"])
+    }
+
+    static func isGatedError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == "POVMagnet" && ns.code == -2
+    }
+
+    /// Failure copy names the real cause. Only a
+    /// genuine verification wall mentions 过验证；
+    /// network / not-carried / rate-limit failures
+    /// used to get the same "去过验证" guidance,
+    /// which sent an already-verified user in
+    /// circles (2026-12-28 device report).
     static func failureMessage(for error: Error)
         -> String {
+        let ns = error as NSError
         let message = error.localizedDescription
-        if message.contains("过验证") {
+        if ns.domain == NSURLErrorDomain {
+            return "没取到 ed2k 链接：网络失败"
+                + "（\(message)），检查节点后重试，"
+                + "不用重新过验证"
+        }
+        if isGatedError(error) {
             return "没取到 ed2k 链接：" + message
         }
         return "没取到 ed2k 链接：" + message
-            + "。请到源管理对 LTX/JavDB 点「过验证」"
-            + "后重试"
     }
 
     static func notFoundError(code: String) -> NSError {
         NSError(
             domain: "POVMagnet", code: -1,
             userInfo: [NSLocalizedDescriptionKey:
-                "没取到 \(code) 的 ed2k 链接"
-                + "（LTX/JavDB 可能未收录，"
-                + "或需到源管理点「过验证」后重试）"])
+                "LTX/JavDB 都没取到 \(code) 的链接"
+                + "（可能未收录这部，或这部只有磁链"
+                + "没有 ed2k）"])
     }
 
     /// LTX source as configured in 源管理 (custom
@@ -582,9 +662,18 @@ enum POVMagnet {
         // displays. No verification is bypassed and
         // no cookie is harvested: the page runs in
         // the user's own verified session.
-        if let ed2k = await LTXVerifiedPage
-            .fetchEd2k(base: source.apiBase, code: code) {
+        switch await LTXVerifiedPage.fetchEd2k(
+            base: source.apiBase, code: code) {
+        case .found(let ed2k):
             return ed2k
+        case .gated:
+            // Do not substitute a JavDB magnet or
+            // blame verification: the caller opens
+            // the in-app LTX page for the in-page
+            // confirmation + manual copy.
+            throw gatedError(code: code)
+        case .noLink, .network:
+            break
         }
         let detail = try await LTXClient.detail(
             source: source, video: stub)
@@ -687,6 +776,363 @@ enum POVMagnet {
 }
 
 
+/// 片单详情层 (user request 2026-12-28): tapping a
+/// card's cover (or title) opens an in-page detail
+/// sheet instead of jumping straight to 预览图 —
+/// big cover, 番号 (tap to copy, native pbCopy
+/// bridge), title, actors, year, category, and the
+/// actions the user asked for: 去 LTX 取链接 crosses
+/// the pbLTXDetail bridge and opens the work's LTX
+/// detail page in-app (LTXManualPageView, verified
+/// session) so the user fetches the link themself
+/// and the copy auto-fills 首页解析框； 复制ed2k
+/// reuses the pbMagnet
+/// bridge; non-LTX works get a JavDB search jump
+/// (same /search?q=&f=all rule JavDBClient uses).
+/// 预览图 stays one tap away inside the sheet.
+/// The bundled page file ships unchanged: this is
+/// an injected overlay, so list scroll position,
+/// search, filters and favorites are untouched
+/// when it closes. Work data comes from the page's
+/// own globals (workByKey / actresses / ltxSet /
+/// CATEGORIES) with DOM fields as fallback.
+enum POVDetail {
+
+    /// JS→native bridge for 去 LTX 取链接： the page
+    /// posts the 番号， native validates it
+    /// (POVMagnet.isPlausibleCode) and presents
+    /// LTXManualPageView. No LTX URL is built in
+    /// the page — the in-app view owns the address
+    /// (configured source base honored).
+    static let ltxBridgeName = "pbLTXDetail"
+    static let javdbBase = "https://javdb.com"
+
+    /// JavDB search jump for works LTX does not
+    /// carry; same query shape as JavDBClient.
+    static func javdbSearchURL(code: String)
+        -> String? {
+        guard POVMagnet.isPlausibleCode(code)
+        else { return nil }
+        return javdbBase + "/search?q=" + code
+            + "&f=all"
+    }
+
+    static let bridgeScript = """
+    (function () {
+      if (window.__pbDetailInstalled) return;
+      window.__pbDetailInstalled = true;
+      var JAVDB_BASE = 'https://javdb.com';
+      var root = null;
+      var prevOverflow = '';
+
+      function el(tag, cls, text) {
+        var n = document.createElement(tag);
+        if (cls) n.className = cls;
+        if (text != null) n.textContent = text;
+        return n;
+      }
+      function ensureStyle() {
+        if (document.getElementById('pb-detail-style'))
+          return;
+        var st = el('style');
+        st.id = 'pb-detail-style';
+        st.textContent =
+          '#pb-detail{position:fixed;inset:0;z-index:60;'
+          + 'background:rgba(0,0,0,.55);display:flex;'
+          + 'align-items:flex-end;justify-content:center}'
+          + '#pb-detail .pb-panel{background:var(--surface);'
+          + 'color:var(--text);width:100%;max-width:40rem;'
+          + 'max-height:92dvh;overflow-y:auto;'
+          + '-webkit-overflow-scrolling:touch;'
+          + 'border-radius:1.25rem 1.25rem 0 0;'
+          + 'padding:1rem 1rem calc(1.25rem + '
+          + 'max(env(safe-area-inset-bottom,0px),'
+          + 'var(--bottom-padding,0px)))}'
+          + '@media (min-width:640px){#pb-detail{'
+          + 'align-items:center;padding:1rem}'
+          + '#pb-detail .pb-panel{border-radius:1.25rem;'
+          + 'max-height:90dvh}}'
+          + '#pb-detail .pb-head{display:flex;'
+          + 'align-items:flex-start;gap:.75rem}'
+          + '#pb-detail .pb-head .grow{flex:1;min-width:0}'
+          + '#pb-detail .pb-code{font-family:ui-monospace,'
+          + 'Menlo,monospace;font-size:1.25rem;'
+          + 'font-weight:700;word-break:break-all;'
+          + 'cursor:pointer}'
+          + '#pb-detail .pb-sub{margin:.25rem 0 0;'
+          + 'font-size:.9rem;color:var(--dim);'
+          + 'line-height:1.5}'
+          + '#pb-detail .pb-close{flex:none;width:2.5rem;'
+          + 'height:2.5rem;min-height:2.5rem;'
+          + 'border-radius:999px;background:var(--bg);'
+          + 'color:var(--dim);font-size:1rem;'
+          + 'box-shadow:inset 0 0 0 1px var(--border)}'
+          + '#pb-detail .pb-cover{margin-top:1rem;'
+          + 'border-radius:var(--radius);overflow:hidden;'
+          + 'background:var(--bg);'
+          + 'box-shadow:inset 0 0 0 1px var(--border);'
+          + 'display:flex;justify-content:center}'
+          + '#pb-detail .pb-cover img{max-width:100%;'
+          + 'max-height:55dvh;object-fit:contain;'
+          + 'display:block}'
+          + '#pb-detail .pb-title{margin:.9rem 0 0;'
+          + 'font-size:.95rem;line-height:1.6;'
+          + 'color:var(--dim)}'
+          + '#pb-detail .pb-actions{display:flex;'
+          + 'flex-wrap:wrap;gap:.5rem;margin-top:1rem}'
+          + '#pb-detail .pb-act{border-radius:999px;'
+          + 'padding:.65rem 1.1rem;min-height:2.5rem;'
+          + 'font-size:.92rem;font-weight:600;'
+          + 'text-decoration:none;display:inline-flex;'
+          + 'align-items:center;justify-content:center}'
+          + '#pb-detail .pb-primary{background:var(--accent);'
+          + 'color:var(--on-accent)}'
+          + '#pb-detail .pb-ghost{background:var(--bg);'
+          + 'color:var(--accent);'
+          + 'box-shadow:inset 0 0 0 1px var(--border)}'
+          + '#pb-detail .pb-note{margin:.8rem 0 0;'
+          + 'font-size:.82rem;line-height:1.6;'
+          + 'color:var(--dim)}'
+          + '.card .cover,.card .title{cursor:pointer}';
+        document.head.appendChild(st);
+      }
+
+      function closeDetail() {
+        if (!root) return;
+        root.remove();
+        root = null;
+        document.body.style.overflow = prevOverflow;
+      }
+
+      function workData(card) {
+        var copyBtn = card.querySelector(
+          '[data-act="copy"][data-code]');
+        var favBtn = card.querySelector(
+          '[data-act="fav"][data-key]');
+        var key = favBtn
+          ? favBtn.getAttribute('data-key') : '';
+        var w = (window.workByKey && key)
+          ? window.workByKey[key] : null;
+        var code = w ? w.code
+          : (copyBtn
+            ? copyBtn.getAttribute('data-code') : '');
+        if (!code) return null;
+        var actors = [];
+        if (w && window.actresses) {
+          actors = w.actorIdx.map(function (ai) {
+            return window.actresses[ai]
+              ? window.actresses[ai].name : '';
+          }).filter(Boolean);
+        } else {
+          card.querySelectorAll('.actor-link')
+            .forEach(function (a) {
+              actors.push(a.textContent);
+            });
+        }
+        var badge = card.querySelector('.badge');
+        var yr = card.querySelector('.yr');
+        var titleEl = card.querySelector('.title');
+        var img = card.querySelector('.cover img');
+        var isLTX = !!(card.querySelector('.ltx-link')
+          || (w && window.ltxSet
+            && window.ltxSet[w.idx]));
+        return {
+          key: key, code: code, w: w,
+          title: w ? w.title
+            : (titleEl ? titleEl.textContent : ''),
+          actors: actors,
+          cat: (w && window.CATEGORIES)
+            ? window.CATEGORIES[w.cat]
+            : (badge ? badge.textContent : ''),
+          year: w ? w.year
+            : (yr ? parseInt(yr.textContent, 10) || 0
+                  : 0),
+          cover: (w && window.coverOf)
+            ? window.coverOf(w.key)
+            : (img ? img.getAttribute('src') : ''),
+          isLTX: isLTX,
+          fav: favBtn
+            && favBtn.getAttribute('aria-pressed')
+              === 'true'
+        };
+      }
+
+      function openDetail(card) {
+        var d = workData(card);
+        if (!d) return;
+        ensureStyle();
+        closeDetail();
+        prevOverflow =
+          document.body.style.overflow || '';
+        document.body.style.overflow = 'hidden';
+
+        root = el('div');
+        root.id = 'pb-detail';
+        root.setAttribute('role', 'dialog');
+        root.setAttribute('aria-modal', 'true');
+        root.setAttribute('aria-label',
+                          d.code + ' 详情');
+        var panel = el('div', 'pb-panel');
+
+        var head = el('div', 'pb-head');
+        var grow = el('div', 'grow');
+        var codeRow = el('div', 'code-row');
+        codeRow.setAttribute('data-pb-magnet', '1');
+        var codeSpan = el('span', 'pb-code', d.code);
+        codeSpan.title = '点按复制番号';
+        var copyBtn = el('button', 'copy', '复制');
+        copyBtn.type = 'button';
+        copyBtn.setAttribute('data-act', 'copy');
+        copyBtn.setAttribute('data-code', d.code);
+        copyBtn.setAttribute('aria-label',
+                             '复制番号 ' + d.code);
+        codeSpan.addEventListener('click', function () {
+          copyBtn.click();
+        });
+        codeRow.appendChild(codeSpan);
+        codeRow.appendChild(copyBtn);
+        grow.appendChild(codeRow);
+        var subParts = [];
+        if (d.cat) subParts.push(d.cat);
+        if (d.year > 0) subParts.push(d.year + ' 年');
+        if (d.actors.length)
+          subParts.push(d.actors.join(' · '));
+        if (d.isLTX) subParts.push('LTX 版');
+        grow.appendChild(
+          el('p', 'pb-sub', subParts.join(' · ')));
+        head.appendChild(grow);
+        var closeBtn = el('button', 'pb-close', '✕');
+        closeBtn.type = 'button';
+        closeBtn.setAttribute('aria-label', '关闭详情');
+        closeBtn.addEventListener('click', closeDetail);
+        head.appendChild(closeBtn);
+        panel.appendChild(head);
+
+        if (d.cover) {
+          var coverBox = el('div', 'pb-cover');
+          var img = el('img');
+          img.src = d.cover;
+          img.alt = d.code + ' 封面';
+          img.decoding = 'async';
+          img.referrerPolicy = 'no-referrer';
+          img.draggable = false;
+          img.addEventListener('error', function () {
+            coverBox.remove();
+          });
+          coverBox.appendChild(img);
+          panel.appendChild(coverBox);
+        }
+        if (d.title)
+          panel.appendChild(el('p', 'pb-title', d.title));
+
+        var actions = el('div', 'pb-actions');
+        if (d.isLTX) {
+          // In-app LTX page via bridge, not an
+          // external link: the verified session
+          // and clipboard auto-fill live natively.
+          var ltxBtn = el('button',
+            'pb-act pb-primary pb-ltx-detail',
+            '去 LTX 取链接');
+          ltxBtn.type = 'button';
+          ltxBtn.setAttribute('aria-label',
+            '在 App 内打开 LTX 详情取链接 ' + d.code);
+          ltxBtn.addEventListener('click',
+            function () {
+              try {
+                window.webkit.messageHandlers
+                  .pbLTXDetail.postMessage(d.code);
+              } catch (err) {
+                ltxBtn.textContent = '打开失败';
+              }
+            });
+          actions.appendChild(ltxBtn);
+        } else {
+          var jump = el('a', 'pb-act pb-primary',
+            '去 JavDB 找链接 ↗');
+          jump.href = JAVDB_BASE
+            + '/search?q=' + d.code + '&f=all';
+          jump.target = '_blank';
+          jump.rel = 'noopener noreferrer';
+          actions.appendChild(jump);
+        }
+
+        var magnetBtn = el('button',
+          'pb-act pb-ghost pb-magnet', '复制ed2k');
+        magnetBtn.type = 'button';
+        magnetBtn.setAttribute(
+          'data-pb-magnet-code', d.code);
+        magnetBtn.setAttribute('aria-label',
+                               '复制ed2k ' + d.code);
+        actions.appendChild(magnetBtn);
+
+        if (d.w && window.sampleInfo
+            && window.sampleInfo(d.w)
+            && window.openPreview) {
+          var prevBtn = el('button',
+            'pb-act pb-ghost', '预览图');
+          prevBtn.type = 'button';
+          prevBtn.addEventListener('click',
+            function () {
+              var key = d.key;
+              closeDetail();
+              window.openPreview(key);
+            });
+          actions.appendChild(prevBtn);
+        }
+        if (d.key) {
+          var favBtn = el('button', 'pb-act pb-ghost',
+            d.fav ? '取消收藏' : '收藏');
+          favBtn.type = 'button';
+          favBtn.setAttribute('data-act', 'fav');
+          favBtn.setAttribute('data-key', d.key);
+          favBtn.addEventListener('click', function () {
+            setTimeout(function () {
+              var now = favBtn.getAttribute(
+                'aria-pressed') === 'true';
+              favBtn.textContent =
+                now ? '取消收藏' : '收藏';
+            }, 0);
+          });
+          actions.appendChild(favBtn);
+        }
+        panel.appendChild(actions);
+        panel.appendChild(el('p', 'pb-note',
+          d.isLTX
+            ? '点「去 LTX 取链接」在 App 内打开 LTX '
+              + '详情页，点它自己的复制磁力/ed2k，'
+              + '链接会自动填到首页解析框。'
+              + '也可以直接点「复制ed2k」。'
+            : '这部不在 LTX 版里，点「去 JavDB '
+              + '找链接」到 JavDB 搜这个番号取磁链，'
+              + '或直接点「复制ed2k」。'));
+
+        root.appendChild(panel);
+        root.addEventListener('click', function (e) {
+          if (e.target === root) closeDetail();
+        });
+        document.body.appendChild(root);
+      }
+
+      document.addEventListener('click', function (e) {
+        if (!e.target || !e.target.closest) return;
+        if (e.target.closest('#pb-detail')) return;
+        if (e.target.closest('.fav')) return;
+        var hit = e.target.closest(
+          '.card .cover, .card .title');
+        if (!hit) return;
+        var card = hit.closest('.card');
+        if (!card) return;
+        e.preventDefault();
+        e.stopPropagation();
+        openDetail(card);
+      }, true);
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') closeDetail();
+      });
+    })();
+    """
+}
+
 /// Reads the complete ed2k link from an LTX detail
 /// page loaded in the user's own verified web
 /// session (same default WKWebsiteDataStore as the
@@ -708,10 +1154,24 @@ final class LTXVerifiedPage: NSObject,
     WKNavigationDelegate {
     private var webView: WKWebView?
     private var continuation:
-        CheckedContinuation<String?, Never>?
+        CheckedContinuation<Outcome, Never>?
     private var timeout: Task<Void, Never>?
     private var attempts = 0
     private var startedAt = Date()
+    private var host = ""
+
+    /// Why a scan ended, so callers stop blaming
+    /// verification for every failure: gated =
+    /// LTX withholds the link (in-page check /
+    /// login / quota), noLink = page loaded but
+    /// carries no complete ed2k, network = load
+    /// itself failed.
+    enum Outcome {
+        case found(String)
+        case gated
+        case noLink
+        case network
+    }
 
     /// Whole-link scan: innerHTML (SSR blob),
     /// visible text, and every attribute value
@@ -744,9 +1204,12 @@ final class LTXVerifiedPage: NSObject,
       return {
         links: found.slice(0, 20),
         ed2kCount: (lower.match(/ed2k/g) || []).length,
-        gated: lower.indexOf('turnstile') >= 0
-          || lower.indexOf('cloudflare') >= 0
-          || text.indexOf('验证') >= 0,
+        gated: /"gated"\s*:\s*true/.test(text)
+          || text.indexOf('ed2k://|file|...') >= 0
+          || lower.indexOf('challenges.cloudflare.com') >= 0,
+        loginHint: text.indexOf('登录后') >= 0
+          || text.indexOf('请先登录') >= 0
+          || lower.indexOf('/login') >= 0,
         title: document.title || '',
         href: location.href || ''
       };
@@ -781,20 +1244,21 @@ final class LTXVerifiedPage: NSObject,
     }
 
     static func fetchEd2k(base: String, code: String)
-        async -> String? {
+        async -> Outcome {
         let trimmed = base.hasSuffix("/")
             ? String(base.dropLast()) : base
         guard let url = URL(
             string: trimmed + "/movie/" + code)
-        else { return nil }
+        else { return .network }
         let page = LTXVerifiedPage()
         return await page.load(url: url)
     }
 
-    private func load(url: URL) async -> String? {
+    private func load(url: URL) async -> Outcome {
         await withCheckedContinuation { cont in
             continuation = cont
             startedAt = Date()
+            host = url.host ?? ""
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .default()
             let view = WKWebView(
@@ -805,27 +1269,67 @@ final class LTXVerifiedPage: NSObject,
                 SiteCookieStore.browserUA
             view.navigationDelegate = self
             webView = view
+            // Attach to the key window (invisible,
+            // non-interactive): a WKWebView outside
+            // any window throttles JS and LTX's
+            // in-page check never runs, so the link
+            // stayed withheld even after the user
+            // verified in 源管理 (2026-12-28).
+            view.alpha = 0.01
+            view.isUserInteractionEnabled = false
+            if let window = UIApplication.shared
+                .connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap(\.windows)
+                .first(where: \.isKeyWindow) {
+                window.insertSubview(view, at: 0)
+            }
             timeout = Task { [weak self] in
                 try? await Task.sleep(
                     nanoseconds: 25_000_000_000)
-                self?.finish(nil, reason: "timeout")
+                self?.finish(.network,
+                             reason: "timeout")
             }
             AppLog.log(
                 "LTX verified page loading "
                 + "\(url.host ?? "?")\(url.path)",
                 category: "sources")
-            view.load(URLRequest(url: url))
+            // Same session everywhere: seed the
+            // Keychain-saved verification/login
+            // cookies into the shared store first.
+            Task { @MainActor [weak self] in
+                if let host = url.host {
+                    await SiteCookieStore
+                        .seedWebViewStore(host: host)
+                }
+                guard let self,
+                      self.continuation != nil
+                else { return }
+                view.load(URLRequest(url: url))
+            }
         }
     }
 
-    private func finish(_ value: String?,
+    private func finish(_ value: Outcome,
                         reason: String) {
         guard continuation != nil else { return }
         timeout?.cancel()
         timeout = nil
         webView?.stopLoading()
         webView?.navigationDelegate = nil
+        webView?.removeFromSuperview()
         webView = nil
+        // Cookies this page earned (rotated
+        // verification / login) go back to the
+        // Keychain so URLSession replays the
+        // current session, not a stale one.
+        let host = self.host
+        if !host.isEmpty {
+            Task { @MainActor in
+                await SiteCookieStore
+                    .harvestWebViewStore(host: host)
+            }
+        }
         let cont = continuation
         continuation = nil
         let waited = Int(Date()
@@ -859,7 +1363,8 @@ final class LTXVerifiedPage: NSObject,
                     "LTX verified page ed2k ok "
                     + "candidates=\(links.count)",
                     category: "sources")
-                self.finish(complete, reason: "ok")
+                self.finish(.found(complete),
+                            reason: "ok")
                 return
             }
             let href = dict["href"] as? String ?? ""
@@ -873,10 +1378,22 @@ final class LTXVerifiedPage: NSObject,
                 + "ed2kCount=\(dict["ed2kCount"] as? Int ?? -1) "
                 + "candidates=\(links.count) "
                 + "lengths=\(links.map(\.count)) "
-                + "gated=\(dict["gated"] as? Bool ?? false)",
+                + "gated=\(dict["gated"] as? Bool ?? false) "
+                + "loginHint=\(dict["loginHint"] as? Bool ?? false)",
                 category: "sources")
+            let gated = dict["gated"] as? Bool ?? false
+            // Gated pages will not reveal the link
+            // to a scan: stop early and let the
+            // caller open the visible page (user
+            // confirms / logs in / taps copy).
+            if gated, self.attempts >= 4 {
+                self.finish(.gated, reason: "gated")
+                return
+            }
             if self.attempts >= 8 {
-                self.finish(nil, reason: "no-complete-ed2k")
+                self.finish(
+                    gated ? .gated : .noLink,
+                    reason: "no-complete-ed2k")
                 return
             }
             Task { @MainActor [weak self] in
@@ -894,14 +1411,15 @@ final class LTXVerifiedPage: NSObject,
     func webView(_ webView: WKWebView,
                  didFail navigation: WKNavigation!,
                  withError error: Error) {
-        finish(nil, reason: "nav-fail")
+        finish(.network, reason: "nav-fail")
     }
 
     func webView(_ webView: WKWebView,
                  didFailProvisionalNavigation
                     navigation: WKNavigation!,
                  withError error: Error) {
-        finish(nil, reason: "nav-fail-provisional")
+        finish(.network,
+               reason: "nav-fail-provisional")
     }
 }
 
@@ -934,7 +1452,7 @@ struct LTXManualPageView: View {
                 }
             }
             .safeAreaInset(edge: .top) {
-                Text("在下方页面里点 LTX 自己的「复制 ed2k」按钮，链接会复制到剪贴板。若页面要求验证，先在这里过验证再点复制。")
+                Text("在下方页面里点 LTX 自己的「复制 ed2k」按钮，链接会复制到剪贴板。若页面要求验证或登录，先在这里过验证 / 登录账号再点复制，登录态会保存复用。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity,
@@ -974,7 +1492,19 @@ private struct LTXManualWebView: UIViewRepresentable {
             ? String(base.dropLast()) : base
         if let url = URL(
             string: trimmed + "/movie/" + code) {
-            webView.load(URLRequest(url: url))
+            context.coordinator.host = url.host ?? ""
+            // Seed saved verification/login cookies
+            // so this page runs the same session
+            // the user verified in 源管理； if they
+            // log in here, the copy hook harvests
+            // the session back for 取链.
+            Task { @MainActor in
+                if let host = url.host {
+                    await SiteCookieStore
+                        .seedWebViewStore(host: host)
+                }
+                webView.load(URLRequest(url: url))
+            }
         }
         return webView
     }
@@ -987,6 +1517,16 @@ private struct LTXManualWebView: UIViewRepresentable {
     static func dismantleUIView(
         _ webView: WKWebView,
         coordinator: Coordinator) {
+        // Whatever session the user earned here
+        // (verification / login) goes back to the
+        // Keychain even if they never tapped copy.
+        if !coordinator.host.isEmpty {
+            let host = coordinator.host
+            Task { @MainActor in
+                await SiteCookieStore
+                    .harvestWebViewStore(host: host)
+            }
+        }
         webView.stopLoading()
         webView.configuration.userContentController
             .removeScriptMessageHandler(
@@ -1016,12 +1556,48 @@ private struct LTXManualWebView: UIViewRepresentable {
         var sel = String(window.getSelection() || '');
         if (sel.indexOf('ed2k://') >= 0) forward(sel);
       }, true);
+      // LTX's copy may go through a temporary
+      // textarea + execCommand('copy'), which
+      // neither clipboard.writeText nor the copy
+      // event selection reliably exposes.
+      if (document.execCommand) {
+        var origExec = document.execCommand
+          .bind(document);
+        document.execCommand = function (cmd) {
+          if (String(cmd).toLowerCase() === 'copy') {
+            var ae = document.activeElement;
+            var val = ae && (ae.value || ae.textContent);
+            if (val && String(val).indexOf('ed2k://') >= 0)
+              forward(String(val));
+          }
+          return origExec.apply(null, arguments);
+        };
+      }
+      // Last resort, only after the user's own tap
+      // on a 复制 button: forward the complete
+      // ed2k the page itself displays.
+      document.addEventListener('click', function (e) {
+        var t = e.target && e.target.closest
+          ? e.target.closest('button,a,[role=button]')
+          : null;
+        if (!t) return;
+        var label = String(t.textContent || '');
+        if (label.indexOf('复制') < 0) return;
+        setTimeout(function () {
+          var text = document.documentElement
+            ? document.documentElement.innerHTML : '';
+          var m = text.match(
+            /ed2k:\\/\\/\\|file\\|[^|<>"]+\\|\\d+\\|[0-9a-fA-F]{32}\\|\\//);
+          if (m) forward(m[0]);
+        }, 300);
+      }, true);
     })();
     """
 
     final class Coordinator: NSObject,
         WKScriptMessageHandler {
         var onCopied: (String) -> Void
+        var host = ""
         init(onCopied: @escaping (String) -> Void) {
             self.onCopied = onCopied
         }
@@ -1035,6 +1611,13 @@ private struct LTXManualWebView: UIViewRepresentable {
                 + "len=\(text.count) "
                 + "ed2k=\(text.hasPrefix("ed2k://"))",
                 category: "sources")
+            if !host.isEmpty {
+                let host = self.host
+                Task { @MainActor in
+                    await SiteCookieStore
+                        .harvestWebViewStore(host: host)
+                }
+            }
             onCopied(text)
         }
     }

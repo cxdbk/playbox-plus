@@ -368,6 +368,37 @@ final class MagnetSourcesTests: XCTestCase {
         XCTAssertEqual(header, "verify=real")
     }
 
+    func testCookieHeaderParseAndWebViewSeed() {
+        // Saved header -> pairs -> HTTPCookies for
+        // seeding the shared web-view store; values
+        // with "=" survive, empties are dropped.
+        let pairs = SiteCookieStore.parseHeader(
+            "cf_clearance=abc=def; session=xyz; "
+            + "empty=; novalue")
+        XCTAssertEqual(pairs.map(\.name),
+                       ["cf_clearance", "session"])
+        XCTAssertEqual(pairs.first?.value, "abc=def")
+        SiteCookieStore.save(
+            header: "cf_clearance=abc; session=xyz",
+            host: "ltxlib.dpdns.org")
+        defer {
+            SiteCookieStore.clear(
+                host: "ltxlib.dpdns.org")
+        }
+        let cookies = SiteCookieStore.webViewCookies(
+            host: "ltxlib.dpdns.org")
+        XCTAssertEqual(
+            Set(cookies.map(\.name)),
+            ["cf_clearance", "session"])
+        XCTAssertTrue(cookies.allSatisfy {
+            $0.domain == "ltxlib.dpdns.org"
+                && $0.path == "/"
+        })
+        // No saved header -> no seed cookies.
+        XCTAssertTrue(SiteCookieStore.webViewCookies(
+            host: "no-such-host.example").isEmpty)
+    }
+
     func testLTXGatedFlagAndPosterFallback() throws {
         let html = """
         <script id=__LTX_INIT__>

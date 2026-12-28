@@ -389,3 +389,28 @@ final class PanoramaVRTests: XCTestCase {
             bgra: [], pixelCount: 0))
     }
 }
+
+final class VRKernelRouteTests: XCTestCase {
+    func testMPEG4GoesToMPVTap() {
+        // User's VR sources are mpg4 (MPEG-4 Part 2):
+        // AVPlayer cannot decode them, forcing the
+        // system kernel gave no frames + heat + crash.
+        XCTAssertEqual(
+            VRKernelRoute.route(codec: "MPEG-4"), .mpvTap)
+        XCTAssertEqual(
+            VRKernelRoute.route(codec: "VP9"), .mpvTap)
+        XCTAssertEqual(
+            VRKernelRoute.route(codec: "AV1"), .mpvTap)
+    }
+
+    func testH264HEVCStaySystemGPU() {
+        XCTAssertEqual(
+            VRKernelRoute.route(codec: "H.264"), .systemGPU)
+        XCTAssertEqual(
+            VRKernelRoute.route(codec: "HEVC"), .systemGPU)
+        XCTAssertEqual(
+            VRKernelRoute.route(codec: nil), .systemGPU)
+        XCTAssertEqual(
+            VRKernelRoute.route(codec: ""), .systemGPU)
+    }
+}

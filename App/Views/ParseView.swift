@@ -14,7 +14,6 @@ struct ParseSectionView: View {
     @State private var torrentPreview: (name: String, data: Data, meta: TorrentMetainfo)?
     @State private var selectedIndexes: Set<Int> = []
     @State private var errorMessage: String?
-    @State private var showingTorrentImporter = false
     @State private var streamItem: StreamItem?
     @State private var preparingStream = false
     @State private var submittingProvider: CloudProvider?
@@ -102,6 +101,7 @@ struct ParseSectionView: View {
         .onAppear {
             syncOccupancy()
             consumePending()
+            consumeImportMessage()
             consumeClipboard()
         }
         .onChange(of: store.pendingParseText) { _ in consumePending() }
@@ -112,16 +112,8 @@ struct ParseSectionView: View {
             syncOccupancy()
         }
         .onChange(of: store.pendingTorrent?.name) { _ in consumePending() }
-        .fileImporter(
-            isPresented: $showingTorrentImporter,
-            allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data]
-        ) { result in
-            switch result {
-            case .success(let url):
-                loadTorrent(at: url)
-            case .failure(let error):
-                errorMessage = error.localizedDescription
-            }
+        .onChange(of: store.pendingImportMessage) { _ in
+            consumeImportMessage()
         }
         .sheet(item: $loginProvider) { provider in
             CloudLoginSheet(provider: provider) {
@@ -236,7 +228,26 @@ struct ParseSectionView: View {
                 .accessibilityIdentifier("parse-paste")
 
                 Button {
-                    showingTorrentImporter = true
+                    // UIKit 选择器 asCopy（Audio Edit
+                    // 验证过的做法），不用 fileImporter：
+                    // 挂 keep-alive tab 栈里回调会被吞。
+                    DocumentPickerPresenter.shared.present(
+                        types: [
+                            UTType(filenameExtension: "torrent")
+                                ?? .data
+                        ]) { result in
+                        switch result {
+                        case .picked(let urls):
+                            if let url = urls.first {
+                                loadTorrent(at: url)
+                            }
+                        case .cancelled:
+                            break
+                        case .failed(let message):
+                            errorMessage = message
+                            toast = .warn(message)
+                        }
+                    }
                 } label: {
                     Label("导入 .torrent", systemImage: "doc.badge.plus")
                         .frame(maxWidth: .infinity)
@@ -650,18 +661,34 @@ struct ParseSectionView: View {
         }
     }
 
+    private func consumeImportMessage() {
+        guard let message = store.pendingImportMessage
+        else { return }
+        store.pendingImportMessage = nil
+        if message.hasPrefix("导入") {
+            errorMessage = message
+            toast = .warn(message)
+        } else {
+            toast = .ok(message)
+        }
+    }
+
     private func loadTorrent(at url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try FileImportReader.readData(at: url)
             let meta = try TorrentFileParser.parse(data)
             text = ""
             torrentPreview = (name: url.lastPathComponent, data: data, meta: meta)
             selectedIndexes = Set(meta.files.indices)
             errorMessage = nil
         } catch {
-            errorMessage = "种子文件解析失败：\(error.localizedDescription)"
+            errorMessage = "导入「\(url.lastPathComponent)」失败："
+                + error.localizedDescription
+            toast = .warn(errorMessage ?? "")
+            AppLog.log(
+                "import torrent failed: "
+                + error.localizedDescription,
+                category: "import", level: .warning)
         }
     }
 

@@ -219,17 +219,127 @@ final class POVMagnetTests: XCTestCase {
             ])?.hasPrefix("ed2k://|file|"), true)
     }
 
-    func testFailureMessageAlwaysNamesVerification() {
-        let bare = NSError(
-            domain: "x", code: -1,
+    /// 2026-12-28 device report: verification
+    /// cookie saved, yet every failure told the
+    /// user to go verify again. Messages must name
+    /// the real cause; only a genuine wall may
+    /// mention 过验证.
+    func testFailureMessageNamesRealCause() {
+        let network = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
             userInfo: [NSLocalizedDescriptionKey:
-                           "网络连接已断开"])
+                           "请求超时"])
+        let networkText = POVMagnet
+            .failureMessage(for: network)
+        XCTAssertTrue(networkText.contains("网络失败"))
         XCTAssertTrue(
-            POVMagnet.failureMessage(for: bare)
-                .contains("过验证"))
-        XCTAssertTrue(
+            networkText.contains("不用重新过验证"))
+        XCTAssertFalse(
             POVMagnet.notFoundError(code: "WAAA-697")
                 .localizedDescription.contains("过验证"))
+        XCTAssertTrue(
+            POVMagnet.notFoundError(code: "WAAA-697")
+                .localizedDescription.contains("未收录"))
+        // Gated is its own outcome: UI opens the
+        // in-app LTX page instead of re-verify copy.
+        let gated = POVMagnet.gatedError(
+            code: "WAAA-697")
+        XCTAssertTrue(POVMagnet.isGatedError(gated))
+        XCTAssertFalse(
+            POVMagnet.failureMessage(for: gated)
+                .contains("源管理"))
+        // Rate limit is not a verification wall.
+        XCTAssertTrue(
+            GatedSiteFetch.verificationError(
+                status: 429)
+                .localizedDescription
+                .contains("不用重新过验证"))
+        XCTAssertTrue(
+            GatedSiteFetch.verificationError(
+                status: 403)
+                .localizedDescription.contains("过验证"))
+    }
+
+    func testScanScriptGatedSignals() {
+        let script = LTXVerifiedPage.scanScript
+        XCTAssertTrue(script.contains(
+            #""gated"\s*:\s*true"#))
+        XCTAssertTrue(script.contains(
+            "ed2k://|file|..."))
+        XCTAssertTrue(script.contains("loginHint"))
+    }
+}
+
+/// 片单详情层 (2026-12-28): cover/title tap opens
+/// the injected detail sheet; LTX works jump to
+/// the LTX detail page for manual fetch, non-LTX
+/// works to a JavDB search, 复制ed2k reuses the
+/// pbMagnet bridge, 番号 copy reuses pbCopy.
+final class POVDetailTests: XCTestCase {
+
+    func testLTXBridgeName() {
+        // 去 LTX 取链接 crosses this bridge into
+        // the in-app LTX page; native validates the
+        // posted 番号 with isPlausibleCode.
+        XCTAssertEqual(POVDetail.ltxBridgeName,
+                       "pbLTXDetail")
+        XCTAssertTrue(
+            POVMagnet.isPlausibleCode("WAAA-697"))
+        XCTAssertFalse(POVMagnet.isPlausibleCode(""))
+        XCTAssertFalse(
+            POVMagnet.isPlausibleCode("../etc"))
+        XCTAssertFalse(
+            POVMagnet.isPlausibleCode("a b"))
+    }
+
+    func testJavDBSearchURL() {
+        XCTAssertEqual(
+            POVDetail.javdbSearchURL(code: "WAAA-697"),
+            "https://javdb.com/search?q=WAAA-697&f=all")
+        XCTAssertNil(POVDetail.javdbSearchURL(code: ""))
+        XCTAssertNil(
+            POVDetail.javdbSearchURL(code: "a/b"))
+    }
+
+    func testDetailScriptWiring() {
+        let script = POVDetail.bridgeScript
+        // Cover + title are the entry points, fav
+        // heart stays a favorite toggle.
+        XCTAssertTrue(script.contains(
+            "'.card .cover, .card .title'"))
+        XCTAssertTrue(script.contains("closest('.fav')"))
+        // Actions: LTX manual fetch in-app via the
+        // pbLTXDetail bridge (button posting the
+        // 番号， never an external LTX anchor),
+        // JavDB fallback stays an external link,
+        // existing bridges for copy / ed2k.
+        XCTAssertTrue(script.contains("去 LTX 取链接"))
+        XCTAssertTrue(script.contains("pb-ltx-detail"))
+        XCTAssertTrue(script.contains(
+            ".pbLTXDetail.postMessage(d.code)"))
+        XCTAssertFalse(script.contains(
+            "'/movie/' + d.code"))
+        XCTAssertFalse(script.contains("ltxlib"))
+        XCTAssertTrue(script.contains("去 JavDB 找链接"))
+        XCTAssertTrue(script.contains(
+            "'/search?q=' + d.code"))
+        XCTAssertTrue(script.contains(
+            "jump.target = '_blank'"))
+        XCTAssertTrue(script.contains(
+            "setAttribute('data-act', 'copy')"))
+        XCTAssertTrue(script.contains("pb-magnet"))
+        XCTAssertTrue(script.contains(
+            "data-pb-magnet-code"))
+        // Detail code-row must not get a second
+        // injected 复制ed2k from POVMagnet.decorate.
+        XCTAssertTrue(script.contains(
+            "setAttribute('data-pb-magnet', '1')"))
+        // Preview + favorite stay reachable, sheet
+        // closes without touching list state.
+        XCTAssertTrue(script.contains("openPreview"))
+        XCTAssertTrue(script.contains("Escape"))
+        XCTAssertTrue(script.contains("pb-detail"))
     }
 }
 

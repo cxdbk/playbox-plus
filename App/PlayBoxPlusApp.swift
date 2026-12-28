@@ -96,6 +96,23 @@ final class PlayBoxAppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    /// 分享/「用 PlayBox+ 打开」的 UIKit 入口，与
+    /// SwiftUI onOpenURL 双路接住（FileImportCoordinator
+    /// 内去重），再加 Documents/Inbox 扫描兜底。
+    /// magnet/ed2k 链接也走这里，协调器内分流，
+    /// 不会被文件逻辑吞掉。
+    func application(
+        _ app: UIApplication,
+        open url: URL,
+        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+    ) -> Bool {
+        Task { @MainActor in
+            FileImportCoordinator.shared.handleIncoming(
+                url, source: "AppDelegate")
+        }
+        return true
+    }
+
     func application(
         _ application: UIApplication,
         handleEventsForBackgroundURLSession identifier: String,
@@ -123,6 +140,7 @@ struct PlayBoxPlusApp: App {
     private var appDelegate
     @StateObject private var store = TaskStore()
     @ObservedObject private var themeStore = PBThemeStore.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         // UI-test determinism/speed on slow simulators: XCUI
@@ -192,6 +210,10 @@ struct PlayBoxPlusApp: App {
                     themeStore.style == .system
                         ? nil : .dark)
                 .onAppear {
+                    // 文件导入协调器绑定 + Inbox 兜底
+                    // 扫描（分享文件系统拷贝进
+                    // Documents/Inbox，回调丢了也不丢）。
+                    FileImportCoordinator.shared.bind(store)
                     themeStore.applyWindowOverride()
                     // 后台热更新：启动拉源配置合并 +
                     // 未读公告（失败静默，UI 测试跳过）。
@@ -205,74 +227,19 @@ struct PlayBoxPlusApp: App {
                     }
                 }
                 .onOpenURL { url in
-                    handleIncoming(url)
+                    FileImportCoordinator.shared
+                        .handleIncoming(
+                            url, source: "onOpenURL")
+                }
+                .onChange(of: scenePhase) { phase in
+                    if phase == .active {
+                        FileImportCoordinator.shared
+                            .importInboxIfNeeded()
+                    }
                 }
         }
     }
 
-    /// magnet: / ed2k:// links and .torrent files opened from other apps
-    /// land on 首页's parse section for preview instead of starting silently.
-    private func handleIncoming(_ url: URL) {
-        // Launch-path hardening (v1.8.140): signing
-        // tools that "repair file import" rewrite
-        // Info.plist/entitlements; whatever they do,
-        // import handling must never take launch
-        // down. Read off-main with a size cap (the
-        // old synchronous Data(contentsOf:) on an
-        // arbitrary shared file could jetsam/crash
-        // at open), log every step, fail silent.
-        AppLog.log(
-            "incoming url: \(url.scheme ?? "?") "
-            + url.lastPathComponent,
-            category: "app")
-        guard url.isFileURL else {
-            store.pendingParseText = url.absoluteString
-            store.requestedTab = 0
-            return
-        }
-        let store = self.store
-        Task.detached(priority: .userInitiated) {
-            let scoped = url
-                .startAccessingSecurityScopedResource()
-            defer {
-                if scoped {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
-            let size = (try? url.resourceValues(
-                forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            guard size > 0, size <= 10 * 1024 * 1024,
-                  let data = try? Data(contentsOf: url)
-            else {
-                AppLog.log(
-                    "incoming file skipped size=\(size)",
-                    category: "app")
-                return
-            }
-            await MainActor.run {
-                if url.pathExtension.lowercased()
-                    == "torrent" {
-                    store.pendingTorrent = (
-                        name: url.lastPathComponent,
-                        data: data)
-                    store.requestedTab = 0
-                } else if let imported = try?
-                    SourceConfigImport.parse(
-                        data: data,
-                        sourceURL: url.lastPathComponent),
-                    !imported.isEmpty {
-                    VideoSourceStore.shared.sources
-                        .append(contentsOf: imported)
-                    store.requestedTab = 2
-                } else {
-                    store.pendingTorrent = (
-                        name: url.lastPathComponent,
-                        data: data)
-                    store.requestedTab = 0
-                }
-            }
-        }
-    }
 }
 
 

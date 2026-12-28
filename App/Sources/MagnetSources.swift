@@ -1,4 +1,5 @@
 import Foundation
+import WebKit
 
 /// LTX / JavDB 磁链源 (v1.8.96).
 ///
@@ -111,6 +112,89 @@ enum SiteCookieStore {
             .joined(separator: "; ")
     }
 
+    /// Parse a saved Cookie header into pairs.
+    /// Values may contain "="; names may not.
+    static func parseHeader(
+        _ header: String) -> [(name: String,
+                              value: String)] {
+        header.split(separator: ";").compactMap { pair in
+            let parts = pair.split(
+                separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { return nil }
+            let name = parts[0].trimmingCharacters(
+                in: .whitespaces)
+            let value = parts[1].trimmingCharacters(
+                in: .whitespaces)
+            guard !name.isEmpty, !value.isEmpty
+            else { return nil }
+            return (name, value)
+        }
+    }
+
+    /// Saved header as HTTPCookies for seeding the
+    /// shared WKWebsiteDataStore, so a session saved
+    /// to the Keychain (源管理 过验证) is the same
+    /// session every in-app web view (片单隐藏页 /
+    /// LTX 手动页 / 验证页) runs with — even after
+    /// WebKit's own store was cleared.
+    static func webViewCookies(
+        host: String) -> [HTTPCookie] {
+        guard let header = savedHeader(host: host)
+        else { return [] }
+        return parseHeader(header).compactMap { pair in
+            HTTPCookie(properties: [
+                .name: pair.name,
+                .value: pair.value,
+                .domain: host.lowercased(),
+                .path: "/",
+                .secure: "TRUE",
+            ])
+        }
+    }
+
+    /// Keychain -> shared web-view store.
+    @MainActor
+    static func seedWebViewStore(host: String) async {
+        let store = WKWebsiteDataStore.default()
+            .httpCookieStore
+        let cookies = webViewCookies(host: host)
+        AppLog.log(
+            "site cookie seed host=\(host) "
+            + "count=\(cookies.count) "
+            + "names=\(cookies.map(\.name).joined(separator: ","))",
+            category: "sources")
+        for cookie in cookies {
+            await store.setCookie(cookie)
+        }
+    }
+
+    /// Shared web-view store -> Keychain: cookies a
+    /// page earned (verification rotation, login)
+    /// must reach URLSession requests too, or the
+    /// next 片单取链 replays a stale session and
+    /// reads as "not verified" (device report
+    /// 2026-12-28: 源里过了验证，片单仍提示没取到).
+    @MainActor
+    static func harvestWebViewStore(host: String) async {
+        let cookies = await WKWebsiteDataStore
+            .default().httpCookieStore.allCookies()
+        let fresh = header(
+            cookies: cookies.map {
+                (name: $0.name, value: $0.value,
+                 domain: $0.domain)
+            },
+            host: host)
+        guard !fresh.isEmpty else { return }
+        let merged = mergedHeader(
+            defaults: [:],
+            saved: [savedHeader(host: host), fresh]
+                .compactMap { $0 }
+                .joined(separator: "; "))
+        if let merged, !merged.isEmpty {
+            save(header: merged, host: host)
+        }
+    }
+
     /// Fold Set-Cookie values a gated site returns on a
     /// normal response back into the saved header:
     /// verification sessions rotate, and reusing the
@@ -178,12 +262,18 @@ enum SiteCookieStore {
 /// reported as "go pass verification" instead of empty.
 enum GatedSiteFetch {
     static func verificationError(status: Int) -> NSError {
-        NSError(
+        // 429 is rate limiting, not a verification
+        // wall: telling the user to re-verify sends
+        // them in circles (2026-12-28 report).
+        let text = status == 429
+            ? "站点请求太频繁（HTTP 429），"
+              + "稍等一会儿再重试，不用重新过验证"
+            : "站点验证拦截（HTTP \(status)）：请到源管理"
+              + "对该源点「过验证」，在 App 内过一次验证"
+              + "（或登录）后重试，cookie 会保存复用"
+        return NSError(
             domain: "GatedSite", code: status,
-            userInfo: [NSLocalizedDescriptionKey:
-                "站点验证拦截（HTTP \(status)）：请到源管理"
-                + "对该源点「过验证」，在 App 内过一次验证"
-                + "（或登录）后重试，cookie 会保存复用"])
+            userInfo: [NSLocalizedDescriptionKey: text])
     }
 
     /// Strong Cloudflare challenge markers only. A mere
@@ -626,8 +716,8 @@ enum LTXClient {
             throw NSError(
                 domain: "LTX", code: -1,
                 userInfo: [NSLocalizedDescriptionKey:
-                    "LTX 页面没有 SSR 数据，可能被验证拦截，"
-                    + "到源管理点「过验证」后重试"])
+                    "LTX 页面没有读到数据（页面结构可能"
+                    + "变了），不是验证问题，稍后重试"])
         }
         if !data.genreNames.isEmpty {
             }

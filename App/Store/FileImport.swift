@@ -1,0 +1,407 @@
+import Foundation
+import UIKit
+import UniformTypeIdentifiers
+
+/// 文件导入/分享导入统一入口（同步 Audio Edit build 5
+/// 真机验证过的做法）：
+/// 1. 选取用 UIKit UIDocumentPickerViewController
+///    (asCopy: true)，不用 SwiftUI fileImporter——后者
+///    挂在 keep-alive tab 栈里呈现/回调会被吞，表现为
+///    选完文件点打开没反应、失败也不提示。
+/// 2. 外部打开三路接住：AppDelegate open URL +
+///    SwiftUI onOpenURL 双路（5 秒去重），再加
+///    Documents/Inbox 扫描兜底（Info.plist
+///    LSSupportsOpeningDocumentsInPlace=false，系统把
+///    分享文件拷贝进 Inbox，回调丢了文件也不丢）。
+/// 3. 每一步写 AppLog（category "import"，我的页日志
+///    可导出），失败给用户可见提示写明原因，不静默。
+
+enum FileImportKind: Equatable {
+    case torrent
+    case sourceConfig
+    case other
+
+    static func classify(_ url: URL) -> FileImportKind {
+        switch url.pathExtension.lowercased() {
+        case "torrent":
+            return .torrent
+        case "json", "txt":
+            return .sourceConfig
+        default:
+            return .other
+        }
+    }
+
+    /// Inbox 扫描只收声明过的文档类型，避免把无关
+    /// 文件当种子塞进解析页。
+    static let inboxExtensions: Set<String> = [
+        "torrent", "json", "txt",
+    ]
+}
+
+/// onOpenURL 与 AppDelegate 可能重复回调同一 URL；
+/// magnet/ed2k 按完整串、文件按路径去重，窗口 5 秒。
+struct FileImportDeduper {
+    private var lastKey: String?
+    private var lastAt: Date?
+    let window: TimeInterval
+
+    init(window: TimeInterval = 5) {
+        self.window = window
+    }
+
+    mutating func shouldHandle(key: String,
+                               now: Date = Date()) -> Bool {
+        if lastKey == key, let lastAt,
+           now.timeIntervalSince(lastAt) < window {
+            return false
+        }
+        lastKey = key
+        lastAt = now
+        return true
+    }
+}
+
+enum FileImportInbox {
+    /// Documents/Inbox 里待导入的文件（按文件名排序，
+    /// 只收 torrent/json/txt，跳过隐藏文件）。
+    static func pendingFiles(documents: URL) -> [URL] {
+        let inbox = documents.appendingPathComponent(
+            "Inbox", isDirectory: true)
+        let urls = (try? FileManager.default
+            .contentsOfDirectory(
+                at: inbox,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles])) ?? []
+        return urls
+            .filter {
+                FileImportKind.inboxExtensions.contains(
+                    $0.pathExtension.lowercased())
+            }
+            .sorted {
+                $0.lastPathComponent
+                    < $1.lastPathComponent
+            }
+    }
+}
+
+enum FileImportError: LocalizedError {
+    case empty
+    case tooLarge(Int)
+    case unreadable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .empty:
+            return "文件是空的（0 字节）"
+        case .tooLarge(let size):
+            return "文件太大（\(size / 1024 / 1024)MB，"
+                + "上限 10MB），不像种子/配置文件"
+        case .unreadable(let reason):
+            return "读不到文件内容：\(reason)"
+        }
+    }
+}
+
+enum FileImportReader {
+    static let maxBytes = 10 * 1024 * 1024
+
+    /// 安全作用域 + 大小上限读入内存。asCopy 选取和
+    /// Inbox 拷贝都在沙盒内，作用域可有可无；in-place
+    /// 旧路径/外部文件靠它授权。
+    static func readData(at url: URL) throws -> Data {
+        let scoped = url
+            .startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        let size = (try? url.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        if size == 0 { throw FileImportError.empty }
+        if size > maxBytes {
+            throw FileImportError.tooLarge(size)
+        }
+        do {
+            return try Data(contentsOf: url)
+        } catch {
+            throw FileImportError.unreadable(
+                error.localizedDescription)
+        }
+    }
+}
+
+/// 外部打开（分享/用 PlayBox+ 打开/magnet 链接）的
+/// 统一处理。App 启动时把 TaskStore 绑进来；AppDelegate
+/// 冷启动先于界面时，pending 先存着，绑定后补发。
+@MainActor
+final class FileImportCoordinator: ObservableObject {
+    static let shared = FileImportCoordinator()
+
+    private weak var taskStore: TaskStore?
+    private var deduper = FileImportDeduper()
+    /// store 还没绑时收到的外部打开，绑定后重放。
+    private var queued: [(url: URL, source: String)] = []
+
+    func bind(_ store: TaskStore) {
+        taskStore = store
+        let pending = queued
+        queued = []
+        for item in pending {
+            handleIncoming(item.url, source: item.source)
+        }
+        importInboxIfNeeded()
+    }
+
+    /// magnet:/ed2k:// 走链接解析，file:// 走文件导入，
+    /// 两条互不吞。source 记日志区分回调来源。
+    func handleIncoming(_ url: URL, source: String) {
+        AppLog.log(
+            "import incoming[\(source)]: "
+            + "\(url.scheme ?? "?") "
+            + url.lastPathComponent,
+            category: "import")
+        guard let store = taskStore else {
+            queued.append((url, source))
+            AppLog.log(
+                "import queued (store not bound yet)",
+                category: "import")
+            return
+        }
+        let key = url.isFileURL
+            ? "file:" + url.path
+            : "url:" + url.absoluteString
+        guard deduper.shouldHandle(key: key) else {
+            AppLog.log(
+                "import duplicate callback ignored",
+                category: "import")
+            return
+        }
+        guard url.isFileURL else {
+            store.pendingParseText = url.absoluteString
+            store.requestedTab = 0
+            return
+        }
+        importFile(at: url, source: source,
+                   deleteAfter: false)
+    }
+
+    /// 启动/回前台扫 Inbox 兜底：处理完删系统拷贝，
+    /// 避免每次回前台重复导入。
+    func importInboxIfNeeded() {
+        guard taskStore != nil else { return }
+        guard let documents = FileManager.default.urls(
+            for: .documentDirectory,
+            in: .userDomainMask).first else { return }
+        let urls = FileImportInbox.pendingFiles(
+            documents: documents)
+        guard !urls.isEmpty else { return }
+        AppLog.log(
+            "import inbox: \(urls.count) file(s) "
+            + urls.map(\.lastPathComponent)
+                .joined(separator: ","),
+            category: "import")
+        for url in urls {
+            // Inbox 文件可能与 openURL 回调同一路径，
+            // 去重窗口内跳过时也要删拷贝防重复扫。
+            let key = "file:" + url.path
+            if deduper.shouldHandle(key: key) {
+                importFile(at: url, source: "Inbox",
+                           deleteAfter: true)
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    private func importFile(at url: URL, source: String,
+                            deleteAfter: Bool) {
+        guard let store = taskStore else { return }
+        let name = url.lastPathComponent
+        Task.detached(priority: .userInitiated) {
+            let result: Result<Data, Error>
+            do {
+                result = .success(
+                    try FileImportReader.readData(at: url))
+            } catch {
+                result = .failure(error)
+            }
+            if deleteAfter {
+                try? FileManager.default.removeItem(at: url)
+            }
+            await MainActor.run {
+                switch result {
+                case .failure(let error):
+                    let message = "导入「\(name)」失败："
+                        + error.localizedDescription
+                    AppLog.log(
+                        "import failed[\(source)] "
+                        + message,
+                        category: "import",
+                        level: .warning)
+                    store.pendingImportMessage = message
+                    store.requestedTab = 0
+                case .success(let data):
+                    AppLog.log(
+                        "import read ok[\(source)] \(name) "
+                        + "\(data.count) bytes",
+                        category: "import")
+                    Self.route(
+                        name: name, data: data,
+                        store: store)
+                }
+            }
+        }
+    }
+
+    /// 读到的文件进现有流程：种子去首页预览解析，
+    /// json/txt 先按源配置解析，解析不出源再按种子
+    /// 预览（与旧 handleIncoming 行为一致）。
+    private static func route(name: String, data: Data,
+                              store: TaskStore) {
+        let ext = (name as NSString).pathExtension
+            .lowercased()
+        if ext == "torrent" {
+            store.pendingTorrent = (name: name, data: data)
+            store.requestedTab = 0
+            return
+        }
+        if let imported = try? SourceConfigImport.parse(
+            data: data, sourceURL: name),
+           !imported.isEmpty {
+            VideoSourceStore.shared.sources
+                .append(contentsOf: imported)
+            store.pendingImportMessage =
+                "已导入 \(imported.count) 个视频源"
+            store.requestedTab = 2
+            AppLog.log(
+                "import source config: "
+                + "\(imported.count) source(s)",
+                category: "import")
+            return
+        }
+        store.pendingTorrent = (name: name, data: data)
+        store.requestedTab = 0
+    }
+}
+
+/// UIKit 文档选择器（asCopy: true），从最上层 VC 呈现。
+/// 仿 FolderPickerPresenter：强持有 picker 防回调被吃，
+/// 交互下滑关闭也释放 pending，呈现失败给可见错误。
+final class DocumentPickerPresenter: NSObject,
+    UIDocumentPickerDelegate,
+    UIAdaptivePresentationControllerDelegate {
+    static let shared = DocumentPickerPresenter()
+
+    enum Result {
+        case picked([URL])
+        case cancelled
+        case failed(String)
+    }
+
+    private var completion: ((Result) -> Void)?
+    private var presentedPicker:
+        UIDocumentPickerViewController?
+
+    func present(types: [UTType],
+                 allowsMultipleSelection: Bool = false,
+                 completion: @escaping (Result) -> Void) {
+        if self.completion != nil,
+           presentedPicker == nil {
+            self.completion = nil
+        }
+        guard self.completion == nil else {
+            completion(.failed(
+                "文件选择器已打开，请先完成选择。"))
+            return
+        }
+        self.completion = completion
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: types,
+            asCopy: true)
+        picker.delegate = self
+        picker.allowsMultipleSelection =
+            allowsMultipleSelection
+        picker.shouldShowFileExtensions = true
+        picker.modalPresentationStyle = .automatic
+        picker.isModalInPresentation = false
+        picker.presentationController?.delegate = self
+        AppLog.log(
+            "import picker presenting types="
+            + types.map(\.identifier)
+                .joined(separator: ","),
+            category: "import")
+        guard let top = Self.topViewController(),
+              !(top is UIDocumentPickerViewController)
+        else {
+            self.completion = nil
+            completion(.failed(
+                "文件选择器没能打开，请回到本页再点一次。"))
+            return
+        }
+        presentedPicker = picker
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.presentedPicker === picker,
+                  picker.presentingViewController == nil
+            else { return }
+            top.present(picker, animated: true) {
+                AppLog.log(
+                    "import picker presented",
+                    category: "import")
+            }
+        }
+    }
+
+    private func finish(_ result: Result) {
+        let done = completion
+        completion = nil
+        presentedPicker = nil
+        done?(result)
+    }
+
+    func documentPicker(
+        _ controller: UIDocumentPickerViewController,
+        didPickDocumentsAt urls: [URL]) {
+        controller.dismiss(animated: true)
+        AppLog.log(
+            "import picker picked \(urls.count): "
+            + urls.map(\.lastPathComponent)
+                .joined(separator: ","),
+            category: "import")
+        if urls.isEmpty {
+            finish(.failed("没选到文件，请再点一次。"))
+        } else {
+            finish(.picked(urls))
+        }
+    }
+
+    func documentPickerWasCancelled(
+        _ controller: UIDocumentPickerViewController) {
+        AppLog.log("import picker cancelled",
+                   category: "import")
+        finish(.cancelled)
+    }
+
+    func presentationControllerDidDismiss(
+        _ presentationController:
+            UIPresentationController) {
+        guard completion != nil else { return }
+        finish(.cancelled)
+    }
+
+    private static func topViewController()
+        -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap(\.windows)
+            .first { $0.isKeyWindow }
+            ?? scenes.flatMap(\.windows).first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+}

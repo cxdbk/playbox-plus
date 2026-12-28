@@ -311,6 +311,9 @@ final class PlayerController: ObservableObject {
     /// assumed done.
     private(set) var panoramaMode = false
     private var backendPanoramaMode = false
+    /// VR FFmpeg pipeline failed once: stay on the original
+    /// kernel's tap path for this VR session (mpv/VLC兜底).
+    private var vrPipelineFailed = false
     private var incomingPanoramaMode = false
     private var preparedPanoramaMode = false
     private var noPictureSince: Date?
@@ -341,6 +344,13 @@ final class PlayerController: ObservableObject {
     /// vends frames in both modes.
     private func makeBackend(_ kernel: PlayerKernel)
         -> PlayerBackend {
+        // rPlayer route: while VR is on, the dedicated
+        // FFmpeg pipeline serves frames for every kernel
+        // (own demux + VideoToolbox hard decode, NV12
+        // zero-copy). Normal playback is untouched.
+        if panoramaMode && !vrPipelineFailed {
+            return VRBackend()
+        }
         switch kernel {
         case .vlc: return VLCBackend(panoramaTap: panoramaMode)
         case .mpv: return MPVBackend(panoramaTap: panoramaMode)
@@ -368,13 +378,12 @@ final class PlayerController: ObservableObject {
     func setPanoramaMode(_ enabled: Bool) {
         guard panoramaMode != enabled else { return }
         panoramaMode = enabled
-        guard backend != nil, url != nil,
-              kernel != .system,
-              backendPanoramaMode != enabled
-                || isSwitchingKernel else { return }
-        // Same-kernel recreate; queued behind an in-flight
-        // switch via pendingKernel, and drainPendingKernel
-        // re-checks the mode mismatch when it runs.
+        if enabled { vrPipelineFailed = false }
+        guard backend != nil, url != nil else { return }
+        // Recreate at the same position: entering VR swaps
+        // in the FFmpeg pipeline, leaving swaps the
+        // original kernel back. Queued behind an in-flight
+        // switch via pendingKernel.
         switchKernel(kernel, forceRecreate: true)
     }
 
@@ -433,8 +442,7 @@ final class PlayerController: ObservableObject {
         // Same kernel is a no-op unless the live backend was
         // created for the other panorama mode (VR toggle) —
         // then it must be recreated in the new mode.
-        let modeMismatch = resolved != .system
-            && backendPanoramaMode != panoramaMode
+        let modeMismatch = backendPanoramaMode != panoramaMode
         guard resolved != kernel || forceRecreate
                 || modeMismatch, backend != nil else {
             if backend == nil { activate(resolved, startAt: currentTime) }
@@ -646,7 +654,16 @@ final class PlayerController: ObservableObject {
             bufferingSince = nil
             if isPlaying { stallHintShown = false }
         }
-        if let error = backend.errorText, errorText == nil {
+        if let error = backend.errorText, errorText == nil,
+           backend is VRBackend, !isSwitchingKernel {
+            // VR pipeline cannot open this source: fall back
+            // to the original kernel's tap path, VR stays on.
+            vrPipelineFailed = true
+            AppLog.log("VR pipeline failed, fallback: \(error)",
+                       category: "player")
+            stallHint = "VR管线打不开，已回退\(kernel.label)内核取帧"
+            activate(kernel, startAt: currentTime)
+        } else if let error = backend.errorText, errorText == nil {
             // System decode failure (unsupported codec /
             // profile): switch to mpv automatically even in
             // manual mode (device request) instead of

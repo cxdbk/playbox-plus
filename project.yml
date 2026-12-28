@@ -38,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.8.153"
-        CURRENT_PROJECT_VERSION: "167"
+        MARKETING_VERSION: "1.8.154"
+        CURRENT_PROJECT_VERSION: "168"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -53,7 +53,7 @@ targets:
         # library (OpenSSL on, ABI 2, no I2P/WebRTC) — mismatched
         # TORRENT_* macros are a classic source of link/runtime breakage.
         CLANG_CXX_LANGUAGE_STANDARD: gnu++17
-        HEADER_SEARCH_PATHS: $(inherited) $(SRCROOT)/Vendor/boost-headers
+        HEADER_SEARCH_PATHS: $(inherited) $(SRCROOT)/Vendor/boost-headers $(SRCROOT)/Vendor/ffmpeg-headers
         GCC_PREPROCESSOR_DEFINITIONS: >-
           $(inherited) TORRENT_USE_OPENSSL=1 TORRENT_USE_LIBCRYPTO=1
           TORRENT_SSL_PEERS=1 TORRENT_ABI_VERSION=2 TORRENT_USE_I2P=0
@@ -86,7 +86,7 @@ targets:
           -Wl,-u,_avfilter_graph_alloc
           -Wl,-u,_avdevice_register_all
           -Wl,-u,_sws_getContext
-          -Wl,-u,_swr_alloc_set_opts2
+          -Wl,-u,_swr_alloc_set_opts2 -Wl,-u,_avcodec_find_decoder -Wl,-u,_av_hwdevice_ctx_create -Wl,-u,_swr_convert -Wl,-u,_av_find_best_stream
     dependencies:
       # Built by scripts/build-libtorrent-ios.sh (device + simulator
       # slices, libtorrent+OpenSSL merged static library). Run it before

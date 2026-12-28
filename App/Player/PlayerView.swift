@@ -2222,53 +2222,21 @@ struct PlayerView: View {
         // cannot play the format, the switch rolls
         // back and VR turns itself off with a clear
         // HUD instead of silently cooking on VLC.
+        // rPlayer route (batch 1): VR always enters the
+        // dedicated FFmpeg pipeline (own demux +
+        // VideoToolbox hard decode, NV12 zero-copy,
+        // audio-clock sync) whatever the codec/container;
+        // if it cannot open the source the controller
+        // falls back to the original kernel's tap path.
         if vrEnabled {
-            // Codec-aware routing (v1.8.151): MPEG-4
-            // Part 2 (mpg4/mp4v, the user's VR
-            // sources) and VP9/AV1 are not decodable
-            // by AVPlayer — forcing the system
-            // kernel there produced no frames, heat
-            // and a crash (log 16:06 forcing -> no
-            // diag -> relaunch). Those go to the
-            // mpv tap (VideoToolbox-copy hwdec where
-            // the codec allows, capped width/fps,
-            // thermal downshift). H.264/HEVC and
-            // unknown codecs keep the system
-            // zero-copy GPU path.
-            let codec = controller.videoInfo?.codec
-            let route = VRKernelRoute.route(codec: codec)
             AppLog.log(
-                "VR entry: codec=\(codec ?? "unknown") "
-                + "route=\(route) "
-                + "from=\(controller.kernel) "
-                + "thermal=\(ProcessInfo.processInfo.thermalState.rawValue)",
+                "VR entry: FFmpeg pipeline from=\(controller.kernel) "
+                + "codec=\(controller.videoInfo?.codec ?? "unknown")",
                 category: "player")
-            if route == .mpvTap,
-               controller.kernel != .mpv {
-                controller.markPanoramaMode(true)
-                controller.switchKernel(.mpv)
-                flashHUD("VR全景360：mpv硬解取帧（\(codec ?? "")系统内核解不了），上拖看四周")
-                scheduleHideControls()
-                return
-            }
-            if route == .systemGPU,
-               controller.kernel != .system {
-                vrAutoSwitchedToSystem = true
-                controller.markPanoramaMode(true)
-                controller.switchKernel(.system)
-                flashHUD("VR全景360：GPU实时渲染（系统内核零拷贝），上拖看四周")
-                scheduleHideControls()
-                return
-            }
-        }
-        if vrEnabled {
-            controller.markPanoramaMode(true)
-            AppLog.log("VR entry: system GPU path",
-                       category: "player")
         }
         controller.setPanoramaMode(vrEnabled)
-        if vrEnabled, controller.kernel != .system {
-            flashHUD("VR全景360：正在切换取帧，上拖看四周·下拖进度·双指缩放")
+        if vrEnabled {
+            flashHUD("VR全景360：硬解零拷贝渲染，上拖看四周·下拖进度·双指缩放")
         } else {
             flashHUD(vrEnabled
                 ? "VR全景360：上拖看四周·下拖进度·双指缩放"

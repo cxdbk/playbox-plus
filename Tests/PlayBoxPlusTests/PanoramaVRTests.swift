@@ -199,8 +199,9 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertEqual(count, 3)
         // RV32, capped size, other planes cleared.
         XCTAssertEqual(chroma, [82, 86, 51, 50])
-        XCTAssertEqual(width, 2048)
-        XCTAssertEqual(height, 1024)
+        // VLC vmem cap is 1600 since v1.8.140.
+        XCTAssertEqual(width, 1600)
+        XCTAssertEqual(height, 800)
         XCTAssertEqual(Array(pitches[1...]), [0, 0, 0])
         XCTAssertEqual(Array(lines[1...]), [0, 0, 0])
         var planes: [UnsafeMutableRawPointer?] =

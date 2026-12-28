@@ -246,6 +246,7 @@ struct SiteVerificationView: View {
     }
 
     private var actionRow: some View {
+        VStack(spacing: 10) {
         HStack(spacing: 10) {
             Button {
                 saveCookies()
@@ -271,6 +272,35 @@ struct SiteVerificationView: View {
             .buttonStyle(.pbBordered())
             .accessibilityIdentifier(
                 "site-verify-clear")
+        }
+        // Copy the saved cookie header to the
+        // clipboard at the user's request. The value
+        // goes only to the pasteboard: never shown,
+        // logged, or included in feedback.
+        Button {
+            if let header = SiteCookieStore
+                .savedHeader(host: host),
+               !header.isEmpty {
+                UIPasteboard.general.string = header
+                PBHaptics.success()
+                toast = .ok(
+                    "已保存 cookie 已复制到剪贴板")
+            } else {
+                PBHaptics.warning()
+                toast = .warn(
+                    "还没有保存的 cookie，先过验证"
+                    + "并点「保存验证 cookie」")
+            }
+        } label: {
+            Label("复制已保存 cookie",
+                  systemImage: "doc.on.doc")
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+        }
+        .buttonStyle(.pbBordered())
+        .disabled(!saved)
+        .accessibilityIdentifier(
+            "site-verify-copy-cookie")
         }
         .padding(12)
     }

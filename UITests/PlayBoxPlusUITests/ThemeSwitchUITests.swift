@@ -156,14 +156,22 @@ final class ThemeSwitchUITests: XCTestCase {
             // the top and this row would be offscreen/gone.
             let selected = element(app, identifier)
             func waitSelected() -> Bool {
-                let exp = XCTNSPredicateExpectation(
-                    predicate: NSPredicate(
-                        format: "exists == true "
-                            + "AND isHittable == true "
-                            + "AND isSelected == true"),
-                    object: selected)
-                return XCTWaiter.wait(for: [exp],
-                                      timeout: 10) == .completed
+                // CI #206: predicate expectation timed out
+                // while exists/hittable/selected were all
+                // already true (accessibility snapshot race
+                // on 跟随系统). Poll the live element and
+                // re-check once more after the deadline so
+                // a just-landed selection still counts; a
+                // shell rebuild would still fail because
+                // the row would be gone/offscreen.
+                let deadline = Date().addingTimeInterval(10)
+                while Date() < deadline {
+                    if selected.exists, selected.isHittable,
+                       selected.isSelected { return true }
+                    Thread.sleep(forTimeInterval: 0.25)
+                }
+                return selected.exists && selected.isHittable
+                    && selected.isSelected
             }
             var applied = waitSelected()
             if !applied, selected.exists,

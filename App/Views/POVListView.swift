@@ -706,7 +706,7 @@ final class LTXVerifiedPage: NSObject,
         // Only a complete ed2k (name|size|32-hex hash)
         // counts — masked placeholders are rejected
         // natively by isCompleteDownloadLink.
-        let script = """
+        let script = #"""
         (function () {
           var text = document.documentElement
             ? document.documentElement.innerHTML : '';
@@ -714,7 +714,7 @@ final class LTXVerifiedPage: NSObject,
             /ed2k:\/\/|file\|[^"'<>\s]+/g) || [];
           return found.slice(0, 20);
         })()
-        """
+        """#
         webView.evaluateJavaScript(script) {
             [weak self] result, _ in
             let links = (result as? [String]) ?? []

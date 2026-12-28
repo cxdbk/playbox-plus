@@ -336,7 +336,7 @@ final class VLCVMemTap {
         let size = panoramaTapSize(
             videoWidth: Int(width.pointee),
             videoHeight: Int(height.pointee),
-            maxWidth: 1280)
+            maxWidth: 960)
         guard size.width > 0, size.height > 0 else { return 0 }
         // FourCC, not NUL-terminated. "RV32" is libvlc's
         // documented vmem chroma (BGRX in memory on

@@ -1258,11 +1258,36 @@ final class LTXVerifiedPage: NSObject,
       if (window.__pbLTXCopyHook) return;
       window.__pbLTXCopyHook = true;
       var re = /ed2k:\\/\\/\\|file\\|[^|<>"'\\s]+\\|\\d+\\|[0-9a-fA-F]{32}\\|\\//;
-      function scan(text) {
+      function variants(t) {
+        var out = [t];
+        try { out.push(decodeURIComponent(t)); } catch (e) {}
+        out.push(t.replace(/\\u007c/gi, '|')
+          .replace(/&#124;/g, '|')
+          .replace(/&amp;/g, '&'));
+        return out;
+      }
+      function scan(text, via) {
         try {
-          var m = String(text || '').match(re);
-          if (m) window.webkit.messageHandlers
-            .pbLTXCopy.postMessage(m[0]);
+          var t = String(text || '');
+          var vs = variants(t);
+          for (var i = 0; i < vs.length; i++) {
+            var m = vs[i].match(re);
+            if (m) {
+              window.webkit.messageHandlers
+                .pbLTXCopy.postMessage(m[0]);
+              return;
+            }
+          }
+          // Destination diagnostics (no content):
+          // where did the copy result go, how big,
+          // did it mention ed2k at all.
+          if (t.length > 0) {
+            window.webkit.messageHandlers
+              .pbLTXCopy.postMessage('diag:' + via
+                + ' len=' + t.length
+                + ' ed2k=' + (t.split('ed2k').length - 1)
+                + ' pipe=' + (t.split('|').length - 1));
+          }
         } catch (e) {}
       }
       if (navigator.clipboard
@@ -1270,7 +1295,7 @@ final class LTXVerifiedPage: NSObject,
         var orig = navigator.clipboard.writeText
           .bind(navigator.clipboard);
         navigator.clipboard.writeText = function (t) {
-          scan(t);
+          scan(t, 'clipboard');
           return orig(t).catch(function () {});
         };
       }
@@ -1280,7 +1305,7 @@ final class LTXVerifiedPage: NSObject,
           return origFetch.apply(null, arguments)
             .then(function (resp) {
               try {
-                resp.clone().text().then(scan)
+                resp.clone().text().then(function (x) { scan(x, 'fetch'); })
                   .catch(function () {});
               } catch (e) {}
               return resp;
@@ -1296,14 +1321,15 @@ final class LTXVerifiedPage: NSObject,
       XMLHttpRequest.prototype.send = function () {
         if (this.__pbLTX) {
           this.addEventListener('load', function () {
-            try { scan(this.responseText); }
+            try { scan(this.responseText, 'xhr'); }
             catch (e) {}
           });
         }
         return origSend.apply(this, arguments);
       };
       document.addEventListener('copy', function () {
-        scan(String(window.getSelection() || ''));
+        var el = document.activeElement;
+        scan(String((el && el.value) || window.getSelection() || ''), 'copy-event');
       }, true);
     })();
     """
@@ -1559,9 +1585,15 @@ final class LTXVerifiedPage: NSObject,
     func userContentController(
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage) {
-        guard let text = message.body as? String,
-              let complete = Self.completeEd2k(
-                from: [text]) else { return }
+        guard let text = message.body as? String
+        else { return }
+        if text.hasPrefix("diag:") {
+            AppLog.log("LTX copy " + text,
+                       category: "sources")
+            return
+        }
+        guard let complete = Self.completeEd2k(
+            from: [text]) else { return }
         AppLog.log(
             "LTX copy result intercepted len=\(text.count)",
             category: "sources")

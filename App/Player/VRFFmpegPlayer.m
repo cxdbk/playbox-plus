@@ -215,15 +215,49 @@ static int PBVRInterrupt(void *opaque) {
     if (!_fmt) { [self fail:@"VR解码初始化失败"]; return; }
     _fmt->interrupt_callback.callback = PBVRInterrupt;
     _fmt->interrupt_callback.opaque = (__bridge void *)self;
-    AVDictionary *opts = NULL;
-    if (headers.length) av_dict_set(&opts, "headers", headers.UTF8String, 0);
-    if (ua.length) av_dict_set(&opts, "user_agent", ua.UTF8String, 0);
-    av_dict_set(&opts, "reconnect", "1", 0);
-    av_dict_set(&opts, "reconnect_streamed", "1", 0);
-    av_dict_set(&opts, "reconnect_delay_max", "5", 0);
-    av_dict_set(&opts, "rw_timeout", "15000000", 0);
-    int ret = avformat_open_input(&_fmt, path.UTF8String, NULL, &opts);
-    av_dict_free(&opts);
+    // https open failed on device with plain
+    // Input/output error (1.8.160 log) while mpv
+    // played the same URL: retry ladder — full
+    // headers, then no custom headers (a malformed
+    // header block kills the request), then
+    // tls_verify off (CDN cert chains the bundled
+    // FFmpeg cannot verify). Log scheme/host and
+    // header keys only, never values.
+    NSURL *u = [NSURL URLWithString:path];
+    NSLog(@"[PBVR] open %@://%@ headers=%lu ua=%d",
+          u.scheme ?: @"?", u.host ?: @"-",
+          (unsigned long)headers.length, ua.length > 0);
+    int ret = -1;
+    for (int attempt = 0; attempt < 3 && ret < 0; attempt++) {
+        if (attempt > 0) {
+            avformat_free_context(_fmt);
+            _fmt = avformat_alloc_context();
+            if (!_fmt) break;
+            _fmt->interrupt_callback.callback = PBVRInterrupt;
+            _fmt->interrupt_callback.opaque =
+                (__bridge void *)self;
+        }
+        AVDictionary *opts = NULL;
+        if (attempt == 0 && headers.length)
+            av_dict_set(&opts, "headers",
+                        headers.UTF8String, 0);
+        if (ua.length)
+            av_dict_set(&opts, "user_agent",
+                        ua.UTF8String, 0);
+        av_dict_set(&opts, "reconnect", "1", 0);
+        av_dict_set(&opts, "reconnect_streamed", "1", 0);
+        av_dict_set(&opts, "reconnect_delay_max", "5", 0);
+        av_dict_set(&opts, "rw_timeout", "15000000", 0);
+        av_dict_set(&opts, "protocol_whitelist",
+                    "file,http,https,tcp,tls,crypto,data", 0);
+        if (attempt == 2)
+            av_dict_set(&opts, "tls_verify", "0", 0);
+        ret = avformat_open_input(&_fmt, path.UTF8String,
+                                  NULL, &opts);
+        av_dict_free(&opts);
+        NSLog(@"[PBVR] open attempt %d ret %d",
+              attempt, ret);
+    }
     if (ret < 0) {
         char buf[256]; av_strerror(ret, buf, sizeof(buf));
         [self fail:[NSString stringWithFormat:

@@ -66,7 +66,7 @@ final class MagnetSourcesTests: XCTestCase {
         let html = """
         <script id=__LTX_INIT__>
         {"item":{"code":"XYZ-999","title":"Detail",
-         "link":"ed2k://|file|a.mp4|123|ABC|/",
+         "link":"ed2k://|file|a.mp4|123|0123456789abcdef0123456789abcdef|/",
          "genres":[{"code":7,"name":"分类七"}]},
          "genres":[{"id":7,"name":"分类七"}]}
         </script>
@@ -140,18 +140,18 @@ final class MagnetSourcesTests: XCTestCase {
         let html = """
         <div id="magnets-content">
           <div class="item">
-            <a href="magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&amp;dn=SNIS-614">
+            <a href="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=SNIS-614">
               SNIS-614-C.mp4</a>
             <span class="tag is-warning">字幕</span>
             <span class="meta">5.2GB</span>
           </div>
           <div class="item">
-            <a data-clipboard-text="magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB">
+            <a data-clipboard-text="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">
               copy</a>
             <span class="meta">1.1GB</span>
           </div>
-          <a href="magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&amp;dn=dup">dup</a>
-          <a href="ed2k://|file|movie.mp4|123456|ABCDEF|/">ed2k</a>
+          <a href="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=dup">dup</a>
+          <a href="ed2k://|file|movie.mp4|123456|0123456789abcdef0123456789abcdef|/">ed2k</a>
         </div>
         """
         let episodes = JavDBClient.parseMagnets(html: html)

@@ -437,4 +437,21 @@ final class PinchZoomTests: XCTestCase {
                 scale: 1, viewSize: size),
             .zero)
     }
+
+    /// Device 2026-12-28: after pinch zoom, dragging
+    /// the progress bar panned the picture instead of
+    /// scrubbing. Bottom strip = controls zone.
+    func testControlsZoneBottomStrip() {
+        let size = CGSize(width: 800, height: 400)
+        XCTAssertTrue(ZoomMath.isControlsZone(
+            start: CGPoint(x: 400, y: 380), viewSize: size))
+        XCTAssertTrue(ZoomMath.isControlsZone(
+            start: CGPoint(x: 400, y: 260), viewSize: size))
+        XCTAssertFalse(ZoomMath.isControlsZone(
+            start: CGPoint(x: 400, y: 200), viewSize: size))
+        XCTAssertFalse(ZoomMath.isControlsZone(
+            start: CGPoint(x: 400, y: 40), viewSize: size))
+        XCTAssertFalse(ZoomMath.isControlsZone(
+            start: CGPoint(x: 400, y: 380), viewSize: .zero))
+    }
 }

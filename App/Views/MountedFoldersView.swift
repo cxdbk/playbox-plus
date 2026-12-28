@@ -242,6 +242,51 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 }
                 .buttonStyle(.pbPlain)
                 .accessibilityIdentifier("mount-folder-add")
+                // Fallback that always works on device:
+                // folder picker's 打开 can be dead on
+                // iPad (1.8.160/1.8.164 logs: presented
+                // then cancelled, 打开 no response),
+                // while picking a file works (import
+                // path proven). Pick any video inside
+                // the folder; mount its parent folder,
+                // or the file itself if the parent is
+                // not readable under the file grant.
+                Button {
+                    PBHaptics.tap()
+                    presentPicker(folderOnly: false) { result in
+                        switch result {
+                        case .cancelled:
+                            toast = .warn("没挂载上：选文件夹里的任意一个视频即可挂载整个文件夹。")
+                        case .failed(let message):
+                            PBHaptics.warning()
+                            toast = .warn(message)
+                        case .picked(let url):
+                            let parent = url
+                                .deletingLastPathComponent()
+                            AppLog.log(
+                                "mount via video pick: "
+                                + url.lastPathComponent
+                                + " parent="
+                                + parent.lastPathComponent,
+                                category: "files")
+                            if mounts.add(url: parent) == nil {
+                                PBHaptics.success()
+                                toast = .ok("已挂载文件夹「\(parent.lastPathComponent)」")
+                            } else if mounts.add(url: url) == nil {
+                                PBHaptics.success()
+                                toast = .ok("已挂载「\(url.lastPathComponent)」")
+                            } else {
+                                PBHaptics.warning()
+                                toast = .warn("挂载失败：选中的视频读不到，请换一个再试。")
+                            }
+                        }
+                    }
+                } label: {
+                    Label("选视频挂载", systemImage: "film")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityIdentifier("mount-via-video")
             }
             .padding(.horizontal, 20)
             .padding(.top, 16)

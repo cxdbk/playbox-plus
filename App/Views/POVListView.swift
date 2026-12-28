@@ -1331,6 +1331,82 @@ final class LTXVerifiedPage: NSObject,
         var el = document.activeElement;
         scan(String((el && el.value) || window.getSelection() || ''), 'copy-event');
       }, true);
+      // 1.8.165: 1.8.164 log had NO diag lines at all,
+      // so either the hook never installed or none of
+      // clipboard/fetch/xhr/copy fired. Install diag
+      // proves installation; extra channels cover
+      // ClipboardItem.write, execCommand, WebSocket
+      // and DOM mutation (link rendered after tap).
+      try {
+        window.webkit.messageHandlers.pbLTXCopy
+          .postMessage('diag:hook-installed len=0 ed2k=0 pipe=0');
+      } catch (e) {}
+      if (navigator.clipboard && navigator.clipboard.write) {
+        var origWrite = navigator.clipboard.write
+          .bind(navigator.clipboard);
+        navigator.clipboard.write = function (items) {
+          try {
+            (items || []).forEach(function (it) {
+              (it.types || []).forEach(function (ty) {
+                it.getType(ty).then(function (blob) {
+                  return blob.text();
+                }).then(function (x) {
+                  scan(x, 'clipboard-item');
+                }).catch(function () {});
+              });
+            });
+          } catch (e) {}
+          return origWrite(items).catch(function () {});
+        };
+      }
+      var origExec = document.execCommand
+        ? document.execCommand.bind(document) : null;
+      if (origExec) {
+        document.execCommand = function (cmd) {
+          var r = origExec.apply(null, arguments);
+          if (String(cmd).toLowerCase() === 'copy') {
+            var el = document.activeElement;
+            scan(String((el && el.value)
+              || window.getSelection() || ''), 'execcommand');
+          }
+          return r;
+        };
+      }
+      if (window.WebSocket) {
+        var OrigWS = window.WebSocket;
+        window.WebSocket = function (url, protocols) {
+          var ws = protocols
+            ? new OrigWS(url, protocols) : new OrigWS(url);
+          ws.addEventListener('message', function (ev) {
+            if (typeof ev.data === 'string')
+              scan(ev.data, 'websocket');
+          });
+          return ws;
+        };
+        window.WebSocket.prototype = OrigWS.prototype;
+      }
+      try {
+        var mo = new MutationObserver(function (muts) {
+          muts.forEach(function (m) {
+            var t = '';
+            if (m.target) {
+              t = String(m.target.textContent || '');
+              if (m.target.getAttribute) {
+                ['href','data-link','data-url','value']
+                  .forEach(function (a) {
+                    t += ' ' + (m.target
+                      .getAttribute(a) || '');
+                  });
+              }
+            }
+            if (t.indexOf('ed2k') >= 0)
+              scan(t, 'mutation');
+          });
+        });
+        mo.observe(document.documentElement,
+          { subtree: true, childList: true,
+            attributes: true, characterData: true });
+      } catch (e) {}
     })();
     """
 
@@ -1345,10 +1421,10 @@ final class LTXVerifiedPage: NSObject,
         if (label.indexOf('复制 ed2k') >= 0
             || label.indexOf('复制ed2k') >= 0) {
           els[i].click();
-          return true;
+          return 'clicked:' + label.slice(0, 40);
         }
       }
-      return false;
+      return 'not-found:' + els.length;
     })()
     """
 
@@ -1555,8 +1631,20 @@ final class LTXVerifiedPage: NSObject,
                 AppLog.log(
                     "LTX tapping page copy button",
                     category: "sources")
+                // Re-inject hook first (guard makes it
+                // a no-op if already in), then tap and
+                // LOG the result: 1.8.164 had neither
+                // diag nor click result in the log.
                 webView.evaluateJavaScript(
-                    Self.clickCopyScript)
+                    Self.copyHookScript)
+                webView.evaluateJavaScript(
+                    Self.clickCopyScript) { result, error in
+                    AppLog.log(
+                        "LTX click copy result="
+                        + "\(result ?? "nil")"
+                        + " error=\(error?.localizedDescription ?? "-")",
+                        category: "sources")
+                }
             }
             if gated, self.attempts >= 4 {
                 self.finish(.gated, reason: "gated")
@@ -1754,6 +1842,11 @@ private struct LTXManualWebView: UIViewRepresentable {
             didReceive message: WKScriptMessage) {
             guard let text = message.body as? String,
                   !text.isEmpty else { return }
+            if text.hasPrefix("diag:") {
+                AppLog.log("LTX manual copy " + text,
+                           category: "sources")
+                return
+            }
             AppLog.log(
                 "LTX manual page copy tapped, "
                 + "len=\(text.count) "

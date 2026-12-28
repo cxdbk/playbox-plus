@@ -1,5 +1,7 @@
 #import "VRFFmpegPlayer.h"
 #import <AVFoundation/AVFoundation.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <UIKit/UIKit.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -64,6 +66,9 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     AVAudioFormat *_audioFormat;
     long long _scheduledFrames; // guarded by _lock
     BOOL _started;
+    VTPixelTransferSessionRef _transfer;
+    CVPixelBufferPoolRef _scalePool;
+    int _scaleW, _scaleH;
 }
 @end
 
@@ -92,6 +97,17 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
         atomic_init(&_playing, false);
         atomic_init(&_buffering, true);
         atomic_init(&_eof, false);
+        // Memory pressure: drop queued frames at once.
+        // 8K NV12 is ~50MB/frame; a professional VR
+        // pipeline (rPlayer class) keeps a tiny bounded
+        // queue and sheds frames under pressure instead
+        // of being jetsammed (1.8.164: 8192x4096 ran
+        // ~15s then the app relaunched).
+        [[NSNotificationCenter defaultCenter]
+            addObserver:self
+               selector:@selector(memoryWarning)
+                   name:UIApplicationDidReceiveMemoryWarningNotification
+                 object:nil];
     }
     return self;
 }
@@ -131,6 +147,59 @@ static int PBVRInterrupt(void *opaque) {
     return atomic_load(&self->_abort) ? 1 : 0;
 }
 
+- (void)memoryWarning {
+    [_lock lock];
+    if (_frames.count > 1)
+        [_frames removeObjectsInRange:
+            NSMakeRange(0, _frames.count - 1)];
+    [_lock unlock];
+    NSLog(@"[PBVR] memory warning: frame queue trimmed");
+}
+
+/// Cap the panorama texture at 4096 wide (rPlayer-class
+/// pipelines do not sample 8K textures on a phone GPU:
+/// bandwidth + decoder pool pressure). Downscale via
+/// VTPixelTransferSession into a pooled NV12 buffer;
+/// 8192x4096 -> 4096x2048 quarters frame memory.
+- (CVPixelBufferRef)downscaleIfNeeded:(CVPixelBufferRef)src {
+    int w = (int)CVPixelBufferGetWidth(src);
+    int h = (int)CVPixelBufferGetHeight(src);
+    if (w <= 4096) return src;
+    int tw = 4096, th = MAX(2, h * 4096 / w);
+    if (!_transfer)
+        VTPixelTransferSessionCreate(kCFAllocatorDefault,
+                                     &_transfer);
+    if (!_transfer) return src;
+    if (!_scalePool || _scaleW != tw || _scaleH != th) {
+        if (_scalePool) CFRelease(_scalePool);
+        _scalePool = NULL; _scaleW = tw; _scaleH = th;
+        NSDictionary *attrs = @{
+            (id)kCVPixelBufferWidthKey: @(tw),
+            (id)kCVPixelBufferHeightKey: @(th),
+            (id)kCVPixelBufferPixelFormatTypeKey:
+                @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        };
+        CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL,
+            (__bridge CFDictionaryRef)attrs, &_scalePool);
+        NSLog(@"[PBVR] downscale %dx%d -> %dx%d", w, h, tw, th);
+    }
+    if (!_scalePool) return src;
+    CVPixelBufferRef dst = NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(
+            kCFAllocatorDefault, _scalePool, &dst)
+            != kCVReturnSuccess || !dst)
+        return src;
+    if (VTPixelTransferSessionTransferImage(
+            _transfer, src, dst) != noErr) {
+        CVPixelBufferRelease(dst);
+        return src;
+    }
+    CVPixelBufferRelease(src);
+    return dst;
+}
+
 - (void)loadURL:(NSURL *)url
         headers:(NSDictionary<NSString *, NSString *> *)headers
         startAt:(double)startAt {
@@ -167,7 +236,7 @@ static int PBVRInterrupt(void *opaque) {
     if (avcodec_parameters_to_context(ctx, stream->codecpar) < 0) {
         avcodec_free_context(&ctx); return NULL;
     }
-    ctx->thread_count = 0; // auto
+    ctx->thread_count = video ? 2 : 0; // hw decode: frame threading only piles up 8K surfaces
     if (video) ctx->get_format = PBVRGetFormat;
     if (avcodec_open2(ctx, codec, NULL) < 0) {
         avcodec_free_context(&ctx); return NULL;
@@ -370,7 +439,7 @@ static int PBVRInterrupt(void *opaque) {
         double ahead = _hasAudioClock
             ? (double)scheduled / 48000.0 -
               ([self audioClock] - _clockBasePTS) : 0;
-        if (queued > 12 || ahead > 2.0) {
+        if (queued > 4 || ahead > 1.0) {
             [NSThread sleepForTimeInterval:0.01];
             continue;
         }
@@ -444,10 +513,22 @@ static int PBVRInterrupt(void *opaque) {
         buffer = [self packNV12:frame];
         if (!buffer) return;
     }
+    buffer = [self downscaleIfNeeded:buffer];
     PBVRFrameBox *box = [PBVRFrameBox new];
     box.pts = pts; box.buffer = buffer;
     [_lock lock];
     [_frames addObject:box];
+    // Byte-capped queue (~96MB): drop oldest first.
+    // The old 12-frame cap at 8192x4096 meant ~600MB
+    // of queued IOSurfaces -> jetsam after ~15s.
+    while (_frames.count > 1) {
+        long long bytes = 0;
+        for (PBVRFrameBox *f in _frames)
+            bytes += (long long)CVPixelBufferGetWidth(f.buffer)
+                   * CVPixelBufferGetHeight(f.buffer) * 3 / 2;
+        if (bytes <= 96LL * 1024 * 1024) break;
+        [_frames removeObjectAtIndex:0];
+    }
     [_lock unlock];
     _hasVideoOutput = YES;
     _videoWidth = frame->width;
@@ -530,6 +611,7 @@ static int PBVRInterrupt(void *opaque) {
         [_frames removeObjectAtIndex:0];
     }
     CVPixelBufferRef buffer = _currentFrame.buffer;
+    if (buffer) CVPixelBufferRetain(buffer);
     [_lock unlock];
     return buffer;
 }
@@ -562,6 +644,9 @@ static int PBVRInterrupt(void *opaque) {
 }
 
 - (void)teardown {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    if (_transfer) { CFRelease(_transfer); _transfer = NULL; }
+    if (_scalePool) { CFRelease(_scalePool); _scalePool = NULL; }
     atomic_store(&_abort, true);
     atomic_store(&_playing, false);
     [_node stop];

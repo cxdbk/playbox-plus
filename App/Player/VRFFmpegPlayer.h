@@ -39,7 +39,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)selectAudioTrack:(int)streamIndex;
 /// Latest frame due at the audio clock (NV12, IOSurface when
 /// hardware decoded). Main thread, non-blocking.
-- (nullable CVPixelBufferRef)nextPanoramaFrame CF_RETURNS_NOT_RETAINED;
+- (nullable CVPixelBufferRef)nextPanoramaFrame CF_RETURNS_RETAINED;
 - (void)teardown;
 
 @end

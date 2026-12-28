@@ -937,6 +937,21 @@ struct PlayerView: View {
                 }
                 // Zoomed picture: one-finger drag pans it
                 // (scrub/brightness/volume return at 1x).
+                // BUT a drag starting in the bottom
+                // controls strip (progress bar area)
+                // must scrub, never pan (device
+                // 2026-12-28: after pinch zoom the
+                // progress bar was unusable, drags
+                // panned the picture). The progress
+                // bar's own high-priority gesture does
+                // the scrub; the gesture layer stands
+                // down for that strip entirely.
+                if !vrEnabled, zoomScale > 1.01,
+                   ZoomMath.isControlsZone(
+                       start: start, viewSize: viewSize) {
+                    if ended { zoomPanAnchorOffset = nil }
+                    return
+                }
                 if !vrEnabled, zoomScale > 1.01 {
                     if zoomPanAnchorOffset == nil {
                         zoomPanAnchorOffset = zoomOffset
@@ -1313,7 +1328,7 @@ struct PlayerView: View {
             }
             .frame(height: 24)
             .contentShape(Rectangle())
-            .gesture(
+            .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         let fraction = min(max(
@@ -2537,6 +2552,16 @@ enum ZoomMath {
 
     static func clampedScale(_ scale: CGFloat) -> CGFloat {
         min(max(scale, minScale), maxScale)
+    }
+
+    /// Bottom controls strip (progress bar + buttons):
+    /// drags starting here belong to the controls,
+    /// never to zoom pan. 150pt covers progress bar,
+    /// button row and safe-area padding on phone/iPad.
+    static func isControlsZone(start: CGPoint,
+                               viewSize: CGSize) -> Bool {
+        viewSize.height > 0
+            && start.y > viewSize.height - 150
     }
 
     /// Keep the enlarged picture covering the view:

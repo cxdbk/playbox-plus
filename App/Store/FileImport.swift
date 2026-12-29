@@ -376,6 +376,51 @@ final class FileImportCoordinator: ObservableObject {
     }
 }
 
+/// Picker type-list hygiene, shared by the asCopy
+/// import picker and the asCopy=false mount picker.
+/// UTType(filenameExtension:) fabricates a dyn.*
+/// dynamic type for any extension with no declared
+/// type (m2ts was one before its imported
+/// declaration landed in Info.plist); a dynamic
+/// type in UIDocumentPickerViewController's list
+/// matches nothing on disk and can poison the
+/// whole pick — files greyed out / 打开 does
+/// nothing. Drop dynamic types, dedupe, and log
+/// what was dropped so a future undeclared
+/// extension is visible in the log instead of
+/// silently breaking selection.
+enum DocumentPickerTypes {
+    static func sanitized(
+        _ types: [UTType],
+        fallback: [UTType],
+        context: String) -> [UTType] {
+        var seen = Set<String>()
+        var kept: [UTType] = []
+        var dropped: [String] = []
+        for type in types {
+            if type.isDynamic
+                || type.identifier.hasPrefix("dyn.") {
+                dropped.append(type.identifier)
+                continue
+            }
+            if seen.insert(type.identifier).inserted {
+                kept.append(type)
+            }
+        }
+        if !dropped.isEmpty {
+            AppLog.log(
+                "\(context) picker dropped dynamic "
+                + "type(s): "
+                + dropped.joined(separator: ",")
+                + " (undeclared extension — declare "
+                + "it in Info.plist UTImportedType"
+                + "Declarations)",
+                category: "files", level: .warning)
+        }
+        return kept.isEmpty ? fallback : kept
+    }
+}
+
 /// UIKit 文档选择器（asCopy: true），从最上层 VC 呈现。
 /// 仿 FolderPickerPresenter：强持有 picker 防回调被吃，
 /// 交互下滑关闭也释放 pending，呈现失败给可见错误。
@@ -407,6 +452,9 @@ final class DocumentPickerPresenter: NSObject,
             return
         }
         self.completion = completion
+        let types = DocumentPickerTypes.sanitized(
+            types, fallback: [.data],
+            context: "import")
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: types,
             asCopy: true)

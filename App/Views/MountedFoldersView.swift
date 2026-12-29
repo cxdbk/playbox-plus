@@ -1,3 +1,4 @@
+import Security
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -72,6 +73,15 @@ enum FolderPickerPresenter {
     /// never blocks later taps.
     private static var retainedDelegate:
         FolderPickerDelegate?
+    /// The picker itself is also strongly held
+    /// until its delegate fires. UIDocumentPicker-
+    /// ViewController's delegate is weak and the
+    /// presenting VC only retains it while it is
+    /// in the presentation chain; holding both
+    /// sides here means neither can deallocate
+    /// mid-pick and eat the 打开 callback.
+    private static var retainedPicker:
+        UIDocumentPickerViewController?
 
     static func present(folderOnly: Bool = true,
                         completion: @escaping (Result)
@@ -83,13 +93,32 @@ enum FolderPickerPresenter {
         // container types iOS has no system UTType
         // for (declared as imported types in
         // Info.plist) so mkv/rmvb/flv are selectable.
+        // Explicit identifiers only — never
+        // UTType(filenameExtension:), which mints a
+        // dyn.* dynamic type for any extension with
+        // no declared type (m2ts, before its imported
+        // declaration) and can poison the pick.
+        // UTType(_:) returns nil for an identifier
+        // with no active declaration, so a missing
+        // Info.plist declaration drops that one type
+        // instead of breaking selection; sanitized()
+        // is the second line of defence.
         let mediaTypes: [UTType] =
-            [.movie, .video, .audiovisualContent, .audio]
-            + ["mkv", "webm", "flv", "wmv", "rmvb",
-               "rm", "ts", "m2ts", "avi"]
-                .compactMap { UTType(filenameExtension: $0) }
-        let types: [UTType] = folderOnly
-            ? [.folder] : mediaTypes
+            [.movie, .video, .audiovisualContent,
+             .audio, .avi, .mpeg2TransportStream]
+            + ["org.matroska.mkv",
+               "org.webmproject.webm",
+               "com.adobe.flash.video",
+               "com.microsoft.windows-media-wmv",
+               "com.real.realmedia",
+               "org.xiph.flac"]
+                .compactMap { UTType($0) }
+        let types: [UTType] = DocumentPickerTypes
+            .sanitized(
+                folderOnly ? [.folder] : mediaTypes,
+                fallback: folderOnly
+                    ? [.folder] : [.movie],
+                context: "mount")
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: types,
             asCopy: false)
@@ -110,6 +139,13 @@ enum FolderPickerPresenter {
             + types.map(\.identifier)
                 .joined(separator: ","),
             category: "files")
+        // The in-place grant is minted against this
+        // build's signing identity; log what the
+        // re-signed bundle actually carries so a
+        // refused grant can be told apart from a
+        // picker/declaration problem (see
+        // SigningDiagnostics).
+        SigningDiagnostics.logOnce()
         guard let top = topViewController(),
               !(top is UIDocumentPickerViewController)
         else {
@@ -121,11 +157,15 @@ enum FolderPickerPresenter {
             folderOnly: folderOnly) { result in
             DispatchQueue.main.async {
                 retainedDelegate = nil
+                retainedPicker = nil
             }
             completion(result)
         }
         retainedDelegate = delegate
+        retainedPicker = picker
         picker.delegate = delegate
+        picker.presentationController?.delegate =
+            delegate
         // Synchronous present, exactly like the
         // working Audio Edit import picker; the
         // system dismisses the picker itself on
@@ -154,7 +194,8 @@ enum FolderPickerPresenter {
 }
 
 private final class FolderPickerDelegate: NSObject,
-    UIDocumentPickerDelegate {
+    UIDocumentPickerDelegate,
+    UIAdaptivePresentationControllerDelegate {
     private let folderOnly: Bool
     private let presentedAt = Date()
     private let completion: (FolderPickerPresenter.Result)
@@ -207,6 +248,130 @@ private final class FolderPickerDelegate: NSObject,
             + "openSeconds=\(openSeconds)",
             category: "files", level: .warning)
         completion(.cancelled)
+    }
+
+    /// Swipe-dismiss: neither picker delegate
+    /// method fires, so without this the retained
+    /// picker/delegate would linger until the next
+    /// presentation replaced them. Programmatic
+    /// dismissal after pick/cancel does not call
+    /// this, and `finished` guards the race anyway.
+    func presentationControllerDidDismiss(
+        _ presentationController:
+            UIPresentationController) {
+        guard !finished else { return }
+        finished = true
+        AppLog.log(
+            "folder picker swipe-dismissed "
+            + "folderOnly=\(folderOnly) "
+            + "openSeconds=\(openSeconds)",
+            category: "files")
+        completion(.cancelled)
+    }
+}
+
+/// One-shot signing/permission diagnostic for the
+/// mount grant. This app ships unsigned and is
+/// re-signed on device (lssign), so what matters
+/// for the asCopy=false grant is what the
+/// re-signing actually produced: team, signing
+/// identifier, entitlements present, provisioning
+/// profile present, and the Info.plist document
+/// declarations. There is no entitlement that
+/// grants Files access — the picker grant is
+/// bound to the signing identity — so if 打开
+/// still closes without a pick while this log
+/// shows inPlace=true, declared folder/video
+/// types and no dynamic picker types, the
+/// refusal is in grant minting for that signing
+/// identity (e.g. entitlements stripped or an
+/// application-identifier that does not match
+/// the bundle id), not in app code. Keys and
+/// presence only; no certificate or profile
+/// contents are logged.
+enum SigningDiagnostics {
+    private static var logged = false
+
+    static func logOnce() {
+        guard !logged else { return }
+        logged = true
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"]
+            as? String ?? "?"
+        let build = info?["CFBundleVersion"]
+            as? String ?? "?"
+        let inPlace = info?[
+            "LSSupportsOpeningDocumentsInPlace"]
+            as? Bool ?? false
+        let fileSharing = info?["UIFileSharingEnabled"]
+            as? Bool ?? false
+        let docTypes = (info?["CFBundleDocumentTypes"]
+            as? [[String: Any]] ?? []).map { entry in
+            let name = entry["CFBundleTypeName"]
+                as? String ?? "?"
+            let role = entry["CFBundleTypeRole"]
+                as? String ?? "MISSING"
+            let types = (entry["LSItemContentTypes"]
+                as? [String] ?? [])
+                .joined(separator: "+")
+            return "\(name):\(role):\(types)"
+        }.joined(separator: " | ")
+        let provision = Bundle.main.path(
+            forResource: "embedded",
+            ofType: "mobileprovision") != nil
+
+        var team = "?"
+        var signingID = "?"
+        var entitlementKeys = "unavailable"
+        var appID = "missing"
+        var code: SecCode?
+        if SecCodeCopySelf([], &code) == errSecSuccess,
+           let code {
+            var rawInfo: CFDictionary?
+            let flags = SecCSFlags(
+                rawValue: kSecCSSigningInformation)
+            if SecCodeCopySigningInformation(
+                code, flags, &rawInfo)
+                == errSecSuccess,
+               let dict = rawInfo as NSDictionary? {
+                team = dict.object(
+                    forKey: kSecCodeInfoTeamIdentifier)
+                    as? String ?? "none"
+                signingID = dict.object(
+                    forKey: kSecCodeInfoIdentifier)
+                    as? String ?? "none"
+                if let entitlements = dict.object(
+                    forKey:
+                        kSecCodeInfoEntitlementsDict)
+                    as? NSDictionary {
+                    entitlementKeys = entitlements
+                        .allKeys
+                        .compactMap { $0 as? String }
+                        .sorted()
+                        .joined(separator: ",")
+                    if let value = entitlements.object(
+                        forKey:
+                            "application-identifier")
+                        as? String {
+                        appID = value
+                    }
+                } else {
+                    entitlementKeys = "none"
+                }
+            }
+        }
+        AppLog.log(
+            "signing diag: version=\(version) "
+            + "build=\(build) bundle="
+            + (Bundle.main.bundleIdentifier ?? "?")
+            + " inPlace=\(inPlace) "
+            + "fileSharing=\(fileSharing) "
+            + "provision=\(provision) "
+            + "team=\(team) signingID=\(signingID) "
+            + "appID=\(appID) "
+            + "entitlements=[\(entitlementKeys)] "
+            + "docTypes=[\(docTypes)]",
+            category: "files")
     }
 }
 

@@ -2346,6 +2346,57 @@ struct PosterImage: View {
         return cache
     }()
 
+    /// One load attempt. `original` is the cover URL
+    /// the cell asked for (cache key + log identity);
+    /// a proxy attempt fetches `url` (the backend
+    /// /api/javdb/cover endpoint) instead.
+    private struct Candidate {
+        let url: URL
+        let referer: String?
+        let viaProxy: Bool
+        let original: URL
+    }
+
+    /// JavDB covers live on *.jdbstatic.com and the
+    /// CDN 403s the app's direct requests on some
+    /// nodes (device report: JavDB 封面加载不出来）.
+    /// For javdb/ltx those covers retry through the
+    /// backend cover proxy after direct attempts fail.
+    static func isJDBStatic(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased()
+        else { return false }
+        return host == "jdbstatic.com"
+            || host.hasSuffix(".jdbstatic.com")
+    }
+
+    private static func proxyURL(
+        for original: URL) -> URL? {
+        var comps = URLComponents(
+            string: AdminBackend.baseURLString
+                + "/api/javdb/cover")
+        comps?.queryItems = [URLQueryItem(
+            name: "url", value: original.absoluteString)]
+        return comps?.url
+    }
+
+    /// Failure logs are deduped per cover+stage: a
+    /// grid re-render must not flood the log with the
+    /// same 403 for every cell.
+    private static let logLock = NSLock()
+    private static var loggedKeys = Set<String>()
+    private static func logOnce(
+        _ key: String, _ message: String,
+        level: AppLogLevel = .warning) {
+        logLock.lock()
+        if loggedKeys.count > 500 { loggedKeys.removeAll() }
+        let inserted = loggedKeys.insert(key).inserted
+        logLock.unlock()
+        if inserted {
+            AppLog.log(message, category: "sources",
+                       level: level)
+        }
+    }
+
     static func referer(for video: SourceVideo) -> String? {
         switch video.sourceKind {
         case "huangguo": return "https://huangguoai.io/"
@@ -2416,44 +2467,112 @@ struct PosterImage: View {
             // on some nodes (LTX device report): try
             // the source referer, the cover owner's
             // referer, then no referer, per image.
-            var candidates: [(URL, String?)] = []
+            // javdb/ltx jdbstatic covers additionally
+            // retry through the backend cover proxy
+            // (/api/javdb/cover) after direct attempts
+            // fail — the CDN 403s direct app requests
+            // on the user's node (device report).
+            let proxyEligible = video.sourceKind == "ltx"
+                || video.sourceKind == "javdb"
+            var candidates: [Candidate] = []
             for url in Self.imageURLs(
                 video: video,
                 previewFirst: previewFirst) {
-                candidates.append(
-                    (url, Self.referer(for: video)))
-                if video.sourceKind == "ltx"
-                    || video.sourceKind == "javdb" {
-                    candidates.append(
-                        (url, "https://javdb.com/"))
-                    candidates.append((url, nil))
+                candidates.append(Candidate(
+                    url: url,
+                    referer: Self.referer(for: video),
+                    viaProxy: false, original: url))
+                if proxyEligible {
+                    candidates.append(Candidate(
+                        url: url,
+                        referer: "https://javdb.com/",
+                        viaProxy: false, original: url))
+                    candidates.append(Candidate(
+                        url: url, referer: nil,
+                        viaProxy: false, original: url))
+                    if Self.isJDBStatic(url),
+                       let proxy = Self.proxyURL(for: url) {
+                        candidates.append(Candidate(
+                            url: proxy, referer: nil,
+                            viaProxy: true, original: url))
+                    }
                 } else {
-                    candidates.append((url, nil))
+                    candidates.append(Candidate(
+                        url: url, referer: nil,
+                        viaProxy: false, original: url))
                 }
             }
-            for (url, referer) in candidates {
-                let key = url.absoluteString as NSString
+            var directFailures: [String: [String]] = [:]
+            for candidate in candidates {
+                let key = candidate.original
+                    .absoluteString as NSString
                 if let cached = Self.cache
                     .object(forKey: key) {
                     image = cached
                     return
                 }
-                if let loaded = await Self.load(
-                    url, referer: referer) {
+                let original = candidate.original
+                    .absoluteString
+                if candidate.viaProxy,
+                   let failures = directFailures[original],
+                   !failures.isEmpty {
+                    Self.logOnce(
+                        "direct|\(original)",
+                        "poster cover direct failed "
+                        + "source=\(video.sourceKind) "
+                        + "url=\(original) "
+                        + "attempts=\(failures.count) "
+                        + "last=\(failures.last ?? "") "
+                        + "-> backend proxy")
+                }
+                let result = await Self.load(candidate)
+                if let loaded = result.image {
+                    if candidate.viaProxy {
+                        Self.logOnce(
+                            "proxy-ok|\(original)",
+                            "poster cover via backend "
+                            + "proxy ok "
+                            + "source=\(video.sourceKind) "
+                            + "url=\(original)",
+                            level: .info)
+                    }
                     Self.cache.setObject(
                         loaded, forKey: key)
                     image = loaded
                     return
                 }
+                let failure = result.failure ?? "unknown"
+                if candidate.viaProxy {
+                    Self.logOnce(
+                        "proxy|\(original)",
+                        "poster cover proxy failed "
+                        + "source=\(video.sourceKind) "
+                        + "url=\(original) "
+                        + "error=\(failure)")
+                } else if proxyEligible,
+                          Self.isJDBStatic(
+                            candidate.original) {
+                    directFailures[original, default: []]
+                        .append(failure)
+                }
             }
         }
     }
 
-    private static func load(_ url: URL,
-                             referer: String?) async
-        -> UIImage? {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+    /// Returns the decoded thumbnail, or a short
+    /// failure reason for the cover log (http_403,
+    /// http_502:upstream_403 from the backend proxy,
+    /// network:…, decode_failed_bytes=…).
+    private static func load(_ candidate: Candidate)
+        async -> (image: UIImage?, failure: String?) {
+        var request = URLRequest(url: candidate.url)
+        // Direct jdbstatic attempts fail fast so the
+        // proxy retry is not stuck behind three 15s
+        // timeouts; the proxy itself rotates Referers
+        // server-side and needs the longer budget.
+        request.timeoutInterval = candidate.viaProxy
+            ? 25
+            : (isJDBStatic(candidate.original) ? 8 : 15)
         request.setValue(
             SiteCookieStore.browserUA,
             forHTTPHeaderField: "User-Agent")
@@ -2463,22 +2582,51 @@ struct PosterImage: View {
         request.setValue("zh-CN,zh;q=0.9,en;q=0.8",
                          forHTTPHeaderField:
                             "Accept-Language")
-        if let host = url.host,
+        // Site cookies go to the site only, never to
+        // the backend proxy.
+        if !candidate.viaProxy,
+           let host = candidate.url.host,
            let cookie = SiteCookieStore
                .savedHeader(host: host) {
             request.setValue(cookie,
                              forHTTPHeaderField: "Cookie")
         }
-        if let referer {
+        if let referer = candidate.referer {
             request.setValue(referer,
                              forHTTPHeaderField: "Referer")
         }
-        guard let (data, response) = try? await URLSession
-            .shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode
-                ?? 200 == 200
-        else { return nil }
-        return await Task.detached(priority: .utility) {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession
+                .shared.data(for: request)
+        } catch {
+            return (nil, "network:"
+                + error.localizedDescription)
+        }
+        let status = (response as? HTTPURLResponse)?
+            .statusCode ?? 200
+        guard status == 200 else {
+            // Backend proxy failures carry a category
+            // (upstream_403 / not_image / …); surface
+            // it in the log instead of a bare 502.
+            var reason = "http_\(status)"
+            if candidate.viaProxy,
+               let obj = try? JSONSerialization
+                   .jsonObject(with: data)
+                   as? [String: Any],
+               let category = obj["category"]
+                   as? String {
+                reason += ":\(category)"
+                if let upstream = obj["upstream_status"]
+                    as? Int, upstream != 0 {
+                    reason += "(\(upstream))"
+                }
+            }
+            return (nil, reason)
+        }
+        let decoded = await Task.detached(
+            priority: .utility) { () -> UIImage? in
             let plain = isImage(data)
                 ? data : (decryptCover(data) ?? data)
             guard let source = CGImageSourceCreateWithData(
@@ -2495,6 +2643,11 @@ struct PosterImage: View {
             else { return nil }
             return UIImage(cgImage: cg)
         }.value
+        guard let decoded else {
+            return (nil,
+                    "decode_failed_bytes=\(data.count)")
+        }
+        return (decoded, nil)
     }
 
     private static func isImage(_ data: Data) -> Bool {

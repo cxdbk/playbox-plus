@@ -183,6 +183,72 @@ def classify_javdb_page(status, body):
         return "normal"
     return "no_content"
 
+# ---- JavDB cover image proxy (/api/javdb/cover) ----
+# Device report: JavDB list pages load via the backend
+# proxy but covers (c0.jdbstatic.com/covers/...) fail
+# direct from the phone — the CDN answers 403 to the
+# app's direct requests (hotlink / node dependent).
+# The app retries jdbstatic covers through here; the
+# server fetches with a rotating JavDB mirror Referer
+# (same rotation as /api/javdb/page) and only serves
+# bytes that pass an image magic check. Strict
+# whitelist: https, *.jdbstatic.com, /covers/ or
+# /thumbs/ paths only — this is not a general proxy.
+COVER_MAX_BYTES = 5 * 1024 * 1024
+COVER_CACHE_TTL = 6 * 3600
+COVER_NEG_TTL = 60        # remember failures briefly
+COVER_CACHE_MAX = 300     # entries
+COVER_CACHE_BYTES = 64 * 1024 * 1024
+COVER_CACHE = {}          # url -> (ts, body, ctype)
+COVER_NEG = {}            # url -> (ts, category, status)
+COVER_LOCK = threading.Lock()
+COVER_SEM = threading.BoundedSemaphore(16)
+_COVER_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)*jdbstatic\.com$")
+_COVER_PATH_RE = re.compile(
+    r"^/(?:covers|thumbs)/[A-Za-z0-9._~%/-]+$")
+_COVER_QUERY_RE = re.compile(r"^[A-Za-z0-9._~%&=+-]{0,200}$")
+_COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp",
+               ".gif", ".avif")
+
+def validate_cover_url(raw):
+    """Normalized cover URL or None if not whitelisted."""
+    text = str(raw or "").strip()
+    if not text or len(text) > 600: return None
+    try:
+        u = urlparse(text)
+        port = u.port
+    except Exception:
+        return None
+    host = (u.hostname or "").lower()
+    if u.scheme != "https" or u.username or u.password:
+        return None
+    if port not in (None, 443): return None
+    if not _COVER_HOST_RE.match(host): return None
+    if not _COVER_PATH_RE.match(u.path): return None
+    if ".." in u.path.split("/"): return None
+    if not u.path.lower().endswith(_COVER_EXTS):
+        return None
+    if u.query and not _COVER_QUERY_RE.match(u.query):
+        return None
+    out = "https://" + host + u.path
+    if u.query: out += "?" + u.query
+    return out
+
+def image_magic_ctype(body):
+    """Content-Type from magic bytes, or None."""
+    if len(body) < 12: return None
+    if body[:3] == b"\xff\xd8\xff": return "image/jpeg"
+    if body[:8] == b"\x89PNG\r\n\x1a\n": return "image/png"
+    if body[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if body[:4] == b"RIFF" and body[8:12] == b"WEBP":
+        return "image/webp"
+    if body[4:8] == b"ftyp" and body[8:12] in (
+            b"avif", b"avis", b"heic", b"heix",
+            b"mif1", b"msf1"):
+        return "image/avif"
+    return None
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send_body(self, code, body, ctype="text/html; charset=utf-8", extra=None):
@@ -239,6 +305,7 @@ class H(BaseHTTPRequestHandler):
             src = [s for s in sorted(d["sources"], key=lambda x: x.get("sort", 0)) if s.get("enabled")]
             return self.json(200, {"ok": True, "sources": src, "updated": d.get("updated", 0)})
         if p == "/api/javdb/page": return self.javdb_page(q)
+        if p == "/api/javdb/cover": return self.javdb_cover(q)
         if p == "/api/announcements":
             ann = [a for a in d["announcements"] if a.get("enabled")]
             return self.json(200, {"ok": True, "announcements": ann})
@@ -348,6 +415,152 @@ class H(BaseHTTPRequestHandler):
                                 "category": category,
                                 "upstream_status": worst[2] if worst else 0,
                                 "tried": tried})
+
+    # JavDB cover proxy: fetch a whitelisted jdbstatic
+    # cover/thumbnail with rotating mirror Referers.
+    # Only magic-verified image bytes are cached/served;
+    # failures answer 502 with the category (e.g.
+    # upstream_403 when the CDN blocks this server too)
+    # so the app log shows the real reason.
+    def javdb_cover(self, q):
+        url = validate_cover_url((q.get("url") or [""])[0])
+        if not url:
+            return self.json(400, {"ok": False,
+                                   "error": "bad cover url"})
+        ip = self.headers.get("CF-Connecting-IP") \
+            or self.client_address[0]
+        now = time.time()
+        # A poster grid bursts dozens of covers at once;
+        # the cap is abuse protection, not pacing.
+        RATE.setdefault("javdbcover:"+ip, [])
+        RATE["javdbcover:"+ip] = [
+            t for t in RATE["javdbcover:"+ip]
+            if now-t < 60]
+        if len(RATE["javdbcover:"+ip]) >= 300:
+            return self.json(429, {"ok": False,
+                                   "error": "too many"})
+        RATE["javdbcover:"+ip].append(now)
+        with COVER_LOCK:
+            hit = COVER_CACHE.get(url)
+            neg = COVER_NEG.get(url)
+        if hit and now-hit[0] < COVER_CACHE_TTL:
+            return self.send_body(
+                200, hit[1], hit[2], extra={
+                    "Cache-Control":
+                        "public, max-age=86400",
+                    "X-PlayBox-Cover-Cache": "hit"})
+        if neg and now-neg[0] < COVER_NEG_TTL:
+            return self.json(502, {
+                "ok": False, "error": neg[1],
+                "category": neg[1],
+                "upstream_status": neg[2],
+                "cached_failure": True})
+        if not _public_host(urlparse(url).hostname):
+            return self.json(502, {
+                "ok": False, "error": "unreachable",
+                "category": "unreachable",
+                "upstream_status": 0})
+        if not COVER_SEM.acquire(timeout=5):
+            return self.json(503, {"ok": False,
+                                   "error": "busy",
+                                   "category": "busy"})
+        try:
+            return self._javdb_cover_fetch(url)
+        finally:
+            COVER_SEM.release()
+
+    def _javdb_cover_fetch(self, url):
+        deadline = time.time() + 18  # app waits 25s
+        referers = ["https://"+h+"/" for h in
+                    javdb_upstream_hosts(load())]
+        tried, category, status = [], "unreachable", 0
+        opener = urllib.request.build_opener(_NoRedirect)
+        for referer in referers:
+            if deadline - time.time() <= 1: break
+            tried.append(urlparse(referer).hostname)
+            cur = url
+            for _hop in range(4):  # redirects stay whitelisted
+                remaining = deadline - time.time()
+                if remaining <= 1: break
+                req = urllib.request.Request(cur, headers={
+                    "User-Agent": JAVDB_UA,
+                    "Accept": "image/avif,image/webp,"
+                              "image/*,*/*;q=0.8",
+                    "Accept-Language":
+                        "zh-CN,zh;q=0.9,en;q=0.8",
+                    "Referer": referer,
+                    "Sec-Fetch-Dest": "image",
+                    "Sec-Fetch-Mode": "no-cors",
+                    "Sec-Fetch-Site": "cross-site"})
+                try:
+                    with opener.open(
+                            req,
+                            timeout=min(6, remaining)) as r:
+                        status = r.status
+                        body = r.read(COVER_MAX_BYTES + 1)
+                except urllib.error.HTTPError as e:
+                    status = e.code
+                    loc = e.headers.get("Location") \
+                        if e.headers else None
+                    if status in (301, 302, 303, 307, 308) \
+                            and loc:
+                        nxt = validate_cover_url(
+                            urllib.request.urljoin(cur, loc))
+                        if nxt and _public_host(
+                                urlparse(nxt).hostname):
+                            cur = nxt
+                            continue
+                        category = "bad_redirect"
+                    else:
+                        category = f"upstream_{status}"
+                    break
+                except Exception:
+                    category, status = "unreachable", 0
+                    break
+                if status != 200:
+                    category = f"upstream_{status}"
+                    break
+                if len(body) > COVER_MAX_BYTES:
+                    category = "too_large"
+                    break
+                ctype = image_magic_ctype(body)
+                if not ctype:
+                    # Challenge/placeholder page with a
+                    # 200: try the next Referer, never
+                    # cache or serve it as a cover.
+                    category = "not_image"
+                    break
+                with COVER_LOCK:
+                    COVER_CACHE[url] = (time.time(),
+                                        body, ctype)
+                    COVER_NEG.pop(url, None)
+                    total = sum(len(v[1]) for v in
+                                COVER_CACHE.values())
+                    while COVER_CACHE and (
+                            len(COVER_CACHE)
+                            > COVER_CACHE_MAX
+                            or total > COVER_CACHE_BYTES):
+                        old = min(
+                            COVER_CACHE,
+                            key=lambda k:
+                                COVER_CACHE[k][0])
+                        total -= len(COVER_CACHE[old][1])
+                        del COVER_CACHE[old]
+                return self.send_body(
+                    200, body, ctype, extra={
+                        "Cache-Control":
+                            "public, max-age=86400",
+                        "X-PlayBox-Cover-Cache": "miss",
+                        "X-PlayBox-Cover-Referer":
+                            urlparse(referer).hostname})
+        with COVER_LOCK:
+            COVER_NEG[url] = (time.time(), category, status)
+            if len(COVER_NEG) > 500: COVER_NEG.clear()
+        return self.json(502, {
+            "ok": False, "error": category,
+            "category": category,
+            "upstream_status": status,
+            "tried_referers": tried})
 
     def admin_html(self, d):
         src = ""

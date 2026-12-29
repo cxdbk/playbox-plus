@@ -15,6 +15,8 @@
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>BitTorrent metainfo</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
@@ -25,6 +27,8 @@
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>Source config</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
@@ -70,6 +74,8 @@
 				<string>com.adobe.flash.video</string>
 				<string>com.microsoft.windows-media-wmv</string>
 				<string>com.real.realmedia</string>
+				<string>public.avi</string>
+				<string>public.mpeg-2-transport-stream</string>
 			</array>
 		</dict>
 		<dict>
@@ -82,6 +88,7 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.audio</string>
+				<string>org.xiph.flac</string>
 			</array>
 		</dict>
 	</array>
@@ -267,6 +274,83 @@
 				<array>
 					<string>rmvb</string>
 					<string>rm</string>
+				</array>
+			</dict>
+		</dict>
+		<!-- avi/ts are system-declared (public.avi /
+		     public.mpeg-2-transport-stream) but m2ts
+		     has no system declaration: without the
+		     imported declaration below,
+		     UTType(filenameExtension: "m2ts") mints a
+		     dyn.* dynamic type, and a dynamic type in
+		     the document picker's type list can poison
+		     the whole pick (点打开没反应). Declaring
+		     m2ts/m2t under the transport-stream type
+		     keeps every picker type declared. -->
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.movie</string>
+				<string>public.audiovisual-content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>AVI video</string>
+			<key>UTTypeIdentifier</key>
+			<string>public.avi</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>avi</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>video/x-msvideo</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.movie</string>
+				<string>public.audiovisual-content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>MPEG-2 transport stream</string>
+			<key>UTTypeIdentifier</key>
+			<string>public.mpeg-2-transport-stream</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>ts</string>
+					<string>m2ts</string>
+					<string>m2t</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>video/mp2t</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.audio</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>FLAC audio</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.xiph.flac</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>flac</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>audio/flac</string>
 				</array>
 			</dict>
 		</dict>

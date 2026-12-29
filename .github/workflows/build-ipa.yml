@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Test and build unsigned IPA
@@ -131,3 +134,12 @@ jobs:
           name: PlayBoxPlus-unsigned-ipa
           path: build/PlayBoxPlus-unsigned.ipa
           if-no-files-found: error
+      - name: Publish IPA to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep MARKETING_VERSION project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          BUILD=$(grep CURRENT_PROJECT_VERSION project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG="v$VERSION-$BUILD"
+          cp build/PlayBoxPlus-unsigned.ipa "build/PlayBoxPlus-$VERSION-$BUILD-unsigned.ipa"
+          gh release create "$TAG" "build/PlayBoxPlus-$VERSION-$BUILD-unsigned.ipa" --title "PlayBox+ $VERSION ($BUILD)" --notes "Unsigned IPA, CI run ${{ github.run_number }} self-tests passed." || gh release upload "$TAG" "build/PlayBoxPlus-$VERSION-$BUILD-unsigned.ipa" --clobber

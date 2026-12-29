@@ -2936,10 +2936,31 @@ private struct PanoramaView: UIViewRepresentable {
         /// recycled new one (present-skip froze on it).
         private var frameSequence: Int64 = 0
         /// Presented-frame diagnostics for device
-        /// verification (fps + source size), logged
-        /// once per second while live.
-        private var diagFrames = 0
+        /// verification, logged every 2s while live.
+        /// Counts actual presents in draw(), not new
+        /// texture acquisitions: the old counter only
+        /// incremented when acquireFrame saw a new
+        /// buffer object, so VT surface recycling
+        /// (same object, new frame via sequence) and
+        /// same-buffer re-vends undercounted it — a
+        /// 60fps tier could log "present 19-25fps".
+        private var diagPresents = 0
         private var diagSince: TimeInterval = 0
+        private var diagSeqStart: Int64 = 0
+        /// Last acquired frame's actual format/size,
+        /// for the present diag line.
+        private var lastFrameOSType: OSType = 0
+        private var lastFrameWidth = 0
+        private var lastFrameHeight = 0
+        private var textureOSType: OSType = 0
+        /// Presentation tier last applied to the
+        /// MTKView + backend, and the backend it was
+        /// applied to (a backend swap must re-send
+        /// the tier even when it does not change).
+        private var appliedTier = 0
+        private var appliedTierBackendID: ObjectIdentifier?
+        private var currentTier = 30
+        private var currentSourceFPS: Double = 0
         /// Identity of the pixel buffer `texture` was made
         /// from: taps re-vend the same buffer between
         /// frames (30 fps tap, 60 fps draw, paused), and
@@ -3054,6 +3075,12 @@ private struct PanoramaView: UIViewRepresentable {
                 colorConversion = nil
                 frameSequence = 0
                 textureBufferID = nil
+                textureOSType = 0
+                lastFrameOSType = 0
+                diagPresents = 0
+                diagSince = 0
+                appliedTier = 0
+                appliedTierBackendID = nil
                 retainedCVTexture = nil
                 retainedUVTexture = nil
                 retainedPixelBuffer = nil
@@ -3153,19 +3180,47 @@ private struct PanoramaView: UIViewRepresentable {
             // present 29fps). 60 tier only when the
             // source actually runs >40fps and the device
             // is not hot; thermal still sheds to 20.
+            // Why a tier is not 60 must be readable in
+            // the log: every change logs the source
+            // rate and thermal state it used (a 0/29.97
+            // metadata rate on a 59.94 stream, or
+            // serious thermal, are the two pins).
             let sourceFPS = (backend as? VRBackend)?
                 .videoInfo?.frameRate ?? 0
-            let tier = hot ? 20 : (sourceFPS > 40 ? 60 : 30)
-            view.preferredFramesPerSecond = tier
-            // Link decode to the presentation tier: the
-            // FF VR pipeline thins/skips non-reference
-            // frames to match (59fps source, 30/20 tier)
-            // instead of decoding frames never shown.
-            // Presentation cost itself stays bounded by
-            // the drawable pixel cap below, which is why
-            // the source frame needs no default downscale.
-            (backend as? VRBackend)?
-                .setPresentationFPS(tier)
+            let tier = panoramaPresentTier(
+                sourceFPS: sourceFPS, thermalHot: hot)
+            currentTier = tier
+            currentSourceFPS = sourceFPS
+            let backendID = backend.map {
+                ObjectIdentifier($0)
+            }
+            if tier != appliedTier
+                || backendID != appliedTierBackendID {
+                // Write preferredFramesPerSecond only
+                // on a real change: rewriting it every
+                // draw can reset the display-link
+                // cadence it is meant to set.
+                appliedTier = tier
+                appliedTierBackendID = backendID
+                view.preferredFramesPerSecond = tier
+                // Link decode to the presentation tier:
+                // the FF VR pipeline thins post-decode
+                // to match (59fps source, 30/20 tier)
+                // instead of queueing frames never
+                // shown. Presentation cost itself stays
+                // bounded by the drawable pixel cap
+                // below, which is why the source frame
+                // needs no default downscale.
+                (backend as? VRBackend)?
+                    .setPresentationFPS(tier)
+                AppLog.log(
+                    "VR panorama tier=\(tier) "
+                    + "sourceFPS=\(sourceFPS) "
+                    + "thermal=\(thermal.rawValue) "
+                    + "backend="
+                    + "\(backend.map { String(describing: type(of: $0)) } ?? "none")",
+                    category: "player")
+            }
             let target = panoramaDrawableSize(
                 bounds: view.bounds.size,
                 scale: hot ? scale * 0.66 : scale)
@@ -3281,6 +3336,61 @@ private struct PanoramaView: UIViewRepresentable {
             }
             commandBuffer.present(drawable)
             commandBuffer.commit()
+            logPresentDiagIfDue()
+        }
+
+        /// Present-rate diag: counts committed
+        /// presents (see diagPresents) and names the
+        /// actual frame format. The label always
+        /// carries depth+range (NV12-8V-GPU /
+        /// P010-10V-GPU): a bare "NV12-GPU" line in
+        /// a log predates this negotiation code, i.e.
+        /// a stale binary or an old log segment, not
+        /// a live format decision.
+        private func logPresentDiagIfDue() {
+            guard texture != nil else { return }
+            let now = CACurrentMediaTime()
+            diagPresents += 1
+            if diagSince == 0 {
+                diagSince = now
+                diagSeqStart = frameSequence
+                diagPresents = 0
+                logPresentDiag(fps: nil, now: now)
+                return
+            }
+            guard now - diagSince >= 2 else { return }
+            let fps = Double(diagPresents)
+                / (now - diagSince)
+            logPresentDiag(fps: fps, now: now)
+            diagPresents = 0
+            diagSince = now
+            diagSeqStart = frameSequence
+        }
+
+        private func logPresentDiag(fps: Double?,
+                                    now: TimeInterval) {
+            let backendName = backend.map {
+                String(describing: type(of: $0))
+            } ?? "none"
+            let format = isNV12
+                ? (colorConversion?.label ?? "biplanar?")
+                    + "-GPU"
+                : "BGRA"
+            var diag = "VR panorama "
+            diag += "\(lastFrameWidth)x\(lastFrameHeight) "
+            diag += "\(format) "
+            diag += "ostype='\(panoramaOSTypeFourCC(lastFrameOSType))' "
+            diag += "backend=\(backendName) "
+            diag += "thermal=\(ProcessInfo.processInfo.thermalState.rawValue) "
+            diag += "tier=\(currentTier) "
+            diag += "sourceFPS=\(currentSourceFPS) "
+            diag += "seqDelta=\(frameSequence - diagSeqStart) "
+            if let fps {
+                diag += "present \(Int(fps.rounded()))fps"
+            } else {
+                diag += "present first"
+            }
+            AppLog.log(diag, category: "player")
         }
 
         private struct Uniforms {
@@ -3333,14 +3443,23 @@ private struct PanoramaView: UIViewRepresentable {
             else { return }
             let sequence = (backend as? VRBackend)?
                 .frameSequence ?? 0
+            let bufferOSType =
+                CVPixelBufferGetPixelFormatType(pixelBuffer)
             if texture != nil,
                textureBufferID
-                   == ObjectIdentifier(pixelBuffer) {
-                // Same buffer object: either the same
-                // frame re-vended (skip) or VT recycled
-                // the surface for a new frame (sequence
-                // moved — texture already wraps this
-                // IOSurface, only the present must run).
+                   == ObjectIdentifier(pixelBuffer),
+               textureOSType == bufferOSType {
+                // Same buffer object, same format:
+                // either the same frame re-vended (skip)
+                // or VT recycled the surface for a new
+                // frame (sequence moved — texture
+                // already wraps this IOSurface, only
+                // the present must run). A format change
+                // on a recycled object must fall through
+                // and re-negotiate depth/range/matrix:
+                // keeping the old conversion is exactly
+                // how a P010 surface gets sampled as
+                // 8-bit NV12 (green/purple mosaic).
                 frameSequence = sequence
                 report(.live)
                 return
@@ -3372,8 +3491,9 @@ private struct PanoramaView: UIViewRepresentable {
                 else {
                     AppLog.log(
                         "VR panorama unsupported biplanar "
-                        + "format "
-                        + "\(CVPixelBufferGetPixelFormatType(pixelBuffer))",
+                        + "format ostype='"
+                        + panoramaOSTypeFourCC(bufferOSType)
+                        + "'",
                         category: "player",
                         level: .warning)
                     return
@@ -3422,34 +3542,13 @@ private struct PanoramaView: UIViewRepresentable {
                 retainedCVTexture = cvTexture
                 retainedUVTexture = nil
             }
-            // Diagnostics: presented fps + frame size.
-            diagFrames += 1
-            let diagNow = CACurrentMediaTime()
-            let firstFrame = diagSince == 0
-            if firstFrame { diagSince = diagNow }
-            if firstFrame || diagNow - diagSince >= 2 {
-                let fps = firstFrame ? 0
-                    : Double(diagFrames)
-                        / (diagNow - diagSince)
-                // backend is the non-optional shadow
-                // from acquireFrame's guard above.
-                let backendName = String(
-                    describing: type(of: backend))
-                let thermal = ProcessInfo.processInfo
-                    .thermalState.rawValue
-                let format = isNV12
-                    ? (colorConversion?.label ?? "NV12")
-                        + "-GPU"
-                    : "BGRA"
-                var diag = "VR panorama "
-                diag += "\(width)x\(height) \(format) "
-                diag += "backend=\(backendName) "
-                diag += "thermal=\(thermal) "
-                diag += "present \(Int(fps.rounded()))fps"
-                AppLog.log(diag, category: "player")
-                diagFrames = 0
-                diagSince = diagNow
-            }
+            // Present diag lives in draw() (actual
+            // presents); here only record the actual
+            // format/size it will name.
+            lastFrameOSType = bufferOSType
+            lastFrameWidth = width
+            lastFrameHeight = height
+            textureOSType = bufferOSType
             textureBufferID = ObjectIdentifier(pixelBuffer)
             retainedPixelBuffer = pixelBuffer
             // Release the cache's hold on replaced frames

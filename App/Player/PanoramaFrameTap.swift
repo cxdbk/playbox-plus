@@ -224,6 +224,43 @@ func panoramaColorConversion(
         rowB: row(bU, 0))
 }
 
+/// Printable fourcc for a CVPixelBuffer OSType
+/// ('x420' = P010 video-range, '420v' = NV12
+/// video-range, '420f' = NV12 full-range, 'BGRA').
+/// First-frame diagnostics must name the buffer's
+/// actual format, not the format the pipeline
+/// assumed it asked VideoToolbox for.
+func panoramaOSTypeFourCC(_ pixelFormat: OSType) -> String {
+    let bytes: [UInt8] = [
+        UInt8((pixelFormat >> 24) & 0xff),
+        UInt8((pixelFormat >> 16) & 0xff),
+        UInt8((pixelFormat >> 8) & 0xff),
+        UInt8(pixelFormat & 0xff),
+    ]
+    let printable = bytes.allSatisfy {
+        $0 >= 0x20 && $0 < 0x7f
+    }
+    guard printable else {
+        return String(format: "0x%08x", pixelFormat)
+    }
+    return String(bytes: bytes, encoding: .ascii)
+        ?? String(format: "0x%08x", pixelFormat)
+}
+
+/// Presentation tier (MTKView fps + FF decode
+/// thinning target) for a source rate. 60 only when
+/// the source actually runs faster than 40fps and
+/// the device is not hot; thermal sheds to 20.
+/// A misread source rate (0/29.97 metadata on a
+/// 59.94 stream) therefore pins the tier at 30 —
+/// the tier-change log prints the source rate it
+/// used so that case is visible in a device log.
+func panoramaPresentTier(sourceFPS: Double,
+                         thermalHot: Bool) -> Int {
+    if thermalHot { return 20 }
+    return sourceFPS > 40 ? 60 : 30
+}
+
 /// Cap for panorama tap frames: equirect sources are commonly
 /// 3840x1920 or larger; the SW/vmem conversion and the Metal
 /// upload both scale with pixels, and 2048 wide is already

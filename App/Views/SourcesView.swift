@@ -795,7 +795,16 @@ struct SourceDetailView: View {
                 HStack(alignment: .top, spacing: 14) {
                     Color.clear
                         .frame(width: 104, height: 140)
-                        .overlay { PosterImage(video: video) }
+                        .overlay {
+                            // LTX: list shows the cover,
+                            // detail shows the preview
+                            // shot (device request).
+                            PosterImage(
+                                video: video,
+                                previewFirst:
+                                    video.sourceKind
+                                        == "ltx")
+                        }
                         .background(Color.white.opacity(0.06))
                         .clipShape(RoundedRectangle(
                             cornerRadius: 12))
@@ -2323,6 +2332,12 @@ struct SubtitleSheetView: View {
 /// an image, cache decoded thumbnails.
 struct PosterImage: View {
     let video: SourceVideo
+    /// LTX detail page: show the preview shot
+    /// (posterFallback) ahead of the cover. List
+    /// cells leave this off and, for LTX, never fall
+    /// back to the preview — the grid is covers only
+    /// (device request: 列表封面图，详情预览图）.
+    var previewFirst = false
     @State private var image: UIImage?
 
     private static let cache: NSCache<NSString, UIImage> = {
@@ -2345,17 +2360,39 @@ struct PosterImage: View {
         }
     }
 
-    private var posterURL: URL? {
-        var text = video.poster.trimmingCharacters(
+    private static func url(from raw: String,
+                            video: SourceVideo) -> URL? {
+        var text = raw.trimmingCharacters(
             in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "&amp;", with: "&")
         guard !text.isEmpty else { return nil }
         if text.hasPrefix("//") { text = "https:" + text }
         if text.hasPrefix("/"),
-           let referer = Self.referer(for: video) {
+           let referer = referer(for: video) {
             text = referer.dropLast() + text
         }
         return URL(string: text)
+    }
+
+    /// Image URLs in display order. LTX: cover only
+    /// in lists, preview-then-cover in detail. Other
+    /// sources keep cover-then-fallback everywhere.
+    static func imageURLs(video: SourceVideo,
+                          previewFirst: Bool) -> [URL] {
+        let cover = url(from: video.poster, video: video)
+        let preview = url(from: video.posterFallback,
+                          video: video)
+        let ordered: [URL?]
+        if video.sourceKind == "ltx" {
+            ordered = previewFirst
+                ? [preview, cover] : [cover]
+        } else {
+            ordered = [cover, preview]
+        }
+        var seen = Set<String>()
+        return ordered.compactMap { $0 }.filter {
+            seen.insert($0.absoluteString).inserted
+        }
     }
 
     var body: some View {
@@ -2373,13 +2410,16 @@ struct PosterImage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
-        .task(id: video.poster + video.posterFallback) {
+        .task(id: video.poster + video.posterFallback
+              + (previewFirst ? "|preview" : "|cover")) {
             // Cover host unreachable / hotlink-blocked
-            // on some nodes (LTX device report): try the
-            // source referer, the cover owner's referer,
-            // no referer, then the fallback image.
+            // on some nodes (LTX device report): try
+            // the source referer, the cover owner's
+            // referer, then no referer, per image.
             var candidates: [(URL, String?)] = []
-            if let url = posterURL {
+            for url in Self.imageURLs(
+                video: video,
+                previewFirst: previewFirst) {
                 candidates.append(
                     (url, Self.referer(for: video)))
                 if video.sourceKind == "ltx"
@@ -2387,17 +2427,9 @@ struct PosterImage: View {
                     candidates.append(
                         (url, "https://javdb.com/"))
                     candidates.append((url, nil))
+                } else {
+                    candidates.append((url, nil))
                 }
-            }
-            let fallbackText = video.posterFallback
-                .trimmingCharacters(
-                    in: .whitespacesAndNewlines)
-            if !fallbackText.isEmpty,
-               let fallback = URL(string: fallbackText),
-               fallback != posterURL {
-                candidates.append(
-                    (fallback, Self.referer(for: video)))
-                candidates.append((fallback, nil))
             }
             for (url, referer) in candidates {
                 let key = url.absoluteString as NSString

@@ -192,6 +192,64 @@ final class FileImportCoordinator: ObservableObject {
             store.requestedTab = 0
             return
         }
+        // Folder opened in place from Files
+        // （长按文件夹 → 用 PlayBox+ 打开；public.folder
+        // document type + in-place declaration):
+        // mount it, never feed it to the file
+        // reader. This grant channel bypasses the
+        // document picker, whose asCopy=false grant
+        // iOS refuses on this re-signed build
+        // (picker closes as "cancelled" after 打开）.
+        // A folder the system copied into
+        // Documents/Inbox is a sandbox copy, not a
+        // mount — refuse it instead of dressing the
+        // copy up as the original.
+        let scoped = url
+            .startAccessingSecurityScopedResource()
+        let isDirectory = (try? url.resourceValues(
+            forKeys: [.isDirectoryKey]))?
+            .isDirectory == true
+        if isDirectory {
+            defer {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            AppLog.log(
+                "import folder in-place[\(source)]: "
+                + "\(url.lastPathComponent) "
+                + "scoped=\(scoped)",
+                category: "import")
+            if let documents = FileManager.default.urls(
+                for: .documentDirectory,
+                in: .userDomainMask).first,
+               MountedFolderStore.isSandboxInboxCopy(
+                   url, documents: documents) {
+                AppLog.log(
+                    "import folder refused: sandbox "
+                    + "Inbox copy, not an in-place mount",
+                    category: "import", level: .warning)
+                store.pendingImportMessage =
+                    "收到的是系统拷贝进沙盒的文件夹，不是原地挂载，已拒绝。"
+                    + "请在文件 App 长按文件夹用 PlayBox+ 打开，"
+                    + "或拷贝后回挂载区点「粘贴挂载」。"
+                store.requestedTab = 2
+                return
+            }
+            if let error = MountedFolderStore.shared
+                .add(url: url) {
+                store.pendingImportMessage = error
+            } else {
+                store.pendingImportMessage =
+                    "已挂载文件夹「\(url.lastPathComponent)」，"
+                    + "在任务页挂载区点开播放"
+            }
+            store.requestedTab = 2
+            return
+        }
+        if scoped {
+            url.stopAccessingSecurityScopedResource()
+        }
         if FileImportKind.classify(url) == .media {
             // In-place media open: keep the security
             // scope via a single-file mount so it

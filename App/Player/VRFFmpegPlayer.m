@@ -11,20 +11,115 @@
 #include <libswresample/swresample.h>
 #include <stdatomic.h>
 
+/// Private negotiation hook: get_format learns the
+/// real bit depth from the decoder's format list
+/// (the SPS-derived software formats), which is
+/// authoritative where codecpar->format is not —
+/// containers routinely leave codecpar format
+/// AV_PIX_FMT_NONE (or 8-bit) for HEVC Main10, and
+/// every memory estimate keyed off codecpar then
+/// assumed NV12 for a P010 stream.
+@interface PBVRFFmpegPlayer (PBVRNegotiation)
+- (void)noteNegotiatedBytesPerPixelX2:(int)value;
+@end
+
 static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
                                         const enum AVPixelFormat *fmts) {
+    // Depth from the software formats on offer: a
+    // Main10 SPS offers yuv420p10le/p010le beside
+    // videotoolbox; an 8-bit SPS offers yuv420p/nv12.
+    // This list, not codecpar, decides whether VT
+    // must vend P010 ('x420') or NV12 ('420v').
+    BOOL tenBit = NO;
+    NSMutableString *offered = [NSMutableString string];
+    for (const enum AVPixelFormat *p = fmts;
+         *p != AV_PIX_FMT_NONE; p++) {
+        const char *name = av_get_pix_fmt_name(*p);
+        [offered appendFormat:@"%s%s", offered.length ? "," : "",
+         name ?: "?"];
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
+        if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL) &&
+            desc->comp[0].depth > 8)
+            tenBit = YES;
+    }
+    enum AVPixelFormat swFormat = tenBit
+        ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+    NSLog(@"[PBVR] get_format fmts=%@ sw_pix_fmt=%s "
+          @"pix_fmt=%s profile=%d %dx%d range=%d -> "
+          @"hw sw_format=%s",
+          offered,
+          av_get_pix_fmt_name(ctx->sw_pix_fmt) ?: "?",
+          av_get_pix_fmt_name(ctx->pix_fmt) ?: "?",
+          ctx->profile, ctx->width, ctx->height,
+          ctx->color_range,
+          av_get_pix_fmt_name(swFormat) ?: "?");
     for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
-        if (*p == AV_PIX_FMT_VIDEOTOOLBOX) {
-            // Reuse the device on renegotiation instead
-            // of leaking a new hw context per get_format.
-            if (ctx->hw_device_ctx) return *p;
+        if (*p != AV_PIX_FMT_VIDEOTOOLBOX) continue;
+        if (!ctx->hw_device_ctx) {
             AVBufferRef *dev = NULL;
-            if (av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-                                       NULL, NULL, 0) >= 0) {
-                ctx->hw_device_ctx = dev;
+            if (av_hwdevice_ctx_create(
+                    &dev, AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+                    NULL, NULL, 0) < 0)
+                break; // software fallback below
+            ctx->hw_device_ctx = dev;
+        }
+        // Pin the VT destination format explicitly via
+        // hw_frames_ctx instead of relying on FFmpeg's
+        // videotoolbox_best_pixel_format(sw_pix_fmt)
+        // at hwaccel init: sw_pix_fmt is only as good
+        // as the negotiation that set it, and a stale
+        // NV12 frames context surviving a renegotiation
+        // to Main10 makes VT dither/truncate to NV12
+        // (or, sampled as the wrong depth downstream,
+        // the green/purple mosaic). Reuse the frames
+        // context only when format and size still
+        // match; replace it when they do not.
+        AVHWFramesContext *existing = ctx->hw_frames_ctx
+            ? (AVHWFramesContext *)ctx->hw_frames_ctx->data
+            : NULL;
+        if (existing && existing->sw_format == swFormat &&
+            existing->width == ctx->width &&
+            existing->height == ctx->height) {
+            [(PBVRFFmpegPlayer *)ctx->opaque
+                noteNegotiatedBytesPerPixelX2:tenBit ? 6 : 3];
+            return *p;
+        }
+        AVBufferRef *frames = NULL;
+        int ret = avcodec_get_hw_frames_parameters(
+            ctx, ctx->hw_device_ctx,
+            AV_PIX_FMT_VIDEOTOOLBOX, &frames);
+        if (ret >= 0 && frames) {
+            AVHWFramesContext *hwFrames =
+                (AVHWFramesContext *)frames->data;
+            hwFrames->format = AV_PIX_FMT_VIDEOTOOLBOX;
+            hwFrames->sw_format = swFormat;
+            hwFrames->width = ctx->width;
+            hwFrames->height = ctx->height;
+            ret = av_hwframe_ctx_init(frames);
+            if (ret >= 0) {
+                av_buffer_unref(&ctx->hw_frames_ctx);
+                ctx->hw_frames_ctx = frames;
+                [(PBVRFFmpegPlayer *)ctx->opaque
+                    noteNegotiatedBytesPerPixelX2:
+                        tenBit ? 6 : 3];
+                NSLog(@"[PBVR] get_format hw_frames_ctx "
+                      @"sw_format=%s %dx%d",
+                      av_get_pix_fmt_name(swFormat) ?: "?",
+                      ctx->width, ctx->height);
                 return *p;
             }
+            av_buffer_unref(&frames);
         }
+        // Frames-parameters path unavailable: keep the
+        // device-only route (FFmpeg derives the VT
+        // destination from sw_pix_fmt). The first-frame
+        // OSType log shows what VT actually vended.
+        NSLog(@"[PBVR] get_format hw_frames_parameters "
+              @"failed ret=%d, device-only VT", ret);
+        av_buffer_unref(&ctx->hw_frames_ctx);
+        [(PBVRFFmpegPlayer *)ctx->opaque
+            noteNegotiatedBytesPerPixelX2:tenBit ? 6 : 3];
+        return *p;
     }
     // Software fallback: prefer planar 420 so the NV12 pack
     // below stays a plain plane copy + UV interleave.
@@ -81,6 +176,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     long long _frameSeqCounter;   // decode thread
     long long _currentFrameSeq;   // guarded by _lock
     int _bytesPerPixelX2;         // 3 = NV12, 6 = P010
+    OSType _loggedFrameFormat;    // last first-frame-logged OSType
     // Frame-economy policy (1.8.166). Caps are widths,
     // 0 = no cap; the effective cap is the narrowest
     // nonzero constraint. Guarded by _lock.
@@ -135,7 +231,16 @@ static const NSUInteger kPBVRQueueCap = 2;
         atomic_init(&_playing, false);
         atomic_init(&_buffering, true);
         atomic_init(&_eof, false);
-        atomic_init(&_presentFPS, 30);
+        // Default 60 until the Metal view reports the
+        // real tier: this pipeline is created and
+        // starts decoding while the panorama view is
+        // still bound to the outgoing backend, so a
+        // 30 default thinned (and formerly
+        // skip_nonref'd) a 59.94fps source to 30
+        // during startup, and the tier only corrected
+        // after the swap. syncDrawableSize drops it
+        // to 30/20 when source/thermal require.
+        atomic_init(&_presentFPS, 60);
         _appliedPresentFPS = -1;
         _lastKeptPTS = -1;
         _queueByteCap = 192LL * 1024 * 1024;
@@ -174,6 +279,7 @@ static const NSUInteger kPBVRQueueCap = 2;
 - (long long)framesDecoded { return _framesDecoded; }
 - (long long)framesDropped { return _framesDropped; }
 - (BOOL)hardwareDecoded { return _hardwareDecoded; }
+- (int)presentFPS { return atomic_load(&_presentFPS); }
 - (long long)currentFrameSequence {
     [_lock lock]; long long seq = _currentFrameSeq;
     [_lock unlock]; return seq;
@@ -187,17 +293,42 @@ static const NSUInteger kPBVRQueueCap = 2;
 + (long long)residentBytesWithWidth:(int)width
                              height:(int)height
                              frames:(int)frames {
-    if (width <= 0 || height <= 0 || frames <= 0) return 0;
-    return (long long)width * height * 3 / 2 * frames;
+    return [self residentBytesWithWidth:width
+                                 height:height
+                                 frames:frames
+                       bytesPerPixelX2:3];
+}
+
++ (long long)residentBytesWithWidth:(int)width
+                             height:(int)height
+                             frames:(int)frames
+                   bytesPerPixelX2:(int)bytesPerPixelX2 {
+    if (width <= 0 || height <= 0 || frames <= 0 ||
+        bytesPerPixelX2 <= 0) return 0;
+    return (long long)width * height
+        * bytesPerPixelX2 / 2 * frames;
 }
 
 + (int)scaleCapWithWidth:(int)width
                   height:(int)height
              budgetBytes:(long long)budgetBytes {
+    return [self scaleCapWithWidth:width
+                            height:height
+                       budgetBytes:budgetBytes
+                  bytesPerPixelX2:3
+                    residentFrames:kPBVRResidentFrames];
+}
+
++ (int)scaleCapWithWidth:(int)width
+                  height:(int)height
+             budgetBytes:(long long)budgetBytes
+        bytesPerPixelX2:(int)bytesPerPixelX2
+          residentFrames:(int)residentFrames {
     if (width <= 0 || height <= 0 || budgetBytes <= 0)
         return 0;
     if ([self residentBytesWithWidth:width height:height
-                              frames:kPBVRResidentFrames]
+                              frames:residentFrames
+                    bytesPerPixelX2:bytesPerPixelX2]
             <= budgetBytes)
         return 0; // full source width fits the budget
     const int tiers[] = {4096, 3072, 2048};
@@ -206,7 +337,8 @@ static const NSUInteger kPBVRQueueCap = 2;
         if (cap >= width) continue;
         int th = MAX(2, height * cap / width);
         if ([self residentBytesWithWidth:cap height:th
-                                  frames:kPBVRResidentFrames]
+                                  frames:residentFrames
+                        bytesPerPixelX2:bytesPerPixelX2]
                 <= budgetBytes)
             return cap;
     }
@@ -278,17 +410,38 @@ static int PBVRInterrupt(void *opaque) {
             @"VR画质兜底档：%@，宽度上限%d（源%dx%d）",
             reason, cap, _videoWidth, _videoHeight];
     } else if (_videoWidth > 0) {
+        // Depth-aware estimate with the real resident
+        // count (queue cap + current). The old notice
+        // always used the NV12 formula at 3 frames:
+        // an 8192x4096 P010 stream logged 144MB while
+        // its frames are 96MiB each — the number that
+        // made a 10-bit stream look like NV12 in the
+        // 1.8.171 device log.
+        int resident = [self residentFrameCount];
         long long est = [PBVRFFmpegPlayer
             residentBytesWithWidth:_videoWidth
                             height:_videoHeight
-                            frames:kPBVRResidentFrames];
+                            frames:resident
+                   bytesPerPixelX2:_bytesPerPixelX2];
         _qualityNotice = [NSString stringWithFormat:
-            @"VR原画直采 %dx%d，驻留%d帧预估%.0fMB",
-            _videoWidth, _videoHeight, kPBVRResidentFrames,
-            est / 1048576.0];
+            @"VR原画直采 %dx%d %@，驻留%d帧预估%.0fMB",
+            _videoWidth, _videoHeight,
+            _bytesPerPixelX2 > 3 ? @"P010" : @"NV12",
+            resident, est / 1048576.0];
     }
     NSLog(@"[PBVR] scale cap %d (%@) notice=%@",
           cap, reason, _qualityNotice ?: @"-");
+}
+
+/// Real resident count: queued + current. Large
+/// frames queue only 1 (see queueCap), so an 8K
+/// P010 stream resides 2 frames (~192MiB), not the
+/// 3 the old estimate assumed.
+- (int)residentFrameCount {
+    long long frameBytes = (long long)_videoWidth
+        * _videoHeight * _bytesPerPixelX2 / 2;
+    return frameBytes > 25LL * 1024 * 1024
+        ? 2 : kPBVRResidentFrames;
 }
 
 - (NSUInteger)queueCap {
@@ -302,12 +455,15 @@ static int PBVRInterrupt(void *opaque) {
 }
 
 /// Pre-decode memory budget: estimate resident bytes
-/// (w*h*1.5*3) before the decode loop starts and pick
-/// the width tier up front instead of reacting to a
-/// jetsam. Budget scales with physical memory, clamped
-/// so 8K stays full-width on 4-6GB devices (144MiB est.)
-/// and only low-memory devices / larger sources drop a
-/// tier. Runs once, when dimensions are first known.
+/// at the negotiated depth and real resident count
+/// before the decode loop starts and pick the width
+/// tier up front instead of reacting to a jetsam.
+/// Budget scales with physical memory, clamped
+/// 128-192MiB: 8192x4096 P010 resides 2 frames
+/// (~192MiB), so it stays full-width on 6GB+
+/// devices and drops a tier on 4GB. Re-runs when
+/// get_format / the first frame corrects the depth
+/// codecpar misreported (see noteNegotiated...).
 - (void)computeBudgetForWidth:(int)w height:(int)h {
     if (_budgetDone || w <= 0 || h <= 0) return;
     _budgetDone = YES;
@@ -316,26 +472,52 @@ static int PBVRInterrupt(void *opaque) {
     long long budget = (long long)(phys / 32);
     budget = MAX(128LL * 1024 * 1024,
                  MIN(192LL * 1024 * 1024, budget));
+    long long frameBytes = (long long)w * h
+        * _bytesPerPixelX2 / 2;
+    int resident = frameBytes > 25LL * 1024 * 1024
+        ? 2 : kPBVRResidentFrames;
     [_lock lock];
     _queueByteCap = budget;
-    // scaleCapWithWidth estimates NV12 (1.5B/px); scale
-    // the budget down for P010 (3B/px) so the tier
-    // choice sees the real resident size.
     _budgetCapWidth = [PBVRFFmpegPlayer
         scaleCapWithWidth:w height:h
-              budgetBytes:budget * 3 / _bytesPerPixelX2];
+              budgetBytes:budget
+         bytesPerPixelX2:_bytesPerPixelX2
+           residentFrames:resident];
     [self refreshScaleCapLocked:@"内存预算预估超限"];
     [_lock unlock];
-    long long est = (long long)w * h
-        * _bytesPerPixelX2 / 2 * kPBVRResidentFrames;
-    NSLog(@"[PBVR] budget %dx%d fps%.2f frame%.1fMB "
+    long long est = [PBVRFFmpegPlayer
+        residentBytesWithWidth:w height:h
+                        frames:resident
+              bytesPerPixelX2:_bytesPerPixelX2];
+    NSLog(@"[PBVR] budget %dx%d %@ fps%.2f frame%.1fMB "
           @"resident%d est%.1fMB budget%.1fMB cap%d "
           @"present%d",
-          w, h, _frameRate,
+          w, h, _bytesPerPixelX2 > 3 ? @"P010" : @"NV12",
+          _frameRate,
           (double)w * h * _bytesPerPixelX2 / 2 / 1048576.0,
-          kPBVRResidentFrames, est / 1048576.0,
+          resident, est / 1048576.0,
           budget / 1048576.0, _budgetCapWidth,
           atomic_load(&_presentFPS));
+}
+
+/// get_format negotiated a depth codecpar may have
+/// misreported: adopt it, and if the budget tier was
+/// already chosen under the wrong depth, re-choose
+/// it before frames start queueing at that tier.
+- (void)noteNegotiatedBytesPerPixelX2:(int)value {
+    if (value <= 0 || value == _bytesPerPixelX2) return;
+    NSLog(@"[PBVR] depth corrected bytesPerPixelX2 "
+          @"%d -> %d (%@)", _bytesPerPixelX2, value,
+          value > 3 ? @"P010" : @"NV12");
+    _bytesPerPixelX2 = value;
+    if (_budgetDone && _videoWidth > 0) {
+        _budgetDone = NO;
+        // Force the quality notice to refresh even
+        // when the cap itself does not change.
+        [_lock lock]; _qualityNotice = nil; [_lock unlock];
+        [self computeBudgetForWidth:_videoWidth
+                             height:_videoHeight];
+    }
 }
 
 - (void)memoryWarning {
@@ -411,18 +593,39 @@ static int PBVRInterrupt(void *opaque) {
             (__bridge CFDictionaryRef)attrs, &_scalePool);
         NSLog(@"[PBVR] downscale %dx%d -> %dx%d", w, h, tw, th);
     }
-    if (!_scalePool) return src;
+    if (!_scalePool) {
+        NSLog(@"[PBVR] downscale pool create failed "
+              @"%dx%d -> %dx%d, keeping full width",
+              w, h, tw, th);
+        return src;
+    }
     CVPixelBufferRef dst = NULL;
     if (CVPixelBufferPoolCreatePixelBuffer(
             kCFAllocatorDefault, _scalePool, &dst)
             != kCVReturnSuccess || !dst)
         return src;
     CVBufferPropagateAttachments(src, dst);
-    if (VTPixelTransferSessionTransferImage(
-            _transfer, src, dst) != noErr) {
+    OSStatus transferStatus =
+        VTPixelTransferSessionTransferImage(
+            _transfer, src, dst);
+    if (transferStatus != noErr) {
+        // Silent fallback to the full-width frame hid
+        // whether the P010 transfer path works at
+        // all on device; log it (once per failure is
+        // noisy, but a failing transfer is exactly
+        // the state a device log must show).
+        NSLog(@"[PBVR] downscale transfer failed "
+              @"status=%d %dx%d -> %dx%d, keeping "
+              @"full width",
+              (int)transferStatus, w, h, tw, th);
         CVPixelBufferRelease(dst);
         return src;
     }
+    // Propagate again after the transfer: the
+    // transfer session may stamp its own colour
+    // attachments on dst, and the shader negotiates
+    // matrix/range from dst's attachments.
+    CVBufferPropagateAttachments(src, dst);
     CVPixelBufferRelease(src);
     return dst;
 }
@@ -465,7 +668,16 @@ static int PBVRInterrupt(void *opaque) {
         avcodec_free_context(&ctx); return NULL;
     }
     ctx->thread_count = video ? (stream->codecpar->width >= 6144 ? 1 : 2) : 0; // hw decode: frame threading only piles up 8K surfaces
-    if (video) ctx->get_format = PBVRGetFormat;
+    if (video) {
+        ctx->get_format = PBVRGetFormat;
+        // get_format reports the negotiated depth
+        // back through opaque (see PBVRGetFormat).
+        ctx->opaque = (__bridge void *)self;
+        // Never skip at the decoder: post-decode
+        // thinning + backpressure pace presentation
+        // without touching the reference chain.
+        ctx->skip_frame = AVDISCARD_NONE;
+    }
     if (avcodec_open2(ctx, codec, NULL) < 0) {
         avcodec_free_context(&ctx); return NULL;
     }
@@ -602,21 +814,48 @@ static int PBVRInterrupt(void *opaque) {
     }
     _videoWidth = vs->codecpar->width;
     _videoHeight = vs->codecpar->height;
+    // Source rate drives the presentation tier (60
+    // only above 40fps): try every rate the container
+    // offers before giving up, and log them all — a
+    // 59.94 stream whose metadata reads 0/29.97 pins
+    // the tier at 30 and thins half the frames away.
     AVRational fr = av_guess_frame_rate(_fmt, vs, NULL);
     _frameRate = fr.den ? (double)fr.num / fr.den : 0;
+    if (_frameRate <= 0 && vs->avg_frame_rate.den)
+        _frameRate = av_q2d(vs->avg_frame_rate);
+    if (_frameRate <= 0 && vs->r_frame_rate.den)
+        _frameRate = av_q2d(vs->r_frame_rate);
+    if (_frameRate <= 0 && vs->codecpar->framerate.den)
+        _frameRate = av_q2d(vs->codecpar->framerate);
     const char *cn = avcodec_get_name(vs->codecpar->codec_id);
     _codecName = cn ? @(cn) : nil;
     // Bit depth drives every memory estimate: 10-bit
-    // sources decode to P010 (3B/px), not NV12 (1.5B/px).
+    // sources decode to P010 (3B/px), not NV12
+    // (1.5B/px). codecpar->format is unreliable for
+    // this (containers leave it NONE/8-bit on HEVC
+    // Main10), so also honour the profile; get_format
+    // and the first frame's OSType correct it again
+    // from the SPS / the actual VT surface.
     const AVPixFmtDescriptor *desc =
         av_pix_fmt_desc_get(vs->codecpar->format);
-    if (desc && desc->comp[0].depth > 8)
+    if ((desc && desc->comp[0].depth > 8) ||
+        (vs->codecpar->codec_id == AV_CODEC_ID_HEVC &&
+         vs->codecpar->profile == AV_PROFILE_HEVC_MAIN_10))
         _bytesPerPixelX2 = 6;
-    NSLog(@"[PBVR] source %dx%d pixfmt=%d depth=%d "
+    NSLog(@"[PBVR] source %dx%d codec=%s profile=%d "
+          @"level=%d pixfmt=%s depth=%d assumed=%@ "
+          @"fps=%.2f avg=%d/%d r=%d/%d par=%d/%d "
           @"range=%d primaries=%d trc=%d colorspace=%d",
-          _videoWidth, _videoHeight,
-          vs->codecpar->format,
+          _videoWidth, _videoHeight, cn ?: "?",
+          vs->codecpar->profile, vs->codecpar->level,
+          av_get_pix_fmt_name(vs->codecpar->format) ?: "none",
           desc ? desc->comp[0].depth : 0,
+          _bytesPerPixelX2 > 3 ? @"P010" : @"NV12",
+          _frameRate,
+          vs->avg_frame_rate.num, vs->avg_frame_rate.den,
+          vs->r_frame_rate.num, vs->r_frame_rate.den,
+          vs->codecpar->framerate.num,
+          vs->codecpar->framerate.den,
           vs->codecpar->color_range,
           vs->codecpar->color_primaries,
           vs->codecpar->color_trc,
@@ -673,23 +912,32 @@ static int PBVRInterrupt(void *opaque) {
             seek = [self currentTime];
         }
         if (seek >= 0) { [self doSeek:seek]; nodePlaying = atomic_load(&_playing); }
-        // Presentation-tier decode policy: when the
-        // source rate far exceeds what will be shown
-        // (59.94 -> 30, or -> 20 thermal), tell the
-        // decoder to skip non-reference frames outright
-        // instead of decoding frames presentation will
-        // discard. Reference frames still decode, so
-        // the prediction chain stays intact; post-decode
-        // thinning in handleVideoFrame covers the rest.
+        // Presentation-tier policy: post-decode
+        // thinning in handleVideoFrame only. Decoder
+        // skip_frame=AVDISCARD_NONREF is deliberately
+        // NOT used any more. In the native HEVC
+        // decoder it is designed to be safe (the skip
+        // check runs before hwaccel submission and
+        // only drops pictures nothing references, so
+        // it cannot corrupt the prediction chain, and
+        // post-decode thinning likewise cannot — the
+        // frame is already decoded, just not shown).
+        // But our tier toggles at runtime (60 default
+        // -> 30/20 on thermal, and the startup window
+        // before the panorama view binds), and each
+        // toggle changed which pictures reached the
+        // VT session mid-GOP; with the花屏 hunt open
+        // that variable is not worth the decode saving
+        // while backpressure already paces demux/
+        // decode to consumption. Revisit only with a
+        // verified-clean format path.
         int presentFPS = atomic_load(&_presentFPS);
         if (_vctx && presentFPS != _appliedPresentFPS) {
             _appliedPresentFPS = presentFPS;
-            BOOL thin = _frameRate > presentFPS * 1.4;
-            _vctx->skip_frame = thin
-                ? AVDISCARD_NONREF : AVDISCARD_NONE;
             NSLog(@"[PBVR] present %dfps source %.2ffps "
-                  @"skipNonRef=%d",
-                  presentFPS, _frameRate, thin);
+                  @"skipNonRef=0 thinPostDecode=%d",
+                  presentFPS, _frameRate,
+                  _frameRate > presentFPS * 1.4);
         }
         double clock = [self currentTime];
         [_lock lock];
@@ -791,6 +1039,172 @@ static int PBVRInterrupt(void *opaque) {
     return ts * av_q2d(_fmt->streams[index]->time_base);
 }
 
+static NSString *PBVRFourCC(OSType type) {
+    char buf[5] = {
+        (char)((type >> 24) & 0xff),
+        (char)((type >> 16) & 0xff),
+        (char)((type >> 8) & 0xff),
+        (char)(type & 0xff), 0 };
+    for (int i = 0; i < 4; i++)
+        if (buf[i] < 0x20 || buf[i] >= 0x7f)
+            return [NSString stringWithFormat:
+                @"0x%08x", (unsigned)type];
+    return @(buf);
+}
+
+/// Depth implied by a biplanar OSType, 0 when the
+/// format is not one the panorama shader samples.
+static int PBVRDepthForOSType(OSType type) {
+    switch (type) {
+    case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+    case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+        return 8;
+    case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+    case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+        return 10;
+    default:
+        return 0;
+    }
+}
+
+/// Stamp colour attachments the shader negotiates
+/// from (matrix/primaries/transfer) when VT/FFmpeg
+/// left them off the surface: untagged, the shader
+/// defaults to BT.709, which colour-shifts a
+/// BT.2020 source. Existing attachments win.
+- (void)stampColorAttachments:(CVPixelBufferRef)buffer {
+    if (!_vctx) return;
+    CFStringRef matrix = NULL, primaries = NULL,
+                transfer = NULL;
+    switch (_vctx->colorspace) {
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+        break;
+    case AVCOL_SPC_BT709:
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+        break;
+    case AVCOL_SPC_SMPTE170M:
+    case AVCOL_SPC_BT470BG:
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+        break;
+    default: break;
+    }
+    switch (_vctx->color_primaries) {
+    case AVCOL_PRI_BT2020:
+        primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
+        break;
+    case AVCOL_PRI_BT709:
+        primaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
+        break;
+    case AVCOL_PRI_SMPTE432:
+        primaries = kCVImageBufferColorPrimaries_P3_D65;
+        break;
+    default: break;
+    }
+    switch (_vctx->color_trc) {
+    case AVCOL_TRC_SMPTE2084:
+        transfer =
+            kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ;
+        break;
+    case AVCOL_TRC_ARIB_STD_B67:
+        transfer =
+            kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        break;
+    case AVCOL_TRC_BT709:
+        transfer =
+            kCVImageBufferTransferFunction_ITU_R_709_2;
+        break;
+    case AVCOL_TRC_IEC61966_2_1:
+        transfer = kCVImageBufferTransferFunction_sRGB;
+        break;
+    default: break;
+    }
+    struct { CFStringRef key; CFStringRef value; } stamps[] = {
+        { kCVImageBufferYCbCrMatrixKey, matrix },
+        { kCVImageBufferColorPrimariesKey, primaries },
+        { kCVImageBufferTransferFunctionKey, transfer },
+    };
+    for (int i = 0; i < 3; i++) {
+        if (!stamps[i].value) continue;
+        CFTypeRef existing = CVBufferCopyAttachment(
+            buffer, stamps[i].key, NULL);
+        if (existing) { CFRelease(existing); continue; }
+        CVBufferSetAttachment(buffer, stamps[i].key,
+                              stamps[i].value,
+                              kCVAttachmentMode_ShouldPropagate);
+    }
+}
+
+/// First frame (and any later format change): log
+/// what the decoder actually vended — OSType,
+/// plane strides, depth, colour attachments — not
+/// what the pipeline assumed. This is the line
+/// that distinguishes P010-as-NV12 sampling from a
+/// stale binary/log segment in a device log.
+- (void)logFrameFormatIfChanged:(CVPixelBufferRef)buffer
+                          frame:(AVFrame *)frame {
+    OSType type = CVPixelBufferGetPixelFormatType(buffer);
+    if (type == _loggedFrameFormat) return;
+    BOOL first = _loggedFrameFormat == 0;
+    _loggedFrameFormat = type;
+    size_t planes = CVPixelBufferGetPlaneCount(buffer);
+    NSString *matrix = CFBridgingRelease(
+        CVBufferCopyAttachment(
+            buffer, kCVImageBufferYCbCrMatrixKey, NULL));
+    NSString *primaries = CFBridgingRelease(
+        CVBufferCopyAttachment(
+            buffer, kCVImageBufferColorPrimariesKey, NULL));
+    NSString *transfer = CFBridgingRelease(
+        CVBufferCopyAttachment(
+            buffer, kCVImageBufferTransferFunctionKey, NULL));
+    AVHWFramesContext *hwFrames =
+        (_vctx && _vctx->hw_frames_ctx)
+        ? (AVHWFramesContext *)_vctx->hw_frames_ctx->data
+        : NULL;
+    NSLog(@"[PBVR] %@ frame %dx%d ostype='%@' depth=%d "
+          @"planes=%zu strideY=%zu strideUV=%zu "
+          @"planeY=%zux%zu planeUV=%zux%zu hw=%d "
+          @"avFormat=%s sw_pix_fmt=%s hwSwFormat=%s "
+          @"range=%d matrix=%@ primaries=%@ transfer=%@ "
+          @"present=%d cap=%d",
+          first ? @"first" : @"format-change",
+          (int)CVPixelBufferGetWidth(buffer),
+          (int)CVPixelBufferGetHeight(buffer),
+          PBVRFourCC(type), PBVRDepthForOSType(type),
+          planes,
+          planes > 0
+              ? CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+              : CVPixelBufferGetBytesPerRow(buffer),
+          planes > 1
+              ? CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+              : 0,
+          planes > 0
+              ? CVPixelBufferGetWidthOfPlane(buffer, 0) : 0,
+          planes > 0
+              ? CVPixelBufferGetHeightOfPlane(buffer, 0) : 0,
+          planes > 1
+              ? CVPixelBufferGetWidthOfPlane(buffer, 1) : 0,
+          planes > 1
+              ? CVPixelBufferGetHeightOfPlane(buffer, 1) : 0,
+          _hardwareDecoded,
+          av_get_pix_fmt_name(frame->format) ?: "?",
+          _vctx ? (av_get_pix_fmt_name(_vctx->sw_pix_fmt)
+                       ?: "?") : "?",
+          hwFrames
+              ? (av_get_pix_fmt_name(hwFrames->sw_format)
+                     ?: "?") : "none",
+          frame->color_range,
+          matrix ?: @"-", primaries ?: @"-",
+          transfer ?: @"-",
+          atomic_load(&_presentFPS), [self scaleCapWidth]);
+    if (PBVRDepthForOSType(type) == 0 &&
+        type != kCVPixelFormatType_32BGRA)
+        NSLog(@"[PBVR] WARNING unsupported panorama "
+              @"OSType='%@': shader will refuse it",
+              PBVRFourCC(type));
+}
+
 - (void)handleVideoFrame:(AVFrame *)frame {
     double pts = [self ptsOf:frame stream:_videoStream];
     CVPixelBufferRef buffer = NULL;
@@ -804,6 +1218,18 @@ static int PBVRInterrupt(void *opaque) {
         buffer = [self packNV12:frame];
         if (!buffer) return;
     }
+    // Actual surface format wins over every earlier
+    // assumption (codecpar, profile, get_format):
+    // stamp missing colour attachments, correct the
+    // depth/budget if VT vended the other depth, and
+    // log the first frame's OSType/stride/depth.
+    [self stampColorAttachments:buffer];
+    int actualDepth = PBVRDepthForOSType(
+        CVPixelBufferGetPixelFormatType(buffer));
+    if (actualDepth > 0)
+        [self noteNegotiatedBytesPerPixelX2:
+            actualDepth > 8 ? 6 : 3];
+    [self logFrameFormatIfChanged:buffer frame:frame];
     // Dimensions may only be known from the first frame
     // (codecpar 0): run the budget estimate then.
     if (!_budgetDone) {

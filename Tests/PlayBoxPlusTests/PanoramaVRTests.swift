@@ -336,6 +336,41 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertNil(panoramaColorConversion(
             pixelFormat: kCVPixelFormatType_32BGRA,
             matrixName: nil))
+        // Labels always carry depth+range: a bare
+        // "NV12-GPU" log line predates negotiation.
+        XCTAssertEqual(p010?.label, "P010-10V")
+        XCTAssertEqual(nv12?.label, "NV12-8F")
+    }
+
+    func testOSTypeFourCCAndPresentTier() {
+        XCTAssertEqual(
+            panoramaOSTypeFourCC(
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+            "x420")
+        XCTAssertEqual(
+            panoramaOSTypeFourCC(
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            "420v")
+        XCTAssertEqual(
+            panoramaOSTypeFourCC(
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+            "420f")
+        // 59.94 source, cool device: 60 tier.
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 59.94,
+                                thermalHot: false), 60)
+        // Thermal sheds to 20 regardless of source.
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 59.94,
+                                thermalHot: true), 20)
+        // Misread/30fps source rate pins 30 — the
+        // tier log prints sourceFPS to expose this.
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 29.97,
+                                thermalHot: false), 30)
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 0,
+                                thermalHot: false), 30)
     }
 
     func testDrawableSizeCappedForIPad() {
@@ -516,6 +551,33 @@ final class VRFFmpegPolicyTests: XCTestCase {
         XCTAssertEqual(
             PBVRFFmpegPlayer.residentBytes(
                 withWidth: 0, height: 4096, frames: 3), 0)
+        // P010 is 3B/px: 8K frame 96MiB, 2 resident
+        // (queue 1 + current) = 192MiB — not the
+        // 144MiB the NV12 formula logged for it.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.residentBytes(
+                withWidth: 8192, height: 4096, frames: 2,
+                bytesPerPixelX2: 6),
+            201_326_592)
+    }
+
+    func testScaleCapP010BudgetTiers() {
+        let mb: Int64 = 1024 * 1024
+        // 8192x4096 P010, 2 resident = 192MiB: full
+        // width on a 192MiB (6GB+) budget.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.scaleCap(
+                withWidth: 8192, height: 4096,
+                budgetBytes: 192 * mb,
+                bytesPerPixelX2: 6, residentFrames: 2),
+            0)
+        // 128MiB (4GB) budget: 4096 tier.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.scaleCap(
+                withWidth: 8192, height: 4096,
+                budgetBytes: 128 * mb,
+                bytesPerPixelX2: 6, residentFrames: 2),
+            4096)
     }
 
     func testScaleCapBudgetTiers() {

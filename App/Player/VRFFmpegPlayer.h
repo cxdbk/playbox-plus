@@ -20,9 +20,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// is NOT downscaled by default (presentation cost is capped
 /// by the Metal drawable size instead) — width caps
 /// 4096/3072/2048 are only budget/thermal/memory-warning
-/// fallback tiers. Presentation fps (30, 20 when hot) drives
-/// decode-side thinning: a 59fps source is not decoded in
-/// full for a 30fps presentation tier.
+/// fallback tiers. Presentation fps (60 for >40fps
+/// sources, 30 otherwise, 20 when hot) drives
+/// post-decode thinning: a 59fps source is not
+/// queued/shown in full for a 30fps tier. Until the
+/// Metal view binds and reports a tier the default
+/// is 60, so the incoming pipeline (created before
+/// the panorama view swaps to it) does not thin a
+/// 59.94fps source to 30 during startup. Decoder
+/// skip_frame (AVDISCARD_NONREF) is never used:
+/// see decodeLoop.
 @interface PBVRFFmpegPlayer : NSObject
 
 @property (nonatomic, readonly) double currentTime;
@@ -41,6 +48,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// thinning + queue overflow), for diagnostics.
 @property (nonatomic, readonly) long long framesDropped;
 @property (nonatomic, readonly) BOOL hardwareDecoded;
+/// Current presentation tier fps (default 60 until
+/// the Metal view reports source/thermal tier).
+@property (nonatomic, readonly) int presentFPS;
 /// Monotonic sequence of the current frame (0 = none).
 /// VT recycles CVPixelBuffer objects, so identity alone
 /// cannot distinguish a re-vended frame from a recycled
@@ -64,9 +74,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)seekTo:(double)seconds;
 - (void)setRate:(float)rate;
 - (void)selectAudioTrack:(int)streamIndex;
-/// Presentation tier from the Metal view (30 normal,
-/// 20 thermal). Decode thinning + non-reference skip
-/// follow it, so decode work matches what is shown.
+/// Presentation tier from the Metal view (60 for
+/// >40fps sources, 30 otherwise, 20 thermal).
+/// Post-decode thinning follows it, so queue/GPU
+/// work matches what is shown.
 - (void)setPresentationFPS:(int)fps;
 
 /// Pure policy helpers (unit-tested off device).
@@ -74,11 +85,28 @@ NS_ASSUME_NONNULL_BEGIN
 + (long long)residentBytesWithWidth:(int)width
                              height:(int)height
                              frames:(int)frames;
+/// Depth-aware resident estimate. bytesPerPixelX2
+/// is 3 for NV12 (1.5B/px), 6 for P010 (3B/px):
+/// estimating a P010 frame with the NV12 formula
+/// halved the resident figure (8K: 144MiB logged
+/// for what is really 288MiB at 3 frames).
++ (long long)residentBytesWithWidth:(int)width
+                             height:(int)height
+                             frames:(int)frames
+                   bytesPerPixelX2:(int)bytesPerPixelX2;
 /// Width cap tier for a memory budget: 0 when the full
 /// frame fits, else the widest of 4096/3072/2048 that does.
 + (int)scaleCapWithWidth:(int)width
                   height:(int)height
              budgetBytes:(long long)budgetBytes;
+/// Depth/resident-aware width cap: residentFrames
+/// is the real queue+current count (2 for large
+/// frames, whose queue cap is 1; 3 otherwise).
++ (int)scaleCapWithWidth:(int)width
+                  height:(int)height
+             budgetBytes:(long long)budgetBytes
+        bytesPerPixelX2:(int)bytesPerPixelX2
+          residentFrames:(int)residentFrames;
 /// Presentation thinning: drop a decoded frame that lands
 /// well inside the previous kept frame's display interval.
 + (BOOL)shouldDropFrameWithPTS:(double)pts

@@ -2,79 +2,87 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Folder picker presented directly from the topmost view
-/// controller. SwiftUI's fileImporter attached inside the
-/// keep-alive tab stacks could silently never present
-/// (tap 挂载文件夹， nothing happens) because the section
-/// also exists in a hidden stack. UIKit presentation from
-/// the visible window always shows; asCopy=false keeps
-/// the security-scoped authorization for the bookmark.
-final class FolderPickerPresenter: NSObject,
-    UIDocumentPickerDelegate {
-    static let shared = FolderPickerPresenter()
-
+/// Folder/video picker for in-place mount
+/// (asCopy=false: the system must mint a
+/// security-scoped grant for the original folder;
+/// nothing is copied into the sandbox).
+///
+/// Diagnosis (1.8.137–1.8.171, iPadOS 16.4.1):
+/// every presentation knob was varied across those
+/// builds — modal style, popover anchor, split
+/// folder/file type lists, LSSupportsOpening-
+/// DocumentsInPlace (now true, logged at present
+/// time), declared document types — and the log
+/// still ends "presented" → "cancelled" for BOTH
+/// the folder pick and the single-video pick,
+/// while every asCopy=true picker in this app and
+/// in Audio Edit (same device, same re-signing)
+/// picks fine. asCopy=true needs no grant: the
+/// system copies the file into the sandbox.
+/// asCopy=false is the only path that needs iOS
+/// to create a security-scoped grant bound to
+/// this app's signing identity / Files-and-Folders
+/// privacy record / file provider, and
+/// documentPickerWasCancelled is also what UIKit
+/// delivers when the user taps 打开 and iOS
+/// declines to mint that grant — the API cannot
+/// distinguish the two. So the failure sits in
+/// grant minting for this re-signed build, not in
+/// presentation, delegate retention or UTType
+/// lists, and no picker knob can force it.
+///
+/// What this file does about it:
+/// 1. The picker now matches the device-proven
+///    Audio Edit import picker shape exactly:
+///    fresh retained delegate object, synchronous
+///    present from the top view controller, no
+///    explicit dismiss, no modal/presentation
+///    extras, no pending-state blocking (a
+///    swipe-dismissed picker can never wedge
+///    later taps). The only deliberate difference
+///    from Audio Edit is asCopy=false, which is
+///    the whole point of a mount.
+/// 2. Cancelled logging carries folderOnly and
+///    how long the picker was open, so a grant
+///    refusal after navigating into a folder is
+///    distinguishable in the log from an instant
+///    Cancel tap, and the toast stops blaming
+///    the user and names the checks/alternatives.
+/// 3. Two more in-place grant channels that do
+///    not go through the document picker:
+///    drag-and-drop from Files (iPad split view)
+///    and paste after copying a folder in Files,
+///    both via loadInPlaceFileRepresentation.
+///    If the system only vends a copy
+///    (isInPlace=false) the mount is refused —
+///    a sandbox copy is never dressed up as a
+///    mount. Files-app "open with PlayBox+" for
+///    a folder is the third channel, handled in
+///    FileImportCoordinator.
+enum FolderPickerPresenter {
     enum Result {
         case picked(URL)
         case cancelled
         case failed(String)
     }
 
-    private var completion: ((Result) -> Void)?
-    /// The picker currently on screen, if any. A
-    /// pending completion with no live picker means a
-    /// previous presentation was dismissed without a
-    /// delegate callback (interactive swipe-dismiss
-    /// of the form sheet); that stale state must not
-    /// block every later tap with 已打开 forever.
-    /// Strong: a weak picker deallocated before the
-    /// delegate callback would eat the pick silently
-    /// (点打开没反应, no log). Released in finish().
-    private var presentedPicker:
-        UIDocumentPickerViewController?
-    private var presentedAt: Date?
+    /// Retained until the delegate fires; replaced
+    /// by the next presentation, so a picker that
+    /// was dismissed without a callback (swipe)
+    /// never blocks later taps.
+    private static var retainedDelegate:
+        FolderPickerDelegate?
 
-    func present(folderOnly: Bool = true,
-                 completion: @escaping (Result) -> Void) {
-        // Stale-state recovery: a pending completion
-        // whose picker never actually presented (dropped
-        // presentation, swipe-dismiss without delegate)
-        // must not block every later tap forever — that
-        // reads as 点打开没反应 with no error at all.
-        if self.completion != nil {
-            let pickerGone = presentedPicker == nil
-                || (presentedPicker?
-                        .presentingViewController == nil
-                    && !(presentedPicker?
-                            .isBeingPresented ?? false)
-                    && Date().timeIntervalSince(
-                        presentedAt ?? .distantPast) > 2)
-            if pickerGone {
-                AppLog.log(
-                    "folder picker stale state reset",
-                    category: "files", level: .warning)
-                self.completion = nil
-                presentedPicker = nil
-                presentedAt = nil
-            }
-        }
-        guard self.completion == nil else {
-            completion(.failed("文件夹选择器已打开，请先完成选择。"))
-            return
-        }
-        self.completion = completion
-        // Folder and file pickers are separate
-        // entries with separate type lists
-        // (v1.8.143): mixing .folder with file types
-        // made the nav-bar 打开 button unreliable on
-        // device — taps produced a cancelled
-        // callback or nothing at all (log 13:41).
-        // .folder alone is the documented shape for
-        // "enter folder, tap 打开 to select it".
-        // File pick also names the container types
-        // iOS has no system UTType for (declared as
-        // imported types in Info.plist): without them
-        // mkv/rmvb/flv files are greyed out and the
-        // 选视频挂载 fallback cannot select them.
+    static func present(folderOnly: Bool = true,
+                        completion: @escaping (Result)
+                            -> Void) {
+        // Folder and file pickers stay separate
+        // entries with separate type lists: mixing
+        // .folder with file types made the nav-bar
+        // 打开 unreliable. File pick also names the
+        // container types iOS has no system UTType
+        // for (declared as imported types in
+        // Info.plist) so mkv/rmvb/flv are selectable.
         let mediaTypes: [UTType] =
             [.movie, .video, .audiovisualContent, .audio]
             + ["mkv", "webm", "flv", "wmv", "rmvb",
@@ -85,147 +93,117 @@ final class FolderPickerPresenter: NSObject,
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: types,
             asCopy: false)
-        picker.delegate = self
         picker.allowsMultipleSelection = false
-        picker.shouldShowFileExtensions = true
-        // Match the working Audio Edit import
-        // picker EXACTLY (v1.8.161): it sets no
-        // modalPresentationStyle, no
-        // isModalInPresentation and no
-        // presentationController delegate — just
-        // delegate + present. Every extra knob we
-        // added (fullScreen, isModal, adaptive
-        // presentation delegate) correlated with
-        // 打开 arriving as cancelled or not at
-        // all on device (1.8.150/1.8.156/1.8.160
-        // iPad video: inside a folder, 打开 blue
-        // but dead). The other half of the fix is
-        // Info.plist LSSupportsOpeningDocuments-
-        // InPlace=true: folder mount is in-place
-        // security-scoped access (asCopy=false),
-        // and declaring false told the system this
-        // app cannot open documents in place —
-        // Audio Edit import worked only because
-        // asCopy=true needs no in-place grant.
+        if !folderOnly {
+            picker.shouldShowFileExtensions = true
+        }
         let inPlace = Bundle.main.infoDictionary?[
             "LSSupportsOpeningDocumentsInPlace"]
             as? Bool ?? false
         AppLog.log(
             "folder picker presenting "
             + "folderOnly=\(folderOnly) "
-            + "asCopy=false inPlace=\(inPlace)",
+            + "asCopy=false inPlace=\(inPlace) "
+            + "bundle="
+            + (Bundle.main.bundleIdentifier ?? "?"),
             category: "files")
-        guard let top = Self.topViewController(),
-              !(top is UIDocumentPickerViewController) else {
-            self.completion = nil
+        guard let top = topViewController(),
+              !(top is UIDocumentPickerViewController)
+        else {
             completion(.failed(
                 "文件夹选择器没能打开，请回到本页再点一次「挂载文件夹」。"))
             return
         }
-        // No popover anchor either (1.8.170 review):
-        // the working import picker sets none, and
-        // every extra presentation knob has correlated
-        // with 打开 arriving as cancelled on device.
-        presentedPicker = picker
-        presentedAt = Date()
-        // Present on the next runloop turn: a tap
-        // landing mid navigation/sheet transition
-        // otherwise drops the presentation silently.
-        DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  self.presentedPicker === picker,
-                  picker.presentingViewController == nil
-            else { return }
-            AppLog.log(
-                "folder picker present from "
-                + "\(type(of: top))",
-                category: "files")
-            top.present(picker, animated: true) {
-                [weak self] in
-                // Verify the presentation actually took:
-                // a dropped present (mid-transition top
-                // VC) otherwise leaves a pending
-                // completion and every later tap dead.
-                guard picker.presentingViewController
-                        != nil else {
-                    AppLog.log(
-                        "folder picker presentation "
-                        + "dropped, failing visibly",
-                        category: "files",
-                        level: .warning)
-                    self?.finish(.failed(
-                        "文件夹选择器没能打开，请再点一次「挂载文件夹」。"))
-                    return
-                }
-                AppLog.log(
-                    "folder picker presented",
-                    category: "files")
+        let delegate = FolderPickerDelegate(
+            folderOnly: folderOnly) { result in
+            DispatchQueue.main.async {
+                retainedDelegate = nil
             }
+            completion(result)
+        }
+        retainedDelegate = delegate
+        picker.delegate = delegate
+        // Synchronous present, exactly like the
+        // working Audio Edit import picker; the
+        // system dismisses the picker itself on
+        // pick/cancel.
+        top.present(picker, animated: true) {
+            AppLog.log(
+                "folder picker presented "
+                + "folderOnly=\(folderOnly)",
+                category: "files")
         }
     }
-
-    private func finish(_ result: Result) {
-        let done = completion
-        completion = nil
-        presentedPicker = nil
-        presentedAt = nil
-        done?(result)
-    }
-
-    func documentPicker(
-        _ controller: UIDocumentPickerViewController,
-        didPickDocumentsAt urls: [URL]) {
-        // Dismiss explicitly: with formSheet +
-        // isModalInPresentation on iPad the picker
-        // could stay on screen after 打开， reading
-        // as "点打开没反应" even though the pick
-        // was delivered (device report v1.8.137).
-        controller.dismiss(animated: true)
-        AppLog.log(
-            "folder picker picked: "
-            + (urls.first?.lastPathComponent ?? "none"),
-            category: "files")
-        if let url = urls.first {
-            finish(.picked(url))
-        } else {
-            finish(.failed("没选到文件夹，请再点一次「挂载文件夹」。"))
-        }
-    }
-
-    func documentPickerWasCancelled(
-        _ controller: UIDocumentPickerViewController) {
-        AppLog.log("folder picker cancelled (delegate)",
-                   category: "files")
-        finish(.cancelled)
-    }
-
 
     private static func topViewController()
         -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-        // Foreground-active scene first: on iPad a
-        // background scene's key window is not the
-        // one the user is looking at.
-        let ordered = scenes.sorted {
-            $0.activationState == .foregroundActive
-                && $1.activationState != .foregroundActive
-        }
-        let window = ordered
-            .flatMap(\.windows)
+        let window = scenes.flatMap(\.windows)
             .first { $0.isKeyWindow }
-            ?? ordered.flatMap(\.windows).first
+            ?? scenes.flatMap(\.windows).first
         var top = window?.rootViewController
-        while let presented = top?.presentedViewController,
-              !presented.isBeingDismissed {
+        while let presented = top?.presentedViewController {
             top = presented
         }
-        // A controller mid-dismissal cannot present;
-        // fall back to its presenter.
-        if let current = top, current.isBeingDismissed {
-            top = current.presentingViewController
-        }
         return top
+    }
+}
+
+private final class FolderPickerDelegate: NSObject,
+    UIDocumentPickerDelegate {
+    private let folderOnly: Bool
+    private let presentedAt = Date()
+    private let completion: (FolderPickerPresenter.Result)
+        -> Void
+    private var finished = false
+
+    init(folderOnly: Bool,
+         completion: @escaping (FolderPickerPresenter.Result)
+             -> Void) {
+        self.folderOnly = folderOnly
+        self.completion = completion
+    }
+
+    private var openSeconds: Int {
+        Int(Date().timeIntervalSince(presentedAt))
+    }
+
+    func documentPicker(
+        _ controller: UIDocumentPickerViewController,
+        didPickDocumentsAt urls: [URL]) {
+        guard !finished else { return }
+        finished = true
+        AppLog.log(
+            "folder picker picked: "
+            + (urls.first?.lastPathComponent ?? "none")
+            + " folderOnly=\(folderOnly) "
+            + "openSeconds=\(openSeconds)",
+            category: "files")
+        if let url = urls.first {
+            completion(.picked(url))
+        } else {
+            completion(.failed(
+                "没选到文件夹，请再点一次「挂载文件夹」。"))
+        }
+    }
+
+    func documentPickerWasCancelled(
+        _ controller: UIDocumentPickerViewController) {
+        guard !finished else { return }
+        finished = true
+        // Also delivered when 打开 was tapped but
+        // iOS refused the security-scoped grant;
+        // openSeconds is the only separator (an
+        // instant close is a Cancel tap, a close
+        // after navigating into a folder is not).
+        AppLog.log(
+            "folder picker closed without pick "
+            + "(delegate cancelled) "
+            + "folderOnly=\(folderOnly) "
+            + "openSeconds=\(openSeconds)",
+            category: "files", level: .warning)
+        completion(.cancelled)
     }
 }
 
@@ -263,7 +241,11 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     presentPicker(folderOnly: true) { result in
                         switch result {
                         case .cancelled:
-                            toast = .warn("没挂载上：点进要挂载的文件夹后，点右上角「打开」完成授权，不要点取消。")
+                            // Also fires when 打开 was
+                            // tapped but iOS refused the
+                            // in-place grant (see
+                            // FolderPickerPresenter).
+                            toast = .warn("没挂载上：若点了「打开」还是这样，是系统没给原地授权。可先到设置→隐私与安全性→文件与文件夹确认 PlayBox+ 没被关掉，或改用下面「粘贴挂载」/从文件 App 拖进来/长按文件夹用 PlayBox+ 打开。")
                         case .failed(let message):
                             PBHaptics.warning()
                             toast = .warn(message)
@@ -291,21 +273,22 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 }
                 .buttonStyle(.pbPlain)
                 .accessibilityIdentifier("mount-folder-add")
-                // Fallback that always works on device:
-                // folder picker's 打开 can be dead on
-                // iPad (1.8.160/1.8.164 logs: presented
-                // then cancelled, 打开 no response),
-                // while picking a file works (import
-                // path proven). Pick any video inside
-                // the folder; mount its parent folder,
-                // or the file itself if the parent is
-                // not readable under the file grant.
+                // Same asCopy=false grant as the
+                // folder pick (1.8.171 log: this one
+                // closed without a pick too), so it
+                // is not a workaround for a refused
+                // grant — it only helps when the
+                // folder itself is not selectable.
+                // Pick any video inside the folder;
+                // mount its parent folder, or the
+                // file itself if the parent is not
+                // readable under the file grant.
                 Button {
                     PBHaptics.tap()
                     presentPicker(folderOnly: false) { result in
                         switch result {
                         case .cancelled:
-                            toast = .warn("没挂载上：选文件夹里的任意一个视频即可挂载整个文件夹。")
+                            toast = .warn("没挂载上：选视频和选文件夹走同一套原地授权，系统不给授权时两个都会这样。试试下面「粘贴挂载」，或在文件 App 里长按文件夹用 PlayBox+ 打开。")
                         case .failed(let message):
                             PBHaptics.warning()
                             toast = .warn(message)
@@ -341,8 +324,36 @@ struct MountedFoldersSection<Route: Hashable>: View {
             .padding(.top, 16)
             .padding(.bottom, 6)
 
+            // Grant channels that bypass the
+            // document picker (see presenter doc):
+            // copy a folder in Files, come back and
+            // paste-mount it; or drag it in from
+            // Files in split view (drop target is
+            // the whole section, below). Both take
+            // only an in-place representation — a
+            // system copy is refused, never mounted
+            // as if it were the original folder.
+            HStack(spacing: 16) {
+                Button {
+                    PBHaptics.tap()
+                    pasteMount()
+                } label: {
+                    Label("粘贴挂载",
+                          systemImage: "doc.on.clipboard")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityIdentifier("mount-via-paste")
+                Text("或从文件 App 把文件夹拖到这里")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 6)
+
             if mounts.folders.isEmpty {
-                Text("选手机里的文件夹原地播放，不用拷贝：点进要挂载的文件夹，再点右上角「打开」完成授权。授权会记住，重启 App 还在。")
+                Text("选设备里的文件夹原地播放，不用拷贝：点进要挂载的文件夹，再点右上角「打开」完成授权；也可以在文件 App 长按文件夹拷贝后回来点「粘贴挂载」，或长按文件夹用 PlayBox+ 打开。授权会记住，重启 App 还在。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 20)
@@ -355,6 +366,15 @@ struct MountedFoldersSection<Route: Hashable>: View {
                         .padding(.leading, 20)
                 }
             }
+        }
+        .onDrop(of: [.folder, .movie, .video,
+                     .audiovisualContent, .audio],
+                isTargeted: nil) { providers in
+            guard let provider = providers.first
+            else { return false }
+            mountInPlace(provider: provider,
+                         source: "drop")
+            return true
         }
         .confirmationDialog(
             "移除挂载？",
@@ -380,7 +400,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
         folderOnly: Bool,
         completion: ((FolderPickerPresenter.Result)
             -> Void)? = nil) {
-        FolderPickerPresenter.shared.present(
+        FolderPickerPresenter.present(
             folderOnly: folderOnly) { result in
             if let completion {
                 completion(result)
@@ -403,6 +423,105 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     } ?? 0
                     toast = .ok(
                         "已挂载「\(url.lastPathComponent)」，\(count) 个视频")
+                }
+            }
+        }
+    }
+
+    /// Paste-mount: the user copies a folder (or
+    /// video) in Files, then taps 粘贴挂载 here.
+    /// Reading the pasteboard shows the system
+    /// paste prompt on iOS 16 — expected, it is
+    /// the user's own tap that asked for it.
+    private func pasteMount() {
+        let providers = UIPasteboard.general
+            .itemProviders
+        let mountable: [UTType] = [.folder, .movie,
+            .video, .audiovisualContent, .audio]
+        guard let provider = providers.first(where: {
+            candidate in
+            mountable.contains {
+                candidate.hasItemConformingToTypeIdentifier(
+                    $0.identifier)
+            }
+        }) else {
+            AppLog.log(
+                "mount via paste: clipboard has no "
+                + "folder/video provider ("
+                + "\(providers.count) item(s))",
+                category: "files", level: .warning)
+            toast = .warn("剪贴板里没有文件夹或视频：先在文件 App 长按要挂载的文件夹点「拷贝」，再回来点「粘贴挂载」。")
+            return
+        }
+        mountInPlace(provider: provider, source: "paste")
+    }
+
+    /// Mount from a drag/paste item provider,
+    /// in place only. The bookmark is minted
+    /// synchronously inside the load handler,
+    /// while the provider's security scope is
+    /// still valid; the store then resolves the
+    /// bookmark on the main actor. isInPlace=false
+    /// means the system vended a sandbox copy —
+    /// refused outright, a copy is not a mount.
+    private func mountInPlace(provider: NSItemProvider,
+                              source: String) {
+        let mountable: [UTType] = [.folder, .movie,
+            .video, .audiovisualContent, .audio]
+        guard let type = mountable.first(where: {
+            provider.hasItemConformingToTypeIdentifier(
+                $0.identifier)
+        }) else {
+            toast = .warn("拖进来的不是文件夹或视频，没挂载。")
+            return
+        }
+        AppLog.log(
+            "mount via \(source): loading in-place "
+            + type.identifier,
+            category: "files")
+        _ = provider.loadInPlaceFileRepresentation(
+            forTypeIdentifier: type.identifier
+        ) { url, isInPlace, error in
+            func fail(_ message: String) {
+                AppLog.log(
+                    "mount via \(source) failed: "
+                    + message,
+                    category: "files", level: .warning)
+                DispatchQueue.main.async {
+                    PBHaptics.warning()
+                    toast = .warn(message)
+                }
+            }
+            guard let url, error == nil else {
+                fail("没挂载上：系统没把文件夹交过来（\(error?.localizedDescription ?? "无地址")）。")
+                return
+            }
+            guard isInPlace else {
+                fail("没挂载上：系统只给了拷贝、没给原地授权，拷贝不算挂载。换在文件 App 里长按文件夹用 PlayBox+ 打开试试。")
+                return
+            }
+            let scoped = url
+                .startAccessingSecurityScopedResource()
+            let bookmark = try? url.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil)
+            let name = url.lastPathComponent
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+            guard let bookmark else {
+                fail("没挂载上：「\(name)」的原地授权书签生成失败。")
+                return
+            }
+            DispatchQueue.main.async {
+                if let mountError = mounts.add(
+                    bookmarkData: bookmark, name: name) {
+                    PBHaptics.warning()
+                    toast = .warn(mountError)
+                } else {
+                    PBHaptics.success()
+                    toast = .ok("已挂载「\(name)」")
                 }
             }
         }

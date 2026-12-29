@@ -15,8 +15,11 @@ import WebKit
 ///
 /// LTX (ltxlib.dpdns.org): SSR pages embed
 /// `<script id=__LTX_INIT__>` JSON — homepage
-/// firstPage.items[] + firstPage.genres code→name map,
-/// /?actor=名 SSR, /movie/{code} detail SSR. The JSON
+/// firstPage.items[] plus grouped genre categories
+/// (ids like "c7=148", collected from wherever the
+/// payload nests them), /?genre=c7%3D148,
+/// /?actor=名 SSR, /movie/{code} detail SSR. Item
+/// cover = list封面， shot = detail预览图. The JSON
 /// API (/api/items/query) needs an encrypted session +
 /// Turnstile, so we only use SSR. Item link is gated
 /// (empty) for anonymous sessions; when present it is a
@@ -510,6 +513,11 @@ enum LTXClient {
                   .fetchText(base),
               let data = parseInit(html: html)
         else { return [] }
+        AppLog.log(
+            "ltx categories count="
+                + "\(data.genreNames.count) items="
+                + "\(data.items.count)",
+            category: "sources")
         return data.genreNames
             .sorted { $0.value < $1.value }
             .map { SourceCategory(id: $0.key,
@@ -563,15 +571,23 @@ enum LTXClient {
         }
         // Genre: try SSR /?genre= first; if that page
         // carries no matching items, filter the homepage
-        // SSR items by genre code.
+        // SSR items by genre code. Category ids are
+        // grouped ("c7=148" for 主观视角）: the "=" must
+        // be percent-encoded or the server reads the
+        // genre as just "c7" (the site's own links use
+        // ?genre=c7%3D148).
         let genre = categoryID.addingPercentEncoding(
-            withAllowedCharacters: .urlQueryAllowed)
+            withAllowedCharacters:
+                CharacterSet.alphanumerics
+                    .union(CharacterSet(
+                        charactersIn: "-._~")))
             ?? categoryID
         if let url = URL(string: base.absoluteString
                             + "/?genre=\(genre)"),
            let data = try? await fetchInit(url) {
             let matched = data.items.filter {
-                genreCodes(of: $0).contains(categoryID)
+                genreMatches(genreCodes(of: $0),
+                             categoryID: categoryID)
             }
             if !matched.isEmpty {
                 return (matched.map {
@@ -582,7 +598,8 @@ enum LTXClient {
         }
         let home = try await fetchInit(base)
         let filtered = home.items.filter {
-            genreCodes(of: $0).contains(categoryID)
+            genreMatches(genreCodes(of: $0),
+                         categoryID: categoryID)
         }
         return (filtered.map {
             video(from: $0, source: source,
@@ -777,8 +794,24 @@ enum LTXClient {
             in: root, code: nil) {
             data.items = [item]
         }
-        data.genreNames = genreNames(
+        // Categories (device report: LTX 源没有分类）:
+        // the flat firstPage.genres code->name map this
+        // used to read is not where the live payload
+        // keeps them, so the category row came up
+        // empty while the list itself loaded. Collect
+        // from every genre/category structure in the
+        // payload (grouped or nested included), then
+        // fill any gaps from the names items carry on
+        // their own genre entries.
+        var names = genreNames(
             from: firstPage?["genres"] ?? root["genres"])
+        mergeGenreNames(collectGenreNames(in: root),
+                        into: &names)
+        for item in data.items {
+            mergeGenreNames(itemGenreNames(item),
+                            into: &names)
+        }
+        data.genreNames = names
         data.gated = (root["gated"] as? Bool)
             ?? (root["gated"] as? NSNumber)?.boolValue
             ?? false
@@ -818,51 +851,211 @@ enum LTXClient {
         return nil
     }
 
-    /// genres may be {code: name}, [{code/id, name}] or
-    /// [{value, label}].
+    /// genres may be {code: name}, [{code/id, name}],
+    /// [{value, label}], grouped by facet
+    /// ({c7: [{code: "c7=148", name: …}, …]} or
+    /// {c7: {"148": "…"}}), or nested
+    /// ([{name: group, children: […]}]). All shapes
+    /// flatten to code->name; a bare numeric code
+    /// under a group key keeps the grouped form
+    /// ("c7" + "148" -> "c7=148", the form the
+    /// site's own ?genre= links use).
     static func genreNames(from raw: Any?)
         -> [String: String] {
         var out: [String: String] = [:]
+        collectGenreNames(from: raw, group: nil,
+                          into: &out)
+        return out
+    }
+
+    private static func collectGenreNames(
+        from raw: Any?, group: String?,
+        into out: inout [String: String]) {
         if let dict = raw as? [String: Any] {
+            // A single entry {code/id/value, name/label}
+            // possibly carrying nested children.
+            let code = stringValue(
+                dict["code"] ?? dict["id"]
+                    ?? dict["value"] ?? dict["key"])
+            let name = stringValue(
+                dict["name"] ?? dict["label"]
+                    ?? dict["title"])
+            // A group header ({key: "c7", label: …,
+            // options: […]}) is not itself a category.
+            let hasNested = ["children", "items",
+                             "genres", "options",
+                             "list"]
+                .contains { dict[$0] is [Any] }
+            if !code.isEmpty, !name.isEmpty,
+               !hasNested {
+                out[groupedCode(code, group: group)]
+                    = name
+            }
+            for key in ["children", "items", "genres",
+                        "options", "list"] {
+                if let nested = dict[key] {
+                    collectGenreNames(
+                        from: nested, group: group,
+                        into: &out)
+                }
+            }
+            if !code.isEmpty || dict["children"] != nil
+                || dict["items"] != nil {
+                return
+            }
+            // A map: code->name, code->{name}, or
+            // group->(list | map) of entries.
             for (key, value) in dict {
                 if let name = value as? String,
                    !name.isEmpty {
-                    out[key] = name
-                } else if let nested =
-                    value as? [String: Any],
-                    let name = nested["name"]
-                        as? String {
-                    out[key] = name
+                    out[groupedCode(key, group: group)]
+                        = name
+                } else if value is [String: Any]
+                            || value is [Any] {
+                    collectGenreNames(
+                        from: value,
+                        group: group ?? key,
+                        into: &out)
                 }
             }
-        } else if let array = raw as? [[String: Any]] {
-            for entry in array {
-                let code = stringValue(
-                    entry["code"] ?? entry["id"]
-                        ?? entry["value"])
-                let name = stringValue(
-                    entry["name"] ?? entry["label"])
-                if !code.isEmpty, !name.isEmpty {
-                    out[code] = name
-                }
+        } else if let array = raw as? [Any] {
+            for element in array {
+                collectGenreNames(
+                    from: element, group: group,
+                    into: &out)
             }
         }
+    }
+
+    /// "148" under group "c7" is the site's grouped
+    /// id "c7=148"; already-grouped or ungrouped
+    /// codes pass through.
+    static func groupedCode(_ code: String,
+                            group: String?) -> String {
+        guard let group, !group.isEmpty,
+              !code.contains("="),
+              code.allSatisfy({ $0.isNumber })
+        else { return code }
+        return "\(group)=\(code)"
+    }
+
+    /// Walk the whole __LTX_INIT__ payload for
+    /// genre/category structures, wherever the SSR
+    /// puts them (firstPage, root, meta, filters…).
+    /// Item lists are not descended into for names —
+    /// itemGenreNames covers those.
+    static func collectGenreNames(in root: Any)
+        -> [String: String] {
+        var out: [String: String] = [:]
+        func walk(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                for (key, child) in dict {
+                    let lower = key.lowercased()
+                    if ["genres", "genre", "categories",
+                        "category", "genretree",
+                        "genreoptions", "filters"]
+                        .contains(lower) {
+                        for (code, name) in
+                            genreNames(from: child)
+                        where out[code] == nil {
+                            // filters can also carry
+                            // sort/etc. options; only
+                            // grouped genre ids count.
+                            if lower == "filters",
+                               !code.contains("=") {
+                                continue
+                            }
+                            out[code] = name
+                        }
+                    } else if lower != "items" {
+                        walk(child)
+                    }
+                }
+            } else if let array = value as? [Any] {
+                for element in array { walk(element) }
+            }
+        }
+        walk(root)
         return out
+    }
+
+    /// Merge without duplicating a category under
+    /// both its bare ("148") and grouped ("c7=148")
+    /// ids; the grouped form wins.
+    static func mergeGenreNames(
+        _ additions: [String: String],
+        into names: inout [String: String]) {
+        for (code, name) in additions {
+            if let existing = names.keys.first(where: {
+                genreMatches([code], categoryID: $0)
+            }) {
+                if existing == code
+                    || !code.contains("=") {
+                    continue
+                }
+                names.removeValue(forKey: existing)
+            }
+            names[code] = name
+        }
+    }
+
+    /// Names an item carries on its own genre entries
+    /// ([{code, name}] or {code: name}).
+    static func itemGenreNames(_ item: [String: Any])
+        -> [String: String] {
+        genreNames(from: item["genres"]
+                       ?? item["genre"]
+                       ?? item["categories"])
     }
 
     static func genreCodes(of item: [String: Any])
         -> [String] {
-        guard let raw = item["genres"] as? [Any]
+        let raw = item["genres"] ?? item["genre"]
+            ?? item["categories"]
+        if let text = raw as? String {
+            return text
+                .split(whereSeparator: {
+                    $0 == "," || $0 == "/"
+                        || $0 == " "
+                })
+                .map(String.init)
+                .filter { !$0.isEmpty }
+        }
+        if let dict = raw as? [String: Any] {
+            // {code: name} or a single entry dict.
+            let code = stringValue(
+                dict["code"] ?? dict["id"]
+                    ?? dict["value"] ?? dict["key"])
+            if !code.isEmpty { return [code] }
+            return Array(dict.keys)
+        }
+        guard let array = raw as? [Any]
         else { return [] }
-        return raw.compactMap { element in
+        return array.compactMap { element in
             if let dict = element as? [String: Any] {
                 let code = stringValue(
                     dict["code"] ?? dict["id"]
-                        ?? dict["value"])
+                        ?? dict["value"] ?? dict["key"]
+                        ?? dict["genre"])
                 return code.isEmpty ? nil : code
             }
             let code = stringValue(element)
             return code.isEmpty ? nil : code
+        }
+    }
+
+    /// Category ids are grouped ("c7=148") while an
+    /// item may carry the bare number ("148") or the
+    /// grouped form; either side may be the grouped
+    /// one.
+    static func genreMatches(_ codes: [String],
+                             categoryID: String) -> Bool {
+        codes.contains { code in
+            code == categoryID
+                || code.split(separator: "=").last
+                    .map(String.init) == categoryID
+                || categoryID.split(separator: "=")
+                    .last.map(String.init) == code
         }
     }
 
@@ -928,7 +1121,11 @@ enum LTXClient {
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
         let genres = genreCodes(of: item).compactMap {
-            genreNames[$0]
+            code -> String? in
+            genreNames[code] ?? genreNames.first {
+                genreMatches([code],
+                             categoryID: $0.key)
+            }?.value
         }
         let intro = [actors.joined(separator: "、"),
                      maker, date]
@@ -958,11 +1155,25 @@ enum LTXClient {
                         url: "ltxdetail://" + code),
             ])]
         }
+        // 列表封面 / 详情预览 (device request): poster
+        // is the cover, posterFallback carries the
+        // preview shot. The list grid shows the cover
+        // only; the detail page shows the preview
+        // first (SourcesView PosterImage). Cover URLs
+        // are normalized here — a relative / http /
+        // unencoded cover silently failed to load and
+        // every list cell fell back to the preview.
+        let base = SourceClients.baseURL(source.apiBase)
         var video = SourceVideo(
             sourceID: source.id, sourceName: source.name,
             vodID: code.isEmpty ? title : code,
             title: title,
-            poster: stringValue(item["cover"]),
+            poster: imageURL(
+                in: item,
+                keys: ["cover", "poster", "thumb",
+                       "thumbnail", "pic", "img",
+                       "image"],
+                base: base),
             remarks: remarks,
             year: String(date.prefix(4)),
             area: maker,
@@ -970,9 +1181,70 @@ enum LTXClient {
                 ? "LTX" : genres.joined(separator: "/"),
             intro: intro, lines: lines,
             sourceKind: "ltx")
-        video.posterFallback =
-            stringValue(item["shot"])
+        video.posterFallback = imageURL(
+            in: item,
+            keys: ["shot", "preview", "screenshot",
+                   "sample", "still"],
+            base: base)
         return video
+    }
+
+    /// First non-empty image field, normalized to an
+    /// absolute https URL the poster loader can fetch.
+    static func imageURL(in item: [String: Any],
+                         keys: [String],
+                         base: URL?) -> String {
+        for key in keys {
+            let normalized = normalizedImageURL(
+                stringValue(item[key]), base: base)
+            if !normalized.isEmpty { return normalized }
+        }
+        return ""
+    }
+
+    static func normalizedImageURL(_ raw: String,
+                                   base: URL?) -> String {
+        var text = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "&amp;",
+                                  with: "&")
+        guard !text.isEmpty else { return "" }
+        if text.hasPrefix("//") {
+            text = "https:" + text
+        } else if text.hasPrefix("/") {
+            if let base {
+                text = base.absoluteString
+                    .trimmingCharacters(
+                        in: CharacterSet(
+                            charactersIn: "/"))
+                    + text
+            }
+        } else if !text.lowercased()
+            .hasPrefix("http://"),
+            !text.lowercased().hasPrefix("https://"),
+            let base {
+            // Bare relative path ("covers/x.jpg"):
+            // URL(string:) accepts it but the load
+            // always fails, dropping the cell to the
+            // preview shot.
+            text = base.absoluteString
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "/"))
+                + "/" + text
+        }
+        if text.lowercased().hasPrefix("http://") {
+            // ATS blocks plain http loads outright;
+            // https at least gets a chance.
+            text = "https://" + text.dropFirst(7)
+        }
+        if text.contains(" ")
+            || text.contains(where: { !$0.isASCII }) {
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.insert(charactersIn: "%")
+            text = text.addingPercentEncoding(
+                withAllowedCharacters: allowed) ?? text
+        }
+        return text
     }
 
     static func normalizedCode(_ raw: String)

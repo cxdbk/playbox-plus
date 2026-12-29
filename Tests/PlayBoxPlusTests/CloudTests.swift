@@ -198,4 +198,57 @@ final class DownloadLandingTests: XCTestCase {
             destination: dest, expectedSize: 999)
         XCTAssertEqual(landed, dest)
     }
+
+    /// Tmp still readable + old file at destination:
+    /// the new download must win, never report the
+    /// pre-existing file as landed.
+    func testTmpReadableOverwritesStaleDestination()
+        throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-land-\(UUID().uuidString)",
+                isDirectory: true)
+        try fm.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let dest = dir.appendingPathComponent("a.mp4")
+        try Data(repeating: 1, count: 10).write(to: dest)
+        let tmp = dir.appendingPathComponent("new.tmp")
+        try Data(repeating: 2, count: 50).write(to: tmp)
+        let landed = try DownloadLanding.land(
+            tmp: tmp, destination: dest,
+            expectedSize: 50)
+        XCTAssertEqual(landed, dest)
+        XCTAssertEqual(
+            try Data(contentsOf: dest).count, 50)
+    }
+
+    /// A folder owns the destination name: land
+    /// beside it, never delete the folder.
+    func testDestinationFolderLandsBeside() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-land-\(UUID().uuidString)",
+                isDirectory: true)
+        try fm.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let dest = dir.appendingPathComponent("a.mp4")
+        try fm.createDirectory(
+            at: dest, withIntermediateDirectories: true)
+        let tmp = dir.appendingPathComponent("new.tmp")
+        try Data(repeating: 2, count: 50).write(to: tmp)
+        let landed = try DownloadLanding.land(
+            tmp: tmp, destination: dest,
+            expectedSize: 50)
+        XCTAssertNotEqual(landed, dest)
+        XCTAssertEqual(
+            try Data(contentsOf: landed).count, 50)
+        var isDir: ObjCBool = false
+        XCTAssertTrue(fm.fileExists(
+            atPath: dest.path, isDirectory: &isDir)
+            && isDir.boolValue)
+    }
 }

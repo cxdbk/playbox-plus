@@ -595,6 +595,17 @@ enum DownloadLanding {
                      expectedSize: Int64 = 0) throws -> URL {
         landLock.lock()
         defer { landLock.unlock() }
+        let tmpSize = (try? FileManager.default
+            .attributesOfItem(atPath: tmp.path))?[.size]
+            as? NSNumber
+        AppLog.log(
+            "download landing start: "
+            + "dest=\(destination.path) "
+            + "tmpSize=\(tmpSize?.int64Value ?? -1) "
+            + "expected=\(expectedSize) "
+            + "tmpReadable="
+            + "\(FileManager.default.isReadableFile(atPath: tmp.path))",
+            category: "download")
         // Another delegate already landed this download:
         // tmp is gone/unreadable but the destination holds
         // the full file. That is success, not permission
@@ -629,7 +640,18 @@ enum DownloadLanding {
             // First a fresh name in the same folder (covers a
             // locked/protected same-name file), then app-
             // internal storage re-resolved from scratch.
-            var candidates = [uniqueURL(for: destination)]
+            let ext = destination.pathExtension
+            let shortName = "download-"
+                + "\(Int(Date().timeIntervalSince1970))"
+                + (ext.isEmpty ? "" : ".\(ext)")
+            // Short ASCII name in the SAME folder
+            // first: if the wall was the long/special
+            // filename (513), the file stays visible
+            // in the local list instead of hiding in
+            // Caches where the system may purge it.
+            var candidates = [uniqueURL(for: destination),
+                              parent.appendingPathComponent(
+                                shortName)]
             candidates += fallbackDirectories(
                 excluding: parent).map {
                 $0.appendingPathComponent(
@@ -643,17 +665,21 @@ enum DownloadLanding {
             if let caches = FileManager.default.urls(
                 for: .cachesDirectory,
                 in: .userDomainMask).first {
-                let ext = destination.pathExtension
                 candidates.append(caches
                     .appendingPathComponent(
                         "PlayBoxDownloads",
                         isDirectory: true)
-                    .appendingPathComponent(
-                        "download-"
-                        + "\(Int(Date().timeIntervalSince1970))"
-                        + (ext.isEmpty ? "" : ".\(ext)")))
+                    .appendingPathComponent(shortName))
             }
-            if let landed = alreadyLanded(
+            // Only when tmp is gone (twin delegate
+            // moved it) may a non-empty destination
+            // count as landed. With tmp still readable
+            // that check would report a pre-existing
+            // old/partial file as this download and
+            // discard the real tmp.
+            if !FileManager.default.isReadableFile(
+                atPath: tmp.path),
+               let landed = alreadyLanded(
                 destination: destination,
                 expectedSize: expectedSize) {
                 return landed
@@ -724,6 +750,13 @@ enum DownloadLanding {
             // differs (jpg size mismatch made every
             // candidate retry against a gone tmp -> 513).
             if size.int64Value > 0 {
+                AppLog.log(
+                    "download already landed (twin?): "
+                    + "\(candidate.path) "
+                    + "size=\(size.int64Value) "
+                    + "expected=\(expectedSize)",
+                    category: "download",
+                    level: .warning)
                 return candidate
             }
         }
@@ -783,9 +816,17 @@ enum DownloadLanding {
             // it also stamps a protection class the app can
             // read while the device is locked after first
             // unlock, so playback never hits permission walls.
+            // Any target existing now is a partial
+            // left by the failed move (a pre-existing
+            // file was removed/uniquified above);
+            // copyItem/streamCopy both refuse an
+            // existing target (513) and a leftover
+            // partial could later pass alreadyLanded.
+            try? fm.removeItem(at: target)
             do {
                 try fm.copyItem(at: tmp, to: target)
             } catch {
+                try? fm.removeItem(at: target)
                 try streamCopy(from: tmp, to: target)
             }
             try? fm.removeItem(at: tmp)
@@ -950,9 +991,14 @@ private final class DownloadDelegate: NSObject,
             progress(DownloadProgressInfo(
                 downloadedBytes: max(expectedSize, 0),
                 totalBytes: max(expectedSize, 0)))
+            let landedSize = (try? FileManager.default
+                .attributesOfItem(
+                    atPath: landed.path))?[.size]
+                as? NSNumber
             AppLog.log(
                 "download landed: \(landed.path) "
-                + "size=\(expectedSize)",
+                + "size=\(landedSize?.int64Value ?? -1) "
+                + "expected=\(expectedSize)",
                 category: "download")
             finish(.success(landed))
         } catch {

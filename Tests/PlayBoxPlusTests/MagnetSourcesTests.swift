@@ -427,6 +427,104 @@ final class MagnetSourcesTests: XCTestCase {
                        "https://shot.example.com/s.jpg")
     }
 
+    func testLTXGroupedGenresAndItemGenreNames() throws {
+        // Grouped facets (c7=148 form the site's own
+        // ?genre= links use) nested away from
+        // firstPage.genres, plus names carried on the
+        // items themselves: categories must not come
+        // up empty (device report: LTX 源没有分类）.
+        let html = """
+        <script id=__LTX_INIT__>
+        {"firstPage":{"items":[
+          {"code":"ABC-001","title":"T",
+           "cover":"covers/abc.jpg",
+           "shot":"http://img.example.com/s.jpg",
+           "genres":[{"code":"148","name":"主观视角"}],
+           "url":"","link":""}]},
+         "meta":{"genres":{"c7":[
+           {"code":"148","name":"主观视角"},
+           {"code":149,"name":"另一类"}],
+          "c1":{"3":"剧情"}}}}
+        </script>
+        """
+        let data = try XCTUnwrap(
+            LTXClient.parseInit(html: html))
+        XCTAssertEqual(data.genreNames["c7=148"],
+                       "主观视角")
+        XCTAssertEqual(data.genreNames["c7=149"],
+                       "另一类")
+        XCTAssertEqual(data.genreNames["c1=3"], "剧情")
+        // No duplicate chip under the bare id.
+        XCTAssertNil(data.genreNames["148"])
+        // Item genre code is the bare number; the
+        // grouped category id still matches it, and
+        // the type name resolves through the group.
+        XCTAssertTrue(LTXClient.genreMatches(
+            LTXClient.genreCodes(of: data.items[0]),
+            categoryID: "c7=148"))
+        let video = LTXClient.video(
+            from: data.items[0], source: ltxSource,
+            genreNames: data.genreNames)
+        XCTAssertEqual(video.typeName, "主观视角")
+        // Relative cover resolves against the site;
+        // http preview upgrades to https (ATS).
+        XCTAssertEqual(
+            video.poster,
+            "https://ltxlib.dpdns.org/covers/abc.jpg")
+        XCTAssertEqual(
+            video.posterFallback,
+            "https://img.example.com/s.jpg")
+    }
+
+    func testLTXListCoverDetailPreview() {
+        // 列表封面图，详情预览图： the grid never falls
+        // back to the preview shot for LTX; detail
+        // puts the preview first, cover second.
+        var video = SourceVideo(
+            sourceID: UUID(), sourceName: "LTX",
+            vodID: "ABC-001", title: "T",
+            poster: "https://img.example.com/cover.jpg",
+            remarks: "", year: "", area: "",
+            typeName: "LTX", intro: "", lines: [],
+            sourceKind: "ltx")
+        video.posterFallback =
+            "https://img.example.com/shot.jpg"
+        XCTAssertEqual(
+            PosterImage.imageURLs(
+                video: video, previewFirst: false)
+                .map(\.absoluteString),
+            ["https://img.example.com/cover.jpg"])
+        XCTAssertEqual(
+            PosterImage.imageURLs(
+                video: video, previewFirst: true)
+                .map(\.absoluteString),
+            ["https://img.example.com/shot.jpg",
+             "https://img.example.com/cover.jpg"])
+        // Non-LTX sources keep cover-then-fallback.
+        video.sourceKind = "javdb"
+        XCTAssertEqual(
+            PosterImage.imageURLs(
+                video: video, previewFirst: false)
+                .map(\.absoluteString),
+            ["https://img.example.com/cover.jpg",
+             "https://img.example.com/shot.jpg"])
+    }
+
+    func testLTXNormalizedImageURL() {
+        let base = URL(string: "https://ltxlib.dpdns.org")
+        XCTAssertEqual(
+            LTXClient.normalizedImageURL(
+                "//img.example.com/a.jpg", base: base),
+            "https://img.example.com/a.jpg")
+        XCTAssertEqual(
+            LTXClient.normalizedImageURL(
+                "/covers/a b.jpg", base: base),
+            "https://ltxlib.dpdns.org/covers/a%20b.jpg")
+        XCTAssertEqual(
+            LTXClient.normalizedImageURL(
+                "  ", base: base), "")
+    }
+
     func testJableCandidateBases() {
         let source = VideoSource(
             name: "Jable", apiBase: "https://jable.tv",

@@ -101,9 +101,10 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     func pause() { player.pause() }
     func seek(to seconds: Double) { player.seek(to: seconds) }
     func setRate(_ rate: Float) { player.setRate(rate) }
-    /// Presentation tier from PanoramaView (30 normal,
-    /// 20 thermal): decode thinning follows it, so a
-    /// 59fps source is not decoded in full for 30fps.
+    /// Presentation tier from PanoramaView (60 for
+    /// >40fps sources, 30 otherwise, 20 thermal):
+    /// post-decode thinning follows it, so a 59fps
+    /// source is not queued in full for a 30fps tier.
     /// Sequence of the frame last vended (recycled
     /// buffer objects are indistinguishable by identity).
     var frameSequence: Int64 { player.currentFrameSequence }
@@ -131,12 +132,46 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
             lastFrameLogAt = Date()
             lastDecoded = player.framesDecoded
             let codec = player.codecName ?? "?"
+            // Actual vended format, not the assumed
+            // one: OSType fourcc ('x420' P010 /
+            // '420v' NV12), plane strides and depth,
+            // plus the app build — a log line reading
+            // bare "NV12-GPU" with no depth suffix
+            // cannot come from this build (the label
+            // is NV12-8V-GPU / P010-10V-GPU), so the
+            // build stamp separates a stale binary or
+            // an old log segment from a live fault.
+            let ostype = CVPixelBufferGetPixelFormatType(
+                frame)
+            let planes = CVPixelBufferGetPlaneCount(frame)
+            let strideY = planes > 0
+                ? CVPixelBufferGetBytesPerRowOfPlane(
+                    frame, 0)
+                : CVPixelBufferGetBytesPerRow(frame)
+            let strideUV = planes > 1
+                ? CVPixelBufferGetBytesPerRowOfPlane(
+                    frame, 1)
+                : 0
+            let depth = panoramaColorConversion(
+                pixelFormat: ostype,
+                matrixName: nil)?.bitDepth ?? 0
+            let version = Bundle.main.infoDictionary?[
+                "CFBundleShortVersionString"] as? String
+                ?? "?"
+            let build = Bundle.main.infoDictionary?[
+                "CFBundleVersion"] as? String ?? "?"
             AppLog.log(
                 "VR pipeline first frame "
                 + "\(player.videoWidth)x\(player.videoHeight) "
                 + "codec=\(codec) "
                 + "hw=\(player.hardwareDecoded) "
-                + "fps=\(Int(player.frameRate))",
+                + "fps=\(player.frameRate) "
+                + "ostype='\(panoramaOSTypeFourCC(ostype))' "
+                + "depth=\(depth) planes=\(planes) "
+                + "strideY=\(strideY) strideUV=\(strideUV) "
+                + "presentTier=\(player.presentFPS) "
+                + "cap=\(player.scaleCapWidth) "
+                + "app=\(version)(\(build))",
                 category: "player")
         } else if frame != nil,
                   Date().timeIntervalSince(lastFrameLogAt) >= 5 {
@@ -147,6 +182,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 "VR pipeline fps decoded="
                 + "\(Int(Double(decoded - lastDecoded) / dt)) "
                 + "dropped=\(player.framesDropped) "
+                + "presentTier=\(player.presentFPS) "
                 + "cap=\(player.scaleCapWidth) "
                 + "hw=\(player.hardwareDecoded) "
                 + "t=\(Int(player.currentTime))s "

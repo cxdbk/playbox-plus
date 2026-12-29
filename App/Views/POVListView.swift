@@ -1184,6 +1184,16 @@ final class LTXVerifiedPage: NSObject,
     private var reloadedForSession = false
     private var scanLoopStarted = false
     private var lastScanLogKey = ""
+    // Native diag convergence (1.8.171 log still
+    // flooded): the JS cap is per-frame/per-load
+    // (hook injects into every subframe, reload
+    // re-arms it), so only a native cap bounds the
+    // log. Early-click state is applied before the
+    // cap check; suppressed lines are counted and
+    // summarised in finish(), never silently lost.
+    private var diagLogged = 0
+    private var diagSuppressed = 0
+    private var diagSeenNative: Set<String> = []
 
     /// Shared process pool: every 取链 used to spin a
     /// fresh web process + TLS + session handshake
@@ -1229,12 +1239,14 @@ final class LTXVerifiedPage: NSObject,
             await SiteCookieStore.seedWebViewStore(
                 host: host)
             view.load(URLRequest(url: url))
-            // Keep it alive briefly so the session
-            // handshake finishes, then drop the view;
+            // Keep it alive ~45s so the session
+            // handshake finishes and a tap within
+            // that window reuses the warm page/
+            // connection, then drop the view;
             // cookies/connection stay in the shared
             // store + process pool.
             try? await Task.sleep(
-                nanoseconds: 20_000_000_000)
+                nanoseconds: 45_000_000_000)
             if prewarmView === view {
                 view.stopLoading()
                 view.removeFromSuperview()
@@ -1281,18 +1293,30 @@ final class LTXVerifiedPage: NSObject,
         }
       }
       var text = parts.join('\n');
-      var found = text.match(
-        /ed2k:\/\/\|file\|[^"'<>\s\\]+/gi) || [];
-      var lower = text.toLowerCase();
+      // Windowed candidate extraction: this runs
+      // every 400ms pre-click, and the old version
+      // lowercased + regex-scanned the whole
+      // innerHTML (MBs) each time, competing with
+      // the page JS that must answer the copy tap.
+      var found = [], ed2kCount = 0, pos = 0;
+      while (found.length < 20 && ed2kCount < 200) {
+        var idx = text.indexOf('ed2k', pos);
+        if (idx < 0) break;
+        ed2kCount++;
+        var m = text.slice(idx, idx + 1600).match(
+          /ed2k:\/\/\|file\|[^"'<>\s\\]+/i);
+        if (m) found.push(m[0]);
+        pos = idx + 4;
+      }
       return {
-        links: found.slice(0, 20),
-        ed2kCount: (lower.match(/ed2k/g) || []).length,
+        links: found,
+        ed2kCount: ed2kCount,
         gated: /"gated"\s*:\s*true/.test(text)
           || text.indexOf('ed2k://|file|...') >= 0
-          || lower.indexOf('challenges.cloudflare.com') >= 0,
+          || /challenges\.cloudflare\.com/i.test(text),
         loginHint: text.indexOf('登录后') >= 0
           || text.indexOf('请先登录') >= 0
-          || lower.indexOf('/login') >= 0,
+          || /\/login/i.test(text),
         secureHint: text.indexOf('安全会话') >= 0,
         hasCopyButton: Array.prototype.some.call(
           document.querySelectorAll('button,a,[role=button]'),
@@ -1335,32 +1359,62 @@ final class LTXVerifiedPage: NSObject,
       function scan(text, via) {
         try {
           var t = String(text || '');
-          var vs = variants(t);
-          for (var i = 0; i < vs.length; i++) {
-            var m = vs[i].match(re);
-            if (m) {
-              window.webkit.messageHandlers
-                .pbLTXCopy.postMessage(m[0]);
-              return;
+          // Windowed match: fetch/XHR/mutation payloads
+          // can be MBs and variants() decode+regex over
+          // the whole string ran BEFORE the diag cap,
+          // so the cap bounded log lines but not the
+          // main-thread work delaying the copy answer.
+          // Small payloads keep the old full scan (fully
+          // encoded links); large ones scan windows
+          // around each 'ed2k' (a complete link is
+          // <1600 chars and contains 'ed2k' literally
+          // or percent/entity-encoded after it).
+          var windows = [];
+          if (t.length <= 20000) {
+            windows = [t];
+          } else {
+            var pos = 0;
+            while (windows.length < 8) {
+              var idx = t.indexOf('ed2k', pos);
+              if (idx < 0) break;
+              windows.push(t.slice(idx, idx + 1600));
+              pos = idx + 4;
             }
           }
-          // Destination diagnostics (no content):
-          // where did the copy result go, how big,
-          // did it mention ed2k at all.
-          // 1.8.170: diag dedupe + cap (device log was
-          // flooded by mutation diag repeats). Complete
-          // ed2k above is forwarded before this, always.
-          if (t.length > 0 && diagCount < 12) {
-            var key = via + ':' + t.length + ':'
-              + (t.split('ed2k').length - 1) + ':'
-              + (t.split('|').length - 1);
+          for (var w = 0; w < windows.length; w++) {
+            var vs = variants(windows[w]);
+            for (var i = 0; i < vs.length; i++) {
+              var m = vs[i].match(re);
+              if (m) {
+                window.webkit.messageHandlers
+                  .pbLTXCopy.postMessage(m[0]);
+                return;
+              }
+            }
+          }
+          // Destination diagnostics (no content).
+          // Mutation diag is pure noise (fires on every
+          // render tick, length-varying keys defeat
+          // dedupe) and is now off entirely; mutation
+          // link forwarding above is unchanged. Other
+          // channels keep dedupe + cap 6 per frame;
+          // the native side caps the total across
+          // frames/reloads. Complete ed2k above is
+          // forwarded before this, always.
+          if (via !== 'mutation'
+              && t.length > 0 && diagCount < 6) {
+            var ec = t.length <= 20000
+              ? t.split('ed2k').length - 1 : -1;
+            var pc = t.length <= 20000
+              ? t.split('|').length - 1 : -1;
+            var key = via + ':' + t.length
+              + ':' + ec + ':' + pc;
             if (!diagSeen[key]) {
               diagSeen[key] = true; diagCount++;
               window.webkit.messageHandlers
                 .pbLTXCopy.postMessage('diag:' + via
                   + ' len=' + t.length
-                  + ' ed2k=' + (t.split('ed2k').length - 1)
-                  + ' pipe=' + (t.split('|').length - 1));
+                  + ' ed2k=' + ec + ' pipe=' + pc);
             }
           }
         } catch (e) {}
@@ -1413,8 +1467,12 @@ final class LTXVerifiedPage: NSObject,
       // ClipboardItem.write, execCommand, WebSocket
       // and DOM mutation (link rendered after tap).
       try {
-        window.webkit.messageHandlers.pbLTXCopy
-          .postMessage('diag:hook-installed len=0 ed2k=0 pipe=0');
+        // Main frame only: hook injects into every
+        // subframe and each used to post this line.
+        if (window.top === window) {
+          window.webkit.messageHandlers.pbLTXCopy
+            .postMessage('diag:hook-installed len=0 ed2k=0 pipe=0');
+        }
       } catch (e) {}
       if (navigator.clipboard && navigator.clipboard.write) {
         var origWrite = navigator.clipboard.write
@@ -1462,21 +1520,41 @@ final class LTXVerifiedPage: NSObject,
       }
       try {
         var mo = new MutationObserver(function (muts) {
-          muts.forEach(function (m) {
-            var t = '';
-            if (m.target) {
-              t = String(m.target.textContent || '');
-              if (m.target.getAttribute) {
-                ['href','data-link','data-url','value']
-                  .forEach(function (a) {
-                    t += ' ' + (m.target
-                      .getAttribute(a) || '');
-                  });
+          // One windowed scan per batch at most: the
+          // old observer scanned the mutated target's
+          // whole textContent for every record, so a
+          // rendering page saturated its own main
+          // thread (and the diag log) before the copy
+          // answer could arrive.
+          for (var k = 0; k < muts.length; k++) {
+            var m = muts[k], t = '';
+            if (m.type === 'attributes'
+                && m.target.getAttribute) {
+              t = m.target.getAttribute(
+                m.attributeName) || '';
+            } else if (m.addedNodes
+                && m.addedNodes.length) {
+              for (var n = 0;
+                   n < m.addedNodes.length; n++) {
+                t += String(m.addedNodes[n]
+                  .textContent || '');
+                if (t.length > 20000) break;
               }
+            } else if (m.type === 'characterData'
+                && m.target) {
+              // Text node only; a childList removal's
+              // target is the whole container and
+              // building its textContent is the cost
+              // being avoided.
+              t = String(m.target.textContent || '');
             }
-            if (t.indexOf('ed2k') >= 0)
-              scan(t, 'mutation');
-          });
+            var idx = t.indexOf('ed2k');
+            if (idx >= 0) {
+              scan(t.slice(Math.max(0, idx - 20),
+                           idx + 1600), 'mutation');
+              break;
+            }
+          }
         });
         mo.observe(document.documentElement,
           { subtree: true, childList: true,
@@ -1508,7 +1586,7 @@ final class LTXVerifiedPage: NSObject,
     /// plus 3 scans at 1.5s before tapping. This
     /// watcher runs from document start, polls every
     /// 250ms, and taps LTX's own 复制 ed2k once the
-    /// button has been present ~1.2s (session
+    /// button has been present ~0.8s (session
     /// handshake gets a head start; if it still
     /// answers 安全会话, native reloads once and the
     /// watcher re-arms on the fresh page). Only in
@@ -1529,7 +1607,7 @@ final class LTXVerifiedPage: NSObject,
           if (label.indexOf('复制 ed2k') >= 0
               || label.indexOf('复制ed2k') >= 0) {
             if (!seenAt) { seenAt = Date.now(); return; }
-            if (Date.now() - seenAt < 1200) return;
+            if (Date.now() - seenAt < 800) return;
             clearInterval(timer);
             try {
               window.webkit.messageHandlers.pbLTXCopy
@@ -1645,6 +1723,10 @@ final class LTXVerifiedPage: NSObject,
                 guard let self,
                       self.continuation != nil
                 else { return }
+                AppLog.log(
+                    "LTX seed done t="
+                    + "\(Int(Date().timeIntervalSince(self.startedAt) * 1000))ms",
+                    category: "sources")
                 view.load(URLRequest(url: url))
             }
         }
@@ -1679,7 +1761,10 @@ final class LTXVerifiedPage: NSObject,
             .timeIntervalSince(startedAt))
         AppLog.log(
             "LTX verified page done: \(reason) "
-            + "attempts=\(attempts) waited=\(waited)s",
+            + "attempts=\(attempts) waited=\(waited)s"
+            + (diagSuppressed > 0
+                ? " diagSuppressed=\(diagSuppressed)"
+                : ""),
             category: "sources")
         cont?.resume(returning: value)
     }
@@ -1690,6 +1775,10 @@ final class LTXVerifiedPage: NSObject,
     /// (and the hook) were ready seconds in.
     func webView(_ webView: WKWebView,
                  didCommit navigation: WKNavigation!) {
+        AppLog.log(
+            "LTX didCommit t="
+            + "\(Int(Date().timeIntervalSince(startedAt) * 1000))ms",
+            category: "sources")
         startScanLoop(webView)
     }
 
@@ -1813,14 +1902,21 @@ final class LTXVerifiedPage: NSObject,
                         : "no-complete-ed2k")
                 return
             }
+            let clicked = self.clickedCopy
             Task { @MainActor [weak self] in
-                // 400ms while the page settles (was
-                // 1.5s: three scans alone cost ~4.5s),
-                // then 1s. Success returns via the
-                // hook immediately, never waits here.
+                // 400ms pre-click while the page
+                // settles; after the tap the hook
+                // returns success immediately and this
+                // loop is only a DOM/secure-hint
+                // fallback, so back off to 1.2s and
+                // stop competing with the page JS
+                // answering the copy request.
                 try? await Task.sleep(
-                    nanoseconds: elapsed < 15
-                        ? 400_000_000 : 1_000_000_000)
+                    nanoseconds: clicked
+                        ? 1_200_000_000
+                        : (elapsed < 15
+                            ? 400_000_000
+                            : 1_000_000_000))
                 guard let self,
                       let view = self.webView,
                       self.continuation != nil
@@ -1839,14 +1935,25 @@ final class LTXVerifiedPage: NSObject,
             if text.hasPrefix("diag:early-click") {
                 clickedCopy = true
             }
-            AppLog.log("LTX copy " + text,
-                       category: "sources")
+            if diagLogged < 16,
+               !diagSeenNative.contains(text) {
+                diagSeenNative.insert(text)
+                diagLogged += 1
+                AppLog.log(
+                    "LTX copy " + text + " t="
+                    + "\(Int(Date().timeIntervalSince(startedAt) * 1000))ms",
+                    category: "sources")
+            } else {
+                diagSuppressed += 1
+            }
             return
         }
         guard let complete = Self.completeEd2k(
             from: [text]) else { return }
         AppLog.log(
-            "LTX copy result intercepted len=\(text.count)",
+            "LTX copy result intercepted "
+            + "len=\(text.count) t="
+            + "\(Int(Date().timeIntervalSince(startedAt) * 1000))ms",
             category: "sources")
         finish(.found(complete), reason: "copy-hook")
     }
@@ -1965,6 +2072,8 @@ private struct LTXManualWebView: UIViewRepresentable {
         context.coordinator.onCopied = onCopied
         if context.coordinator.reloadToken != reloadToken {
             context.coordinator.reloadToken = reloadToken
+            context.coordinator.diagLogged = 0
+            context.coordinator.diagSeenNative = []
             AppLog.log("LTX manual page reload for session",
                        category: "sources")
             webView.reload()
@@ -1997,6 +2106,8 @@ private struct LTXManualWebView: UIViewRepresentable {
         var onCopied: (String) -> Void
         var host = ""
         var reloadToken = 0
+        var diagLogged = 0
+        var diagSeenNative: Set<String> = []
         init(onCopied: @escaping (String) -> Void) {
             self.onCopied = onCopied
         }
@@ -2006,8 +2117,16 @@ private struct LTXManualWebView: UIViewRepresentable {
             guard let text = message.body as? String,
                   !text.isEmpty else { return }
             if text.hasPrefix("diag:") {
-                AppLog.log("LTX manual copy " + text,
-                           category: "sources")
+                // Same native cap as the automatic
+                // fetch: JS cap is per-frame/per-load.
+                if diagLogged < 16,
+                   !diagSeenNative.contains(text) {
+                    diagSeenNative.insert(text)
+                    diagLogged += 1
+                    AppLog.log(
+                        "LTX manual copy " + text,
+                        category: "sources")
+                }
                 return
             }
             AppLog.log(

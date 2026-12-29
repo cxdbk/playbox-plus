@@ -64,8 +64,8 @@ final class MountedFolderStore: ObservableObject {
         guard Self.isReadableMount(url) else {
             AppLog.log(
                 "mount add: picker folder unreadable "
-                + url.lastPathComponent,
-                category: "files")
+                + "\(url.lastPathComponent) scoped=\(scoped)",
+                category: "files", level: .warning)
             if scoped { url.stopAccessingSecurityScopedResource() }
             return "挂载失败：选中的文件夹或文件读不到，"
                 + "请换一个文件夹或视频文件再试。"
@@ -120,7 +120,8 @@ final class MountedFolderStore: ObservableObject {
             resolved[folder.id] = liveURL
             persist()
             AppLog.log(
-                "mount add ok: \(folder.name) videos="
+                "mount add ok: \(folder.name) "
+                + "scoped=\(scoped) videos="
                 + "\(videos(in: folder).count)",
                 category: "files")
             return nil
@@ -132,6 +133,85 @@ final class MountedFolderStore: ObservableObject {
             if scoped { url.stopAccessingSecurityScopedResource() }
             return "挂载失败：\(error.localizedDescription)"
         }
+    }
+
+    /// Mount from a bookmark minted while an
+    /// in-place grant was live (drag/paste item
+    /// provider handler). Resolving the bookmark
+    /// is the real test: if it does not resolve to
+    /// a readable folder/file, nothing is mounted
+    /// and no dead row is persisted.
+    func add(bookmarkData: Data, name: String) -> String? {
+        var stale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: bookmarkData,
+            options: [.withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale)
+        else {
+            AppLog.log(
+                "mount add by bookmark: resolve failed "
+                + name,
+                category: "files", level: .warning)
+            return "挂载失败：「\(name)」的原地授权解析不了，"
+                + "请换一种方式再试（文件 App 长按文件夹用 PlayBox+ 打开）。"
+        }
+        let scoped = url.startAccessingSecurityScopedResource()
+        if resolved.values.contains(where: {
+            $0.standardizedFileURL.path
+                == url.standardizedFileURL.path
+        }) {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            return nil
+        }
+        guard Self.isReadableMount(url) else {
+            AppLog.log(
+                "mount add by bookmark: unreadable "
+                + "\(url.lastPathComponent) scoped=\(scoped)",
+                category: "files", level: .warning)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            return "挂载失败：「\(name)」读不到，"
+                + "系统没给原地授权，请换一种方式再试。"
+        }
+        var bookmark = bookmarkData
+        if stale,
+           let fresh = try? url.bookmarkData(
+               options: .minimalBookmark,
+               includingResourceValuesForKeys: nil,
+               relativeTo: nil) {
+            bookmark = fresh
+        }
+        let folder = MountedFolder(
+            id: UUID(),
+            name: name.isEmpty
+                ? url.lastPathComponent : name,
+            bookmark: bookmark)
+        folders.append(folder)
+        resolved[folder.id] = url
+        persist()
+        AppLog.log(
+            "mount add by bookmark ok: \(folder.name) "
+            + "scoped=\(scoped) videos="
+            + "\(videos(in: folder).count)",
+            category: "files")
+        return nil
+    }
+
+    /// True when the URL is inside this app's
+    /// Documents/Inbox — i.e. a copy the system
+    /// dropped in the sandbox, not the user's
+    /// original folder. Mounting it would dress a
+    /// copy up as an in-place mount, so callers
+    /// refuse it.
+    static func isSandboxInboxCopy(
+        _ url: URL, documents: URL) -> Bool {
+        let inbox = documents
+            .appendingPathComponent(
+                "Inbox", isDirectory: true)
+            .standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        return path == inbox
+            || path.hasPrefix(inbox + "/")
     }
 
     /// Remove a mount. Only the authorization record goes;

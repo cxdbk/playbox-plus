@@ -109,6 +109,79 @@ final class MountedFolderTests: XCTestCase {
             MountedFolderStore.isReadableDirectory(missing))
     }
 
+    /// Drag/paste mount: bookmark minted while the
+    /// in-place grant was live, store resolves it.
+    @MainActor
+    func testMountByBookmarkData() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(
+            "pb-mount-bookmark-\(UUID().uuidString)",
+            isDirectory: true)
+        try fm.createDirectory(at: root,
+                               withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data(repeating: 0, count: 16).write(
+            to: root.appendingPathComponent("a.mp4"))
+        let bookmark = try root.bookmarkData(
+            options: .minimalBookmark,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil)
+
+        let store = MountedFolderStore.shared
+        XCTAssertNil(store.add(
+            bookmarkData: bookmark,
+            name: root.lastPathComponent))
+        let folder = try XCTUnwrap(
+            store.folders.first {
+                $0.name == root.lastPathComponent
+            })
+        defer { store.remove(folder) }
+        XCTAssertTrue(store.isAvailable(folder))
+        XCTAssertEqual(
+            store.videos(in: folder)
+                .map(\.lastPathComponent),
+            ["a.mp4"])
+        // Duplicate bookmark mount is a no-op.
+        XCTAssertNil(store.add(
+            bookmarkData: bookmark,
+            name: root.lastPathComponent))
+        XCTAssertEqual(
+            store.folders.filter {
+                $0.name == root.lastPathComponent
+            }.count, 1)
+        // Garbage bookmark mounts nothing.
+        let before = store.folders.count
+        XCTAssertNotNil(store.add(
+            bookmarkData: Data([1, 2, 3]), name: "junk"))
+        XCTAssertEqual(store.folders.count, before)
+    }
+
+    /// A folder copied into Documents/Inbox by the
+    /// system is a sandbox copy, not an in-place
+    /// mount, and must be recognised as such.
+    func testSandboxInboxCopyDetection() {
+        let documents = URL(
+            fileURLWithPath: "/tmp/pb-docs",
+            isDirectory: true)
+        XCTAssertTrue(
+            MountedFolderStore.isSandboxInboxCopy(
+                documents.appendingPathComponent(
+                    "Inbox/Movies", isDirectory: true),
+                documents: documents))
+        XCTAssertFalse(
+            MountedFolderStore.isSandboxInboxCopy(
+                URL(fileURLWithPath: "/tmp/elsewhere/Movies",
+                    isDirectory: true),
+                documents: documents))
+        // Sibling whose name merely starts with
+        // "Inbox" is not inside the Inbox.
+        XCTAssertFalse(
+            MountedFolderStore.isSandboxInboxCopy(
+                documents.appendingPathComponent(
+                    "InboxMovies", isDirectory: true),
+                documents: documents))
+    }
+
     /// Single video file mount (picker allows files
     /// as well as folders, v1.8.140).
     @MainActor

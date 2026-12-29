@@ -284,7 +284,12 @@ final class POVMagnetTests: XCTestCase {
         // Diag dedupe+cap: mutation repeats flooded
         // the 1.8.169 device log; complete-ed2k
         // forwarding stays before the diag branch.
-        XCTAssertTrue(hook.contains("diagCount < 12"))
+        XCTAssertTrue(hook.contains("diagCount < 6"))
+        // Mutation diag off + main-frame-only
+        // hook-installed: JS cap is per-frame, the
+        // native cap in LTXVerifiedPage bounds total.
+        XCTAssertTrue(hook.contains("via !== 'mutation'"))
+        XCTAssertTrue(hook.contains("window.top === window"))
         XCTAssertTrue(hook.contains("diagSeen"))
         XCTAssertTrue(LTXVerifiedPage.clickCopyScript
             .contains("复制 ed2k"))

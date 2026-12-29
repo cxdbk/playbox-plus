@@ -147,6 +147,49 @@ final class BGRAPixelBufferPool {
 /// every second byte as a sample — the green/purple
 /// mosaic花屏 in the 1.8.169 device screenshot, at a
 /// perfectly healthy-looking 29fps.
+/// User-selectable VR quality (rPlayer 流畅度档位):
+/// 原画 = native drawable + full source width;
+/// 均衡 = full source width, drawable pixel budget;
+/// 流畅 = explicit user-chosen 4096 source cap +
+/// 30fps tier. Default 均衡 never downscales source.
+enum VRQuality: String, CaseIterable {
+    case original, balanced, smooth
+    var label: String {
+        switch self {
+        case .original: return "原画"
+        case .balanced: return "均衡"
+        case .smooth: return "流畅"
+        }
+    }
+    var next: VRQuality {
+        switch self {
+        case .original: return .balanced
+        case .balanced: return .smooth
+        case .smooth: return .original
+        }
+    }
+    /// Source width cap sent to FF pipeline:
+    /// 0 = full source (budget estimate bypassed,
+    /// memory/thermal safety still applies).
+    var sourceCapWidth: Int {
+        self == .smooth ? 4096 : 0
+    }
+    var presentCap: Int { self == .smooth ? 30 : 60 }
+    var drawableMaxPixels: CGFloat {
+        switch self {
+        case .original: return 6_000_000
+        case .balanced: return 3_400_000
+        case .smooth: return 1_400_000
+        }
+    }
+    var drawableMaxSide: CGFloat {
+        self == .original ? 4096 : 2560
+    }
+    /// Shader sampler anisotropy (oblique equirect
+    /// minification sharpness); smooth trades it.
+    var anisotropy: Bool { self != .smooth }
+}
+
 struct PanoramaColorConversion: Equatable {
     /// 8 or 10; 10-bit planes are sampled as r16/rg16.
     var bitDepth: Int
@@ -158,6 +201,9 @@ struct PanoramaColorConversion: Equatable {
     var rowR: SIMD4<Float>
     var rowG: SIMD4<Float>
     var rowB: SIMD4<Float>
+    /// 0 SDR, 1 PQ, 2 HLG (shader EOTF + tonemap;
+    /// ignoring PQ washed HDR sources out).
+    var transfer: Int = 0
     var label: String {
         "\(bitDepth == 10 ? "P010" : "NV12")-"
             + "\(bitDepth)\(fullRange ? "F" : "V")"
@@ -169,7 +215,10 @@ struct PanoramaColorConversion: Equatable {
 /// back beats sampling planes with the wrong layout.
 func panoramaColorConversion(
     pixelFormat: OSType,
-    matrixName: String?) -> PanoramaColorConversion? {
+    matrixName: String?,
+    primariesName: String? = nil,
+    transferName: String? = nil)
+    -> PanoramaColorConversion? {
     let bitDepth: Int
     let fullRange: Bool
     switch pixelFormat {
@@ -218,10 +267,42 @@ func panoramaColorConversion(
         SIMD4<Float>(Float(yS), Float(u), Float(v),
                      Float(-yS * yLo - u * uvMid - v * uvMid))
     }
+    // Gamut: matrix above yields source-primaries
+    // RGB; the drawable is sRGB/BT.709. Showing
+    // BT.2020 RGB as 709 desaturates/washes colour
+    // (画质不行 partly this). Fold 2020->709 (and
+    // 601->709 approx) into the rows.
+    let gamut: [[Double]]
+    switch primariesName {
+    case "ITU_R_2020":
+        gamut = [[1.6605, -0.5876, -0.0728],
+                 [-0.1246, 1.1329, -0.0083],
+                 [-0.0182, -0.1006, 1.1187]]
+    case "SMPTE_C", "ITU_R_601_4":
+        gamut = [[0.9395, 0.0503, 0.0102],
+                 [0.0177, 0.9658, 0.0165],
+                 [-0.0016, -0.0044, 1.0060]]
+    default:
+        gamut = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    }
+    let src = [row(0, rV), row(gU, gV), row(bU, 0)]
+    func fold(_ g: [Double]) -> SIMD4<Float> {
+        var out = SIMD4<Float>(0, 0, 0, 0)
+        for i in 0..<3 {
+            out += Float(g[i]) * src[i]
+        }
+        return out
+    }
+    let transfer: Int
+    switch transferName {
+    case "SMPTE_ST_2084_PQ": transfer = 1
+    case "ITU_R_2100_HLG": transfer = 2
+    default: transfer = 0
+    }
     return PanoramaColorConversion(
         bitDepth: bitDepth, fullRange: fullRange,
-        rowR: row(0, rV), rowG: row(gU, gV),
-        rowB: row(bU, 0))
+        rowR: fold(gamut[0]), rowG: fold(gamut[1]),
+        rowB: fold(gamut[2]), transfer: transfer)
 }
 
 /// Printable fourcc for a CVPixelBuffer OSType
@@ -256,9 +337,12 @@ func panoramaOSTypeFourCC(_ pixelFormat: OSType) -> String {
 /// the tier-change log prints the source rate it
 /// used so that case is visible in a device log.
 func panoramaPresentTier(sourceFPS: Double,
-                         thermalHot: Bool) -> Int {
+                         thermalHot: Bool,
+                         quality: VRQuality = .balanced)
+    -> Int {
     if thermalHot { return 20 }
-    return sourceFPS > 40 ? 60 : 30
+    return min(quality.presentCap,
+               sourceFPS > 40 ? 60 : 30)
 }
 
 /// Cap for panorama tap frames: equirect sources are commonly
@@ -340,12 +424,18 @@ func panoramaTapLevel(current: Int,
 /// Zero/tiny bounds (view created at .zero, mid-rotation)
 /// return .zero so callers skip the draw instead of
 /// baking a degenerate drawable.
-func panoramaDrawableSize(bounds: CGSize,
-                          scale: CGFloat) -> CGSize {
+func panoramaDrawableSize(
+    bounds: CGSize, scale: CGFloat,
+    quality: VRQuality = .balanced) -> CGSize {
     guard bounds.width > 1, bounds.height > 1,
           scale > 0 else { return .zero }
-    let maxSide: CGFloat = 2560
-    let maxPixels: CGFloat = 2_400_000
+    // 原画: native drawable (iPad 2388x1668) — the
+    // old flat 2.4Mpx cap upscaled ~1.3x on iPad
+    // and read as soft/画质不行. 均衡 raises budget
+    // to 3.4Mpx (near-native iPad, native phone);
+    // only user-chosen 流畅 drops to 1.4Mpx.
+    let maxSide = quality.drawableMaxSide
+    let maxPixels = quality.drawableMaxPixels
     var width = bounds.width * scale
     var height = bounds.height * scale
     let longest = max(width, height)

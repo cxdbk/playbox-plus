@@ -171,6 +171,10 @@ struct PlayerView: View {
     /// entirely, so the original picture is exactly restored.
     @State private var vrEnabled = false
     @State private var vrLayout: VRLayout = .full
+    @AppStorage("vrQuality") private var vrQualityRaw = VRQuality.balanced.rawValue
+    private var vrQuality: VRQuality {
+        VRQuality(rawValue: vrQualityRaw) ?? .balanced
+    }
     @State private var vrYaw: Double = 0
     @State private var vrPitch: Double = 0
     /// Vertical field of view in degrees (pinch to change).
@@ -285,6 +289,7 @@ struct PlayerView: View {
                     PanoramaView(
                         backend: backend,
                         layout: vrLayout,
+                        quality: vrQuality,
                         yaw: vrYaw, pitch: vrPitch,
                         fovDegrees: vrFOV,
                         videoSize: controller.videoInfo?.size,
@@ -1761,6 +1766,17 @@ struct PlayerView: View {
                             identifier: "player-vr-layout") {
                             toggleVRLayout()
                         }
+                        panelItem(
+                            "VR画质：\(vrQuality.label)",
+                            icon: "slider.horizontal.3",
+                            identifier: "player-vr-quality") {
+                            vrQualityRaw = vrQuality.next.rawValue
+                            flashHUD("VR画质：\(vrQuality.label)"
+                                + (vrQuality == .smooth
+                                   ? "（4096源·30帧）"
+                                   : "（原画源）"))
+                            scheduleHideControls()
+                        }
                         panelItem("视角复位",
                                   icon: "arrow.counterclockwise",
                                   identifier: "player-vr-reset") {
@@ -1806,7 +1822,7 @@ struct PlayerView: View {
         case .more:
             // screenshot + VR toggle + subtitles + danmaku
             var count = 4
-            if vrEnabled { count += 2 } // layout + reset
+            if vrEnabled { count += 3 } // layout+quality+reset
             if controller.kernel == .system { count += 1 }
             let audio = cachedAudioTracks.count
             let subs = cachedSubtitleTracks.count
@@ -2842,6 +2858,7 @@ private final class BackendContainerView: UIView {
 private struct PanoramaView: UIViewRepresentable {
     let backend: PlayerBackend
     var layout: VRLayout
+    var quality: VRQuality = .balanced
     var yaw: Double
     var pitch: Double
     var fovDegrees: Double
@@ -2982,6 +2999,13 @@ private struct PanoramaView: UIViewRepresentable {
         /// IOSurface — intermittent tearing/闪屏 that no
         /// amount of callback care fixes.
         private var retainedPixelBuffer: CVPixelBuffer?
+        /// CVMetalTexture cache by buffer identity:
+        /// VT recycles a handful of surfaces; creating
+        /// 2 textures + flushing cache every frame was
+        /// main-thread churn at 60fps.
+        private var textureCacheByBuffer:
+            [ObjectIdentifier: (OSType, CVMetalTexture,
+                                CVMetalTexture?)] = [:]
         /// Skip-present bookkeeping: at 60fps draw with a
         /// ≤30fps tap and a still viewpoint, half the
         /// presents redraw the identical quad. Each one
@@ -3020,6 +3044,8 @@ private struct PanoramaView: UIViewRepresentable {
         private weak var backend: PlayerBackend?
         private var backendID: ObjectIdentifier?
         private var layout: VRLayout = .full
+        private var quality: VRQuality = .balanced
+        private var appliedQuality: VRQuality?
         private var yaw: Double = 0
         private var pitch: Double = 0
         private var fovDegrees: Double = VRMath.defaultFOV
@@ -3084,6 +3110,10 @@ private struct PanoramaView: UIViewRepresentable {
                 retainedCVTexture = nil
                 retainedUVTexture = nil
                 retainedPixelBuffer = nil
+                textureCacheByBuffer = [:]
+                if let textureCache {
+                    CVMetalTextureCacheFlush(textureCache, 0)
+                }
                 // Force one present of the transparent
                 // layer so the old kernel's last frame
                 // cannot linger under the new backend.
@@ -3094,6 +3124,7 @@ private struct PanoramaView: UIViewRepresentable {
                 reportedState = .waiting
             }
             layout = parent.layout
+            quality = parent.quality
             yaw = parent.yaw
             pitch = parent.pitch
             fovDegrees = parent.fovDegrees
@@ -3188,20 +3219,23 @@ private struct PanoramaView: UIViewRepresentable {
             let sourceFPS = (backend as? VRBackend)?
                 .videoInfo?.frameRate ?? 0
             let tier = panoramaPresentTier(
-                sourceFPS: sourceFPS, thermalHot: hot)
+                sourceFPS: sourceFPS, thermalHot: hot,
+                quality: quality)
             currentTier = tier
             currentSourceFPS = sourceFPS
             let backendID = backend.map {
                 ObjectIdentifier($0)
             }
             if tier != appliedTier
-                || backendID != appliedTierBackendID {
+                || backendID != appliedTierBackendID
+                || quality != appliedQuality {
                 // Write preferredFramesPerSecond only
                 // on a real change: rewriting it every
                 // draw can reset the display-link
                 // cadence it is meant to set.
                 appliedTier = tier
                 appliedTierBackendID = backendID
+                appliedQuality = quality
                 view.preferredFramesPerSecond = tier
                 // Link decode to the presentation tier:
                 // the FF VR pipeline thins post-decode
@@ -3213,8 +3247,10 @@ private struct PanoramaView: UIViewRepresentable {
                 // needs no default downscale.
                 (backend as? VRBackend)?
                     .setPresentationFPS(tier)
+                (backend as? VRBackend)?
+                    .setQuality(quality)
                 AppLog.log(
-                    "VR panorama tier=\(tier) "
+                    "VR panorama quality=\(quality.label) tier=\(tier) "
                     + "sourceFPS=\(sourceFPS) "
                     + "thermal=\(thermal.rawValue) "
                     + "backend="
@@ -3223,7 +3259,8 @@ private struct PanoramaView: UIViewRepresentable {
             }
             let target = panoramaDrawableSize(
                 bounds: view.bounds.size,
-                scale: hot ? scale * 0.66 : scale)
+                scale: hot ? scale * 0.66 : scale,
+                quality: quality)
             guard target.width > 0, target.height > 0
             else { return }
             if abs(view.drawableSize.width - target.width) > 1
@@ -3298,7 +3335,9 @@ private struct PanoramaView: UIViewRepresentable {
                 var uniforms = Uniforms(
                     params: SIMD4<Float>(
                         Float(tanHalf), Float(aspectRatio),
-                        isNV12 ? 1 : 0, 0),
+                        isNV12 ? 1 : 0,
+                        Float((cc?.transfer ?? 0) * 2
+                              + (quality.anisotropy ? 1 : 0))),
                     colorR: cc?.rowR ?? SIMD4<Float>(1, 0, 0, 0),
                     colorG: cc?.rowG ?? SIMD4<Float>(1, 0, 0, 0),
                     colorB: cc?.rowB ?? SIMD4<Float>(1, 0, 0, 0),
@@ -3482,12 +3521,24 @@ private struct PanoramaView: UIViewRepresentable {
                     pixelBuffer,
                     kCVImageBufferYCbCrMatrixKey, nil)
                     as? String
+                let primariesName =
+                    CVBufferCopyAttachment(
+                        pixelBuffer,
+                        kCVImageBufferColorPrimariesKey,
+                        nil) as? String
+                let transferName =
+                    CVBufferCopyAttachment(
+                        pixelBuffer,
+                        kCVImageBufferTransferFunctionKey,
+                        nil) as? String
                 guard let conversion =
                     panoramaColorConversion(
                         pixelFormat:
                             CVPixelBufferGetPixelFormatType(
                                 pixelBuffer),
-                        matrixName: matrixName)
+                        matrixName: matrixName,
+                        primariesName: primariesName,
+                        transferName: transferName)
                 else {
                     AppLog.log(
                         "VR panorama unsupported biplanar "
@@ -3499,6 +3550,19 @@ private struct PanoramaView: UIViewRepresentable {
                     return
                 }
                 let tenBit = conversion.bitDepth == 10
+                if let cached = textureCacheByBuffer[
+                        ObjectIdentifier(pixelBuffer)],
+                   cached.0 == bufferOSType,
+                   let yTex = CVMetalTextureGetTexture(cached.1),
+                   let cachedUV = cached.2,
+                   let uvTex = CVMetalTextureGetTexture(cachedUV) {
+                    texture = yTex
+                    textureUV = uvTex
+                    isNV12 = true
+                    colorConversion = conversion
+                    retainedCVTexture = cached.1
+                    retainedUVTexture = cachedUV
+                } else {
                 var uvTexture: CVMetalTexture?
                 guard CVMetalTextureCacheCreateTextureFromImage(
                         kCFAllocatorDefault, textureCache,
@@ -3525,6 +3589,13 @@ private struct PanoramaView: UIViewRepresentable {
                 colorConversion = conversion
                 retainedCVTexture = cvTexture
                 retainedUVTexture = uvTexture
+                if textureCacheByBuffer.count > 8 {
+                    textureCacheByBuffer = [:]
+                }
+                textureCacheByBuffer[
+                    ObjectIdentifier(pixelBuffer)] =
+                    (bufferOSType, cvTexture, uvTexture)
+                }
             } else {
                 guard CVMetalTextureCacheCreateTextureFromImage(
                         kCFAllocatorDefault, textureCache,
@@ -3551,9 +3622,10 @@ private struct PanoramaView: UIViewRepresentable {
             textureOSType = bufferOSType
             textureBufferID = ObjectIdentifier(pixelBuffer)
             retainedPixelBuffer = pixelBuffer
-            // Release the cache's hold on replaced frames
-            // so pooled buffers recycle instead of piling.
-            CVMetalTextureCacheFlush(textureCache, 0)
+            // No per-frame CVMetalTextureCacheFlush:
+            // it purged the cache we now reuse and
+            // cost main-thread time every frame.
+            // Flush happens on backend switch only.
             report(.live)
         }
 
@@ -3582,45 +3654,80 @@ private struct PanoramaView: UIViewRepresentable {
             texture2d<float> tex [[texture(0)]],
             texture2d<float> texUV [[texture(1)]],
             constant Uniforms &u [[buffer(0)]]) {
-            float tanHalf = u.params.x;
-            float aspect = u.params.y;
-            float3 ray = normalize(float3(
-                in.ndc.x * aspect * tanHalf,
-                in.ndc.y * tanHalf, -1.0));
-            // Ry(yaw)·Rx(pitch), precomputed on CPU.
-            float3 dir = float3(
-                dot(u.rot0.xyz, ray),
-                dot(u.rot1.xyz, ray),
-                dot(u.rot2.xyz, ray));
-            float lon = atan2(dir.x, -dir.z);
-            float lat = asin(clamp(dir.y, -1.0, 1.0));
+            // Half-precision ray/trig: atan2+asin per
+            // pixel at native drawable was the GPU
+            // bottleneck; half doubles ALU throughput
+            // on Apple GPUs, uv error < 1 texel at 8K.
+            half tanHalf = half(u.params.x);
+            half aspect = half(u.params.y);
+            half3 ray = normalize(half3(
+                half(in.ndc.x) * aspect * tanHalf,
+                half(in.ndc.y) * tanHalf, -1.0h));
+            half3 dir = half3(
+                dot(half3(u.rot0.xyz), ray),
+                dot(half3(u.rot1.xyz), ray),
+                dot(half3(u.rot2.xyz), ray));
+            half lon = atan2(dir.x, -dir.z);
+            half lat = asin(clamp(dir.y, -1.0h, 1.0h));
             float2 uv = float2(
-                lon / (2.0 * M_PI_F) + 0.5,
-                0.5 - lat / M_PI_F);
+                float(lon) / (2.0 * M_PI_F) + 0.5,
+                0.5 - float(lat) / M_PI_F);
             uv = u.uvRect.xy + uv * u.uvRect.zw;
             constexpr sampler s(
                 coord::normalized, filter::linear,
                 s_address::repeat,
                 t_address::clamp_to_edge);
+            constexpr sampler sa(
+                coord::normalized, filter::linear,
+                s_address::repeat,
+                t_address::clamp_to_edge,
+                max_anisotropy(4));
+            bool aniso = fmod(u.params.w, 2.0) > 0.5;
             if (u.params.z > 0.5) {
                 // Biplanar YCbCr (NV12/P010): matrix +
                 // range offset negotiated on CPU from
                 // the buffer format/attachments, like
                 // rPlayer's yuvToBGRMatrix+colorOffset.
-                float3 yuv = float3(
-                    tex.sample(s, uv).r,
-                    texUV.sample(s, uv).rg);
+                float3 yuv = aniso ? float3(
+                    tex.sample(sa, uv).r,
+                    texUV.sample(sa, uv).rg)
+                    : float3(tex.sample(s, uv).r,
+                             texUV.sample(s, uv).rg);
                 float3 rgb = float3(
                     dot(u.colorR.xyz, yuv) + u.colorR.w,
                     dot(u.colorG.xyz, yuv) + u.colorG.w,
                     dot(u.colorB.xyz, yuv) + u.colorB.w);
+                // Transfer: PQ/HLG code values shown
+                // as SDR gamma wash out. Decode EOTF
+                // then soft-tonemap to SDR.
+                float transfer = floor(u.params.w / 2.0);
+                rgb = clamp(rgb, 0.0, 1.0);
+                if (transfer > 0.5 && transfer < 1.5) {
+                    // ST2084 PQ inverse, 1000-nit ref.
+                    float3 e = pow(rgb, float3(1.0 / 78.84375));
+                    float3 lin = pow(max(e - 0.8359375, 0.0)
+                        / max(18.8515625 - 18.6875 * e, 1e-4),
+                        float3(1.0 / 0.1593017578125));
+                    rgb = lin * 10.0; // 1000/10000*100
+                    rgb = rgb / (1.0 + rgb);
+                    rgb = pow(rgb, float3(1.0 / 2.2));
+                } else if (transfer > 1.5) {
+                    // HLG inverse OETF approx.
+                    float3 lin = select(
+                        rgb * rgb / 3.0,
+                        (exp((rgb - 0.55991073) / 0.17883277)
+                         + 0.28466892) / 12.0,
+                        rgb > 0.5);
+                    rgb = pow(clamp(lin * 3.0, 0.0, 1.0),
+                              float3(1.0 / 2.2));
+                }
                 return float4(rgb, 1.0);
             }
             // Alpha forced opaque: mpv's bgr0 tap leaves
             // the 4th byte undefined (often 0), which made
             // the whole panorama transparent over the
             // backend view.
-            return float4(tex.sample(s, uv).rgb, 1.0);
+            return float4((aniso ? tex.sample(sa, uv) : tex.sample(s, uv)).rgb, 1.0);
         }
         """
     }

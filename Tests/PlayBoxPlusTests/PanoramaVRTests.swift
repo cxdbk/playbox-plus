@@ -342,6 +342,23 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertEqual(nv12?.label, "NV12-8F")
     }
 
+    func testGamutAndTransferNegotiation() {
+        let hdr = panoramaColorConversion(
+            pixelFormat:
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            matrixName: "ITU_R_2020",
+            primariesName: "ITU_R_2020",
+            transferName: "SMPTE_ST_2084_PQ")
+        XCTAssertEqual(hdr?.transfer, 1)
+        // 2020->709 fold changes rows vs no-gamut.
+        let plain = panoramaColorConversion(
+            pixelFormat:
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            matrixName: "ITU_R_2020")
+        XCTAssertNotEqual(hdr?.rowR, plain?.rowR)
+        XCTAssertEqual(plain?.transfer, 0)
+    }
+
     func testOSTypeFourCCAndPresentTier() {
         XCTAssertEqual(
             panoramaOSTypeFourCC(
@@ -379,10 +396,33 @@ final class PanoramaVRTests: XCTestCase {
         let size = panoramaDrawableSize(
             bounds: CGSize(width: 1194, height: 834),
             scale: 2)
-        XCTAssertLessThan(size.width, 2000)
-        XCTAssertLessThan(size.height, 1400)
+        // 均衡 default: 3.4Mpx budget, near-native.
         XCTAssertLessThanOrEqual(
-            size.width * size.height, 2_450_000)
+            size.width * size.height, 3_450_000)
+        XCTAssertGreaterThan(size.width, 2000)
+        // 原画: native drawable, no upscale blur.
+        let native = panoramaDrawableSize(
+            bounds: CGSize(width: 1194, height: 834),
+            scale: 2, quality: .original)
+        XCTAssertEqual(native,
+                       CGSize(width: 2388, height: 1668))
+        // 流畅: explicit user downgrade only.
+        let smooth = panoramaDrawableSize(
+            bounds: CGSize(width: 1194, height: 834),
+            scale: 2, quality: .smooth)
+        XCTAssertLessThanOrEqual(
+            smooth.width * smooth.height, 1_450_000)
+        XCTAssertEqual(VRQuality.original.sourceCapWidth, 0)
+        XCTAssertEqual(VRQuality.balanced.sourceCapWidth, 0)
+        XCTAssertEqual(VRQuality.smooth.sourceCapWidth, 4096)
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 59.94,
+                                thermalHot: false,
+                                quality: .smooth), 30)
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 59.94,
+                                thermalHot: false,
+                                quality: .original), 60)
         // Phone landscape native 2556×1179: capped by
         // the pixel budget, but wider than the old flat
         // 1920 long-side cap that made VR visibly soft.
@@ -390,9 +430,9 @@ final class PanoramaVRTests: XCTestCase {
             bounds: CGSize(width: 852, height: 393),
             scale: 3)
         XCTAssertGreaterThan(phone.width, 2100)
-        XCTAssertLessThan(phone.width, 2556)
+        XCTAssertLessThanOrEqual(phone.width, 2556)
         XCTAssertLessThanOrEqual(
-            phone.width * phone.height, 2_450_000)
+            phone.width * phone.height, 3_450_000)
         let small = panoramaDrawableSize(
             bounds: CGSize(width: 400, height: 300),
             scale: 2)

@@ -79,6 +79,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Post-decode thinning follows it, so queue/GPU
 /// work matches what is shown.
 - (void)setPresentationFPS:(int)fps;
+/// User quality tier source cap: 0 = full source
+/// width (bypasses budget estimate; memory-warning
+/// and thermal safety caps still apply), >0 = cap.
+/// -1 = no user choice (budget estimate decides).
+- (void)setUserScaleCapWidth:(int)width;
 
 /// Pure policy helpers (unit-tested off device).
 /// NV12 resident estimate: width*height*1.5*frames.

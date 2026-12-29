@@ -111,6 +111,10 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     func setPresentationFPS(_ fps: Int) {
         player.setPresentationFPS(Int32(fps))
     }
+    func setQuality(_ quality: VRQuality) {
+        player.setUserScaleCapWidth(
+            Int32(quality.sourceCapWidth))
+    }
     func setAspect(_ aspect: PlayerAspect) {}
     func audioTracks() -> [PlayerTrack] {
         zip(player.audioTrackIDs, player.audioTrackNames).map {

@@ -185,6 +185,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     int _budgetCapWidth;      // pre-decode budget estimate
     int _thermalCapWidth;     // serious/critical heat
     int _memoryCapWidth;      // memory-warning escalation
+    int _userCapWidth;        // -1 none, 0 full, >0 cap
     int _scaleCapWidth;       // effective cap
     long long _queueByteCap;  // queue safety net (bytes)
     BOOL _budgetDone;
@@ -244,6 +245,7 @@ static const NSUInteger kPBVRQueueCap = 2;
         _appliedPresentFPS = -1;
         _lastKeptPTS = -1;
         _queueByteCap = 192LL * 1024 * 1024;
+        _userCapWidth = -1;
         _bytesPerPixelX2 = 3;
         // Memory pressure: drop queued frames at once and
         // escalate the width-cap tier for the session.
@@ -395,10 +397,16 @@ static int PBVRInterrupt(void *opaque) {
 /// except the notice/log which are safe to do inside.
 - (void)refreshScaleCapLocked:(NSString *)reason {
     int cap = 0;
-    const int constraints[] = {_budgetCapWidth,
+    // User quality tier: 原画/均衡 (0) bypass the
+    // budget-estimate downscale so source stays
+    // full width; 流畅 (>0) caps explicitly.
+    // Memory/thermal safety caps always apply.
+    int budget = _userCapWidth >= 0 ? 0 : _budgetCapWidth;
+    int user = _userCapWidth > 0 ? _userCapWidth : 0;
+    const int constraints[] = {budget, user,
                                _thermalCapWidth,
                                _memoryCapWidth};
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (constraints[i] > 0 &&
             (cap == 0 || constraints[i] < cap))
             cap = constraints[i];
@@ -649,7 +657,7 @@ static int PBVRInterrupt(void *opaque) {
         [self runDemux:path headers:headerStr userAgent:ua startAt:startAt];
     }];
     thread.name = @"pb-vr-ffmpeg";
-    thread.qualityOfService = NSQualityOfServiceUserInitiated;
+    thread.qualityOfService = NSQualityOfServiceUserInteractive;
     [thread start];
 }
 
@@ -677,6 +685,10 @@ static int PBVRInterrupt(void *opaque) {
         // thinning + backpressure pace presentation
         // without touching the reference chain.
         ctx->skip_frame = AVDISCARD_NONE;
+        // Low-delay: VT returns frames sooner instead
+        // of holding a deep DPB reorder queue that
+        // starves the 1-deep presentation queue.
+        ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     }
     if (avcodec_open2(ctx, codec, NULL) < 0) {
         avcodec_free_context(&ctx); return NULL;
@@ -757,6 +769,7 @@ static int PBVRInterrupt(void *opaque) {
         av_dict_set(&opts, "reconnect_streamed", "1", 0);
         av_dict_set(&opts, "reconnect_delay_max", "5", 0);
         av_dict_set(&opts, "rw_timeout", "15000000", 0);
+        av_dict_set(&opts, "buffer_size", "8388608", 0);
         av_dict_set(&opts, "protocol_whitelist",
                     "file,http,https,tcp,tls,crypto,data", 0);
         if (attempt == 2)
@@ -976,9 +989,12 @@ static int PBVRInterrupt(void *opaque) {
             // stalls and nothing can advance.
             double videoAhead = queued ? lastPTS - clock : 0;
             if ((queued >= [self queueCap] ||
-                 videoAhead > 0.10) &&
+                 videoAhead > 0.25) &&
                 audioAhead > 0.25) {
-                [NSThread sleepForTimeInterval:0.005];
+                // 1ms poll: 5ms sleep quantised decode
+                // refill to ~half a 60fps frame period
+                // and juddered when queue is 1 deep.
+                [NSThread sleepForTimeInterval:0.001];
                 continue;
             }
         }
@@ -1436,6 +1452,16 @@ static int PBVRDepthForOSType(OSType type) {
 }
 - (void)setPresentationFPS:(int)fps {
     atomic_store(&_presentFPS, MAX(10, MIN(60, fps)));
+}
+- (void)setUserScaleCapWidth:(int)width {
+    [_lock lock];
+    if (_userCapWidth != width) {
+        _userCapWidth = width;
+        _qualityNotice = nil;
+        [self refreshScaleCapLocked:
+            width > 0 ? @"用户流畅档" : @"用户原画/均衡档"];
+    }
+    [_lock unlock];
 }
 - (void)seekTo:(double)seconds {
     [_lock lock]; _seekRequest = MAX(0, seconds); [_lock unlock];

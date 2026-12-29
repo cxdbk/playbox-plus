@@ -324,40 +324,44 @@ enum SigningDiagnostics {
         var signingID = "?"
         var entitlementKeys = "unavailable"
         var appID = "missing"
-        var code: SecCode?
-        if SecCodeCopySelf([], &code) == errSecSuccess,
-           let code {
-            var rawInfo: CFDictionary?
-            let flags = SecCSFlags(
-                rawValue: kSecCSSigningInformation)
-            if SecCodeCopySigningInformation(
-                code, flags, &rawInfo)
-                == errSecSuccess,
-               let dict = rawInfo as NSDictionary? {
-                team = dict.object(
-                    forKey: kSecCodeInfoTeamIdentifier)
-                    as? String ?? "none"
-                signingID = dict.object(
-                    forKey: kSecCodeInfoIdentifier)
-                    as? String ?? "none"
-                if let entitlements = dict.object(
-                    forKey:
-                        kSecCodeInfoEntitlementsDict)
-                    as? NSDictionary {
-                    entitlementKeys = entitlements
-                        .allKeys
-                        .compactMap { $0 as? String }
-                        .sorted()
-                        .joined(separator: ",")
-                    if let value = entitlements.object(
-                        forKey:
-                            "application-identifier")
-                        as? String {
-                        appID = value
-                    }
-                } else {
-                    entitlementKeys = "none"
-                }
+        // SecCode* is macOS-only (CI #225 compile
+        // failure on iOS). Parse the embedded
+        // provisioning profile plist instead: team,
+        // application-identifier and entitlement
+        // keys are all in it; absent profile (the
+        // unsigned/lssign case) logs provision=false
+        // which is itself the diagnostic.
+        if let path = Bundle.main.path(
+            forResource: "embedded",
+            ofType: "mobileprovision"),
+           let data = try? Data(
+               contentsOf: URL(fileURLWithPath: path)),
+           let text = String(
+               data: data, encoding: .isoLatin1),
+           let start = text.range(of: "<?xml"),
+           let end = text.range(of: "</plist>"),
+           let plistData = String(
+               text[start.lowerBound..<end.upperBound])
+               .data(using: .utf8),
+           let plist = try? PropertyListSerialization
+               .propertyList(
+                   from: plistData, format: nil)
+               as? [String: Any] {
+            if let teams = plist["TeamIdentifier"]
+                as? [String], let first = teams.first {
+                team = first
+            }
+            signingID = plist["AppIDName"] as? String
+                ?? "?"
+            if let entitlements = plist["Entitlements"]
+                as? [String: Any] {
+                entitlementKeys = entitlements.keys
+                    .sorted().joined(separator: ",")
+                appID = entitlements[
+                    "application-identifier"]
+                    as? String ?? "missing"
+            } else {
+                entitlementKeys = "none"
             }
         }
         AppLog.log(

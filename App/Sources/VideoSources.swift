@@ -234,7 +234,8 @@ final class VideoSourceStore: ObservableObject {
                 !(source.preset
                   && ["采集源1", "采集源3", "GetAV",
                       "INSAV", "MRDS", "HDDJ",
-                      "Perverzija"]
+                      "Perverzija", "SupJav",
+                      "Jable", "ONE", "TXVlog"]
                       .contains(source.name))
                     && source.kind != "hongguo"
                     && source.name != "红果短剧"
@@ -398,11 +399,6 @@ final class VideoSourceStore: ObservableObject {
         // 2026-12-26). OneCloudClient fetches/caches the
         // cloud token and surfaces the gate message
         // honestly until the sign algorithm is recovered.
-        VideoSource(
-            name: "ONE",
-            apiBase: "https://api.61c76a0.com",
-            enabled: true, preset: true, kind: "one",
-            note: "接口域名已预置，填 token 即可（源管理）"),
         // Original-app families (v1.8.44): each candidate
         // was live-checked 2026-12-26. GetAV behind
         // bot-wall 403 from this network, HDDJ detail
@@ -424,22 +420,12 @@ final class VideoSourceStore: ObservableObject {
         // needs device check. Burst retries draw 502s,
         // so HTML WP/search probes are single/double
         // attempt (see HTMLSourceClient).
-        VideoSource(
-            name: "SupJav",
-            apiBase: "https://supjav.blog",
-            enabled: true, preset: true, kind: "html",
-            note: "已验证搜索与详情，播放待真机"),
         // Jable (v1.8.52): user-supplied XPath config
         // embedded locally in JableClient (no remote
         // config fetch). Config itself parses cleanly;
         // the site 403s / drops connections from the
         // build network (bot wall, checked 2026-12-26),
         // so list/search/play need device verification.
-        VideoSource(
-            name: "Jable",
-            apiBase: "https://jable.tv",
-            enabled: true, preset: true, kind: "jable",
-            note: "配置已内嵌本地，站点防护待真机验证"),
         // LTX (v1.8.96): SSR __LTX_INIT__ JSON list /
         // actor / detail; magnet link gated for
         // anonymous sessions, falls back to the item's
@@ -462,10 +448,6 @@ final class VideoSourceStore: ObservableObject {
             note: "磁链源，先到源管理过验证/登录一次；"
                 + "版权地区禁止时换节点，或在源管理填"
                 + "JavDB 自定义域名"),
-        VideoSource(
-            name: "TXVlog", apiBase: "",
-            enabled: false, preset: true, kind: "txapi",
-            note: "网关域名已预置，填 token 即可（源管理）"),
     ]
 
     private func persist() {
@@ -936,19 +918,51 @@ enum MacCMSClient {
             Response.self, from: data)
     }
 
-    /// ?ac=list -> top-level categories.
+    /// ?ac=list -> categories. Some stations (采集源2
+    /// verified 2026-12-29) do not aggregate child
+    /// content into the parent id, so top-level ids
+    /// list empty; expand children as 父·子 and keep
+    /// childless top-level categories as-is.
     static func categories(source: VideoSource) async throws
         -> [SourceCategory] {
         let decoded = try await fetch(source: source,
                                       query: "ac=list")
-        return (decoded.categories ?? []).compactMap { item in
+        return expandCategories(decoded.categories ?? [])
+    }
+
+    static func expandCategories(
+        _ items: [CategoryItem]) -> [SourceCategory] {
+        let valid = items.compactMap { item
+            -> (id: String, name: String, pid: String)? in
             guard let id = item.type_id?.value,
+                  !id.isEmpty,
                   let name = item.type_name,
-                  !name.isEmpty,
-                  (item.type_pid?.value ?? "0") == "0"
+                  !name.isEmpty
             else { return nil }
-            return SourceCategory(id: id, name: name)
+            return (id, name,
+                    item.type_pid?.value ?? "0")
         }
+        let tops = valid.filter { $0.pid == "0" }
+        var out: [SourceCategory] = []
+        for top in tops {
+            let children = valid.filter {
+                $0.pid == top.id
+            }
+            if children.isEmpty {
+                out.append(SourceCategory(
+                    id: top.id, name: top.name))
+            } else {
+                out.append(contentsOf: children.map {
+                    SourceCategory(
+                        id: $0.id,
+                        name: "\(top.name)·\($0.name)")
+                })
+            }
+        }
+        return out.isEmpty
+            ? valid.map {
+                SourceCategory(id: $0.id, name: $0.name)
+            } : out
     }
 
     /// ?ac=detail&t=<分类>&pg=<页> -> poster list page.
@@ -1063,19 +1077,51 @@ enum SourceClients {
             MacCMSClient.Response.self, from: data)
     }
 
-    /// ?ac=list -> top-level categories.
+    /// ?ac=list -> categories. Some stations (采集源2
+    /// verified 2026-12-29) do not aggregate child
+    /// content into the parent id, so top-level ids
+    /// list empty; expand children as 父·子 and keep
+    /// childless top-level categories as-is.
     static func categories(source: VideoSource) async throws
         -> [SourceCategory] {
         let decoded = try await fetch(source: source,
                                       query: "ac=list")
-        return (decoded.categories ?? []).compactMap { item in
+        return expandCategories(decoded.categories ?? [])
+    }
+
+    static func expandCategories(
+        _ items: [CategoryItem]) -> [SourceCategory] {
+        let valid = items.compactMap { item
+            -> (id: String, name: String, pid: String)? in
             guard let id = item.type_id?.value,
+                  !id.isEmpty,
                   let name = item.type_name,
-                  !name.isEmpty,
-                  (item.type_pid?.value ?? "0") == "0"
+                  !name.isEmpty
             else { return nil }
-            return SourceCategory(id: id, name: name)
+            return (id, name,
+                    item.type_pid?.value ?? "0")
         }
+        let tops = valid.filter { $0.pid == "0" }
+        var out: [SourceCategory] = []
+        for top in tops {
+            let children = valid.filter {
+                $0.pid == top.id
+            }
+            if children.isEmpty {
+                out.append(SourceCategory(
+                    id: top.id, name: top.name))
+            } else {
+                out.append(contentsOf: children.map {
+                    SourceCategory(
+                        id: $0.id,
+                        name: "\(top.name)·\($0.name)")
+                })
+            }
+        }
+        return out.isEmpty
+            ? valid.map {
+                SourceCategory(id: $0.id, name: $0.name)
+            } : out
     }
 
     /// ?ac=detail&t=<分类>&pg=<页> -> poster list page.
@@ -2245,19 +2291,51 @@ enum TXSourceClient {
             MacCMSClient.Response.self, from: data)
     }
 
-    /// ?ac=list -> top-level categories.
+    /// ?ac=list -> categories. Some stations (采集源2
+    /// verified 2026-12-29) do not aggregate child
+    /// content into the parent id, so top-level ids
+    /// list empty; expand children as 父·子 and keep
+    /// childless top-level categories as-is.
     static func categories(source: VideoSource) async throws
         -> [SourceCategory] {
         let decoded = try await fetch(source: source,
                                       query: "ac=list")
-        return (decoded.categories ?? []).compactMap { item in
+        return expandCategories(decoded.categories ?? [])
+    }
+
+    static func expandCategories(
+        _ items: [CategoryItem]) -> [SourceCategory] {
+        let valid = items.compactMap { item
+            -> (id: String, name: String, pid: String)? in
             guard let id = item.type_id?.value,
+                  !id.isEmpty,
                   let name = item.type_name,
-                  !name.isEmpty,
-                  (item.type_pid?.value ?? "0") == "0"
+                  !name.isEmpty
             else { return nil }
-            return SourceCategory(id: id, name: name)
+            return (id, name,
+                    item.type_pid?.value ?? "0")
         }
+        let tops = valid.filter { $0.pid == "0" }
+        var out: [SourceCategory] = []
+        for top in tops {
+            let children = valid.filter {
+                $0.pid == top.id
+            }
+            if children.isEmpty {
+                out.append(SourceCategory(
+                    id: top.id, name: top.name))
+            } else {
+                out.append(contentsOf: children.map {
+                    SourceCategory(
+                        id: $0.id,
+                        name: "\(top.name)·\($0.name)")
+                })
+            }
+        }
+        return out.isEmpty
+            ? valid.map {
+                SourceCategory(id: $0.id, name: $0.name)
+            } : out
     }
 
     /// ?ac=detail&t=<分类>&pg=<页> -> poster list page.

@@ -910,6 +910,15 @@ enum LTXClient {
                    !name.isEmpty {
                     out[groupedCode(key, group: group)]
                         = name
+                } else if let names = value as? [String],
+                          let name = names.first,
+                          !name.isEmpty,
+                          key.contains("=") {
+                    // Live LTX shape (verified
+                    // 2026-12-29): {"c7=148":
+                    // ["主觀視角","POV","主観"]} —
+                    // first name wins.
+                    out[key] = name
                 } else if value is [String: Any]
                             || value is [Any] {
                     collectGenreNames(

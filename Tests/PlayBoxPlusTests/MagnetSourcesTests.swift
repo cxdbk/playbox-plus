@@ -427,6 +427,28 @@ final class MagnetSourcesTests: XCTestCase {
                        "https://shot.example.com/s.jpg")
     }
 
+    func testLTXLiveGenreArrayNames() throws {
+        // Live shape verified 2026-12-29:
+        // {"c7=148":["主觀視角","POV","主観"]} in
+        // firstPage.genres — first name wins, and
+        // categories must not come up empty.
+        let html = """
+        <script id=__LTX_INIT__>
+        {"firstPage":{"items":[],
+         "genres":{"c7=148":["主觀視角","POV","主観"],
+                   "c1=103":["戀物癖","Fetish"]}},
+         "gated":true}
+        </script>
+        """
+        let data = try XCTUnwrap(
+            LTXClient.parseInit(html: html))
+        XCTAssertEqual(data.genreNames["c7=148"],
+                       "主觀視角")
+        XCTAssertEqual(data.genreNames["c1=103"],
+                       "戀物癖")
+        XCTAssertEqual(data.genreNames.count, 2)
+    }
+
     func testLTXGroupedGenresAndItemGenreNames() throws {
         // Grouped facets (c7=148 form the site's own
         // ?genre= links use) nested away from

@@ -113,23 +113,18 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(VideoSourceStore.presets
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["黄果", "采集源2", "ONE",
-             "SupJav", "Jable",
+            ["黄果", "采集源2",
              "LTX", "JavDB"])
         // Dead slots deleted v1.8.67; Perverzija removed
-        // 2026-12-28 (player changed, only preview clips
-        // reachable); ONE/TXVlog token slots kept for
-        // the user's own token.
+        // 2026-12-28. 2026-12-29 full-chain audit:
+        // SupJav play URL unreachable, Jable behind
+        // challenge wall, ONE/TXVlog no-token dead —
+        // presets removed (clients kept for user-added).
         XCTAssertFalse(VideoSourceStore.presets.contains {
             ["采集源1", "采集源3", "GetAV", "INSAV",
-             "MRDS", "HDDJ", "Perverzija"]
+             "MRDS", "HDDJ", "Perverzija",
+             "SupJav", "Jable", "ONE", "TXVlog"]
                 .contains($0.name)
-        })
-        XCTAssertTrue(VideoSourceStore.presets.contains {
-            $0.name == "ONE"
-        })
-        XCTAssertTrue(VideoSourceStore.presets.contains {
-            $0.name == "TXVlog"
         })
         XCTAssertEqual(VideoSourceStore.mockCategories
             .map { $0.name }, ["电影", "电视剧", "动漫"])
@@ -454,5 +449,22 @@ final class SubtitleFontStyleTests: XCTestCase {
             UserDefaults.standard.string(
                 forKey: "pb-subtitle-font"),
             SubtitleFontStyle.songti.rawValue)
+    }
+
+    func testMacCMSExpandCategories() throws {
+        // 采集源2: parent ids list empty, children carry
+        // content — expand 父·子, keep childless tops.
+        let json = """
+        [{"type_id":1,"type_name":"电影","type_pid":0},
+         {"type_id":6,"type_name":"动作片","type_pid":1},
+         {"type_id":30,"type_name":"伦理片","type_pid":0}]
+        """
+        let items = try JSONDecoder().decode(
+            [MacCMSClient.CategoryItem].self,
+            from: Data(json.utf8))
+        let cats = MacCMSClient.expandCategories(items)
+        XCTAssertEqual(cats.map { $0.name },
+                       ["电影·动作片", "伦理片"])
+        XCTAssertEqual(cats.map { $0.id }, ["6", "30"])
     }
 }

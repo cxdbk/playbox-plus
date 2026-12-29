@@ -113,7 +113,7 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(VideoSourceStore.presets
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["黄果", "采集源2", "Jable",
+            ["黄果", "采集源2", "Jable", "JaponX",
              "LTX", "JavDB"])
         // Dead slots deleted v1.8.67; Perverzija removed
         // 2026-12-28. 2026-12-29 full-chain audit:
@@ -250,6 +250,76 @@ final class ReverseSourceTests: XCTestCase {
             base: URL(string: "https://jable.tv")!)
         XCTAssertEqual(stream?.absoluteString,
                        "https://cdn.example/v.m3u8")
+    }
+
+    func testJaponXEmbeddedParseAndPOVDefault() throws {
+        // 主观视角 first = default landing category.
+        XCTAssertEqual(JaponXClient.headCategories
+            .first?.name, "主观视角")
+        XCTAssertEqual(JaponXClient.headCategories
+            .first?.id, "tag:285")
+        XCTAssertEqual(
+            JaponXClient.listQuery(
+                categoryID: "tag:285", page: 2),
+            "tag=285&page=2")
+        XCTAssertEqual(
+            JaponXClient.listQuery(
+                categoryID: "section:free", page: 1),
+            "section=free")
+        let source = VideoSource(
+            name: "JaponX",
+            apiBase: "https://japonx.net",
+            kind: "japonx")
+        // Embedded __MOVIE_APP__ JSON with JS escapes.
+        let html = "window.__MOVIE_APP__ = "
+            + "JSON.parse('{\\u0022catalog\\u0022:"
+            + "{\\u0022items\\u0022:[{"
+            + "\\u0022id\\u0022:\\u0022abc123"
+            + "\\u0022,\\u0022number\\u0022:"
+            + "\\u0022DSOD-149\\u0022,"
+            + "\\u0022title\\u0022:\\u0022演示"
+            + "\\u0022,\\u0022poster\\u0022:"
+            + "\\u0022\\/uploads\\/p.jpg"
+            + "\\u0022,\\u0022vip\\u0022:true,"
+            + "\\u0022qualities\\u0022:[{"
+            + "\\u0022id\\u0022:1,"
+            + "\\u0022label\\u0022:\\u0022标准"
+            + "\\u0022}]}],\\u0022lastPage"
+            + "\\u0022:18}}');"
+        let root = try XCTUnwrap(
+            JaponXClient.embeddedJSON(html: html))
+        let catalog = try XCTUnwrap(
+            root["catalog"] as? [String: Any])
+        let items = try XCTUnwrap(
+            catalog["items"] as? [[String: Any]])
+        let video = try XCTUnwrap(
+            JaponXClient.video(from: items[0],
+                               source: source))
+        XCTAssertEqual(video.title, "DSOD-149 演示")
+        XCTAssertEqual(video.poster,
+                       "https://japonx.net/uploads/p.jpg")
+        XCTAssertTrue(video.remarks.hasPrefix("VIP"))
+        XCTAssertEqual(
+            video.lines[0].episodes[0].url,
+            "japonx://abc123?type=1")
+        XCTAssertEqual(
+            JaponXClient.code(fromTitle: video.title),
+            "DSOD-149")
+        XCTAssertNil(
+            JaponXClient.code(fromTitle: "没有番号"))
+        // Play response: free src vs VIP refusal.
+        let ok = Data(#"{"code":200,"msg":"success","data":{"src":"https://cdn.example/v.m3u8?sig=x","type":"application/x-mpegURL"}}"#.utf8)
+        XCTAssertEqual(
+            try JaponXClient.parsePlayResponse(
+                data: ok, status: 200).absoluteString,
+            "https://cdn.example/v.m3u8?sig=x")
+        let vip = Data(#"{"code":-1,"msg":"Please log in first","data":{}}"#.utf8)
+        XCTAssertThrowsError(
+            try JaponXClient.parsePlayResponse(
+                data: vip, status: 200)) { error in
+            XCTAssertTrue(error.localizedDescription
+                .contains("VIP"))
+        }
     }
 }
 

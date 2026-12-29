@@ -763,6 +763,8 @@ struct SourceDetailView: View {
     @State private var pendingCloud:
         (provider: CloudProvider, episode: Episode)?
     @State private var submittingCloud = false
+    /// JaponX 详情复制磁链进行中 (by 番号 lookup).
+    @State private var fetchingMagnet = false
 
     init(video: SourceVideo) {
         _video = State(initialValue: video)
@@ -787,6 +789,67 @@ struct SourceDetailView: View {
         .buttonStyle(.pbBordered())
         .accessibilityIdentifier("source-favorite")
         .accessibilityAddTraits(favorited ? .isSelected : [])
+    }
+
+    /// JaponX 复制磁链 (user request 2026-12-29):
+    /// same by-番号 magnet lookup as the other
+    /// sources (JavDB backend proxy first); failure
+    /// is reported plainly, never faked.
+    private var japonxMagnetButton: some View {
+        Button {
+            copyJaponXMagnet()
+        } label: {
+            if fetchingMagnet {
+                ProgressView().controlSize(.small)
+            } else {
+                Label("复制磁链", systemImage: "magnet")
+                    .padding(.vertical, 2)
+            }
+        }
+        .buttonStyle(.pbBordered())
+        .disabled(fetchingMagnet)
+        .accessibilityIdentifier("japonx-copy-magnet")
+        .accessibilityLabel("复制磁链")
+    }
+
+    private func copyJaponXMagnet() {
+        guard !fetchingMagnet else { return }
+        guard let code = JaponXClient
+            .code(fromTitle: video.title)
+        else {
+            toast = .warn(
+                "这条没解析到番号，取不了磁链")
+            return
+        }
+        fetchingMagnet = true
+        PBHaptics.tap()
+        Task {
+            do {
+                let magnets = try await JavDBClient
+                    .magnetsByCode(code)
+                if let magnet = magnets.first(where: {
+                    MagnetLinkEpisodes
+                        .isCompleteDownloadLink($0.url)
+                }) {
+                    let link = MagnetLinkEpisodes
+                        .rawLink(magnet.url)
+                    UIPasteboard.general.string = link
+                    taskStore.pendingParseText = link
+                    PBHaptics.success()
+                    toast = .ok(
+                        "磁链已复制，已填到首页解析框")
+                } else {
+                    toast = .warn(
+                        "没取到 \(code) 的磁链")
+                }
+            } catch {
+                PBHaptics.warning()
+                toast = .warn(
+                    "没取到 \(code) 的磁链："
+                    + error.localizedDescription)
+            }
+            fetchingMagnet = false
+        }
     }
 
     var body: some View {
@@ -825,7 +888,12 @@ struct SourceDetailView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(6)
                     }
-                    favoriteButton
+                    HStack(spacing: 8) {
+                        favoriteButton
+                        if video.sourceKind == "japonx" {
+                            japonxMagnetButton
+                        }
+                    }
                     }
                     Spacer(minLength: 0)
                 }
@@ -1039,6 +1107,20 @@ struct SourceDetailView: View {
                     .resolve(source: source,
                              placeholder: next.url)
             }
+            if next.url.hasPrefix("japonx://") {
+                guard let source = VideoSourceStore
+                    .shared.sources.first(where: {
+                        $0.id == video.sourceID
+                    }) else {
+                    throw NSError(
+                        domain: "Source", code: -1,
+                        userInfo: [NSLocalizedDescriptionKey:
+                                      "JaponX 源不存在"])
+                }
+                return try await JaponXClient
+                    .resolve(source: source,
+                             placeholder: next.url)
+            }
             if next.url.hasPrefix("htmlpage://") {
                 return try await HTMLSourceClient
                     .resolveStream(page: String(
@@ -1083,6 +1165,7 @@ struct SourceDetailView: View {
                 }
         guard VideoSourceStore.isTokenKind(video.sourceKind)
                 || video.sourceKind == "huangguo"
+                || video.sourceKind == "japonx"
                 || needsMagnetDetail,
               !video.lines.contains(where: {
                   $0.episodes.contains {
@@ -1143,6 +1226,28 @@ struct SourceDetailView: View {
             Task {
                 do {
                     let stream = try await HuangguoClient
+                        .resolve(source: source,
+                                 placeholder: episode.url)
+                    playing = Episode(
+                        name: episode.name,
+                        url: stream.absoluteString)
+                } catch {
+                    toast = .warn(
+                        error.localizedDescription)
+                }
+            }
+        } else if episode.url.hasPrefix("japonx://") {
+            guard let source = VideoSourceStore.shared
+                .sources.first(where: {
+                    $0.id == video.sourceID
+                }) else {
+                toast = .warn("JaponX 源不存在")
+                return
+            }
+            toast = .ok("正在解析 JaponX 播放地址…")
+            Task {
+                do {
+                    let stream = try await JaponXClient
                         .resolve(source: source,
                                  placeholder: episode.url)
                     playing = Episode(
@@ -2401,6 +2506,7 @@ struct PosterImage: View {
         switch video.sourceKind {
         case "huangguo": return "https://huangguoai.io/"
         case "jable": return "https://jable.tv/"
+        case "japonx": return "https://japonx.net/"
         case "ltx": return "https://ltxlib.dpdns.org/"
         case "javdb": return "https://javdb.com/"
         default:

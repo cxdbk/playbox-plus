@@ -319,6 +319,26 @@ final class VideoSourceStore: ObservableObject {
                     }
                 }
             }
+            // JaponX seed (user-requested 2026-12-29):
+            // insert ahead of LTX so existing installs
+            // match the fresh-install preset order.
+            if !UserDefaults.standard.bool(
+                forKey: "pb-japonx-v1") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-japonx-v1")
+                if !seeded.contains(where: {
+                    $0.kind == "japonx" }) {
+                    if let preset = Self.presets.first(
+                        where: { $0.kind == "japonx" }) {
+                        if let idx = seeded.firstIndex(
+                            where: { $0.kind == "ltx" }) {
+                            seeded.insert(preset, at: idx)
+                        } else {
+                            seeded.append(preset)
+                        }
+                    }
+                }
+            }
             // v1.8.96: seed LTX + JavDB magnet sources
             // once (verification cookies live in
             // Keychain, see MagnetSources).
@@ -414,6 +434,17 @@ final class VideoSourceStore: ObservableObject {
             apiBase: "https://jable.tv",
             enabled: true, preset: true, kind: "jable",
             note: "被验证拦截时到源管理过验证后重试"),
+        // JaponX (user-requested 2026-12-29, live-
+        // checked same day): embedded-JSON catalog,
+        // 主观视角 (tag 285) is the default category;
+        // free items play anonymously, VIP items
+        // refuse without login (surfaced honestly).
+        VideoSource(
+            name: "JaponX",
+            apiBase: "https://japonx.net",
+            enabled: true, preset: true, kind: "japonx",
+            note: "默认主观视角；免费片可直接播，"
+                + "VIP 片需登录"),
         // ONE: cloud-issued token (v1.8.43 deep-dive).
         // Original strings confirm a gate host pool with
         // /box/api/splash + /v1/one/token; gate requires
@@ -711,6 +742,10 @@ final class VideoSourceStore: ObservableObject {
         if source.kind == "jable" {
             return JableClient.categories
         }
+        if source.kind == "japonx" {
+            return await JaponXClient
+                .categories(source: source)
+        }
         if source.kind == "ltx" {
             return await LTXClient
                 .categories(source: source)
@@ -752,6 +787,11 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "jable" {
             return try await JableClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
+        if source.kind == "japonx" {
+            return try await JaponXClient.list(
                 source: source, categoryID: categoryID,
                 page: page)
         }
@@ -809,6 +849,10 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "huangguo" {
             return try await HuangguoClient.detail(
+                source: source, video: video)
+        }
+        if source.kind == "japonx" {
+            return try await JaponXClient.detail(
                 source: source, video: video)
         }
         if source.kind == "ltx" {
@@ -1175,6 +1219,9 @@ enum SourceClients {
                 .search(source: source, keyword: keyword)
         case "jable":
             return try await JableClient
+                .search(source: source, keyword: keyword)
+        case "japonx":
+            return try await JaponXClient
                 .search(source: source, keyword: keyword)
         case "ltx":
             return try await LTXClient

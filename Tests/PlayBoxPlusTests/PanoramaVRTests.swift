@@ -668,21 +668,16 @@ final class VRFFmpegPolicyTests: XCTestCase {
     func testMemoryCapEscalationAndRecovery() {
         // Burst escalation ladder with 2048 floor.
         XCTAssertEqual(
-            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
-                0, videoWidth: 8192), 4096)
+            PBVRFFmpegPlayer.memoryCap(afterWarningCurrent: 0, videoWidth: 8192), 4096)
         XCTAssertEqual(
-            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
-                4096, videoWidth: 8192), 3072)
+            PBVRFFmpegPlayer.memoryCap(afterWarningCurrent: 4096, videoWidth: 8192), 3072)
         XCTAssertEqual(
-            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
-                3072, videoWidth: 8192), 2048)
+            PBVRFFmpegPlayer.memoryCap(afterWarningCurrent: 3072, videoWidth: 8192), 2048)
         XCTAssertEqual(
-            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
-                2048, videoWidth: 8192), 2048)
+            PBVRFFmpegPlayer.memoryCap(afterWarningCurrent: 2048, videoWidth: 8192), 2048)
         // Small sources are never capped by warnings.
         XCTAssertEqual(
-            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
-                0, videoWidth: 1920), 0)
+            PBVRFFmpegPlayer.memoryCap(afterWarningCurrent: 0, videoWidth: 1920), 0)
         // Quiet recovery walks back to full width.
         XCTAssertEqual(
             PBVRFFmpegPlayer.memoryCapAfterRecovery(2048),

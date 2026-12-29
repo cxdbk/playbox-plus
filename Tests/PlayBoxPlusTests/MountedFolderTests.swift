@@ -187,6 +187,7 @@ final class MountedFolderTests: XCTestCase {
     /// parent (scoped=false) left a row that
     /// crashed on open. Inbox copies must be
     /// recognised and refused as mounts.
+    @MainActor
     func testPickerInboxCopyDetectionAndRefusal() throws {
         XCTAssertTrue(
             MountedFolderStore.isPickerInboxCopy(

@@ -75,7 +75,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setRate:(float)rate;
 - (void)selectAudioTrack:(int)streamIndex;
 /// Presentation tier from the Metal view (60 for
-/// >40fps sources, 30 otherwise, 20 thermal).
+/// >40fps sources, 30 otherwise/serious thermal,
+/// 20 only at critical thermal).
 /// Post-decode thinning follows it, so queue/GPU
 /// work matches what is shown.
 - (void)setPresentationFPS:(int)fps;
@@ -112,6 +113,18 @@ NS_ASSUME_NONNULL_BEGIN
              budgetBytes:(long long)budgetBytes
         bytesPerPixelX2:(int)bytesPerPixelX2
           residentFrames:(int)residentFrames;
+/// Memory-warning cap escalation (one tier per warning
+/// burst; caller enforces the cooldown): 0->4096->3072
+/// ->2048 floor. Sources already <=2048 wide: unchanged.
++ (int)memoryCapAfterWarningCurrent:(int)current
+                        videoWidth:(int)videoWidth;
+/// Quiet-period recovery step: 2048->3072->4096->0.
++ (int)memoryCapAfterRecovery:(int)current;
+/// Hard demux bound: content position may not run more
+/// than 2.5s past the presentation clock, regardless of
+/// video-queue state (bounds scheduled-audio growth).
++ (BOOL)shouldBackpressureDemuxPTS:(double)demuxPTS
+                             clock:(double)clock;
 /// Presentation thinning: drop a decoded frame that lands
 /// well inside the previous kept frame's display interval.
 + (BOOL)shouldDropFrameWithPTS:(double)pts

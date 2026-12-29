@@ -230,9 +230,12 @@ final class FileImportCoordinator: ObservableObject {
                     + "Inbox copy, not an in-place mount",
                     category: "import", level: .warning)
                 store.pendingImportMessage =
-                    "收到的是系统拷贝进沙盒的文件夹，不是原地挂载，已拒绝。"
-                    + "请在文件 App 长按文件夹用 PlayBox+ 打开，"
-                    + "或拷贝后回首页已下载/挂载区点「粘贴挂载」。"
+                    "收到的是系统拷贝进沙盒的文件夹，不是原地挂载，已拒绝（不冒充挂载）。"
+                    + "原地打开请在文件 App 长按视频/文件夹用 PlayBox+ 打开，"
+                    + "或拷贝后回已下载/挂载区点「粘贴挂载」"
+                    + "（同为原地授权，可能同样被系统拒绝）；"
+                    + "要稳妥就拷贝导入：把视频拷进 PlayBox+ 的 Downloads 文件夹，"
+                    + "在「已下载文件」播放（占空间，不是挂载）。"
                 // Toast is consumed on 首页 (ParseView);
                 // landing on 任务 (tab 2) left the
                 // message unseen until 首页 was visited.
@@ -254,6 +257,47 @@ final class FileImportCoordinator: ObservableObject {
             url.stopAccessingSecurityScopedResource()
         }
         if FileImportKind.classify(url) == .media {
+            // A media file the system copied into
+            // Documents/Inbox (in-place open refused
+            // for this signing identity, so iOS fell
+            // back to a sandbox copy) is NOT a mount:
+            // mounting it would dress a copy up as
+            // in-place access. Treat it as what it
+            // is — copy-import: move it into
+            // Downloads so it plays from 已下载文件，
+            // and say so (extra space, not a mount).
+            if let documents = FileManager.default.urls(
+                for: .documentDirectory,
+                in: .userDomainMask).first,
+               MountedFolderStore.isSandboxInboxCopy(
+                   url, documents: documents) {
+                store.ensureDownloadsDirectory()
+                let destination = Self.uniqueDestination(
+                    for: url.lastPathComponent,
+                    in: store.downloadsDirectory)
+                do {
+                    try FileManager.default.moveItem(
+                        at: url, to: destination)
+                    AppLog.log(
+                        "import media copy-import[\(source)]: "
+                        + destination.lastPathComponent
+                        + " (Inbox copy, not a mount)",
+                        category: "import")
+                    store.pendingImportMessage =
+                        "系统没给原地授权，已改为拷贝导入「\(destination.lastPathComponent)」"
+                        + "到「已下载文件」（占一份空间，不是挂载）"
+                } catch {
+                    AppLog.log(
+                        "import media copy-import failed: "
+                        + error.localizedDescription,
+                        category: "import", level: .warning)
+                    store.pendingImportMessage =
+                        "拷贝导入「\(url.lastPathComponent)」失败："
+                        + error.localizedDescription
+                }
+                store.requestedTab = 0
+                return
+            }
             // In-place media open: keep the security
             // scope via a single-file mount so it
             // plays from 首页's mounted section
@@ -271,6 +315,29 @@ final class FileImportCoordinator: ObservableObject {
         }
         importFile(at: url, source: source,
                    deleteAfter: false)
+    }
+
+    /// Copy-import destination that never overwrites
+    /// an existing download: name.ext, name-1.ext, …
+    nonisolated static func uniqueDestination(
+        for fileName: String, in directory: URL) -> URL {
+        let fm = FileManager.default
+        let ext = (fileName as NSString).pathExtension
+        let base = ext.isEmpty
+            ? fileName
+            : String(fileName.dropLast(ext.count + 1))
+        var candidate = directory
+            .appendingPathComponent(fileName)
+        var counter = 1
+        while fm.fileExists(atPath: candidate.path) {
+            let name = ext.isEmpty
+                ? "\(base)-\(counter)"
+                : "\(base)-\(counter).\(ext)"
+            candidate = directory
+                .appendingPathComponent(name)
+            counter += 1
+        }
+        return candidate
     }
 
     /// 启动/回前台扫 Inbox 兜底：处理完删系统拷贝，

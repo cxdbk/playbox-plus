@@ -25,6 +25,13 @@ final class MountedFolderStore: ObservableObject {
     @Published private(set) var resolved: [UUID: URL] = [:]
 
     private static let defaultsKey = "mountedFolders.v1"
+    /// Mount ids whose security scope we actually
+    /// opened (startAccessing returned true).
+    /// remove() must only stop those: stopping a
+    /// scope that was never started (in-sandbox /
+    /// picker-copy mounts log scoped=false) is
+    /// unbalanced and undefined behaviour.
+    private var scopedIDs: Set<UUID> = []
 
     static let mediaExtensions: Set<String> = [
         "mp4", "m4v", "mov", "mkv", "avi", "webm", "ts",
@@ -42,6 +49,30 @@ final class MountedFolderStore: ObservableObject {
     /// Mount a folder picked via fileImporter. Returns an
     /// error message, or nil on success.
     func add(url: URL) -> String? {
+        // 1.8.186 device log: 选视频挂载 picked a
+        // video whose parent was
+        // com.blmay.playboxplus-Inbox — the picker
+        // vended a sandbox/tmp copy, not an in-place
+        // grant — and the parent was mounted
+        // (scoped=false). That bogus mount points
+        // into a copy container the system cleans
+        // up; opening it afterwards crashed the app
+        // (点打开闪退）. A copy is never a mount:
+        // refuse here so every channel (folder pick,
+        // video pick parent, file pick) is covered.
+        // The video-pick handler copy-imports the
+        // file instead and says so.
+        if Self.isPickerInboxCopy(url) {
+            AppLog.log(
+                "mount add refused: picker Inbox copy "
+                + url.lastPathComponent
+                + " parent="
+                + url.deletingLastPathComponent()
+                    .lastPathComponent,
+                category: "files", level: .warning)
+            return "没挂载上：系统只给了拷贝（Inbox），"
+                + "没给原地授权，拷贝不算挂载。"
+        }
         let scoped = url.startAccessingSecurityScopedResource()
         // Duplicate mount of the same folder: no-op success.
         if resolved.values.contains(where: {
@@ -116,7 +147,7 @@ final class MountedFolderStore: ObservableObject {
                         category: "files")
                 }
             }
-            _ = liveScoped
+            if liveScoped { scopedIDs.insert(folder.id) }
             resolved[folder.id] = liveURL
             persist()
             AppLog.log(
@@ -156,6 +187,14 @@ final class MountedFolderStore: ObservableObject {
             return "挂载失败：「\(name)」的原地授权解析不了，"
                 + "请换一种方式再试（文件 App 长按文件夹用 PlayBox+ 打开）。"
         }
+        if Self.isPickerInboxCopy(url) {
+            AppLog.log(
+                "mount add by bookmark refused: "
+                + "picker Inbox copy " + name,
+                category: "files", level: .warning)
+            return "没挂载上：「\(name)」是系统拷贝，"
+                + "不是原地授权，拷贝不算挂载。"
+        }
         let scoped = url.startAccessingSecurityScopedResource()
         if resolved.values.contains(where: {
             $0.standardizedFileURL.path
@@ -188,6 +227,7 @@ final class MountedFolderStore: ObservableObject {
             bookmark: bookmark)
         folders.append(folder)
         resolved[folder.id] = url
+        if scoped { scopedIDs.insert(folder.id) }
         persist()
         AppLog.log(
             "mount add by bookmark ok: \(folder.name) "
@@ -214,10 +254,33 @@ final class MountedFolderStore: ObservableObject {
             || path.hasPrefix(inbox + "/")
     }
 
+    /// True when the URL lives in a picker/system
+    /// Inbox copy container: Documents/Inbox, or
+    /// the tmp "<bundle-id>-Inbox" folder the
+    /// document picker copies into when it cannot
+    /// vend an in-place grant (1.8.186 log parent=
+    /// com.blmay.playboxplus-Inbox). Such a URL is
+    /// a copy the system may clean up at any time;
+    /// mounting it (or its parent) leaves a row
+    /// that crashes / dead-ends when opened.
+    nonisolated static func isPickerInboxCopy(
+        _ url: URL) -> Bool {
+        url.standardizedFileURL.pathComponents
+            .contains { component in
+                component == "Inbox"
+                    || (component.hasSuffix("-Inbox")
+                        && component.contains("."))
+            }
+    }
+
     /// Remove a mount. Only the authorization record goes;
     /// the folder and its files are untouched.
     func remove(_ folder: MountedFolder) {
-        if let url = resolved[folder.id] {
+        // Only stop a scope we actually opened;
+        // scoped=false mounts (in-sandbox) never
+        // started one.
+        if scopedIDs.remove(folder.id) != nil,
+           let url = resolved[folder.id] {
             url.stopAccessingSecurityScopedResource()
         }
         resolved[folder.id] = nil
@@ -332,6 +395,34 @@ final class MountedFolderStore: ObservableObject {
 
     private func resolveAll() {
         var refreshed = false
+        // Purge bogus mounts persisted by older
+        // builds that mounted a picker Inbox copy
+        // (1.8.186: parent com.blmay.playboxplus-
+        // Inbox, scoped=false; opening the row
+        // crashed). The copy container is gone or
+        // going; keeping the row only re-offers the
+        // crash. Files themselves are untouched.
+        let beforeCount = folders.count
+        folders.removeAll { folder in
+            var stale = false
+            if let url = try? URL(
+                resolvingBookmarkData: folder.bookmark,
+                options: [.withoutUI],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale) {
+                return Self.isPickerInboxCopy(url)
+            }
+            return folder.name.hasSuffix("-Inbox")
+                && folder.name.contains(".")
+        }
+        if folders.count != beforeCount {
+            AppLog.log(
+                "mount purge: removed "
+                + "\(beforeCount - folders.count) "
+                + "picker Inbox copy mount(s)",
+                category: "files", level: .warning)
+            refreshed = true
+        }
         for index in folders.indices {
             var stale = false
             guard let url = try? URL(
@@ -353,6 +444,9 @@ final class MountedFolderStore: ObservableObject {
                 continue
             }
             resolved[folders[index].id] = url
+            if scoped {
+                scopedIDs.insert(folders[index].id)
+            }
             if stale,
                let fresh = try? url.bookmarkData(
                    options: .minimalBookmark,

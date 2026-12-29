@@ -18,6 +18,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     private var lastFrameLogAt = Date()
     private var lastDecoded: Int64 = 0
     private var lastQualityNotice: String?
+    private var lastQuality: VRQuality?
 
     private var memoryObserver: NSObjectProtocol?
     init() {
@@ -112,6 +113,12 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
         player.setPresentationFPS(Int32(fps))
     }
     func setQuality(_ quality: VRQuality) {
+        // Dedupe: syncDrawableSize re-sends quality on
+        // thermal tier changes too, and the player
+        // treats a forwarded call as an explicit user
+        // re-choice that clears the memory-warning cap.
+        guard quality != lastQuality else { return }
+        lastQuality = quality
         player.setUserScaleCapWidth(
             Int32(quality.sourceCapWidth))
     }

@@ -182,6 +182,56 @@ final class MountedFolderTests: XCTestCase {
                 documents: documents))
     }
 
+    /// 1.8.186: picker vended a copy in
+    /// com.blmay.playboxplus-Inbox; mounting its
+    /// parent (scoped=false) left a row that
+    /// crashed on open. Inbox copies must be
+    /// recognised and refused as mounts.
+    func testPickerInboxCopyDetectionAndRefusal() throws {
+        XCTAssertTrue(
+            MountedFolderStore.isPickerInboxCopy(
+                URL(fileURLWithPath:
+                    "/tmp/com.blmay.playboxplus-Inbox"
+                    + "/movie (1).mp4")))
+        XCTAssertTrue(
+            MountedFolderStore.isPickerInboxCopy(
+                URL(fileURLWithPath:
+                    "/var/mobile/Containers/Data"
+                    + "/Application/X/Documents/Inbox"
+                    + "/Movies", isDirectory: true)))
+        XCTAssertFalse(
+            MountedFolderStore.isPickerInboxCopy(
+                URL(fileURLWithPath:
+                    "/var/mobile/Media/DCIM/Movies",
+                    isDirectory: true)))
+        // User folder merely ending in -Inbox
+        // (no bundle-like dot) is not a copy box.
+        XCTAssertFalse(
+            MountedFolderStore.isPickerInboxCopy(
+                URL(fileURLWithPath:
+                    "/var/mobile/Media/My-Inbox/a.mp4")))
+        XCTAssertFalse(
+            MountedFolderStore.isPickerInboxCopy(
+                URL(fileURLWithPath:
+                    "/var/mobile/Media/InboxMovies/a.mp4")))
+
+        let fm = FileManager.default
+        let inbox = fm.temporaryDirectory
+            .appendingPathComponent(
+                "com.example.app-Inbox",
+                isDirectory: true)
+        try fm.createDirectory(
+            at: inbox, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: inbox) }
+        let file = inbox.appendingPathComponent("a.mp4")
+        try Data(repeating: 0, count: 16).write(to: file)
+        let store = MountedFolderStore.shared
+        let before = store.folders.count
+        XCTAssertNotNil(store.add(url: inbox))
+        XCTAssertNotNil(store.add(url: file))
+        XCTAssertEqual(store.folders.count, before)
+    }
+
     /// Single video file mount (picker allows files
     /// as well as folders, v1.8.140).
     @MainActor

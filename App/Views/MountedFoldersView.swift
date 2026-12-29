@@ -32,6 +32,30 @@ import UniformTypeIdentifiers
 /// presentation, delegate retention or UTType
 /// lists, and no picker knob can force it.
 ///
+/// Confirmed on device (signing diag): the
+/// re-signing injects a random application-
+/// identifier that does not match the bundle id
+/// (com.blmay.playboxplus). The picker then
+/// closes as cancelled after 打开 and drag/paste
+/// vends isInPlace=false — iOS refuses to mint
+/// the in-place grant for that signing identity
+/// and never hands the app a URL. Nothing in app
+/// code can fix that: there is no entitlement
+/// for Files access, no picker/bookmark knob
+/// that forces a grant, and the bundle id cannot
+/// chase a per-signing random appID. The only
+/// real fix is signing-side (appID suffix ==
+/// bundle id, or an install path that preserves
+/// the original identity). Until then the UI
+/// names the three bypasses for what they are:
+/// paste-mount and Files-app open are the same
+/// in-place grant and may be refused the same
+/// way; copy-import (video copied into the
+/// sandbox Downloads folder, played from
+/// 已下载文件） needs no grant and always works,
+/// but costs a second copy of the space and is
+/// never presented as a mount.
+///
 /// What this file does about it:
 /// 1. The picker now matches the device-proven
 ///    Audio Edit import picker shape exactly:
@@ -224,11 +248,24 @@ private final class FolderPickerDelegate: NSObject,
             + " folderOnly=\(folderOnly) "
             + "openSeconds=\(openSeconds)",
             category: "files")
+        // Defer to the next main runloop turn: the
+        // completion mounts (bookmark + recursive
+        // listing + @Published row insert) and
+        // running that synchronously inside the
+        // picker delegate, while UIKit is still
+        // dismissing the picker, mutates SwiftUI
+        // state mid-transition — the 点打开闪退
+        // path. The grant URL stays valid across
+        // the hop.
         if let url = urls.first {
-            completion(.picked(url))
+            DispatchQueue.main.async {
+                self.completion(.picked(url))
+            }
         } else {
-            completion(.failed(
-                "没选到文件夹，请再点一次「挂载文件夹」。"))
+            DispatchQueue.main.async {
+                self.completion(.failed(
+                    "没选到文件夹，请再点一次「挂载文件夹」。"))
+            }
         }
     }
 
@@ -247,7 +284,9 @@ private final class FolderPickerDelegate: NSObject,
             + "folderOnly=\(folderOnly) "
             + "openSeconds=\(openSeconds)",
             category: "files", level: .warning)
-        completion(.cancelled)
+        DispatchQueue.main.async {
+            self.completion(.cancelled)
+        }
     }
 
     /// Swipe-dismiss: neither picker delegate
@@ -266,7 +305,9 @@ private final class FolderPickerDelegate: NSObject,
             + "folderOnly=\(folderOnly) "
             + "openSeconds=\(openSeconds)",
             category: "files")
-        completion(.cancelled)
+        DispatchQueue.main.async {
+            self.completion(.cancelled)
+        }
     }
 }
 
@@ -390,6 +431,7 @@ enum SigningDiagnostics {
 /// carries only the mount id — never the bookmark.
 struct MountedFoldersSection<Route: Hashable>: View {
     @ObservedObject private var mounts = MountedFolderStore.shared
+    @EnvironmentObject private var store: TaskStore
     @State private var removeTarget: MountedFolder?
     @State private var showRemoveConfirm = false
     @Binding var toast: PBToast?
@@ -417,7 +459,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
                             // tapped but iOS refused the
                             // in-place grant (see
                             // FolderPickerPresenter).
-                            toast = .warn("没挂载上：若点了「打开」还是这样，是系统没给原地授权。可先到设置→隐私与安全性→文件与文件夹确认 PlayBox+ 没被关掉，或改用下面「粘贴挂载」/从文件 App 拖进来/长按文件夹用 PlayBox+ 打开。")
+                            toast = .warn("没挂载上：点了「打开」仍关闭，是系统没给原地授权（重签名身份与 App 标识不一致时如此，App 内改不了）。可试下方「粘贴挂载」或在文件 App 长按用 PlayBox+ 打开（同为原地授权，可能同样被拒）；要稳妥就拷贝导入到 Downloads，在「已下载文件」播放（占空间，不是挂载）。")
                         case .failed(let message):
                             PBHaptics.warning()
                             toast = .warn(message)
@@ -460,7 +502,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     presentPicker(folderOnly: false) { result in
                         switch result {
                         case .cancelled:
-                            toast = .warn("没挂载上：选视频和选文件夹走同一套原地授权，系统不给授权时两个都会这样。试试下面「粘贴挂载」，或在文件 App 里长按文件夹用 PlayBox+ 打开。")
+                            toast = .warn("没挂载上：选视频与选文件夹同为原地授权，系统不给时两个都会关闭。可试「粘贴挂载」/文件 App 长按用 PlayBox+ 打开（可能同样被拒），或拷贝导入到 Downloads 在「已下载文件」播放（占空间，不是挂载）。")
                         case .failed(let message):
                             PBHaptics.warning()
                             toast = .warn(message)
@@ -473,7 +515,20 @@ struct MountedFoldersSection<Route: Hashable>: View {
                                 + " parent="
                                 + parent.lastPathComponent,
                                 category: "files")
-                            if mounts.add(url: parent) == nil {
+                            if MountedFolderStore
+                                .isPickerInboxCopy(url) {
+                                // Picker vended a copy
+                                // (parent …-Inbox), not
+                                // an in-place grant.
+                                // Mounting that parent
+                                // was the 1.8.186 bogus
+                                // mount that crashed on
+                                // open. Copy-import the
+                                // file into Downloads
+                                // and say it is not a
+                                // mount.
+                                toast = copyImportPicked(url)
+                            } else if mounts.add(url: parent) == nil {
                                 PBHaptics.success()
                                 toast = .ok("已挂载文件夹「\(parent.lastPathComponent)」")
                             } else if mounts.add(url: url) == nil {
@@ -525,7 +580,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
             .padding(.bottom, 6)
 
             if mounts.folders.isEmpty {
-                Text("选设备里的文件夹原地播放，不用拷贝：点进要挂载的文件夹，再点右上角「打开」完成授权；也可以在文件 App 长按文件夹拷贝后回来点「粘贴挂载」，或长按文件夹用 PlayBox+ 打开。授权会记住，重启 App 还在。")
+                Text("挂载＝原地播放、不拷贝：点「挂载文件夹」进到目标文件夹，再点右上角「打开」完成授权；授权会记住，重启 App 还在。若点了「打开」选择器直接关闭，是系统没给原地授权（多见于重签名身份与 App 标识不一致），App 内无法修复。可改走：①粘贴挂载——在文件 App 长按文件夹点「拷贝」，回来点上方「粘贴挂载」；②文件 App 打开——长按视频或文件夹，选「用 PlayBox+ 打开」。①②同为原地授权，可能同样被系统拒绝。③拷贝导入（不是挂载）：在文件 App 把视频拷进 PlayBox+ 的 Downloads 文件夹（浏览→我的 iPad/iPhone→PlayBox+→Downloads），回本页下方「已下载文件」播放；会多占一份空间，但不依赖授权、一定能播。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 20)
@@ -556,6 +611,50 @@ struct MountedFoldersSection<Route: Hashable>: View {
             Button("取消", role: .cancel) { removeTarget = nil }
         } message: {
             Text("将移除「\(removeTarget?.name ?? "")」的挂载授权，文件夹和里面的文件不会被删除，之后可重新挂载。")
+        }
+    }
+
+    /// Copy-import a picker-vended copy into
+    /// Downloads (plays from 已下载文件）. Explicitly
+    /// not a mount: extra space, no in-place grant.
+    private func copyImportPicked(_ url: URL) -> PBToast {
+        store.ensureDownloadsDirectory()
+        let destination = FileImportCoordinator
+            .uniqueDestination(
+                for: url.lastPathComponent,
+                in: store.downloadsDirectory)
+        let scoped = url
+            .startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        do {
+            try FileManager.default.copyItem(
+                at: url, to: destination)
+            AppLog.log(
+                "mount via video pick: Inbox copy "
+                + "copy-imported "
+                + destination.lastPathComponent
+                + " (not a mount)",
+                category: "files")
+            PBHaptics.success()
+            return .ok(
+                "系统没给原地授权，已拷贝导入「"
+                + destination.lastPathComponent
+                + "」到下方「已下载文件」"
+                + "（占一份空间，不是挂载）")
+        } catch {
+            AppLog.log(
+                "mount via video pick: copy-import "
+                + "failed "
+                + error.localizedDescription,
+                category: "files", level: .warning)
+            PBHaptics.warning()
+            return .warn(
+                "拷贝导入失败："
+                + error.localizedDescription)
         }
     }
 
@@ -762,7 +861,7 @@ enum MountInPlaceLoader {
                 return
             }
             guard isInPlace else {
-                fail("没挂载上：系统只给了拷贝、没给原地授权，拷贝不算挂载。换在文件 App 里长按文件夹用 PlayBox+ 打开试试。")
+                fail("没挂载上：系统只给了拷贝、没给原地授权，拷贝不算挂载。可试在文件 App 长按用 PlayBox+ 打开（可能同样被拒），或把视频拷进 Downloads 拷贝导入播放（占空间，不是挂载）。")
                 return
             }
             let scoped = url
@@ -889,6 +988,25 @@ struct MountedFolderDetailView: View {
         HStack(spacing: 4) {
             Button {
                 PBHaptics.tap()
+                // A mount whose copy container was
+                // cleaned up must not hand a dead URL
+                // to the player (crash on open).
+                guard FileManager.default.fileExists(
+                    atPath: url.path) else {
+                    AppLog.log(
+                        "mount detail play: file gone "
+                        + url.lastPathComponent
+                        + " mount=" + folder.name,
+                        category: "files",
+                        level: .warning)
+                    reload()
+                    return
+                }
+                AppLog.log(
+                    "mount detail play: "
+                    + url.lastPathComponent
+                    + " mount=" + folder.name,
+                    category: "files")
                 playURL = url
             } label: {
                 HStack(spacing: 12) {

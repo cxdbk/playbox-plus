@@ -331,18 +331,27 @@ func panoramaOSTypeFourCC(_ pixelFormat: OSType) -> String {
 /// Presentation tier (MTKView fps + FF decode
 /// thinning target) for a source rate. 60 only when
 /// the source actually runs faster than 40fps and
-/// the device is not hot; thermal sheds to 20.
+/// the device is not hot. Serious thermal (state 2,
+/// routine under sustained iPhone decode) sheds
+/// 60 -> 30 only; 20 is reserved for critical. The
+/// old serious -> 20, stacked on drawable x0.66 and
+/// a width cap, triple-shed one signal (1.8.186
+/// log: thermal2 tier20 cap2048 present2fps).
 /// A misread source rate (0/29.97 metadata on a
 /// 59.94 stream) therefore pins the tier at 30 —
 /// the tier-change log prints the source rate it
 /// used so that case is visible in a device log.
-func panoramaPresentTier(sourceFPS: Double,
-                         thermalHot: Bool,
-                         quality: VRQuality = .balanced)
-    -> Int {
-    if thermalHot { return 20 }
-    return min(quality.presentCap,
-               sourceFPS > 40 ? 60 : 30)
+func panoramaPresentTier(
+    sourceFPS: Double,
+    thermalState: ProcessInfo.ThermalState,
+    quality: VRQuality = .balanced) -> Int {
+    let base = min(quality.presentCap,
+                   sourceFPS > 40 ? 60 : 30)
+    switch thermalState {
+    case .critical: return min(base, 20)
+    case .serious: return min(base, 30)
+    default: return base
+    }
 }
 
 /// Cap for panorama tap frames: equirect sources are commonly

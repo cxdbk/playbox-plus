@@ -3003,9 +3003,21 @@ private struct PanoramaView: UIViewRepresentable {
         /// VT recycles a handful of surfaces; creating
         /// 2 textures + flushing cache every frame was
         /// main-thread churn at 60fps.
+        /// Values carry frame size + estimated bytes:
+        /// identity alone is unsafe (a deallocated
+        /// buffer's address is reused by a different-
+        /// sized frame after a cap change, and the
+        /// cached texture then wraps the wrong surface
+        /// size), and count alone is not a memory bound
+        /// (3 cached 8K P010 surfaces pin ~288MB of VT
+        /// output pool — part of the 1.8.186 footprint
+        /// blow-up / decoder surface exhaustion).
         private var textureCacheByBuffer:
-            [ObjectIdentifier: (OSType, CVMetalTexture,
+            [ObjectIdentifier: (OSType, Int, Int, Int,
+                                CVMetalTexture,
                                 CVMetalTexture?)] = [:]
+        private var textureCacheOrder: [ObjectIdentifier] = []
+        private var textureCacheBytes = 0
         /// Skip-present bookkeeping: at 60fps draw with a
         /// ≤30fps tap and a still viewpoint, half the
         /// presents redraw the identical quad. Each one
@@ -3111,6 +3123,8 @@ private struct PanoramaView: UIViewRepresentable {
                 retainedUVTexture = nil
                 retainedPixelBuffer = nil
                 textureCacheByBuffer = [:]
+                textureCacheOrder = []
+                textureCacheBytes = 0
                 if let textureCache {
                     CVMetalTextureCacheFlush(textureCache, 0)
                 }
@@ -3200,8 +3214,6 @@ private struct PanoramaView: UIViewRepresentable {
             // throttling the decoder into stutter.
             let thermal = ProcessInfo.processInfo
                 .thermalState
-            let hot = thermal == .serious
-                || thermal == .critical
             // Presentation tier follows the source rate
             // (rPlayer renderFpsLimit / 流畅度档位): a
             // 59fps 8K source presented at a hard 30 cap
@@ -3210,7 +3222,8 @@ private struct PanoramaView: UIViewRepresentable {
             // decoded 30 dropped ~35 per 5s window at
             // present 29fps). 60 tier only when the
             // source actually runs >40fps and the device
-            // is not hot; thermal still sheds to 20.
+            // is not hot; serious sheds to 30, only
+            // critical to 20 (see panoramaPresentTier).
             // Why a tier is not 60 must be readable in
             // the log: every change logs the source
             // rate and thermal state it used (a 0/29.97
@@ -3219,7 +3232,8 @@ private struct PanoramaView: UIViewRepresentable {
             let sourceFPS = (backend as? VRBackend)?
                 .videoInfo?.frameRate ?? 0
             let tier = panoramaPresentTier(
-                sourceFPS: sourceFPS, thermalHot: hot,
+                sourceFPS: sourceFPS,
+                thermalState: thermal,
                 quality: quality)
             currentTier = tier
             currentSourceFPS = sourceFPS
@@ -3257,9 +3271,17 @@ private struct PanoramaView: UIViewRepresentable {
                     + "\(backend.map { String(describing: type(of: $0)) } ?? "none")",
                     category: "player")
             }
+            // Drawable shed matches the tier shed:
+            // serious x0.85, critical x0.66. The old
+            // serious x0.66 stacked on tier20 + width
+            // cap and visibly degraded VR for a state
+            // iPhones sit in during normal decode.
+            let thermalScale: CGFloat =
+                thermal == .critical ? 0.66
+                : thermal == .serious ? 0.85 : 1
             let target = panoramaDrawableSize(
                 bounds: view.bounds.size,
-                scale: hot ? scale * 0.66 : scale,
+                scale: scale * thermalScale,
                 quality: quality)
             guard target.width > 0, target.height > 0
             else { return }
@@ -3553,14 +3575,15 @@ private struct PanoramaView: UIViewRepresentable {
                 if let cached = textureCacheByBuffer[
                         ObjectIdentifier(pixelBuffer)],
                    cached.0 == bufferOSType,
-                   let yTex = CVMetalTextureGetTexture(cached.1),
-                   let cachedUV = cached.2,
+                   cached.1 == width, cached.2 == height,
+                   let yTex = CVMetalTextureGetTexture(cached.4),
+                   let cachedUV = cached.5,
                    let uvTex = CVMetalTextureGetTexture(cachedUV) {
                     texture = yTex
                     textureUV = uvTex
                     isNV12 = true
                     colorConversion = conversion
-                    retainedCVTexture = cached.1
+                    retainedCVTexture = cached.4
                     retainedUVTexture = cachedUV
                 } else {
                 var uvTexture: CVMetalTexture?
@@ -3589,12 +3612,38 @@ private struct PanoramaView: UIViewRepresentable {
                 colorConversion = conversion
                 retainedCVTexture = cvTexture
                 retainedUVTexture = uvTexture
-                if textureCacheByBuffer.count > 2 { // 8K surface ~96MB each; footprint was ~1GB
-                    textureCacheByBuffer = [:]
+                // Byte-budgeted cache (48MB): a cached
+                // CVMetalTexture pins its IOSurface, so
+                // caching 8K P010 frames (96MB each)
+                // starves the VT output pool the decoder
+                // needs. Frames over budget are never
+                // cached; smaller ones evict oldest-first.
+                // P010 3B/px, NV12 1.5B/px.
+                let frameBytes = width * height * 3
+                    / (tenBit ? 1 : 2)
+                let cacheBudget = 48 * 1024 * 1024
+                if frameBytes <= cacheBudget {
+                    let key = ObjectIdentifier(pixelBuffer)
+                    if let old = textureCacheByBuffer[key] {
+                        textureCacheBytes -= old.3
+                        textureCacheOrder.removeAll { $0 == key }
+                    }
+                    while textureCacheBytes + frameBytes
+                            > cacheBudget,
+                          let oldest = textureCacheOrder.first {
+                        textureCacheOrder.removeFirst()
+                        if let evicted =
+                            textureCacheByBuffer
+                                .removeValue(forKey: oldest) {
+                            textureCacheBytes -= evicted.3
+                        }
+                    }
+                    textureCacheByBuffer[key] =
+                        (bufferOSType, width, height,
+                         frameBytes, cvTexture, uvTexture)
+                    textureCacheOrder.append(key)
+                    textureCacheBytes += frameBytes
                 }
-                textureCacheByBuffer[
-                    ObjectIdentifier(pixelBuffer)] =
-                    (bufferOSType, cvTexture, uvTexture)
                 }
             } else {
                 guard CVMetalTextureCacheCreateTextureFromImage(

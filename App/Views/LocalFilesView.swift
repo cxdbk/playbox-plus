@@ -64,7 +64,7 @@ struct LocalFilesView<Route: Hashable>: View {
                     mountedRoute: mountedRoute, toast: $toast)
                 sectionHeader("已下载文件", id: "local-downloaded-section")
                 if files.isEmpty {
-                    Text("还没有下载完成的文件。本地或云端下载到本地完成后会出现在这里；也可以通过「文件」App 把视频拷进 Downloads 文件夹。")
+                    Text("还没有下载完成的文件。本地或云端下载到本地完成后会出现在这里；也可以拷贝导入：在「文件」App 把视频拷进 PlayBox+ 的 Downloads 文件夹（浏览→我的 iPad/iPhone→PlayBox+→Downloads），回本页即可播放。拷贝导入会多占一份空间，不是原地挂载。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 20)

@@ -375,19 +375,30 @@ final class PanoramaVRTests: XCTestCase {
         // 59.94 source, cool device: 60 tier.
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
-                                thermalHot: false), 60)
-        // Thermal sheds to 20 regardless of source.
+                                thermalState: .nominal), 60)
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
-                                thermalHot: true), 20)
+                                thermalState: .fair), 60)
+        // Serious (routine on iPhone) sheds 60 -> 30
+        // only; 20 is critical-only. The old serious
+        // -> 20 stacked on drawable/width sheds.
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 59.94,
+                                thermalState: .serious), 30)
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 59.94,
+                                thermalState: .critical), 20)
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 29.97,
+                                thermalState: .critical), 20)
         // Misread/30fps source rate pins 30 — the
         // tier log prints sourceFPS to expose this.
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 29.97,
-                                thermalHot: false), 30)
+                                thermalState: .nominal), 30)
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 0,
-                                thermalHot: false), 30)
+                                thermalState: .nominal), 30)
     }
 
     func testDrawableSizeCappedForIPad() {
@@ -417,11 +428,11 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertEqual(VRQuality.smooth.sourceCapWidth, 4096)
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
-                                thermalHot: false,
+                                thermalState: .nominal,
                                 quality: .smooth), 30)
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
-                                thermalHot: false,
+                                thermalState: .nominal,
                                 quality: .original), 60)
         // Phone landscape native 2556×1179: capped by
         // the pixel budget, but wider than the old flat
@@ -652,6 +663,56 @@ final class VRFFmpegPolicyTests: XCTestCase {
             PBVRFFmpegPlayer.scaleCap(
                 withWidth: 0, height: 0,
                 budgetBytes: 128 * mb), 0)
+    }
+
+    func testMemoryCapEscalationAndRecovery() {
+        // Burst escalation ladder with 2048 floor.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
+                0, videoWidth: 8192), 4096)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
+                4096, videoWidth: 8192), 3072)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
+                3072, videoWidth: 8192), 2048)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
+                2048, videoWidth: 8192), 2048)
+        // Small sources are never capped by warnings.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.memoryCapAfterWarningCurrent(
+                0, videoWidth: 1920), 0)
+        // Quiet recovery walks back to full width.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.memoryCapAfterRecovery(2048),
+            3072)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.memoryCapAfterRecovery(3072),
+            4096)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.memoryCapAfterRecovery(4096),
+            0)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.memoryCapAfterRecovery(0), 0)
+    }
+
+    func testDemuxBackpressureBound() {
+        // Demux >2.5 content-seconds past the clock is
+        // always backpressured (bounds scheduled audio
+        // even when the video queue is empty).
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldBackpressureDemuxPTS(
+                -1, clock: 0))
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldBackpressureDemuxPTS(
+                12.5, clock: 10))
+        XCTAssertTrue(
+            PBVRFFmpegPlayer.shouldBackpressureDemuxPTS(
+                12.6, clock: 10))
+        XCTAssertTrue(
+            PBVRFFmpegPlayer.shouldBackpressureDemuxPTS(
+                3600, clock: 10))
     }
 
     private func keptCount(sourceFPS: Double,

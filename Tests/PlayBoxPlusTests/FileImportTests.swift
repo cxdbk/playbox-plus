@@ -105,6 +105,27 @@ final class FileImportTests: XCTestCase {
             Data([4, 2]))
     }
 
+    /// Copy-import (Inbox sandbox copy, not a mount)
+    /// must never overwrite an existing download.
+    func testCopyImportDestinationNeverOverwrites() throws {
+        XCTAssertEqual(
+            FileImportCoordinator.uniqueDestination(
+                for: "movie.mkv", in: directory)
+                .lastPathComponent,
+            "movie.mkv")
+        try Data([1]).write(
+            to: directory.appendingPathComponent(
+                "movie.mkv"))
+        try Data([2]).write(
+            to: directory.appendingPathComponent(
+                "movie-1.mkv"))
+        XCTAssertEqual(
+            FileImportCoordinator.uniqueDestination(
+                for: "movie.mkv", in: directory)
+                .lastPathComponent,
+            "movie-2.mkv")
+    }
+
     func testReaderRejectsEmptyFile() throws {
         let url = directory.appendingPathComponent(
             "empty.torrent")

@@ -105,7 +105,10 @@ enum FolderPickerPresenter {
             + "folderOnly=\(folderOnly) "
             + "asCopy=false inPlace=\(inPlace) "
             + "bundle="
-            + (Bundle.main.bundleIdentifier ?? "?"),
+            + (Bundle.main.bundleIdentifier ?? "?")
+            + " types="
+            + types.map(\.identifier)
+                .joined(separator: ","),
             category: "files")
         guard let top = topViewController(),
               !(top is UIDocumentPickerViewController)
@@ -329,7 +332,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
             // copy a folder in Files, come back and
             // paste-mount it; or drag it in from
             // Files in split view (drop target is
-            // the whole section, below). Both take
+            // the whole LocalFilesView page). Both take
             // only an in-place representation — a
             // system copy is refused, never mounted
             // as if it were the original folder.
@@ -366,15 +369,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
                         .padding(.leading, 20)
                 }
             }
-        }
-        .onDrop(of: [.folder, .movie, .video,
-                     .audiovisualContent, .audio],
-                isTargeted: nil) { providers in
-            guard let provider = providers.first
-            else { return false }
-            mountInPlace(provider: provider,
-                         source: "drop")
-            return true
         }
         .confirmationDialog(
             "移除挂载？",
@@ -436,94 +430,30 @@ struct MountedFoldersSection<Route: Hashable>: View {
     private func pasteMount() {
         let providers = UIPasteboard.general
             .itemProviders
-        let mountable: [UTType] = [.folder, .movie,
-            .video, .audiovisualContent, .audio]
-        guard let provider = providers.first(where: {
-            candidate in
-            mountable.contains {
-                candidate.hasItemConformingToTypeIdentifier(
-                    $0.identifier)
-            }
-        }) else {
+        // Files copy often vends only public.file-url
+        // for a folder (no public.folder), which the
+        // old candidate filter rejected outright —
+        // paste-mount then claimed the clipboard was
+        // empty. Accept fileURL as a candidate; the
+        // loader still prefers folder/movie types and
+        // only falls back to file-url, in place only.
+        guard let provider = MountInPlaceLoader
+            .candidate(from: providers) else {
             AppLog.log(
                 "mount via paste: clipboard has no "
-                + "folder/video provider ("
-                + "\(providers.count) item(s))",
+                + "folder/video/file-url provider ("
+                + "\(providers.count) item(s), types="
+                + providers.flatMap(
+                    \.registeredTypeIdentifiers)
+                    .joined(separator: ",")
+                + ")",
                 category: "files", level: .warning)
             toast = .warn("剪贴板里没有文件夹或视频：先在文件 App 长按要挂载的文件夹点「拷贝」，再回来点「粘贴挂载」。")
             return
         }
-        mountInPlace(provider: provider, source: "paste")
-    }
-
-    /// Mount from a drag/paste item provider,
-    /// in place only. The bookmark is minted
-    /// synchronously inside the load handler,
-    /// while the provider's security scope is
-    /// still valid; the store then resolves the
-    /// bookmark on the main actor. isInPlace=false
-    /// means the system vended a sandbox copy —
-    /// refused outright, a copy is not a mount.
-    private func mountInPlace(provider: NSItemProvider,
-                              source: String) {
-        let mountable: [UTType] = [.folder, .movie,
-            .video, .audiovisualContent, .audio]
-        guard let type = mountable.first(where: {
-            provider.hasItemConformingToTypeIdentifier(
-                $0.identifier)
-        }) else {
-            toast = .warn("拖进来的不是文件夹或视频，没挂载。")
-            return
-        }
-        AppLog.log(
-            "mount via \(source): loading in-place "
-            + type.identifier,
-            category: "files")
-        _ = provider.loadInPlaceFileRepresentation(
-            forTypeIdentifier: type.identifier
-        ) { url, isInPlace, error in
-            func fail(_ message: String) {
-                AppLog.log(
-                    "mount via \(source) failed: "
-                    + message,
-                    category: "files", level: .warning)
-                DispatchQueue.main.async {
-                    PBHaptics.warning()
-                    toast = .warn(message)
-                }
-            }
-            guard let url, error == nil else {
-                fail("没挂载上：系统没把文件夹交过来（\(error?.localizedDescription ?? "无地址")）。")
-                return
-            }
-            guard isInPlace else {
-                fail("没挂载上：系统只给了拷贝、没给原地授权，拷贝不算挂载。换在文件 App 里长按文件夹用 PlayBox+ 打开试试。")
-                return
-            }
-            let scoped = url
-                .startAccessingSecurityScopedResource()
-            let bookmark = try? url.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil)
-            let name = url.lastPathComponent
-            if scoped {
-                url.stopAccessingSecurityScopedResource()
-            }
-            guard let bookmark else {
-                fail("没挂载上：「\(name)」的原地授权书签生成失败。")
-                return
-            }
-            DispatchQueue.main.async {
-                if let mountError = mounts.add(
-                    bookmarkData: bookmark, name: name) {
-                    PBHaptics.warning()
-                    toast = .warn(mountError)
-                } else {
-                    PBHaptics.success()
-                    toast = .ok("已挂载「\(name)」")
-                }
-            }
+        MountInPlaceLoader.mount(
+            provider: provider, source: "paste") {
+            toast = $0
         }
     }
 
@@ -572,6 +502,143 @@ struct MountedFoldersSection<Route: Hashable>: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 11)
+    }
+}
+
+/// Shared drag/paste in-place mount loader, used by
+/// the mounted section's paste button and by
+/// LocalFilesView's whole-page drop target.
+/// In place only: the bookmark is minted
+/// synchronously inside the load handler, while the
+/// provider's security scope is still valid.
+/// isInPlace=false means the system vended a sandbox
+/// copy — refused outright, a copy is not a mount.
+enum MountInPlaceLoader {
+    /// Types a drop/paste candidate may register.
+    /// public.file-url is included because Files
+    /// copy/drag of a folder frequently registers
+    /// only that (no public.folder), and rejecting
+    /// it made paste/drop silently do nothing.
+    static let acceptedTypes: [UTType] = [
+        .folder, .movie, .video, .audiovisualContent,
+        .audio, .fileURL,
+    ]
+
+    /// loadInPlace preference: the concrete
+    /// folder/movie representation first, the
+    /// generic file-url only as fallback.
+    static let loadPriority: [UTType] = [
+        .folder, .movie, .video, .audiovisualContent,
+        .audio, .fileURL,
+    ]
+
+    static func candidate(
+        from providers: [NSItemProvider])
+        -> NSItemProvider? {
+        providers.first { provider in
+            acceptedTypes.contains {
+                provider.hasItemConformingToTypeIdentifier(
+                    $0.identifier)
+            }
+        }
+    }
+
+    static func mount(
+        provider: NSItemProvider, source: String,
+        report: @escaping (PBToast) -> Void) {
+        let registered = provider
+            .registeredTypeIdentifiers
+        guard let type = loadPriority.first(where: {
+            provider.hasItemConformingToTypeIdentifier(
+                $0.identifier)
+        }) else {
+            AppLog.log(
+                "mount via \(source): no mountable type "
+                + "registered="
+                + registered.joined(separator: ","),
+                category: "files", level: .warning)
+            report(.warn("拖进来的不是文件夹或视频，没挂载。"))
+            return
+        }
+        AppLog.log(
+            "mount via \(source): loading in-place "
+            + type.identifier
+            + " registered="
+            + registered.joined(separator: ","),
+            category: "files")
+        _ = provider.loadInPlaceFileRepresentation(
+            forTypeIdentifier: type.identifier
+        ) { url, isInPlace, error in
+            func fail(_ message: String) {
+                AppLog.log(
+                    "mount via \(source) failed: "
+                    + message,
+                    category: "files", level: .warning)
+                DispatchQueue.main.async {
+                    PBHaptics.warning()
+                    report(.warn(message))
+                }
+            }
+            AppLog.log(
+                "mount via \(source): loaded type="
+                + type.identifier
+                + " isInPlace=\(isInPlace) name="
+                + (url?.lastPathComponent ?? "none")
+                + " error="
+                + (error?.localizedDescription
+                   ?? "none"),
+                category: "files")
+            guard let url, error == nil else {
+                fail("没挂载上：系统没把文件夹交过来（\(error?.localizedDescription ?? "无地址")）。")
+                return
+            }
+            guard isInPlace else {
+                fail("没挂载上：系统只给了拷贝、没给原地授权，拷贝不算挂载。换在文件 App 里长按文件夹用 PlayBox+ 打开试试。")
+                return
+            }
+            let scoped = url
+                .startAccessingSecurityScopedResource()
+            let isDirectory = (try? url.resourceValues(
+                forKeys: [.isDirectoryKey]))?
+                .isDirectory == true
+            // file-url fallback can carry any file;
+            // only folders and media mount.
+            guard isDirectory
+                || MountedFolderStore.mediaExtensions
+                    .contains(
+                        url.pathExtension.lowercased())
+            else {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+                fail("没挂载上：「\(url.lastPathComponent)」不是文件夹或视频。")
+                return
+            }
+            let bookmark = try? url.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil)
+            let name = url.lastPathComponent
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+            guard let bookmark else {
+                fail("没挂载上：「\(name)」的原地授权书签生成失败。")
+                return
+            }
+            DispatchQueue.main.async {
+                if let mountError = MountedFolderStore
+                    .shared.add(
+                        bookmarkData: bookmark,
+                        name: name) {
+                    PBHaptics.warning()
+                    report(.warn(mountError))
+                } else {
+                    PBHaptics.success()
+                    report(.ok("已挂载「\(name)」"))
+                }
+            }
+        }
     }
 }
 

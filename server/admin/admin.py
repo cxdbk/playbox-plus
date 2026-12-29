@@ -60,6 +60,129 @@ button.del{background:#a33}button.alt{background:#345}.card{background:#1a1a1a;b
 .row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1}small{color:#999}img{max-width:100%;border-radius:8px}
 </style><h2>PlayBox+ 后台</h2>__BODY__</html>"""
 
+# ---- JavDB backend proxy helpers (v1.8.183) ----
+# Same UA as the app (SiteCookieStore.browserUA) so
+# upstream sees one consistent browser identity, plus
+# an explicit Accept. Responses are classified with
+# the app's vocabulary (region_blocked / challenge /
+# login_wall / no_content / normal); only normal
+# pages are cached or served as 200, bad pages answer
+# 502/503 with the category code so the app can tell
+# "proxy reached a login wall" from "proxy down".
+JAVDB_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 "
+            "like Mac OS X) AppleWebKit/605.1.15 "
+            "(KHTML, like Gecko) Version/16.0 "
+            "Mobile/15E148 Safari/604.1")
+JAVDB_ACCEPT = ("text/html,application/xhtml+xml,"
+                "application/json;q=0.9,*/*;q=0.8")
+JAVDB_BUILTIN_HOSTS = ["javdb.com", "javdb36.com",
+                       "javdb37.com", "javdb38.com",
+                       "javdb39.com", "javdb40.com"]
+_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+                      r"(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+
+def normalize_host(raw):
+    """'https://javdb36.com/v/x' -> 'javdb36.com' or None."""
+    text = str(raw or "").strip().lower()
+    if "://" in text: text = text.split("://", 1)[1]
+    text = re.split(r"[/?#]", text)[0]
+    if "@" in text: text = text.rsplit("@", 1)[1]
+    if ":" in text: text = text.split(":", 1)[0]
+    text = text.rstrip(".")
+    if not _HOST_RE.match(text): return None
+    # Bare IP literals are not mirror domains.
+    if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", text): return None
+    return text
+
+def parse_mirrors(raw):
+    """Admin form mirrors field -> validated host list."""
+    out = []
+    for part in re.split(r"[\s,;]+", str(raw or "")):
+        host = normalize_host(part)
+        if host and host not in out: out.append(host)
+    return out
+
+def javdb_upstream_hosts(d):
+    """Rotation order: the javdb source's own url host,
+    then its mirrors (existing data structure: mirrors
+    list on the source entry, hot-pushed to the app via
+    /api/config), then built-in numbered mirrors."""
+    hosts = []
+    for s in d.get("sources", []):
+        if str(s.get("type", "")).lower() != "javdb":
+            continue
+        for raw in [s.get("url", "")] + list(s.get("mirrors") or []):
+            host = normalize_host(raw)
+            if host and host not in hosts: hosts.append(host)
+    for host in JAVDB_BUILTIN_HOSTS:
+        if host not in hosts: hosts.append(host)
+    return hosts
+
+def classify_javdb_page(status, body):
+    """Mirror of the app's JavDBClient.classify."""
+    text = body.decode("utf-8", "ignore") \
+        if isinstance(body, (bytes, bytearray)) else str(body or "")
+    lower = text.lower()
+    plain = re.sub(r"<[^>]+>", " ", lower)
+    plain = " ".join(plain.replace("&nbsp;", " ").split())
+    if ("copyright restrictions" in plain and (
+            "prohibited in the country" in plain
+            or "prohibited in your country" in plain
+            or "not available in your country" in plain
+            or "not available in the country" in plain)) \
+            or "所在地区禁止" in plain \
+            or "所在国家禁止" in plain \
+            or "地区禁止访问" in plain \
+            or ("版权" in plain
+                and ("地区" in plain or "国家" in plain)
+                and ("禁止" in plain or "限制访问" in plain
+                     or "不提供服务" in plain
+                     or "无法访问" in plain)):
+        return "region_blocked"
+    if status in (403, 429, 503) \
+            or "just a moment" in lower or "cf-chl" in lower \
+            or "challenges.cloudflare.com/cdn-cgi" in lower \
+            or "attention required" in lower:
+        return "challenge"
+    # JS intermediate: 200, small, no title, no cards,
+    # only bounce scripts.
+    if status == 200 and len(text) < 8192 \
+            and "<title" not in lower and "/v/" not in lower \
+            and "<script" in lower \
+            and "__ltx_init__" not in lower \
+            and ("<script src" in lower
+                 or "window.location" in lower
+                 or "location.href" in lower
+                 or "location.replace" in lower
+                 or "document.cookie" in lower
+                 or 'http-equiv="refresh"' in lower
+                 or "http-equiv='refresh'" in lower):
+        return "challenge"
+    if status != 200 and status != 401:
+        return "upstream"
+    # Expected content present beats login markup
+    # (hidden login modal on a normal page).
+    if "/v/" in lower or "magnet:" in lower:
+        return "normal"
+    if 'type="password"' in lower or "type='password'" in lower \
+            or 'action="/login"' in lower \
+            or "action='/login'" in lower \
+            or 'action="/users/sign_in"' in lower \
+            or "需要登录" in lower or "请先登录" in lower \
+            or "请登录后" in lower or "登录后查看" in lower \
+            or "you must log in" in lower \
+            or "please log in" in lower \
+            or "login required" in lower:
+        return "login_wall"
+    if "<html" in lower and "<title" in lower:
+        return "normal"
+    # Explicit search no-result page (app accepts it
+    # as a valid empty result, not a wall).
+    if "<title" in lower and ("没有找到" in lower
+            or "找不到" in lower or "no results" in lower):
+        return "normal"
+    return "no_content"
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send_body(self, code, body, ctype="text/html; charset=utf-8", extra=None):
@@ -151,11 +274,17 @@ class H(BaseHTTPRequestHandler):
         return self.json(404, {"ok": False, "error": "not found"})
 
 
-    # JavDB backend proxy: server fetches javdb.com
+    # JavDB backend proxy: server fetches JavDB
     # (user proxies are region-blocked; server is not).
-    # Anonymous only, fixed host, whitelisted paths,
-    # cached, rate-limited. No captcha bypass, no
-    # stored login cookie.
+    # Anonymous only, whitelisted paths, rate-limited.
+    # No captcha bypass, no stored login cookie.
+    # v1.8.183: upstream rotates the javdb source's
+    # mirrors + built-ins; every response is
+    # classified and only normal pages are cached /
+    # served 200 — bad pages answer 502/503 with the
+    # category code instead of being cached as if
+    # they were content (the old code cached region /
+    # challenge / login pages for 10 minutes).
     JAVDB_CACHE = {}
     def javdb_page(self, q):
         path = (q.get("path") or [""])[0]
@@ -170,19 +299,55 @@ class H(BaseHTTPRequestHandler):
         RATE["javdb:"+ip].append(now)
         hit = self.JAVDB_CACHE.get(path)
         if hit and now-hit[0] < 600:
-            return self.send_body(200, hit[1], "text/html; charset=utf-8")
-        req = urllib.request.Request("https://javdb.com"+path, headers={
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Mobile/15E148 Safari/604.1",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Cookie": "over18=1"})
-        try:
-            with urllib.request.urlopen(req, timeout=20) as r:
-                body = r.read(2*1024*1024)
-        except Exception as e:
-            return self.json(502, {"ok": False, "error": str(e)[:120]})
-        self.JAVDB_CACHE[path] = (now, body)
-        if len(self.JAVDB_CACHE) > 200: self.JAVDB_CACHE.clear()
-        return self.send_body(200, body, "text/html; charset=utf-8")
+            if classify_javdb_page(200, hit[1]) == "normal":
+                return self.send_body(200, hit[1], "text/html; charset=utf-8",
+                    extra={"X-PlayBox-JavDB-Category": "normal"})
+            del self.JAVDB_CACHE[path]  # never serve a bad page from cache
+        hosts = javdb_upstream_hosts(load())
+        deadline = now + 20  # app waits 25s; rotation must fit
+        tried, worst = [], None  # worst = (priority, category, status)
+        priority = {"region_blocked": 5, "login_wall": 4,
+                    "challenge": 3, "no_content": 2,
+                    "upstream": 1, "unreachable": 0}
+        for host in hosts:
+            remaining = deadline - time.time()
+            if remaining <= 1: break
+            if not _public_host(host):
+                continue  # mirrors are admin-set; still no SSRF to private hosts
+            tried.append(host)
+            req = urllib.request.Request("https://"+host+path, headers={
+                "User-Agent": JAVDB_UA,
+                "Accept": JAVDB_ACCEPT,
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                "Cookie": "over18=1"})
+            try:
+                with urllib.request.urlopen(req, timeout=min(8, remaining)) as r:
+                    status, body = r.status, r.read(2*1024*1024)
+            except urllib.error.HTTPError as e:
+                status = e.code
+                try: body = e.read(512*1024)
+                except Exception: body = b""
+            except Exception:
+                category, status = "unreachable", 0
+                cand = (priority[category], category, status)
+                if worst is None or cand[0] > worst[0]: worst = cand
+                continue
+            category = classify_javdb_page(status, body)
+            if category == "normal" and status == 200:
+                self.JAVDB_CACHE[path] = (time.time(), body)
+                if len(self.JAVDB_CACHE) > 200: self.JAVDB_CACHE.clear()
+                return self.send_body(200, body, "text/html; charset=utf-8",
+                    extra={"X-PlayBox-JavDB-Category": "normal",
+                           "X-PlayBox-JavDB-Host": host})
+            cand = (priority.get(category, 1), category, status)
+            if worst is None or cand[0] > worst[0]: worst = cand
+        category = worst[1] if worst else "unreachable"
+        code = 503 if category in ("region_blocked", "challenge",
+                                   "login_wall") else 502
+        return self.json(code, {"ok": False, "error": category,
+                                "category": category,
+                                "upstream_status": worst[2] if worst else 0,
+                                "tried": tried})
 
     def admin_html(self, d):
         src = ""
@@ -193,6 +358,7 @@ class H(BaseHTTPRequestHandler):
             <input name=type value="{esc(s.get('type'))}" placeholder="类型(maccms/html/...)">
             <input name=sort type=number value="{s.get('sort',0)}" placeholder=排序></div>
             <input name=url value="{esc(s.get('url'))}" placeholder=接口地址>
+            <input name=mirrors value="{esc(' '.join(s.get('mirrors') or []))}" placeholder="备用域名 mirrors（空格分隔，javdb 轮换/热推用）">
             <input name=note value="{esc(s.get('note'))}" placeholder=备注>
             <label><input type=checkbox name=enabled style="width:auto" {'checked' if s.get('enabled') else ''}> 启用</label>
             <button>保存</button></form>
@@ -224,7 +390,9 @@ class H(BaseHTTPRequestHandler):
         <div class=card><h4>新增源</h4><form method=post action=/source/save>
         <div class=row><input name=name placeholder=名称 required><input name=type placeholder=类型>
         <input name=sort type=number value=0></div>
-        <input name=url placeholder=接口地址><input name=note placeholder=备注>
+        <input name=url placeholder=接口地址>
+        <input name=mirrors placeholder="备用域名 mirrors（空格分隔，javdb 轮换/热推用）">
+        <input name=note placeholder=备注>
         <label><input type=checkbox name=enabled style="width:auto" checked> 启用</label>
         <button>添加</button></form></div>
         <h3>公告</h3>{ann}
@@ -273,9 +441,21 @@ class H(BaseHTTPRequestHandler):
                 if p == "/logout":
                     return self.redirect("/", {"Set-Cookie": "session=; Path=/; Max-Age=0"})
                 if p == "/source/save":
-                    item = {"id": f.get("id") or uuid.uuid4().hex[:12],
+                    sid = f.get("id") or uuid.uuid4().hex[:12]
+                    old = next((x for x in d["sources"]
+                                if x["id"] == sid), {})
+                    # mirrors must survive a save: the old
+                    # form rebuilt the item without it, so
+                    # editing any field silently wiped the
+                    # JavDB mirror list (app hot-push and
+                    # backend rotation both read it).
+                    mirrors = parse_mirrors(f["mirrors"]) \
+                        if "mirrors" in f \
+                        else list(old.get("mirrors") or [])
+                    item = {"id": sid,
                             "name": f.get("name", ""), "type": f.get("type", ""),
                             "url": f.get("url", ""), "note": f.get("note", ""),
+                            "mirrors": mirrors,
                             "sort": int(f.get("sort") or 0), "enabled": f.get("enabled") == "on"}
                     d["sources"] = [s for s in d["sources"] if s["id"] != item["id"]] + [item]
                 elif p == "/source/delete":

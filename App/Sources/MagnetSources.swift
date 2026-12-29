@@ -318,11 +318,36 @@ enum GatedSiteFetch {
             return true
         }
         let lower = body.lowercased()
-        return lower.contains("just a moment")
+        if lower.contains("just a moment")
             || lower.contains("cf-chl")
             || lower.contains(
                 "challenges.cloudflare.com/cdn-cgi")
-            || lower.contains("attention required")
+            || lower.contains("attention required") {
+            return true
+        }
+        // JS intermediate page (v1.8.183): HTTP 200,
+        // small body, no <title>, no content cards,
+        // only scripts that bounce the browser
+        // (location/cookie/meta-refresh). It used to
+        // parse as an empty-but-normal page, so list
+        // rotation stopped on it and search returned
+        // "no results" instead of "verification
+        // wall". Data-payload pages (LTX __LTX_INIT__
+        // SSR) are explicitly not intermediates.
+        guard status == 200, body.count < 8192,
+              !lower.contains("<title"),
+              !lower.contains("/v/"),
+              lower.contains("<script"),
+              !lower.contains("__ltx_init__"),
+              !lower.contains("__next_data__")
+        else { return false }
+        return lower.contains("<script src")
+            || lower.contains("window.location")
+            || lower.contains("location.href")
+            || lower.contains("location.replace")
+            || lower.contains("document.cookie")
+            || lower.contains("http-equiv=\"refresh\"")
+            || lower.contains("http-equiv='refresh'")
     }
 
     static func fetchText(
@@ -524,29 +549,6 @@ enum LTXClient {
                                   name: $0.value) }
     }
 
-
-    static func fetchViaBackend(path: String)
-        async throws -> String {
-        var comps = URLComponents(
-            string: AdminBackend.baseURLString
-                + "/api/javdb/page")
-        comps?.queryItems = [
-            URLQueryItem(name: "path", value: path)]
-        guard let url = comps?.url else {
-            throw invalidBase()
-        }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 25
-        let (data, resp) = try await URLSession.shared
-            .data(for: req)
-        guard (resp as? HTTPURLResponse)?
-            .statusCode == 200,
-              let body = String(
-                data: data, encoding: .utf8),
-              body.contains("<html")
-        else { throw invalidBase() }
-        return body
-    }
 
     static func list(source: VideoSource,
                      categoryID: String, page: Int)
@@ -1621,6 +1623,227 @@ enum JavDBClient {
                 + "网页域名对该节点开放。"])
     }
 
+    /// Page classification (v1.8.183). The backend
+    /// proxy returns these category strings on
+    /// 502/503; direct fetches classify locally with
+    /// the same vocabulary, so logs/errors say which
+    /// wall was hit instead of a generic failure.
+    enum PageClass: String {
+        case normal
+        case regionBlocked = "region_blocked"
+        case challenge
+        case loginWall = "login_wall"
+        case noContent = "no_content"
+        case unreachable
+        case upstream
+    }
+
+    /// Strong login-wall markers only: a password
+    /// field / login form / explicit "need to log
+    /// in" text. A mere 登录 nav link on a normal
+    /// page must not match. Callers check content
+    /// acceptance first — a normal page carrying a
+    /// hidden login modal still counts as normal
+    /// when the expected content is present.
+    static func isLoginWall(html: String) -> Bool {
+        let lower = html.lowercased()
+        if lower.contains("type=\"password\"")
+            || lower.contains("type='password'")
+            || lower.contains("action=\"/login\"")
+            || lower.contains("action='/login'")
+            || lower.contains("action=\"/users/sign_in\"")
+        {
+            return true
+        }
+        return lower.contains("需要登录")
+            || lower.contains("请先登录")
+            || lower.contains("请登录后")
+            || lower.contains("登录后查看")
+            || lower.contains("you must log in")
+            || lower.contains("please log in")
+            || lower.contains("login required")
+    }
+
+    /// Classify a fetched page body. `acceptPassed`
+    /// is the caller's content check (cards /
+    /// magnets present): when it passes the page is
+    /// normal even if it also carries login markup.
+    static func classify(
+        status: Int, body: String,
+        acceptPassed: Bool? = nil) -> PageClass {
+        if isRegionBlocked(html: body) {
+            return .regionBlocked
+        }
+        if GatedSiteFetch.isChallenge(
+            status: status, body: body) {
+            return .challenge
+        }
+        if acceptPassed == true { return .normal }
+        if status != 200 && status != 401 {
+            return .upstream
+        }
+        if isLoginWall(html: body) { return .loginWall }
+        if acceptPassed == false { return .noContent }
+        return status == 200 ? .normal : .upstream
+    }
+
+    static func loginWallError() -> NSError {
+        NSError(
+            domain: "JavDB", code: -4,
+            userInfo: [NSLocalizedDescriptionKey:
+                "JavDB 需要登录：该内容匿名看不到"
+                + "（无码/磁链常如此）。请到源管理对 "
+                + "JavDB 点「过验证」，在 App 内登录"
+                + "完成后再重试。"])
+    }
+
+    /// Backend proxy outcome, kept distinct so
+    /// fetchPage can tell "proxy unreachable, fall
+    /// back to direct" from "proxy reached JavDB
+    /// and hit a login wall, report that instead of
+    /// falling back and misreporting the direct
+    /// failure".
+    enum BackendPageError: Error {
+        case unreachable(String)
+        case loginWall
+        case regionBlocked
+        case challenge
+        case noContent
+        case upstream(status: Int, category: String)
+
+        var pageClass: PageClass {
+            switch self {
+            case .unreachable: return .unreachable
+            case .loginWall: return .loginWall
+            case .regionBlocked: return .regionBlocked
+            case .challenge: return .challenge
+            case .noContent: return .noContent
+            case .upstream(_, let category):
+                return PageClass(rawValue: category)
+                    ?? .upstream
+            }
+        }
+    }
+
+    /// Fetch via the admin backend proxy
+    /// (/api/javdb/page): the server is not
+    /// region-blocked where user proxy nodes are.
+    /// Anonymous only — no captcha bypass, no
+    /// stored login cookie server-side.
+    static func fetchViaBackend(
+        path: String,
+        accept: ((String) -> Bool)? = nil)
+        async throws -> String {
+        var comps = URLComponents(
+            string: AdminBackend.baseURLString
+                + "/api/javdb/page")
+        comps?.queryItems = [
+            URLQueryItem(name: "path", value: path)]
+        guard let url = comps?.url else {
+            throw BackendPageError.unreachable(
+                "backend url invalid")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 25
+        // Explicit browser UA + Accept: the backend
+        // (and any CDN in front of it) must not see
+        // a bare URLSession request, and the log
+        // line below needs a real status/category
+        // instead of the old silent invalidBase.
+        req.setValue(SiteCookieStore.browserUA,
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue(
+            "text/html,application/xhtml+xml,"
+            + "application/json;q=0.9,*/*;q=0.8",
+            forHTTPHeaderField: "Accept")
+        req.setValue("zh-CN,zh;q=0.9,en;q=0.8",
+                     forHTTPHeaderField: "Accept-Language")
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await URLSession.shared
+                .data(for: req)
+        } catch {
+            AppLog.log(
+                "javdb backend unreachable path=\(path) "
+                + "error=\(error.localizedDescription)",
+                category: "sources", level: .warning)
+            throw BackendPageError.unreachable(
+                error.localizedDescription)
+        }
+        let status = (resp as? HTTPURLResponse)?
+            .statusCode ?? 0
+        let body = String(data: data, encoding: .utf8)
+            ?? String(decoding: data, as: UTF8.self)
+        if status == 200 {
+            let pageClass = classify(
+                status: status, body: body,
+                acceptPassed: accept?(body))
+            switch pageClass {
+            case .normal:
+                return body
+            case .loginWall:
+                AppLog.log(
+                    "javdb backend login_wall "
+                    + "path=\(path) status=\(status)",
+                    category: "sources",
+                    level: .warning)
+                throw BackendPageError.loginWall
+            case .regionBlocked:
+                AppLog.log(
+                    "javdb backend region_blocked "
+                    + "path=\(path) status=\(status)",
+                    category: "sources",
+                    level: .warning)
+                throw BackendPageError.regionBlocked
+            case .challenge:
+                AppLog.log(
+                    "javdb backend challenge "
+                    + "path=\(path) status=\(status)",
+                    category: "sources",
+                    level: .warning)
+                throw BackendPageError.challenge
+            default:
+                AppLog.log(
+                    "javdb backend no_content "
+                    + "path=\(path) status=\(status) "
+                    + "bytes=\(data.count)",
+                    category: "sources",
+                    level: .warning)
+                throw BackendPageError.noContent
+            }
+        }
+        // Bad upstream page: backend answers 502/503
+        // with a category code (region_blocked /
+        // challenge / login_wall / no_content /
+        // upstream). Parse it instead of treating
+        // every failure as "proxy down".
+        var category = ""
+        if let obj = try? JSONSerialization
+            .jsonObject(with: data) as? [String: Any] {
+            category = (obj["category"] as? String)
+                ?? (obj["error"] as? String) ?? ""
+        }
+        AppLog.log(
+            "javdb backend failed path=\(path) "
+            + "status=\(status) "
+            + "category=\(category.isEmpty ? "?" : category)",
+            category: "sources", level: .warning)
+        switch PageClass(rawValue: category) {
+        case .loginWall:
+            throw BackendPageError.loginWall
+        case .regionBlocked:
+            throw BackendPageError.regionBlocked
+        case .challenge:
+            throw BackendPageError.challenge
+        case .noContent:
+            throw BackendPageError.noContent
+        default:
+            throw BackendPageError.upstream(
+                status: status, category: category)
+        }
+    }
+
     /// Fetch `path` ("/", "/search?q=…&f=all", "/v/{id}")
     /// rotating domains on region-block, 403/challenge,
     /// other HTTP errors and network failures. The
@@ -1650,17 +1873,31 @@ enum JavDBClient {
         // Backend proxy first: user proxies are
         // region-blocked on every JavDB domain, the
         // admin server is not (anonymous fetch, no
-        // captcha bypass). Direct rotation below is
-        // the fallback when the backend is down.
-        if let body = try? await LTXClient
-            .fetchViaBackend(path: path),
-           !isRegionBlocked(html: body),
-           accept?(body) ?? true {
-            return body
+        // captcha bypass). Outcomes stay distinct:
+        // - login wall from the backend is terminal:
+        //   report 需要登录 instead of falling back
+        //   to direct domains and misreporting their
+        //   region/challenge failure as the cause.
+        // - unreachable / region / challenge /
+        //   content-mismatch from the backend falls
+        //   back to direct rotation (saved cookies
+        //   may still work there).
+        do {
+            return try await fetchViaBackend(
+                path: path, accept: accept)
+        } catch BackendPageError.loginWall {
+            throw loginWallError()
+        } catch let error as BackendPageError {
+            AppLog.log(
+                "javdb backend \(error.pageClass.rawValue) "
+                + "path=\(path), falling back to "
+                + "direct rotation",
+                category: "sources", level: .warning)
         }
         guard !hosts.isEmpty else { throw invalidBase() }
         var regionTried: [String] = []
         var challengeStatus: Int?
+        var loginTried: [String] = []
         var lastError: Error?
         for host in hosts {
             guard let url = URL(
@@ -1672,14 +1909,51 @@ enum JavDBClient {
                         url,
                         defaultCookies: defaultCookies,
                         timeout: 15)
-                if isRegionBlocked(html: body) {
+                let pageClass = classify(
+                    status: status, body: body,
+                    acceptPassed: accept?(body))
+                AppLog.log(
+                    "javdb direct host=\(host) "
+                    + "status=\(status) "
+                    + "class=\(pageClass.rawValue) "
+                    + "path=\(path)",
+                    category: "sources")
+                switch pageClass {
+                case .regionBlocked:
                     regionTried.append(host)
                     continue
-                }
-                if GatedSiteFetch.isChallenge(
-                    status: status, body: body) {
+                case .challenge:
                     challengeStatus = status
                     continue
+                case .loginWall:
+                    // Another mirror may hold the
+                    // saved login cookie; keep rotating
+                    // and only report 需要登录 when no
+                    // domain served the content.
+                    loginTried.append(host)
+                    continue
+                case .noContent:
+                    // 200 but not the content we need
+                    // (no magnets on this mirror):
+                    // keep rotating instead of
+                    // reporting empty as final.
+                    lastError = NSError(
+                        domain: "JavDB", code: -1,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "JavDB 该域名没解析到内容"
+                                + "（\(host)），已换域名重试"])
+                    continue
+                case .upstream, .unreachable:
+                    lastError = NSError(
+                        domain: "JavDB", code: status,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "JavDB HTTP \(status)"
+                                + "（\(host)）"])
+                    continue
+                case .normal:
+                    break
                 }
                 guard status == 200 else {
                     lastError = NSError(
@@ -1688,19 +1962,6 @@ enum JavDBClient {
                             NSLocalizedDescriptionKey:
                                 "JavDB HTTP \(status)"
                                 + "（\(host)）"])
-                    continue
-                }
-                if let accept, !accept(body) {
-                    // 200 but not the content we need
-                    // (login wall / no magnets on this
-                    // mirror): keep rotating instead of
-                    // reporting empty as final.
-                    lastError = NSError(
-                        domain: "JavDB", code: -1,
-                        userInfo: [
-                            NSLocalizedDescriptionKey:
-                                "JavDB 该域名没解析到内容"
-                                + "（\(host)），已换域名重试"])
                     continue
                 }
                 workingHost = host
@@ -1712,6 +1973,9 @@ enum JavDBClient {
         if !regionTried.isEmpty {
             throw regionBlockedError(
                 triedHosts: regionTried)
+        }
+        if !loginTried.isEmpty {
+            throw loginWallError()
         }
         if let challengeStatus {
             throw NSError(
@@ -1746,6 +2010,24 @@ enum JavDBClient {
         return (videos, page + 1)
     }
 
+    /// Search-page acceptance: cards present, or an
+    /// explicit no-result page. Without this a
+    /// login/challenge/intermediate page returned
+    /// from search parsed as "no results" and the
+    /// rotation never moved on.
+    static func acceptsSearchPage(
+        html: String, source: VideoSource) -> Bool {
+        if !parseCards(html: html, source: source)
+            .isEmpty {
+            return true
+        }
+        let lower = html.lowercased()
+        return lower.contains("没有找到")
+            || lower.contains("找不到")
+            || lower.contains("no results")
+            || lower.contains("not found")
+    }
+
     static func search(source: VideoSource,
                        keyword: String) async throws
         -> [SourceVideo] {
@@ -1754,7 +2036,11 @@ enum JavDBClient {
             ?? keyword
         let html = try await fetchPage(
             path: "/search?q=\(query)&f=all",
-            source: source)
+            source: source,
+            accept: {
+                acceptsSearchPage(
+                    html: $0, source: source)
+            })
         return parseCards(html: html, source: source)
     }
 
@@ -1809,12 +2095,16 @@ enum JavDBClient {
         let query = code.addingPercentEncoding(
             withAllowedCharacters: .urlQueryAllowed)
             ?? code
-        let html = try await fetchPage(
-            path: "/search?q=\(query)&f=all",
-            source: nil)
         let dummy = VideoSource(
             name: "JavDB", apiBase: "https://javdb.com",
             preset: true, kind: "javdb")
+        let html = try await fetchPage(
+            path: "/search?q=\(query)&f=all",
+            source: nil,
+            accept: {
+                acceptsSearchPage(
+                    html: $0, source: dummy)
+            })
         let cards = parseCards(html: html, source: dummy)
         let wanted = code.uppercased()
             .filter { $0.isLetter || $0.isNumber }

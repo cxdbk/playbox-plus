@@ -235,7 +235,7 @@ final class VideoSourceStore: ObservableObject {
                   && ["采集源1", "采集源3", "GetAV",
                       "INSAV", "MRDS", "HDDJ",
                       "Perverzija", "SupJav",
-                      "Jable", "ONE", "TXVlog"]
+                      "ONE", "TXVlog"]
                       .contains(source.name))
                     && source.kind != "hongguo"
                     && source.name != "红果短剧"
@@ -294,15 +294,28 @@ final class VideoSourceStore: ObservableObject {
             // config is embedded locally (categories /
             // search / play rules in JableClient), so it
             // does not depend on the remote config repo.
+            // v1.8.183: Jable restored as a preset at
+            // the user's request after the 2026-12-29
+            // audit removed it (challenge wall) — new
+            // seed key, because installs that had the
+            // preset purged already carry the v1852
+            // flag and would never re-seed. Insert
+            // ahead of LTX so restored installs match
+            // the fresh-install preset order.
             if !UserDefaults.standard.bool(
-                forKey: "pb-jable-v1852") {
+                forKey: "pb-jable-restore-v18183") {
                 UserDefaults.standard.set(
-                    true, forKey: "pb-jable-v1852")
+                    true, forKey: "pb-jable-restore-v18183")
                 if !seeded.contains(where: {
                     $0.name == "Jable" }) {
                     if let preset = Self.presets.first(
                         where: { $0.name == "Jable" }) {
-                        seeded.append(preset)
+                        if let idx = seeded.firstIndex(
+                            where: { $0.kind == "ltx" }) {
+                            seeded.insert(preset, at: idx)
+                        } else {
+                            seeded.append(preset)
+                        }
                     }
                 }
             }
@@ -391,6 +404,16 @@ final class VideoSourceStore: ObservableObject {
             name: "采集源2",
             apiBase: "https://360zy.com/api.php/provide/vod/",
             enabled: true, preset: true),
+        // Jable restored v1.8.183 at the user's
+        // request (removed in the 2026-12-29 audit
+        // for its challenge wall; client was kept).
+        // Embedded XPath config in JableClient; if
+        // the wall bites again, 源管理 → 过验证.
+        VideoSource(
+            name: "Jable",
+            apiBase: "https://jable.tv",
+            enabled: true, preset: true, kind: "jable",
+            note: "被验证拦截时到源管理过验证后重试"),
         // ONE: cloud-issued token (v1.8.43 deep-dive).
         // Original strings confirm a gate host pool with
         // /box/api/splash + /v1/one/token; gate requires

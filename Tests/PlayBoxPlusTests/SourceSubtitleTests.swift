@@ -113,17 +113,19 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(VideoSourceStore.presets
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["黄果", "采集源2",
+            ["黄果", "采集源2", "Jable",
              "LTX", "JavDB"])
         // Dead slots deleted v1.8.67; Perverzija removed
         // 2026-12-28. 2026-12-29 full-chain audit:
-        // SupJav play URL unreachable, Jable behind
-        // challenge wall, ONE/TXVlog no-token dead —
-        // presets removed (clients kept for user-added).
+        // SupJav play URL unreachable, ONE/TXVlog
+        // no-token dead — presets removed (clients
+        // kept for user-added). Jable was removed in
+        // that audit too but restored v1.8.183 at
+        // the user's request.
         XCTAssertFalse(VideoSourceStore.presets.contains {
             ["采集源1", "采集源3", "GetAV", "INSAV",
              "MRDS", "HDDJ", "Perverzija",
-             "SupJav", "Jable", "ONE", "TXVlog"]
+             "SupJav", "ONE", "TXVlog"]
                 .contains($0.name)
         })
         XCTAssertEqual(VideoSourceStore.mockCategories

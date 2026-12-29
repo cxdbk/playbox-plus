@@ -232,8 +232,11 @@ final class FileImportCoordinator: ObservableObject {
                 store.pendingImportMessage =
                     "收到的是系统拷贝进沙盒的文件夹，不是原地挂载，已拒绝。"
                     + "请在文件 App 长按文件夹用 PlayBox+ 打开，"
-                    + "或拷贝后回挂载区点「粘贴挂载」。"
-                store.requestedTab = 2
+                    + "或拷贝后回首页已下载/挂载区点「粘贴挂载」。"
+                // Toast is consumed on 首页 (ParseView);
+                // landing on 任务 (tab 2) left the
+                // message unseen until 首页 was visited.
+                store.requestedTab = 0
                 return
             }
             if let error = MountedFolderStore.shared
@@ -242,9 +245,9 @@ final class FileImportCoordinator: ObservableObject {
             } else {
                 store.pendingImportMessage =
                     "已挂载文件夹「\(url.lastPathComponent)」，"
-                    + "在任务页挂载区点开播放"
+                    + "在首页已下载/挂载区点开播放"
             }
-            store.requestedTab = 2
+            store.requestedTab = 0
             return
         }
         if scoped {
@@ -253,7 +256,7 @@ final class FileImportCoordinator: ObservableObject {
         if FileImportKind.classify(url) == .media {
             // In-place media open: keep the security
             // scope via a single-file mount so it
-            // plays from 任务 tab's mounted section
+            // plays from 首页's mounted section
             // and survives relaunch via bookmark.
             if let error = MountedFolderStore.shared
                 .add(url: url) {
@@ -261,9 +264,9 @@ final class FileImportCoordinator: ObservableObject {
             } else {
                 store.pendingImportMessage =
                     "已挂载「\(url.lastPathComponent)」，"
-                    + "在任务页挂载区点开播放"
+                    + "在首页已下载/挂载区点开播放"
             }
-            store.requestedTab = 2
+            store.requestedTab = 0
             return
         }
         importFile(at: url, source: source,
@@ -357,7 +360,11 @@ final class FileImportCoordinator: ObservableObject {
                 .append(contentsOf: imported)
             store.pendingImportMessage =
                 "已导入 \(imported.count) 个视频源"
-            store.requestedTab = 2
+            // 视频源 tab id is 4 (ContentView sections:
+            // 0 首页 / 2 任务 / 4 视频源 / 3 我的);
+            // tab 2 landed on 任务, away from the
+            // imported sources.
+            store.requestedTab = 4
             AppLog.log(
                 "import source config: "
                 + "\(imported.count) source(s)",

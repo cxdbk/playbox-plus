@@ -246,6 +246,85 @@ final class MagnetSourcesTests: XCTestCase {
             .contains("过验证"))
     }
 
+    func testJSIntermediateChallengeDetection() {
+        // 200, small, no title, no cards, bounce script.
+        XCTAssertTrue(GatedSiteFetch.isChallenge(
+            status: 200,
+            body: "<html><head><script src=\"/cdn-cgi/x.js\">"
+                + "</script><script>window.location=\"/\""
+                + "</script></head><body></body></html>"))
+        // Titled normal page with scripts is not one.
+        XCTAssertFalse(GatedSiteFetch.isChallenge(
+            status: 200,
+            body: "<title>JavDB</title>"
+                + "<script src=\"/app.js\"></script>"
+                + "<a href=\"/v/abc123\">SNIS-614</a>"))
+        // LTX SSR payload page is not one either.
+        XCTAssertFalse(GatedSiteFetch.isChallenge(
+            status: 200,
+            body: "<script id=__LTX_INIT__>{}</script>"
+                + "<script>document.cookie=\"a=b\"</script>"))
+    }
+
+    func testJavDBPageClassification() {
+        // Login wall: password form, no content.
+        XCTAssertEqual(
+            JavDBClient.classify(
+                status: 200,
+                body: "<title>登录</title><form "
+                    + "action=\"/login\"><input "
+                    + "type=\"password\"></form>",
+                acceptPassed: false),
+            .loginWall)
+        // Same markup but expected content present
+        // (hidden login modal): normal.
+        XCTAssertEqual(
+            JavDBClient.classify(
+                status: 200,
+                body: "<input type=\"password\">"
+                    + "<a href=\"/v/abc123\">x</a>",
+                acceptPassed: true),
+            .normal)
+        // 200, no content, no wall markers.
+        XCTAssertEqual(
+            JavDBClient.classify(
+                status: 200, body: "<title>x</title>",
+                acceptPassed: false),
+            .noContent)
+        // Non-200 without wall markers: upstream.
+        XCTAssertEqual(
+            JavDBClient.classify(
+                status: 500, body: "<title>err</title>",
+                acceptPassed: false),
+            .upstream)
+        // Region block wins over everything.
+        XCTAssertEqual(
+            JavDBClient.classify(
+                status: 200,
+                body: "Due to copyright restrictions, "
+                    + "access is prohibited in the country",
+                acceptPassed: false),
+            .regionBlocked)
+        XCTAssertTrue(JavDBClient.loginWallError()
+            .localizedDescription.contains("需要登录"))
+    }
+
+    func testJavDBSearchPageAcceptance() {
+        XCTAssertTrue(JavDBClient.acceptsSearchPage(
+            html: "<a href=\"/v/abc123\">"
+                + "<strong>SNIS-614</strong></a>",
+            source: javdbSource))
+        XCTAssertTrue(JavDBClient.acceptsSearchPage(
+            html: "<title>搜索</title><p>没有找到相关影片</p>",
+            source: javdbSource))
+        // Login/intermediate pages are not accepted
+        // as an empty search result.
+        XCTAssertFalse(JavDBClient.acceptsSearchPage(
+            html: "<form action=\"/login\">"
+                + "<input type=\"password\"></form>",
+            source: javdbSource))
+    }
+
     // MARK: JavDB region block / mirror rotation
 
     func testJavDBRegionBlockedDetection() {

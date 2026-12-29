@@ -1090,7 +1090,7 @@ enum SourceClients {
     }
 
     static func expandCategories(
-        _ items: [CategoryItem]) -> [SourceCategory] {
+        _ items: [MacCMSClient.CategoryItem]) -> [SourceCategory] {
         let valid = items.compactMap { item
             -> (id: String, name: String, pid: String)? in
             guard let id = item.type_id?.value,
@@ -2304,7 +2304,7 @@ enum TXSourceClient {
     }
 
     static func expandCategories(
-        _ items: [CategoryItem]) -> [SourceCategory] {
+        _ items: [MacCMSClient.CategoryItem]) -> [SourceCategory] {
         let valid = items.compactMap { item
             -> (id: String, name: String, pid: String)? in
             guard let id = item.type_id?.value,

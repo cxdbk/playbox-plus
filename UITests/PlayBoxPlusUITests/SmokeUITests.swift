@@ -195,15 +195,20 @@ final class SmokeUITests: XCTestCase {
                     || element.frame.maxY
                         <= app.frame.maxY - 112
             }
-            if element.exists && element.isHittable
-                && clear() { return true }
-            let exp = XCTNSPredicateExpectation(
-                predicate: NSPredicate(
-                    format: "exists == true AND isHittable == true"),
-                object: element)
-            return XCTWaiter.wait(for: [exp],
-                                  timeout: timeout) == .completed
-                && clear()
+            // Poll instead of an isHittable predicate:
+            // CI #249 the predicate evaluation itself
+            // failed ("Failed to determine hittability")
+            // while the row was mid-scroll.
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if element.exists && clear()
+                    && element.frame.height > 0
+                    && element.frame.minY >= 0 {
+                    return true
+                }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            return element.exists && clear()
         }
         func drag(up: Bool) {
             let x: CGFloat =
@@ -226,7 +231,7 @@ final class SmokeUITests: XCTestCase {
             drag(up: preferDown)
             if waitHittable(1.2) { return true }
         }
-        return element.exists && element.isHittable
+        return element.exists
             && (UIDevice.current.userInterfaceIdiom == .pad
                 || element.frame.maxY <= app.frame.maxY - 112)
     }

@@ -1,0 +1,15 @@
+format_version: '13'
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+project_type: ios
+workflows:
+  primary:
+    steps:
+    - git-clone@8: {}
+    - script@1:
+        title: PlayBox+ tests + unsigned IPA (GitHub CI equivalent)
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            bash scripts/ci-build-unsigned.sh
+    - deploy-to-bitrise-io@2: {}

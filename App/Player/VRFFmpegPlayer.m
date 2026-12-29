@@ -80,7 +80,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
         if (existing && existing->sw_format == swFormat &&
             existing->width == ctx->width &&
             existing->height == ctx->height) {
-            [(PBVRFFmpegPlayer *)ctx->opaque
+            [(__bridge PBVRFFmpegPlayer *)ctx->opaque
                 noteNegotiatedBytesPerPixelX2:tenBit ? 6 : 3];
             return *p;
         }
@@ -99,7 +99,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
             if (ret >= 0) {
                 av_buffer_unref(&ctx->hw_frames_ctx);
                 ctx->hw_frames_ctx = frames;
-                [(PBVRFFmpegPlayer *)ctx->opaque
+                [(__bridge PBVRFFmpegPlayer *)ctx->opaque
                     noteNegotiatedBytesPerPixelX2:
                         tenBit ? 6 : 3];
                 NSLog(@"[PBVR] get_format hw_frames_ctx "
@@ -117,7 +117,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
         NSLog(@"[PBVR] get_format hw_frames_parameters "
               @"failed ret=%d, device-only VT", ret);
         av_buffer_unref(&ctx->hw_frames_ctx);
-        [(PBVRFFmpegPlayer *)ctx->opaque
+        [(__bridge PBVRFFmpegPlayer *)ctx->opaque
             noteNegotiatedBytesPerPixelX2:tenBit ? 6 : 3];
         return *p;
     }

@@ -680,16 +680,16 @@ final class VRFFmpegPolicyTests: XCTestCase {
             PBVRFFmpegPlayer.memoryCap(afterWarningCurrent: 0, videoWidth: 1920), 0)
         // Quiet recovery walks back to full width.
         XCTAssertEqual(
-            PBVRFFmpegPlayer.memoryCapAfterRecovery(2048),
+            PBVRFFmpegPlayer.memoryCap(afterRecovery: 2048),
             3072)
         XCTAssertEqual(
-            PBVRFFmpegPlayer.memoryCapAfterRecovery(3072),
+            PBVRFFmpegPlayer.memoryCap(afterRecovery: 3072),
             4096)
         XCTAssertEqual(
-            PBVRFFmpegPlayer.memoryCapAfterRecovery(4096),
+            PBVRFFmpegPlayer.memoryCap(afterRecovery: 4096),
             0)
         XCTAssertEqual(
-            PBVRFFmpegPlayer.memoryCapAfterRecovery(0), 0)
+            PBVRFFmpegPlayer.memoryCap(afterRecovery: 0), 0)
     }
 
     func testDemuxBackpressureBound() {

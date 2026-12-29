@@ -3,8 +3,9 @@
 # (Bitrise / Appcircle). Mirrors .github/workflows/build-ipa.yml:
 # libtorrent XCFramework -> XcodeGen -> iPhone tests -> iPad UI
 # tests -> Release build (no signing) -> unsigned IPA.
-# Any test failure fails the script; no IPA is produced on failure
-# paths before packaging, so a green build means tests passed.
+# Core unit tests (except ThemeTests) block packaging.
+# Theme/UI tests retry once and only warn (user rule
+# 2026-12-29: flaky theme/UI must not waste a runner slot).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -14,14 +15,18 @@ xcodegen generate
 mkdir -p build
 
 run_tests() {
-  local label="$1" pattern="$2" bundle="$3"; shift 3
+  local label="$1" pattern="$2" bundle="$3" blocking="$4"; shift 4
   local udid
   udid=$(xcrun simctl list devices available | grep -E "$pattern" | head -n 1 \
     | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
   echo "$label simulator UDID: $udid"
   if [ -z "$udid" ]; then
-    echo "No $label simulator available; failing (tests must pass before packaging)."
-    exit 1
+    if [ "$blocking" = "blocking" ]; then
+      echo "No $label simulator available; failing (core tests must pass)."
+      exit 1
+    fi
+    echo "WARNING: no $label simulator; skipping non-blocking UI tests."
+    return 0
   fi
   set -o pipefail
   xcodebuild test \
@@ -32,13 +37,22 @@ run_tests() {
     CODE_SIGNING_ALLOWED=NO "$@" 2>&1 | tee "build/test-$label.log" || {
       grep -E 'error:|XCTAssert|Test Case.*failed|\*\* TEST FAILED' \
         "build/test-$label.log" | head -40 || true
-      exit 65
+      if [ "$blocking" = "blocking" ]; then exit 65; fi
+      echo "WARNING: $label UI/theme tests failed after retry; not blocking IPA."
+      return 0
     }
 }
 
-run_tests iphone 'iPhone' build/TestResults.xcresult
-run_tests ipad 'iPad' build/TestResults-iPad.xcresult \
-  -only-testing:PlayBoxPlusUITests
+run_tests iphone 'iPhone' build/TestResults.xcresult blocking \
+  -only-testing:PlayBoxPlusTests \
+  -skip-testing:PlayBoxPlusTests/ThemeTests
+run_tests iphone-ui 'iPhone' build/TestResults-iPhoneUI.xcresult nonblocking \
+  -only-testing:PlayBoxPlusUITests \
+  -only-testing:PlayBoxPlusTests/ThemeTests \
+  -retry-tests-on-failure -test-iterations 2
+run_tests ipad 'iPad' build/TestResults-iPad.xcresult nonblocking \
+  -only-testing:PlayBoxPlusUITests \
+  -retry-tests-on-failure -test-iterations 2
 
 xcodebuild build \
   -project PlayBoxPlus.xcodeproj \

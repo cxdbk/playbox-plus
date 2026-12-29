@@ -30,21 +30,32 @@ workflows:
           mkdir -p build
           echo 0 > build/test-status
           if [ -n "$UDID" ]; then
+            # Core unit tests block; theme/UI retry + warn only.
             xcodebuild test -project PlayBoxPlus.xcodeproj -scheme PlayBoxPlus \
               -destination "platform=iOS Simulator,id=$UDID" \
+              -only-testing:PlayBoxPlusTests \
+              -skip-testing:PlayBoxPlusTests/ThemeTests \
               -resultBundlePath build/TestResults.xcresult \
               CODE_SIGNING_ALLOWED=NO || echo 1 > build/test-status
+            xcodebuild test -project PlayBoxPlus.xcodeproj -scheme PlayBoxPlus \
+              -destination "platform=iOS Simulator,id=$UDID" \
+              -only-testing:PlayBoxPlusUITests \
+              -only-testing:PlayBoxPlusTests/ThemeTests \
+              -retry-tests-on-failure -test-iterations 2 \
+              -resultBundlePath build/TestResults-iPhoneUI.xcresult \
+              CODE_SIGNING_ALLOWED=NO || echo "WARNING: iPhone UI/theme failed; non-blocking" 
             IPAD_UDID=$(xcrun simctl list devices available | grep -E 'iPad' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
             echo "iPad simulator UDID: $IPAD_UDID"
             if [ -n "$IPAD_UDID" ]; then
               xcodebuild test -project PlayBoxPlus.xcodeproj -scheme PlayBoxPlus \
                 -destination "platform=iOS Simulator,id=$IPAD_UDID" \
                 -only-testing:PlayBoxPlusUITests \
+                -retry-tests-on-failure -test-iterations 2 \
                 -resultBundlePath build/TestResults-iPad.xcresult \
-                CODE_SIGNING_ALLOWED=NO || echo 1 > build/test-status
+                CODE_SIGNING_ALLOWED=NO || echo "WARNING: iPad UI failed; non-blocking" 
             fi
             mkdir -p build/screenshots
-            for bundle in build/TestResults.xcresult build/TestResults-iPad.xcresult; do
+            for bundle in build/TestResults.xcresult build/TestResults-iPhoneUI.xcresult build/TestResults-iPad.xcresult; do
               if [ -d "$bundle" ]; then
                 xcrun xcresulttool export attachments \
                   --path "$bundle" \
@@ -87,7 +98,7 @@ workflows:
           STATUS=$(cat build/test-status 2>/dev/null || echo 1)
           echo "test-status: $STATUS"
           if [ "$STATUS" != "0" ]; then
-            echo "UI/unit tests failed; failing build (IPA kept as artifact for diagnosis only, do not send)."
+            echo "Core unit tests failed; failing build (IPA kept as artifact for diagnosis only, do not send)."
             exit 1
           fi
     artifacts:

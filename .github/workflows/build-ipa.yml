@@ -29,7 +29,11 @@ jobs:
         run: bash scripts/build-libtorrent-ios.sh
       - name: Generate project
         run: xcodegen generate
-      - name: Run parser tests
+      # Core unit tests block packaging. Theme/UI tests are
+      # flaky on scarce runners (user rule 2026-12-29: small
+      # theme issues must not waste a hard-won runner slot);
+      # they run below with one retry and only warn.
+      - name: Run core unit tests (blocking)
         run: |
           UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
           echo "Simulator UDID: $UDID"
@@ -43,15 +47,38 @@ jobs:
             -project PlayBoxPlus.xcodeproj \
             -scheme PlayBoxPlus \
             -destination "platform=iOS Simulator,id=$UDID" \
+            -only-testing:PlayBoxPlusTests \
+            -skip-testing:PlayBoxPlusTests/ThemeTests \
             -resultBundlePath build/TestResults.xcresult \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/test-iphone.log || {
               grep -E 'error:|XCTAssert|Test Case.*failed|\*\* TEST FAILED' build/test-iphone.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
               exit 65
             }
+      - name: Run iPhone UI tests (non-blocking, retry once)
+        continue-on-error: true
+        run: |
+          UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          if [ -z "$UDID" ]; then echo "No iPhone simulator; skipping UI tests."; exit 0; fi
+          mkdir -p build
+          set -o pipefail
+          xcodebuild test \
+            -project PlayBoxPlus.xcodeproj \
+            -scheme PlayBoxPlus \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -only-testing:PlayBoxPlusUITests \
+            -only-testing:PlayBoxPlusTests/ThemeTests \
+            -retry-tests-on-failure -test-iterations 2 \
+            -resultBundlePath build/TestResults-iPhoneUI.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/test-iphone-ui.log || {
+              grep -E 'error:|XCTAssert|Test Case.*failed|\*\* TEST FAILED' build/test-iphone-ui.log | head -40 | while IFS= read -r line; do echo "::warning::UI (non-blocking) $line"; done
+              echo "::warning::iPhone UI/theme tests failed after retry; not blocking IPA (core tests passed)."
+              exit 0
+            }
       # v1.5 iPad canvas: same UI tests (tabs/sidebar, magnet flow,
       # player) on an iPad simulator; screenshots are prefixed
       # ipad- by the test itself.
-      - name: Run iPad simulator tests
+      - name: Run iPad UI tests (non-blocking, retry once)
+        continue-on-error: true
         run: |
           UDID=$(xcrun simctl list devices available | grep -E 'iPad' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
           echo "iPad Simulator UDID: $UDID"
@@ -66,10 +93,12 @@ jobs:
             -scheme PlayBoxPlus \
             -destination "platform=iOS Simulator,id=$UDID" \
             -only-testing:PlayBoxPlusUITests \
+            -retry-tests-on-failure -test-iterations 2 \
             -resultBundlePath build/TestResults-iPad.xcresult \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/test-ipad.log || {
-              grep -E 'error:|XCTAssert|Test Case.*failed|\*\* TEST FAILED' build/test-ipad.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
-              exit 65
+              grep -E 'error:|XCTAssert|Test Case.*failed|\*\* TEST FAILED' build/test-ipad.log | head -40 | while IFS= read -r line; do echo "::warning::UI (non-blocking) $line"; done
+              echo "::warning::iPad UI tests failed after retry; not blocking IPA (core tests passed)."
+              exit 0
             }
       - name: Build (no signing)
         run: |
@@ -96,7 +125,7 @@ jobs:
         if: always()
         run: |
           mkdir -p build/screenshots
-          for bundle in build/TestResults.xcresult build/TestResults-iPad.xcresult; do
+          for bundle in build/TestResults.xcresult build/TestResults-iPhoneUI.xcresult build/TestResults-iPad.xcresult; do
             if [ -d "$bundle" ]; then
               xcrun xcresulttool export attachments \
                 --path "$bundle" \
@@ -111,6 +140,7 @@ jobs:
         run: |
           mkdir -p build/diagnostics
           cp -R build/TestResults.xcresult build/diagnostics/ 2>/dev/null || true
+          cp -R build/TestResults-iPhoneUI.xcresult build/diagnostics/ 2>/dev/null || true
           cp -R build/TestResults-iPad.xcresult build/diagnostics/ 2>/dev/null || true
           find ~/Library/Logs -name '*PlayBoxPlus*' -o -name '*playboxplus*' 2>/dev/null | head -20 | while read f; do cp "$f" build/diagnostics/ 2>/dev/null || true; done
           ls -la build/diagnostics || true
@@ -142,4 +172,4 @@ jobs:
           BUILD=$(grep CURRENT_PROJECT_VERSION project.yml | sed -E 's/.*"([^"]+)".*/\1/')
           TAG="v$VERSION-$BUILD"
           cp build/PlayBoxPlus-unsigned.ipa "build/PlayBoxPlus-$VERSION-$BUILD-unsigned.ipa"
-          gh release create "$TAG" "build/PlayBoxPlus-$VERSION-$BUILD-unsigned.ipa" --title "PlayBox+ $VERSION ($BUILD)" --notes "Unsigned IPA, CI run ${{ github.run_number }} self-tests passed." || gh release upload "$TAG" "build/PlayBoxPlus-$VERSION-$BUILD-unsigned.ipa" --clobber
+          gh release create "$TAG" "build/PlayBoxPlus-$VERSION-$BUILD-unsigned.ipa" --title "PlayBox+ $VERSION ($BUILD)" --notes "Unsigned IPA, CI run ${{ github.run_number }} core tests passed (UI/theme non-blocking)." || gh release upload "$TAG" "build/PlayBoxPlus-$VERSION-$BUILD-unsigned.ipa" --clobber

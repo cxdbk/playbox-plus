@@ -739,6 +739,40 @@ enum DownloadLanding {
                 ext.isEmpty ? "\(base)-\(n)"
                     : "\(base)-\(n).\(ext)"))
         }
+        // Twin delegate may have landed at a fallback
+        // (short name / Caches / support) while this
+        // delegate sees tmpReadable=false: search
+        // those dirs for a same-size recent file.
+        if expectedSize > 0 {
+            var dirs = [dir]
+            dirs += fallbackDirectories(excluding: dir)
+            if let caches = fm.urls(
+                for: .cachesDirectory,
+                in: .userDomainMask).first {
+                dirs.append(caches.appendingPathComponent(
+                    "PlayBoxDownloads", isDirectory: true))
+            }
+            for d in dirs {
+                let names = (try? fm.contentsOfDirectory(
+                    atPath: d.path)) ?? []
+                for name in names {
+                    let c = d.appendingPathComponent(name)
+                    guard let a = try? fm
+                        .attributesOfItem(atPath: c.path),
+                        (a[.size] as? NSNumber)?
+                            .int64Value == expectedSize,
+                        let mod = a[.modificationDate]
+                            as? Date,
+                        Date().timeIntervalSince(mod) < 600
+                    else { continue }
+                    AppLog.log(
+                        "download already landed fallback: "
+                        + c.path, category: "download",
+                        level: .warning)
+                    return c
+                }
+            }
+        }
         for candidate in candidates {
             guard let attrs = try? fm.attributesOfItem(
                 atPath: candidate.path),

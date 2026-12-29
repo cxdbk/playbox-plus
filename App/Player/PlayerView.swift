@@ -3589,7 +3589,7 @@ private struct PanoramaView: UIViewRepresentable {
                 colorConversion = conversion
                 retainedCVTexture = cvTexture
                 retainedUVTexture = uvTexture
-                if textureCacheByBuffer.count > 8 {
+                if textureCacheByBuffer.count > 2 { // 8K surface ~96MB each; footprint was ~1GB
                     textureCacheByBuffer = [:]
                 }
                 textureCacheByBuffer[

@@ -190,6 +190,8 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     long long _queueByteCap;  // queue safety net (bytes)
     BOOL _budgetDone;
     double _lastKeptPTS;      // thinning, decode thread
+    double _lastLagLogAt;     // decode thread
+    BOOL _catchupSkip;        // skip_nonref while behind
     double _wallStart;        // no-audio clock fallback
 }
 @end
@@ -458,8 +460,13 @@ static int PBVRInterrupt(void *opaque) {
     // (8K frame ~100MB, not ~50MB — jetsam math).
     long long frameBytes = (long long)_videoWidth
         * _videoHeight * _bytesPerPixelX2 / 2;
+    // 2 queued even for 8K: queue=1 starved on any
+    // network/decode jitter (present 10-47fps,
+    // decoded 14-35 in 1.8.182 log) and the picture
+    // crawled in slow motion. Byte cap + lag-drop
+    // below bound memory/lateness instead.
     return frameBytes > 25LL * 1024 * 1024
-        ? 1 : kPBVRQueueCap;
+        ? 2 : kPBVRQueueCap;
 }
 
 /// Pre-decode memory budget: estimate resident bytes
@@ -1254,6 +1261,36 @@ static int PBVRDepthForOSType(OSType type) {
         [self computeBudgetForWidth:frame->width
                              height:frame->height];
     }
+    // Realtime catch-up (宁丢帧不慢动作): a frame
+    // already >0.6s behind the audio clock will
+    // never be shown on time; dropping it (and
+    // enabling decoder skip_nonref while behind)
+    // lets decode chase the clock instead of
+    // playing every frame late in slow motion.
+    double lag = [self currentTime] - pts;
+    BOOL playing = atomic_load(&_playing);
+    if (playing && lag > 0.6) {
+        if (!_catchupSkip && _vctx) {
+            _catchupSkip = YES;
+            _vctx->skip_frame = AVDISCARD_NONREF;
+            NSLog(@"[PBVR] catchup skip_nonref on lag=%.2fs", lag);
+        }
+        if (lag > 1.2) {
+            CVPixelBufferRelease(buffer);
+            _framesDropped++;
+            double now = [NSDate timeIntervalSinceReferenceDate];
+            if (now - _lastLagLogAt > 2) {
+                _lastLagLogAt = now;
+                NSLog(@"[PBVR] lag drop pts=%.2f clock=%.2f lag=%.2fs dropped=%lld",
+                      pts, [self currentTime], lag, _framesDropped);
+            }
+            return;
+        }
+    } else if (_catchupSkip && lag < 0.25 && _vctx) {
+        _catchupSkip = NO;
+        _vctx->skip_frame = AVDISCARD_NONE;
+        NSLog(@"[PBVR] catchup skip_nonref off lag=%.2fs", lag);
+    }
     // Presentation thinning BEFORE downscale/enqueue:
     // a 59.94fps source on the 30fps tier keeps every
     // 2nd frame (20fps thermal: every 3rd), so queue,
@@ -1418,6 +1455,8 @@ static int PBVRDepthForOSType(OSType type) {
     // Advance to the latest frame due at the audio clock;
     // drop everything older (late frames are worse than
     // skipped frames for panorama smoothness).
+    // Latest due frame wins; intermediate due frames
+    // are dropped, never played out late (slow-mo).
     while (_frames.count &&
            _frames.firstObject.pts <= clock + 0.04) {
         _currentFrame = _frames.firstObject;

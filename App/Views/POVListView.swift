@@ -1181,7 +1181,8 @@ final class LTXVerifiedPage: NSObject,
     private var startedAt = Date()
     private var host = ""
     private var clickedCopy = false
-    private var reloadedForSession = false
+    private var reloadedForSession = 0
+    private var lastClickAt = Date.distantPast
     private var scanLoopStarted = false
     private var lastScanLogKey = ""
     // Native diag convergence (1.8.171 log still
@@ -1607,7 +1608,12 @@ final class LTXVerifiedPage: NSObject,
           if (label.indexOf('复制 ed2k') >= 0
               || label.indexOf('复制ed2k') >= 0) {
             if (!seenAt) { seenAt = Date.now(); return; }
-            if (Date.now() - seenAt < 800) return;
+            if (Date.now() - seenAt < 2500) return;
+            var body = String(document.body ? document.body.innerText : '');
+            if (body.indexOf('重新建立安全会话') >= 0
+                || body.indexOf('安全会话未建立') >= 0) {
+              seenAt = Date.now(); return;
+            }
             clearInterval(timer);
             try {
               window.webkit.messageHandlers.pbLTXCopy
@@ -1704,7 +1710,7 @@ final class LTXVerifiedPage: NSObject,
             }
             timeout = Task { [weak self] in
                 try? await Task.sleep(
-                    nanoseconds: 45_000_000_000)
+                    nanoseconds: 60_000_000_000)
                 self?.finish(.network,
                              reason: "timeout")
             }
@@ -1853,9 +1859,10 @@ final class LTXVerifiedPage: NSObject,
             // (now un-overwritten) session, then tap.
             let elapsed = Date()
                 .timeIntervalSince(self.startedAt)
-            if secureHint, !self.reloadedForSession,
-               self.clickedCopy, elapsed >= 2 {
-                self.reloadedForSession = true
+            if secureHint, self.reloadedForSession < 3,
+               self.clickedCopy,
+               Date().timeIntervalSince(self.lastClickAt) >= 3 {
+                self.reloadedForSession += 1
                 self.clickedCopy = false
                 self.attempts = 0
                 self.scanLoopStarted = false
@@ -1870,8 +1877,12 @@ final class LTXVerifiedPage: NSObject,
             // normally taps seconds earlier and sets
             // clickedCopy via its diag message.
             if !gated, hasCopyButton,
-               !self.clickedCopy, elapsed >= 5 {
+               (!self.clickedCopy
+                || Date().timeIntervalSince(
+                    self.lastClickAt) >= 7),
+               elapsed >= 5 {
                 self.clickedCopy = true
+                self.lastClickAt = Date()
                 AppLog.log(
                     "LTX tapping page copy button",
                     category: "sources")
@@ -1894,7 +1905,7 @@ final class LTXVerifiedPage: NSObject,
                 self.finish(.gated, reason: "gated")
                 return
             }
-            if elapsed >= 35 {
+            if elapsed >= 50 {
                 self.finish(
                     gated ? .gated : .noLink,
                     reason: secureHint
@@ -1934,6 +1945,7 @@ final class LTXVerifiedPage: NSObject,
         if text.hasPrefix("diag:") {
             if text.hasPrefix("diag:early-click") {
                 clickedCopy = true
+                lastClickAt = Date()
             }
             if diagLogged < 16,
                !diagSeenNative.contains(text) {

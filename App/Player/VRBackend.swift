@@ -127,7 +127,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     func relayout() {}
     func panoramaPixelBuffer() -> CVPixelBuffer? {
         let frame = player.nextPanoramaFrame()
-        if frame != nil, !loggedFirstFrame {
+        if let frame, !loggedFirstFrame {
             loggedFirstFrame = true
             lastFrameLogAt = Date()
             lastDecoded = player.framesDecoded

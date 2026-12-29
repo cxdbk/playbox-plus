@@ -203,7 +203,7 @@ final class MountedFolderStore: ObservableObject {
     /// original folder. Mounting it would dress a
     /// copy up as an in-place mount, so callers
     /// refuse it.
-    static func isSandboxInboxCopy(
+    nonisolated static func isSandboxInboxCopy(
         _ url: URL, documents: URL) -> Bool {
         let inbox = documents
             .appendingPathComponent(

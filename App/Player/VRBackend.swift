@@ -62,6 +62,13 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     var bufferedFraction: Double { 0 }
     var errorText: String? { player.errorText }
     var hasVideoOutput: Bool { player.hasVideoOutput }
+    /// Stage/counters for the exportable app log
+    /// (open/probe/seek/read/decode + bytes/packets):
+    /// a pre-first-frame stall must name where it
+    /// stalled, not just "timeout no frame".
+    var diagnosticText: String { player.diagnosticText }
+    var bytesRead: Int64 { player.bytesRead }
+    var packetsRead: Int64 { player.packetsRead }
     var netSpeedBytesPerSecond: Double {
         let now = Date()
         let dt = now.timeIntervalSince(lastBytesAt)

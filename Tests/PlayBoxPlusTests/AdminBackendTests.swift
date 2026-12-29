@@ -93,6 +93,41 @@ final class AdminBackendTests: XCTestCase {
         XCTAssertTrue(result.sources[0].enabled)
     }
 
+    /// 2026-12-30: deleting a backend-managed
+    /// source lasted only until relaunch — merge
+    /// recreated it. Tombstoned remote sources
+    /// must stay deleted (and out of mapping).
+    func testMergeSkipsTombstonedRemoteSource() {
+        let remote = [
+            AdminRemoteSource(
+                id: "ltx-preset", name: "LTX",
+                type: "ltx",
+                url: "https://ltxlib.dpdns.org",
+                note: ""),
+            AdminRemoteSource(
+                id: "javdb-preset", name: "JavDB",
+                type: "javdb",
+                url: "https://javdb.com", note: ""),
+        ]
+        let deleted = VideoSourceStore.tombstoneKeys(
+            name: "LTX",
+            apiBase: "https://ltxlib.dpdns.org",
+            kind: "ltx")
+        let result = AdminBackend.merge(
+            existing: [], remote: remote, mapping: [:],
+            deletedKeys: deleted)
+        XCTAssertEqual(result.sources.map(\.name),
+                       ["JavDB"])
+        XCTAssertNil(result.mapping["ltx-preset"])
+        XCTAssertNotNil(result.mapping["javdb-preset"])
+        // Same host, different source: deleting one
+        // must not tombstone the other.
+        XCTAssertFalse(VideoSourceStore.isTombstoned(
+            name: "别的源",
+            apiBase: "https://ltxlib.dpdns.org",
+            kind: "maccms", deletedKeys: deleted))
+    }
+
     func testAnnouncementReadKeyTracksContent() {
         let first = AdminAnnouncement(
             id: "a1", title: "公告", content: "第一版")

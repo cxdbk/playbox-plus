@@ -770,4 +770,69 @@ final class VRFFmpegPolicyTests: XCTestCase {
                 withPTS: 0, lastKeptPTS: -1,
                 presentFPS: 30, rate: 1))
     }
+
+    // 2026-12-30 timeout-no-frame: https load
+    // startAt=5s/24s, 25s silence, fallback tap
+    // ready in ~2s. Pre-first-frame stalls must
+    // not be gated by presentation backpressure,
+    // absolute-PTS containers must normalise, and
+    // a refused range seek must retry/rebase
+    // instead of lag-dropping in realtime.
+    func testNoBackpressureBeforeFirstFrame() {
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldBackpressureDemuxPTS(
+                3600, clock: 5, hasVideoOutput: false))
+        XCTAssertTrue(
+            PBVRFFmpegPlayer.shouldBackpressureDemuxPTS(
+                3600, clock: 5, hasVideoOutput: true))
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldBackpressureDemuxPTS(
+                7.5, clock: 5, hasVideoOutput: true))
+    }
+
+    func testNormalizedPTSStartTimeOffset() {
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.normalizedPTS(
+                3605, offset: 3600), 5)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.normalizedPTS(5, offset: 0), 5)
+    }
+
+    func testSeekLandingAction() {
+        // Landed near target (keyframe a few s early).
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.seekLandingAction(
+                forPTS: 21, target: 24, retries: 0), 0)
+        // Range seek ignored, landed at 0: retry once.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.seekLandingAction(
+                forPTS: 0, target: 24, retries: 0), 1)
+        // Still at 0 after retry: rebase clock.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.seekLandingAction(
+                forPTS: 0, target: 24, retries: 1), 2)
+        // No meaningful seek target: never act.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.seekLandingAction(
+                forPTS: 0, target: 0, retries: 0), 0)
+    }
+
+    func testVRSwitchProgressAwareTimeout() {
+        // Zero progress: fail fast after grace,
+        // not after the old fixed 25s.
+        XCTAssertFalse(PlayerController.vrSwitchTimedOut(
+            elapsed: 11, secondsSinceProgress: 11))
+        XCTAssertTrue(PlayerController.vrSwitchTimedOut(
+            elapsed: 12, secondsSinceProgress: 10))
+        // Progressing: survives past 25s, hard cap 45s.
+        XCTAssertFalse(PlayerController.vrSwitchTimedOut(
+            elapsed: 30, secondsSinceProgress: 2))
+        XCTAssertTrue(PlayerController.vrSwitchTimedOut(
+            elapsed: 46, secondsSinceProgress: 0))
+        // Stalled after progress: 25s default applies.
+        XCTAssertTrue(PlayerController.vrSwitchTimedOut(
+            elapsed: 26, secondsSinceProgress: 6))
+        XCTAssertFalse(PlayerController.vrSwitchTimedOut(
+            elapsed: 26, secondsSinceProgress: 4))
+    }
 }

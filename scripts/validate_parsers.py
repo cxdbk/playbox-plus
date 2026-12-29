@@ -409,6 +409,48 @@ def test_vr_ff_policy():
                 for d in plist.get("UTImportedTypeDeclarations", [])]
     check("Info.plist imported mkv type",
           "org.matroska.mkv" in imported)
+    check("Info.plist folder document type",
+          "public.folder" in content)
+    # System UTIs redeclared as imported types can
+    # poison picker type resolution; m2ts is
+    # app-owned instead.
+    check("Info.plist no imported system UTI",
+          "public.avi" not in imported
+          and "public.mpeg-2-transport-stream" not in imported)
+    check("Info.plist imported m2ts type",
+          "com.blmay.playboxplus.m2ts" in imported
+          and "com.blmay.playboxplus.m2ts" in content)
+
+
+def test_source_regressions():
+    """Static guards for the 2026-12-30 device log:
+    LTX 50s secure-session loop, mount picker
+    cancelled, deleted sources resurrecting."""
+    root = Path(__file__).resolve().parent.parent
+    pov = (root / "App/Views/POVListView.swift").read_text()
+    check("LTX secureHint not bare substring",
+          "indexOf('安全会话') >= 0" not in pov)
+    check("LTX secureHint visible phrases",
+          "安全会话未建立" in pov and "innerText" in pov)
+    check("LTX reload grace policy",
+          "maxSessionReloads = 1" in pov
+          and "secureReloadGrace" in pov)
+    sources = (root / "App/Sources/VideoSources.swift").read_text()
+    check("deleted-source tombstones",
+          "pb-deleted-sources-v1" in sources
+          and "recordDeleted" in sources)
+    check("Jable not a preset",
+          'name: "Jable"' not in sources)
+    check("empty source list respected",
+          "!decoded.isEmpty" not in sources)
+    admin = (root / "App/Sources/AdminBackend.swift").read_text()
+    check("admin merge honors tombstones",
+          "deletedKeys" in admin
+          and "isTombstoned" in admin)
+    mount = (root / "App/Views/MountedFoldersView.swift").read_text()
+    check("mount fileImporter channel",
+          "mount-via-file-importer" in mount
+          and ".fileImporter(" in mount)
 
 
 def main():
@@ -418,6 +460,7 @@ def main():
     test_torrent()
     test_project_files()
     test_vr_ff_policy()
+    test_source_regressions()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED: {FAILURES}")
         return 1

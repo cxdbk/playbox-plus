@@ -76,6 +76,7 @@
 				<string>com.real.realmedia</string>
 				<string>public.avi</string>
 				<string>public.mpeg-2-transport-stream</string>
+				<string>com.blmay.playboxplus.m2ts</string>
 			</array>
 		</dict>
 		<dict>
@@ -278,15 +279,16 @@
 			</dict>
 		</dict>
 		<!-- avi/ts are system-declared (public.avi /
-		     public.mpeg-2-transport-stream) but m2ts
-		     has no system declaration: without the
-		     imported declaration below,
-		     UTType(filenameExtension: "m2ts") mints a
-		     dyn.* dynamic type, and a dynamic type in
-		     the document picker's type list can poison
-		     the whole pick (点打开没反应). Declaring
-		     m2ts/m2t under the transport-stream type
-		     keeps every picker type declared. -->
+		     public.mpeg-2-transport-stream) and must
+		     NOT be redeclared as imported types:
+		     UTImportedTypeDeclarations is for types
+		     owned by other apps, and redefining a
+		     system UTI can poison LaunchServices
+		     type resolution for the document picker.
+		     m2ts/m2t have no system declaration, so
+		     they get an app-owned identifier instead
+		     of UTType(filenameExtension:) minting a
+		     dyn.* dynamic type. -->
 		<dict>
 			<key>UTTypeConformsTo</key>
 			<array>
@@ -294,42 +296,15 @@
 				<string>public.audiovisual-content</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>AVI video</string>
+			<string>MPEG-2 transport stream (m2ts)</string>
 			<key>UTTypeIdentifier</key>
-			<string>public.avi</string>
+			<string>com.blmay.playboxplus.m2ts</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>
 				<array>
-					<string>avi</string>
-				</array>
-				<key>public.mime-type</key>
-				<array>
-					<string>video/x-msvideo</string>
-				</array>
-			</dict>
-		</dict>
-		<dict>
-			<key>UTTypeConformsTo</key>
-			<array>
-				<string>public.movie</string>
-				<string>public.audiovisual-content</string>
-			</array>
-			<key>UTTypeDescription</key>
-			<string>MPEG-2 transport stream</string>
-			<key>UTTypeIdentifier</key>
-			<string>public.mpeg-2-transport-stream</string>
-			<key>UTTypeTagSpecification</key>
-			<dict>
-				<key>public.filename-extension</key>
-				<array>
-					<string>ts</string>
 					<string>m2ts</string>
 					<string>m2t</string>
-				</array>
-				<key>public.mime-type</key>
-				<array>
-					<string>video/mp2t</string>
 				</array>
 			</dict>
 		</dict>

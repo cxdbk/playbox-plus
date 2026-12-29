@@ -266,9 +266,12 @@ final class AdminBackend: ObservableObject {
         let store = VideoSourceStore.shared
         let mapping = defaults.dictionary(
             forKey: Self.sourceMapKey) as? [String: String] ?? [:]
-        let result = Self.merge(existing: store.sources,
-                                remote: config.sources,
-                                mapping: mapping)
+        let result = Self.merge(
+            existing: store.sources,
+            remote: config.sources,
+            mapping: mapping,
+            deletedKeys: VideoSourceStore
+                .deletedSourceKeys())
         if store.sources != result.sources {
             store.sources = result.sources
         }
@@ -305,10 +308,17 @@ final class AdminBackend: ObservableObject {
     /// - 本地开关状态保留：用户在源管理关掉的源，
     ///   热更新不强行打开（地址从空变有、或 token
     ///   类已配置时才自动启用）。
+    /// - 用户删掉的源（墓碑）不重建：以前删除后台
+    ///   管理的源只活到下次启动，合并时 candidate
+    ///   为 nil 就新建回来（2026-12-30「清掉又
+    ///   回来」）。墓碑命中直接跳过该远程源，且
+    ///   不写入 mapping，后台下线/用户手动重加
+    ///   （清墓碑）后才可能再出现。
     nonisolated static func merge(
         existing: [VideoSource],
         remote: [AdminRemoteSource],
-        mapping: [String: String]
+        mapping: [String: String],
+        deletedKeys: Set<String> = []
     ) -> (sources: [VideoSource], mapping: [String: String]) {
         let ordered = remote.enumerated()
             .sorted { lhs, rhs in
@@ -334,6 +344,12 @@ final class AdminBackend: ObservableObject {
                 ? "\(name)|\(apiBase)" : item.id
             guard seenKeys.insert(key).inserted else { continue }
             let kind = normalizedKind(item.type)
+            if VideoSourceStore.isTombstoned(
+                name: name, apiBase: apiBase,
+                kind: kind, remoteID: item.id,
+                deletedKeys: deletedKeys) {
+                continue
+            }
 
             let candidate = mapping[key]
                 .flatMap(UUID.init(uuidString:))

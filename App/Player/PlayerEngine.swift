@@ -301,6 +301,12 @@ final class PlayerController: ObservableObject {
     private var pendingKernel: PlayerKernel?
     private var switchStartedAt = Date()
     private var wasPlayingBeforeSwitch = false
+    /// VR first-frame progress tracking: last byte
+    /// count seen from the incoming pipeline and
+    /// when it last grew, plus last diagnostic log.
+    private var switchLastBytes: Int64 = 0
+    private var switchLastProgressAt = Date()
+    private var switchLastDiagLogAt = Date.distantPast
     /// VR 360 panorama is on: VLC/mpv backends must be
     /// created in frame-tap mode (render API / vmem) because
     /// their normal VO surfaces cannot be captured. The
@@ -337,6 +343,31 @@ final class PlayerController: ObservableObject {
     private var activatedAt = Date()
     private var sawFirstFrame = false
     static let firstFrameDeadline: TimeInterval = 12
+
+    /// VR pipeline switch deadline, progress-aware.
+    /// The old fixed 25s made the user stare at a
+    /// paused frame for 25s twice (2026-12-30 log)
+    /// even when zero bytes had arrived, and killed
+    /// slow-but-progressing opens at the same mark.
+    /// rPlayer/KSPlayer report buffering state
+    /// instead of a blind kill; here the tap
+    /// fallback works, so: no byte progress for
+    /// 10s past a 12s grace -> fail fast to the
+    /// fallback; progress within the last 5s ->
+    /// keep waiting to a 45s hard cap; otherwise
+    /// the 25s default.
+    static func vrSwitchTimedOut(
+        elapsed: TimeInterval,
+        secondsSinceProgress: TimeInterval) -> Bool {
+        if elapsed > 45 { return true }
+        if elapsed >= 12, secondsSinceProgress >= 10 {
+            return true
+        }
+        if elapsed > 25, secondsSinceProgress >= 5 {
+            return true
+        }
+        return false
+    }
 
     /// Backend factory honouring panoramaMode: VLC/mpv get
     /// their frame-tap variant while VR is on (their normal
@@ -458,6 +489,9 @@ final class PlayerController: ObservableObject {
             + "panorama=\(panoramaMode)",
             category: "player")
         switchStartedAt = Date()
+        switchLastBytes = 0
+        switchLastProgressAt = switchStartedAt
+        switchLastDiagLogAt = .distantPast
         wasPlayingBeforeSwitch = isPlaying
         let startAt = currentTime
         backend?.pause()
@@ -480,6 +514,37 @@ final class PlayerController: ObservableObject {
                              startAt: startAt)
             }
         }
+    }
+
+    /// Switch deadline: fixed 10s for kernel taps,
+    /// progress-aware for the VR pipeline (see
+    /// vrSwitchTimedOut). Also logs the pipeline
+    /// stage every 5s while waiting, so an exported
+    /// log shows open->probe->seek->read progress
+    /// instead of 25s of silence.
+    private func switchTimedOut(
+        _ incoming: PlayerBackend) -> Bool {
+        let now = Date()
+        let elapsed = now.timeIntervalSince(switchStartedAt)
+        guard let vr = incoming as? VRBackend else {
+            return elapsed > 10
+        }
+        if vr.bytesRead > switchLastBytes {
+            switchLastBytes = vr.bytesRead
+            switchLastProgressAt = now
+        }
+        if elapsed >= 5,
+           now.timeIntervalSince(switchLastDiagLogAt) >= 5 {
+            switchLastDiagLogAt = now
+            AppLog.log(
+                "VR pipeline waiting "
+                + vr.diagnosticText,
+                category: "player")
+        }
+        return Self.vrSwitchTimedOut(
+            elapsed: elapsed,
+            secondsSinceProgress: now.timeIntervalSince(
+                switchLastProgressAt))
     }
 
     /// Poll-driven switch completion: swap once the incoming
@@ -521,15 +586,22 @@ final class PlayerController: ObservableObject {
             objectWillChange.send()
             drainPendingKernel()
         } else if incoming.errorText != nil
-                    || Date().timeIntervalSince(switchStartedAt)
-                        > (incoming is VRBackend ? 25 : 10) {
+                    || switchTimedOut(incoming) {
             // Never fail silently (device 2026-12-28:
             // VR entry then instant VLC, no reason):
             // log it, and a failed VR pipeline marks
             // itself failed and recreates the original
             // kernel in tap mode so VR still shows.
+            // The diagnostic names the stall stage
+            // (open/probe/seek/read + bytes/packets);
+            // [PBVR] NSLogs never reach the exported
+            // log, which is why the 2026-12-30 stalls
+            // showed only "timeout no frame".
+            let diag = (incoming as? VRBackend)?
+                .diagnosticText
             let reason = incoming.errorText
                 ?? "timeout no frame"
+                + (diag.map { " [\($0)]" } ?? "")
             let wasVRPipeline = incoming is VRBackend
             AppLog.log(
                 "kernel switch failed vrPipeline="

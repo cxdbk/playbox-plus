@@ -32,22 +32,27 @@ import UniformTypeIdentifiers
 /// presentation, delegate retention or UTType
 /// lists, and no picker knob can force it.
 ///
-/// Confirmed on device (signing diag): the
-/// re-signing injects a random application-
-/// identifier that does not match the bundle id
-/// (com.blmay.playboxplus). The picker then
-/// closes as cancelled after 打开 and drag/paste
-/// vends isInPlace=false — iOS refuses to mint
-/// the in-place grant for that signing identity
-/// and never hands the app a URL. Nothing in app
-/// code can fix that: there is no entitlement
-/// for Files access, no picker/bookmark knob
-/// that forces a grant, and the bundle id cannot
-/// chase a per-signing random appID. The only
-/// real fix is signing-side (appID suffix ==
-/// bundle id, or an install path that preserves
-/// the original identity). Until then the UI
-/// names the three bypasses for what they are:
+/// The signing diag cannot confirm WHY the grant
+/// is refused: appID=missing / provision=false
+/// only mean no embedded provisioning profile is
+/// readable from inside the app (the lssign case),
+/// not that an application-identifier mismatches
+/// the bundle id. What is established: presentation
+/// succeeds, 打开 closes as cancelled, and every
+/// asCopy=true picker on the same device works.
+/// If the refusal is signing-identity-bound, no
+/// app code can force a grant (no Files-access
+/// entitlement exists); the signing-side fix is
+/// an install path whose identity iOS accepts
+/// for in-place grants. App-side, one channel
+/// had not been tried: SwiftUI fileImporter,
+/// which presents through a different path than
+/// the hand-presented UIDocumentPicker — it is
+/// offered as 系统选择器挂载 and logs its result
+/// separately, so the next device log shows
+/// whether it vends a grant where the UIKit
+/// picker did not. Until then the UI
+/// names the bypasses for what they are:
 /// paste-mount and Files-app open are the same
 /// in-place grant and may be refused the same
 /// way; copy-import (video copied into the
@@ -135,6 +140,7 @@ enum FolderPickerPresenter {
                "com.adobe.flash.video",
                "com.microsoft.windows-media-wmv",
                "com.real.realmedia",
+               "com.blmay.playboxplus.m2ts",
                "org.xiph.flac"]
                 .compactMap { UTType($0) }
         let types: [UTType] = DocumentPickerTypes
@@ -434,6 +440,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
     @EnvironmentObject private var store: TaskStore
     @State private var removeTarget: MountedFolder?
     @State private var showRemoveConfirm = false
+    @State private var showFileImporter = false
     @Binding var toast: PBToast?
     let mountedRoute: (MountedFolder) -> Route
 
@@ -459,7 +466,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
                             // tapped but iOS refused the
                             // in-place grant (see
                             // FolderPickerPresenter).
-                            toast = .warn("没挂载上：点了「打开」仍关闭，是系统没给原地授权（重签名身份与 App 标识不一致时如此，App 内改不了）。可试下方「粘贴挂载」或在文件 App 长按用 PlayBox+ 打开（同为原地授权，可能同样被拒）；要稳妥就拷贝导入到 Downloads，在「已下载文件」播放（占空间，不是挂载）。")
+                            toast = .warn("没挂载上：点了「打开」仍关闭，是系统没给原地授权（重签名身份与 App 标识不一致时如此，App 内改不了）。可试下方「系统选择器挂载」「粘贴挂载」或在文件 App 长按用 PlayBox+ 打开（同为原地授权，可能同样被拒）；要稳妥就拷贝导入到 Downloads，在「已下载文件」播放（占空间，不是挂载）。")
                         case .failed(let message):
                             PBHaptics.warning()
                             toast = .warn(message)
@@ -571,6 +578,28 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 }
                 .buttonStyle(.pbPlain)
                 .accessibilityIdentifier("mount-via-paste")
+                // SwiftUI fileImporter channel: same
+                // in-place grant in principle, but a
+                // different presentation path from the
+                // hand-presented UIDocumentPicker that
+                // keeps closing as cancelled on device
+                // (2026-12-30 log, openSeconds=2).
+                // Logged separately so the next log
+                // proves whether it vends a grant.
+                Button {
+                    PBHaptics.tap()
+                    AppLog.log(
+                        "mount via fileImporter presenting",
+                        category: "files")
+                    showFileImporter = true
+                } label: {
+                    Label("系统选择器挂载",
+                          systemImage: "folder")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityIdentifier(
+                    "mount-via-file-importer")
                 Text("或从文件 App 把文件夹拖到这里")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -611,6 +640,48 @@ struct MountedFoldersSection<Route: Hashable>: View {
             Button("取消", role: .cancel) { removeTarget = nil }
         } message: {
             Text("将移除「\(removeTarget?.name ?? "")」的挂载授权，文件夹和里面的文件不会被删除，之后可重新挂载。")
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else {
+                    AppLog.log(
+                        "mount via fileImporter: "
+                        + "success with no URL",
+                        category: "files",
+                        level: .warning)
+                    toast = .warn("没选到文件夹，请再点一次「系统选择器挂载」。")
+                    return
+                }
+                AppLog.log(
+                    "mount via fileImporter picked: "
+                    + url.lastPathComponent,
+                    category: "files")
+                if let error = mounts.add(url: url) {
+                    PBHaptics.warning()
+                    toast = .warn(error)
+                } else {
+                    PBHaptics.success()
+                    let count = mounts.folders.last.map {
+                        mounts.videos(in: $0).count
+                    } ?? 0
+                    toast = .ok(
+                        "已挂载「\(url.lastPathComponent)」，\(count) 个视频")
+                }
+            case .failure(let error):
+                // Also delivered on user cancel;
+                // the log line distinguishes this
+                // channel from the UIKit picker.
+                AppLog.log(
+                    "mount via fileImporter closed: "
+                    + error.localizedDescription,
+                    category: "files", level: .warning)
+                toast = .warn("没挂载上：系统选择器也没给原地授权。可试「粘贴挂载」或在文件 App 长按用 PlayBox+ 打开；要稳妥就拷贝导入到 Downloads，在「已下载文件」播放（占空间，不是挂载）。")
+            }
         }
     }
 

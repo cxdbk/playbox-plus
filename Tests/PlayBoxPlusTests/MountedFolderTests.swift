@@ -43,6 +43,17 @@ final class MountedFolderTests: XCTestCase {
         }
         XCTAssertTrue(
             importedIDs.contains("org.matroska.mkv"))
+        // System UTIs must not be redeclared as
+        // imported types (LaunchServices poison);
+        // m2ts gets an app-owned identifier.
+        XCTAssertFalse(
+            importedIDs.contains("public.avi"))
+        XCTAssertFalse(importedIDs.contains(
+            "public.mpeg-2-transport-stream"))
+        XCTAssertTrue(importedIDs.contains(
+            "com.blmay.playboxplus.m2ts"))
+        XCTAssertTrue(contentTypes.contains(
+            "com.blmay.playboxplus.m2ts"))
     }
 
     @MainActor

@@ -204,6 +204,18 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     long long _sendFailures;  // decode thread only
     int _readErrorStreak;     // decode thread only
     double _lastReadErrorLogAt;
+    // First-frame stall diagnostics + seek landing
+    // (2026-12-30 timeout-no-frame log). _stage is
+    // guarded by _lock; the rest are decode-thread
+    // only except _loadStartedAt (set in loadURL).
+    atomic_llong _packetsRead;
+    NSString *_stage;
+    double _loadStartedAt;
+    int _openAttempt;
+    double _startTimeOffset;  // container start_time (s)
+    double _seekVerifyTarget; // -1 = no startAt seek
+    int _seekRetries;
+    BOOL _seekVerified;
 }
 @end
 
@@ -246,6 +258,9 @@ static const NSUInteger kPBVRQueueCap = 2;
         atomic_init(&_buffering, true);
         atomic_init(&_eof, false);
         atomic_init(&_bytesRead, 0);
+        atomic_init(&_packetsRead, 0);
+        _stage = @"init";
+        _seekVerifyTarget = -1;
         atomic_init(&_framesDecoded, 0);
         atomic_init(&_framesDropped, 0);
         _lastDemuxPTS = -1;
@@ -297,6 +312,36 @@ static const NSUInteger kPBVRQueueCap = 2;
 - (double)frameRate { return _frameRate; }
 - (NSString *)codecName { return _codecName; }
 - (long long)bytesRead { return atomic_load(&_bytesRead); }
+- (long long)packetsRead { return atomic_load(&_packetsRead); }
+- (void)setStage:(NSString *)stage {
+    [_lock lock]; _stage = stage; [_lock unlock];
+    NSLog(@"[PBVR] stage=%@ elapsed=%.1fs bytes=%lld "
+          @"packets=%lld decoded=%lld", stage,
+          _loadStartedAt > 0
+              ? [NSDate timeIntervalSinceReferenceDate]
+                    - _loadStartedAt : 0,
+          atomic_load(&_bytesRead),
+          atomic_load(&_packetsRead),
+          atomic_load(&_framesDecoded));
+}
+- (NSString *)diagnosticText {
+    [_lock lock]; NSString *stage = _stage; [_lock unlock];
+    double elapsed = _loadStartedAt > 0
+        ? [NSDate timeIntervalSinceReferenceDate]
+              - _loadStartedAt : 0;
+    return [NSString stringWithFormat:
+        @"stage=%@ attempt=%d elapsed=%.1fs bytes=%lld "
+        @"packets=%lld decoded=%lld dropped=%lld "
+        @"demuxPTS=%.1f clock=%.1f startOffset=%.1f "
+        @"seekTarget=%.1f seekRetries=%d",
+        stage ?: @"?", _openAttempt, elapsed,
+        atomic_load(&_bytesRead),
+        atomic_load(&_packetsRead),
+        atomic_load(&_framesDecoded),
+        atomic_load(&_framesDropped),
+        _lastDemuxPTS, [self currentTime],
+        _startTimeOffset, _seekVerifyTarget, _seekRetries];
+}
 - (long long)framesDecoded { return atomic_load(&_framesDecoded); }
 - (long long)framesDropped { return atomic_load(&_framesDropped); }
 - (BOOL)hardwareDecoded { return _hardwareDecoded; }
@@ -405,6 +450,26 @@ static const NSUInteger kPBVRQueueCap = 2;
     return demuxPTS >= 0 && demuxPTS - clock > 2.5;
 }
 
++ (BOOL)shouldBackpressureDemuxPTS:(double)demuxPTS
+                             clock:(double)clock
+                    hasVideoOutput:(BOOL)hasVideoOutput {
+    if (!hasVideoOutput) return NO;
+    return [self shouldBackpressureDemuxPTS:demuxPTS
+                                      clock:clock];
+}
+
++ (double)normalizedPTS:(double)pts offset:(double)offset {
+    return pts - offset;
+}
+
++ (int)seekLandingActionForPTS:(double)pts
+                        target:(double)target
+                       retries:(int)retries {
+    if (target <= 1) return 0;
+    if (pts >= target - 10) return 0;
+    return retries < 1 ? 1 : 2;
+}
+
 - (NSArray<NSNumber *> *)audioTrackIDs { return _audioTrackIDs; }
 - (NSArray<NSString *> *)audioTrackNames { return _audioTrackNames; }
 
@@ -433,7 +498,32 @@ static const NSUInteger kPBVRQueueCap = 2;
 
 static int PBVRInterrupt(void *opaque) {
     PBVRFFmpegPlayer *self = (__bridge PBVRFFmpegPlayer *)opaque;
-    return atomic_load(&self->_abort) ? 1 : 0;
+    if (atomic_load(&self->_abort)) return 1;
+    // First-frame total deadline: rw_timeout only
+    // bounds inactivity, so a trickling second
+    // connection (old kernel still holding the
+    // first) could keep open/find_stream_info/read
+    // busy past the 25s kernel-switch window and
+    // surface as a bare "timeout no frame" with no
+    // error. Interrupt at 22s so the failure names
+    // its stage and falls back inside the window.
+    // After the first frame there is no deadline:
+    // mid-playback stalls are buffering, not failure.
+    if (!self->_hasVideoOutput && self->_loadStartedAt > 0) {
+        double elapsed = [NSDate
+            timeIntervalSinceReferenceDate]
+            - self->_loadStartedAt;
+        // No packet yet at 22s: open/probe is stuck,
+        // fail inside the switch window. Packets
+        // flowing but no frame yet: allow the
+        // progress-aware switch deadline its 45s
+        // hard cap.
+        if (elapsed > 45) return 1;
+        if (elapsed > 22 &&
+            atomic_load(&self->_packetsRead) == 0)
+            return 1;
+    }
+    return 0;
 }
 
 /// Recompute the effective width cap from the budget /
@@ -751,15 +841,29 @@ static int PBVRInterrupt(void *opaque) {
     _pausedClock = startAt;
     _clockBasePTS = startAt;
     _wallStart = [NSDate timeIntervalSinceReferenceDate];
+    _loadStartedAt = _wallStart;
+    _seekVerifyTarget = startAt > 1 ? startAt : -1;
+    _seekRetries = 0;
+    _seekVerified = startAt <= 1;
+    [self setStage:@"load"];
     _started = YES;
     atomic_store(&_playing, true);
     NSString *path = url.isFileURL ? url.path : url.absoluteString;
+    NSString *ua = headers[@"User-Agent"] ?: headers[@"user-agent"];
     NSMutableString *headerStr = [NSMutableString string];
     [headers enumerateKeysAndObjectsUsingBlock:
         ^(NSString *k, NSString *v, BOOL *stop) {
+            // UA goes through the user_agent option
+            // only (KSOptions.userAgent): sending it
+            // in the headers block too put two
+            // User-Agent lines on the request, which
+            // some CDNs reject or throttle. VLC, which
+            // played the same URL in ~2s, sends UA only.
+            if ([k caseInsensitiveCompare:@"User-Agent"]
+                    == NSOrderedSame)
+                return;
             [headerStr appendFormat:@"%@: %@\r\n", k, v];
         }];
-    NSString *ua = headers[@"User-Agent"] ?: headers[@"user-agent"];
     NSThread *thread = [[NSThread alloc] initWithBlock:^{
         [self runDemux:path headers:headerStr userAgent:ua startAt:startAt];
     }];
@@ -769,9 +873,10 @@ static int PBVRInterrupt(void *opaque) {
 }
 
 - (void)fail:(NSString *)message {
-    _errorText = message;
+    _errorText = [NSString stringWithFormat:@"%@ [%@]",
+                  message, [self diagnosticText]];
     atomic_store(&_buffering, false);
-    NSLog(@"[PBVR] %@", message);
+    NSLog(@"[PBVR] %@", _errorText);
 }
 
 - (AVCodecContext *)openDecoder:(AVStream *)stream video:(BOOL)video {
@@ -865,6 +970,9 @@ static int PBVRInterrupt(void *opaque) {
             _fmt->interrupt_callback.opaque =
                 (__bridge void *)self;
         }
+        _openAttempt = attempt;
+        [self setStage:[NSString stringWithFormat:
+            @"open%d", attempt]];
         AVDictionary *opts = NULL;
         if (attempt == 0 && headers.length)
             av_dict_set(&opts, "headers",
@@ -872,13 +980,51 @@ static int PBVRInterrupt(void *opaque) {
         if (ua.length)
             av_dict_set(&opts, "user_agent",
                         ua.UTF8String, 0);
+        // KSPlayer/rPlayer FFROptions defaults
+        // (binary strings + KSOptions init):
+        // scan_all_pmts/auto_convert/fps_probe_size
+        // keep find_stream_info from reading deep
+        // into the stream to estimate fps, and
+        // multiple_requests keeps one persistent
+        // HTTP connection for probe/seek range
+        // requests instead of a fresh TCP/TLS per
+        // seek — on a CDN already holding the old
+        // kernel's connection, extra connections
+        // are what gets throttled/queued.
+        av_dict_set(&opts, "scan_all_pmts", "1", 0);
+        av_dict_set(&opts, "auto_convert", "0", 0);
+        av_dict_set(&opts, "fps_probe_size", "3", 0);
+        av_dict_set(&opts, "multiple_requests", "1", 0);
         av_dict_set(&opts, "reconnect", "1", 0);
         av_dict_set(&opts, "reconnect_streamed", "1", 0);
-        av_dict_set(&opts, "reconnect_delay_max", "5", 0);
-        av_dict_set(&opts, "rw_timeout", "15000000", 0);
-        av_dict_set(&opts, "buffer_size", "8388608", 0);
+        // Probe caps: FFmpeg defaults are 5MB /
+        // 5s of content. At a throttled second
+        // connection that alone can eat the whole
+        // 25s switch window before any frame
+        // exists (rw_timeout only bounds gaps).
+        // 2MiB / 3s still finds tracks in MP4/MKV/
+        // TS/HLS headers; fps comes from
+        // avg/r_frame_rate + codecpar fallbacks.
+        av_dict_set(&opts, "probesize", "2097152", 0);
+        av_dict_set(&opts, "analyzeduration",
+                    "3000000", 0);
+        // Ladder budget inside the 22s first-frame
+        // deadline: 10s full headers (KS default),
+        // then 6s + 6s fallbacks. The old 3x15s
+        // ladder outlived the 25s switch timeout,
+        // so it never surfaced an error at all.
+        av_dict_set(&opts, "rw_timeout",
+                    attempt == 0 ? "10000000" : "6000000",
+                    0);
+        // Whitelist must cover nested protocols
+        // (HLS segments/keys, async/cache/httpproxy
+        // wrappers); KSPlayer leaves it unset for
+        // exactly this reason. Ours omitted them,
+        // so a wrapped/segmented https source could
+        // stall or fail where mpv/VLC played.
         av_dict_set(&opts, "protocol_whitelist",
-                    "file,http,https,tcp,tls,crypto,data", 0);
+                    "file,http,https,tcp,tls,crypto,data,"
+                    "async,cache,httpproxy,udp,rtp", 0);
         if (attempt == 2)
             av_dict_set(&opts, "tls_verify", "0", 0);
         ret = avformat_open_input(&_fmt, path.UTF8String,
@@ -893,10 +1039,20 @@ static int PBVRInterrupt(void *opaque) {
             @"VR管线打不开地址（%s），已回退原内核", buf]];
         [self cleanupFFmpeg]; return;
     }
+    [self setStage:@"probe"];
     if (avformat_find_stream_info(_fmt, NULL) < 0) {
         [self fail:@"VR管线读不到流信息，已回退原内核"];
         [self cleanupFFmpeg]; return;
     }
+    // Absolute-PTS containers (TS/HLS start_time
+    // often 3600s+): normalise every PTS compared
+    // against the relative clock by this offset.
+    // Without it demuxPTS-clock was ~3600s, the
+    // hard backpressure bound slept forever, and
+    // no frame ever vended.
+    _startTimeOffset = _fmt->start_time != AV_NOPTS_VALUE
+        ? (double)_fmt->start_time / AV_TIME_BASE : 0;
+    [self setStage:@"streams"];
     _duration = _fmt->duration > 0
         ? (double)_fmt->duration / AV_TIME_BASE : 0;
     _videoStream = av_find_best_stream(_fmt, AVMEDIA_TYPE_VIDEO,
@@ -1001,8 +1157,21 @@ static int PBVRInterrupt(void *opaque) {
 
 - (void)doSeek:(double)seconds {
     if (!_fmt) return;
-    int64_t ts = (int64_t)(seconds * AV_TIME_BASE);
-    av_seek_frame(_fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
+    // Seek target is an absolute PTS: relative
+    // position + container start_time. Seeking to
+    // the bare relative value in a start_time=3600
+    // container lands at the beginning, and the
+    // landing check in decodeLoop then has to
+    // recover. Return value was ignored, so a
+    // failed range seek was indistinguishable
+    // from a slow network in the log.
+    int64_t ts = (int64_t)((seconds + _startTimeOffset)
+                           * AV_TIME_BASE);
+    int seekRet = av_seek_frame(_fmt, -1, ts,
+                                AVSEEK_FLAG_BACKWARD);
+    NSLog(@"[PBVR] seek to %.1fs offset=%.1f ret=%d",
+          seconds, _startTimeOffset, seekRet);
+    [self setStage:seekRet < 0 ? @"seek-failed" : @"seek"];
     if (_vctx) avcodec_flush_buffers(_vctx);
     if (_actx) avcodec_flush_buffers(_actx);
     [_lock lock];
@@ -1040,7 +1209,13 @@ static int PBVRInterrupt(void *opaque) {
                 ? aswitch : -1;
             seek = [self currentTime];
         }
-        if (seek >= 0) { [self doSeek:seek]; nodePlaying = atomic_load(&_playing); }
+        if (seek >= 0) {
+            _seekVerifyTarget = seek > 1 ? seek : -1;
+            _seekRetries = 0;
+            _seekVerified = seek <= 1;
+            [self doSeek:seek];
+            nodePlaying = atomic_load(&_playing);
+        }
         // Presentation-tier policy: post-decode
         // thinning in handleVideoFrame only. Decoder
         // skip_frame=AVDISCARD_NONREF is deliberately
@@ -1153,14 +1328,27 @@ static int PBVRInterrupt(void *opaque) {
             // queue is empty (lag-drop) or packets are
             // being discarded (decoder EAGAIN). Without
             // it, scheduled audio PCM grew unbounded.
+            // Never backpressure before the first
+            // frame: the clock cannot advance until
+            // demux schedules audio, and a seek that
+            // landed behind the clock needs demux to
+            // run faster than realtime to catch up.
+            // Pacing it to the audio clock made
+            // first-frame latency ~= startAt seconds
+            // (24s in the 2026-12-30 log). KSPlayer
+            // demuxes into expanding packet queues
+            // independently of presentation.
             if ([PBVRFFmpegPlayer
                     shouldBackpressureDemuxPTS:_lastDemuxPTS
-                                         clock:clock] ||
-                (_hasAudioClock && audioAhead > 2.0)) {
+                                         clock:clock
+                                hasVideoOutput:_hasVideoOutput] ||
+                (_hasVideoOutput && _hasAudioClock &&
+                 audioAhead > 2.0)) {
                 [NSThread sleepForTimeInterval:0.005];
                 continue;
             }
-            if ((queued >= [self queueCap] ||
+            if (_hasVideoOutput &&
+                (queued >= [self queueCap] ||
                  videoAhead > 0.25) &&
                 audioAhead > 0.25) {
                 // 1ms poll: 5ms sleep quantised decode
@@ -1171,6 +1359,23 @@ static int PBVRInterrupt(void *opaque) {
             }
         }
         int ret = av_read_frame(_fmt, pkt);
+        if (ret < 0 && !_hasVideoOutput &&
+            _loadStartedAt > 0 &&
+            ([NSDate timeIntervalSinceReferenceDate]
+                    - _loadStartedAt > 45 ||
+             ([NSDate timeIntervalSinceReferenceDate]
+                    - _loadStartedAt > 22 &&
+              atomic_load(&_packetsRead) == 0))) {
+            // Interrupt deadline hit while reading:
+            // fail with the stage named instead of
+            // retrying into the switch timeout.
+            char buf[128];
+            av_strerror(ret, buf, sizeof(buf));
+            [self fail:[NSString stringWithFormat:
+                @"VR管线首帧超时（%s），已回退原内核", buf]];
+            av_packet_unref(pkt);
+            break;
+        }
         if (ret < 0) {
             if (ret != AVERROR_EOF) {
                 // Was silently retried forever: decoded0
@@ -1204,14 +1409,57 @@ static int PBVRInterrupt(void *opaque) {
         }
         _readErrorStreak = 0;
         atomic_fetch_add(&_bytesRead, pkt->size);
+        atomic_fetch_add(&_packetsRead, 1);
         atomic_store(&_buffering, false);
         if (pkt->pts != AV_NOPTS_VALUE &&
             pkt->stream_index >= 0 &&
             (unsigned)pkt->stream_index < _fmt->nb_streams) {
-            double pktPTS = pkt->pts * av_q2d(
-                _fmt->streams[pkt->stream_index]->time_base);
+            double pktPTS = [PBVRFFmpegPlayer
+                normalizedPTS:pkt->pts * av_q2d(
+                    _fmt->streams[pkt->stream_index]
+                        ->time_base)
+                       offset:_startTimeOffset];
             if (pktPTS > _lastDemuxPTS)
                 _lastDemuxPTS = pktPTS;
+            if (!_seekVerified) {
+                _seekVerified = YES;
+                int action = [PBVRFFmpegPlayer
+                    seekLandingActionForPTS:pktPTS
+                                     target:_seekVerifyTarget
+                                    retries:_seekRetries];
+                NSLog(@"[PBVR] seek landing pts=%.1f "
+                      @"target=%.1f action=%d",
+                      pktPTS, _seekVerifyTarget, action);
+                if (action == 1) {
+                    // Landed far behind (range seek
+                    // refused/ignored): retry once,
+                    // now on a warm persistent
+                    // connection, then re-verify.
+                    _seekRetries++;
+                    _seekVerified = NO;
+                    av_packet_unref(pkt);
+                    [self doSeek:_seekVerifyTarget];
+                    continue;
+                }
+                if (action == 2) {
+                    // Still far behind: play from
+                    // where we landed. Rebasing the
+                    // clock vends a frame now;
+                    // lag-dropping until content
+                    // caught the old clock in
+                    // realtime was the 25s timeout.
+                    [_lock lock];
+                    long long scheduled = _scheduledFrames;
+                    [_lock unlock];
+                    _clockBasePTS = pktPTS
+                        - (double)scheduled / 48000.0;
+                    _pausedClock = pktPTS;
+                    _wallStart = [NSDate
+                        timeIntervalSinceReferenceDate];
+                    _lastDemuxPTS = pktPTS;
+                    [self setStage:@"seek-rebased"];
+                }
+            }
         }
         if (pkt->stream_index == _videoStream) {
             [self decodePacket:pkt context:_vctx
@@ -1284,7 +1532,10 @@ static int PBVRInterrupt(void *opaque) {
     int64_t ts = frame->best_effort_timestamp;
     if (ts == AV_NOPTS_VALUE) ts = frame->pts;
     if (ts == AV_NOPTS_VALUE) return [self currentTime];
-    return ts * av_q2d(_fmt->streams[index]->time_base);
+    return [PBVRFFmpegPlayer
+        normalizedPTS:ts * av_q2d(
+            _fmt->streams[index]->time_base)
+               offset:_startTimeOffset];
 }
 
 static NSString *PBVRFourCC(OSType type) {
@@ -1495,7 +1746,15 @@ static int PBVRDepthForOSType(OSType type) {
     // playing every frame late in slow motion.
     double lag = [self currentTime] - pts;
     BOOL playing = atomic_load(&_playing);
-    if (playing && lag > 0.6) {
+    // Never lag-drop before the first frame is out:
+    // a seek landing at an earlier keyframe (long
+    // GOP) or a refused range seek then dropped
+    // every frame while audio-clock backpressure
+    // paced demux to realtime, so hasVideoOutput
+    // stayed false for ~startAt seconds and the
+    // switch timed out. Vend the landing frame;
+    // catch-up dropping applies from frame two.
+    if (playing && _hasVideoOutput && lag > 0.6) {
         if (!_catchupSkip && _vctx) {
             _catchupSkip = YES;
             _vctx->skip_frame = AVDISCARD_NONREF;
@@ -1577,6 +1836,7 @@ static int PBVRDepthForOSType(OSType type) {
         atomic_fetch_add(&_framesDropped, 1);
     }
     [_lock unlock];
+    if (!_hasVideoOutput) [self setStage:@"first-frame"];
     _hasVideoOutput = YES;
     _videoWidth = frame->width;
     _videoHeight = frame->height;

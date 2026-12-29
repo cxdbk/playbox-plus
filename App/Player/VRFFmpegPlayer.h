@@ -43,6 +43,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) double frameRate;
 @property (nonatomic, readonly, nullable) NSString *codecName;
 @property (nonatomic, readonly) long long bytesRead;
+@property (nonatomic, readonly) long long packetsRead;
+/// Open/probe/seek/decode stage + counters, for the
+/// exportable app log. The [PBVR] NSLogs never reach
+/// the exported log, so a pre-first-frame stall used
+/// to report only "timeout no frame" with no stage
+/// (2026-12-30 log: load https startAt=5s/24s, then
+/// 25s of silence). KSPlayer/rPlayer track the same
+/// split as openTime/findTime/readyTime.
+@property (nonatomic, readonly) NSString *diagnosticText;
 @property (nonatomic, readonly) long long framesDecoded;
 /// Frames thinned away before enqueue (presentation-tier
 /// thinning + queue overflow), for diagnostics.
@@ -125,6 +134,35 @@ NS_ASSUME_NONNULL_BEGIN
 /// video-queue state (bounds scheduled-audio growth).
 + (BOOL)shouldBackpressureDemuxPTS:(double)demuxPTS
                              clock:(double)clock;
+/// Same bound, but never before the first frame is
+/// out: pre-output backpressure deadlocks when the
+/// clock is frozen (no audio scheduled yet) or the
+/// seek landed behind the clock — demux sleeps
+/// waiting for a clock that only demux can advance,
+/// and the switch times out with no frame. KSPlayer
+/// demuxes into expanding packet queues on its own
+/// thread; presentation never gates first frame.
++ (BOOL)shouldBackpressureDemuxPTS:(double)demuxPTS
+                             clock:(double)clock
+                    hasVideoOutput:(BOOL)hasVideoOutput;
+/// Container start_time offset: stream PTS are
+/// absolute (TS/HLS often start at 3600s+), while
+/// startAt/clock/UI positions are relative. Every
+/// PTS the pipeline compares against the clock must
+/// be normalised by this offset first.
++ (double)normalizedPTS:(double)pts offset:(double)offset;
+/// Seek-landing verdict for the first packet after
+/// a startAt seek: 0 = landed near target, 1 =
+/// landed far behind, retry the seek once (range
+/// request may succeed warm / on a persistent
+/// connection), 2 = still far behind, rebase the
+/// clock to the landing PTS instead of lag-dropping
+/// every frame until content catches the clock in
+/// realtime (startAt=24s then needs ~24s to vend a
+/// frame — the 25s timeout in the 2026-12-30 log).
++ (int)seekLandingActionForPTS:(double)pts
+                        target:(double)target
+                       retries:(int)retries;
 /// Presentation thinning: drop a decoded frame that lands
 /// well inside the previous kept frame's display interval.
 + (BOOL)shouldDropFrameWithPTS:(double)pts

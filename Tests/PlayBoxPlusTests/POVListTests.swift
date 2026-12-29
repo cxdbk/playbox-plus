@@ -269,6 +269,25 @@ final class POVMagnetTests: XCTestCase {
             "ed2k://|file|..."))
         XCTAssertTrue(script.contains("loginHint"))
         XCTAssertTrue(script.contains("secureHint"))
+        // 2026-12-30 waited=50s loop: secureHint
+        // was a bare 安全会话 substring over the
+        // whole innerHTML (always true), so native
+        // reloaded 3s after every copy tap and
+        // killed the in-flight request. Only
+        // visible failure phrases may set it.
+        XCTAssertFalse(script.contains(
+            "indexOf('安全会话') >= 0"))
+        XCTAssertTrue(script.contains("安全会话未建立"))
+        XCTAssertTrue(script.contains("innerText"))
+        // Reload/click policy bounds.
+        XCTAssertEqual(
+            LTXVerifiedPage.maxSessionReloads, 1)
+        XCTAssertGreaterThanOrEqual(
+            LTXVerifiedPage.secureReloadGrace, 10)
+        XCTAssertGreaterThanOrEqual(
+            LTXVerifiedPage.reclickInterval, 15)
+        XCTAssertLessThanOrEqual(
+            LTXVerifiedPage.maxCopyClicks, 3)
         XCTAssertTrue(script.contains("hasCopyButton"))
     }
 

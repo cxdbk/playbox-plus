@@ -2030,8 +2030,7 @@ extension SourceManageView {
                             toast = .warn("配置里没有可用源")
                             return
                         }
-                        store.sources.append(
-                            contentsOf: imported)
+                        store.addImported(imported)
                         toast = .ok(
                             "已从文件导入 \(imported.count) 个源")
                     } catch {
@@ -2060,7 +2059,7 @@ extension SourceManageView {
                     toast = .warn("配置里没有可用源")
                     importing = false; return
                 }
-                store.sources.append(contentsOf: imported)
+                store.addImported(imported)
                 toast = .ok("已导入 \(imported.count) 个源")
                 importURL = ""
             } catch {

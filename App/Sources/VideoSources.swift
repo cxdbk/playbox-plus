@@ -190,6 +190,115 @@ struct SourceCategory: Identifiable, Equatable, Sendable {
 final class VideoSourceStore: ObservableObject {
     static let shared = VideoSourceStore()
     private static let key = "pb-video-sources-v1"
+    private static let deletedKey =
+        "pb-deleted-sources-v1"
+
+    // MARK: - Deleted-source tombstones
+    //
+    // 2026-12-30 device report: 看不了的源清掉又回来.
+    // Three resurrection paths existed and none of
+    // them remembered a user deletion:
+    // 1. preset seed blocks re-inserted a preset
+    //    whenever a NEW seed flag shipped (Jable
+    //    restore v1.8.183 re-seeded a source the
+    //    audit had purged);
+    // 2. the admin merge recreated any remote
+    //    source missing locally, so deleting a
+    //    backend-managed source (LTX/JavDB) lasted
+    //    only until the next launch;
+    // 3. deleting every source persisted an empty
+    //    list, which init read as "fresh install"
+    //    and restored all presets.
+    // A deletion now records tombstone identity
+    // keys; seeds and the admin merge skip anything
+    // tombstoned, and only an explicit user re-add
+    // (add / config import) clears the tombstone.
+    nonisolated static func tombstoneKeys(
+        name: String, apiBase: String, kind: String,
+        remoteID: String = "") -> Set<String> {
+        var keys: Set<String> = []
+        let host = URL(string: apiBase)?.host?
+            .lowercased() ?? ""
+        let bareHost = host.hasPrefix("www.")
+            ? String(host.dropFirst(4)) : host
+        let cleanName = name.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        if !bareHost.isEmpty {
+            // No host-only key: two sources can share
+            // a host (custom + preset), and deleting
+            // one must not tombstone the other.
+            if !cleanName.isEmpty {
+                keys.insert(
+                    "name:\(cleanName)|host:\(bareHost)")
+            }
+            if !kind.isEmpty {
+                keys.insert(
+                    "kind:\(kind.lowercased())"
+                    + "|host:\(bareHost)")
+            }
+        } else if !cleanName.isEmpty {
+            keys.insert("name:\(cleanName)")
+        }
+        if !remoteID.isEmpty {
+            keys.insert("remote:\(remoteID)")
+        }
+        return keys
+    }
+
+    nonisolated static func tombstoneKeys(
+        for source: VideoSource) -> Set<String> {
+        tombstoneKeys(name: source.name,
+                      apiBase: source.apiBase,
+                      kind: source.kind)
+    }
+
+    nonisolated static func isTombstoned(
+        name: String, apiBase: String, kind: String,
+        remoteID: String = "",
+        deletedKeys: Set<String>) -> Bool {
+        !tombstoneKeys(name: name, apiBase: apiBase,
+                       kind: kind, remoteID: remoteID)
+            .isDisjoint(with: deletedKeys)
+    }
+
+    nonisolated static func deletedSourceKeys()
+        -> Set<String> {
+        Set(UserDefaults.standard.stringArray(
+            forKey: deletedKey) ?? [])
+    }
+
+    private static func saveDeletedSourceKeys(
+        _ keys: Set<String>) {
+        UserDefaults.standard.set(
+            Array(keys).sorted(), forKey: deletedKey)
+    }
+
+    static func recordDeleted(_ removed: [VideoSource]) {
+        guard !removed.isEmpty else { return }
+        var keys = deletedSourceKeys()
+        for source in removed {
+            keys.formUnion(tombstoneKeys(for: source))
+        }
+        saveDeletedSourceKeys(keys)
+        AppLog.log(
+            "sources deleted, tombstoned: "
+            + removed.map(\.name).joined(separator: ","),
+            category: "sources")
+    }
+
+    /// Explicit user re-add wins over the tombstone.
+    static func clearTombstones(
+        for added: [VideoSource]) {
+        guard !added.isEmpty else { return }
+        var keys = deletedSourceKeys()
+        let before = keys.count
+        for source in added {
+            keys.subtract(tombstoneKeys(for: source))
+        }
+        if keys.count != before {
+            saveDeletedSourceKeys(keys)
+        }
+    }
 
     @Published var sources: [VideoSource] {
         didSet { persist() }
@@ -213,10 +322,15 @@ final class VideoSourceStore: ObservableObject {
             ])
             return
         }
+        // A stored list is authoritative even when
+        // empty: deleting every source used to read
+        // as "fresh install" and restore all presets
+        // on the next launch (2026-12-30 report).
+        // Only a missing/corrupt store seeds presets.
         if let data = UserDefaults.standard.data(forKey: Self.key),
            let decoded = try? JSONDecoder()
-               .decode([VideoSource].self, from: data),
-           !decoded.isEmpty {
+               .decode([VideoSource].self, from: data) {
+            let deletedKeys = Self.deletedSourceKeys()
             // v1.8.39: drop the removed preset resource
             // stations and the hongguo SDK source from
             // existing installs; keep user-added sources.
@@ -235,13 +349,22 @@ final class VideoSourceStore: ObservableObject {
                   && ["采集源1", "采集源3", "GetAV",
                       "INSAV", "MRDS", "HDDJ",
                       "Perverzija", "SupJav",
-                      "ONE", "TXVlog"]
+                      "ONE", "TXVlog", "Jable"]
                       .contains(source.name))
                     && source.kind != "hongguo"
                     && source.name != "红果短剧"
                     && !removedHosts.contains {
                         source.apiBase.contains($0)
                     }
+                    // User-deleted sources stay deleted
+                    // even if a stale copy is still in
+                    // the stored list (e.g. an admin
+                    // merge from before tombstones).
+                    && !Self.isTombstoned(
+                        name: source.name,
+                        apiBase: source.apiBase,
+                        kind: source.kind,
+                        deletedKeys: deletedKeys)
             }
             // v1.8.41: seed presets incl. ONE slot
             // once into existing installs (user deletions
@@ -260,23 +383,6 @@ final class VideoSourceStore: ObservableObject {
                     seeded.append(preset)
                 }
             }
-            // v1.8.47: SupJav rechecked reachable; upgrade
-            // the existing disabled slot in place once.
-            if !UserDefaults.standard.bool(
-                forKey: "pb-supjav-v1847") {
-                UserDefaults.standard.set(
-                    true, forKey: "pb-supjav-v1847")
-                if let idx = seeded.firstIndex(where: {
-                    $0.name == "SupJav" && $0.preset
-                }), let preset = Self.presets.first(where: {
-                    $0.name == "SupJav"
-                }) {
-                    seeded[idx].apiBase = preset.apiBase
-                    seeded[idx].enabled = true
-                    seeded[idx].kind = preset.kind
-                    seeded[idx].note = preset.note
-                }
-            }
             // v1.8.51: seed Huangguo preset once.
             if !UserDefaults.standard.bool(
                 forKey: "pb-huangguo-v1851") {
@@ -290,35 +396,12 @@ final class VideoSourceStore: ObservableObject {
                     }
                 }
             }
-            // v1.8.52: seed Jable preset once. Its
-            // config is embedded locally (categories /
-            // search / play rules in JableClient), so it
-            // does not depend on the remote config repo.
-            // v1.8.183: Jable restored as a preset at
-            // the user's request after the 2026-12-29
-            // audit removed it (challenge wall) — new
-            // seed key, because installs that had the
-            // preset purged already carry the v1852
-            // flag and would never re-seed. Insert
-            // ahead of LTX so restored installs match
-            // the fresh-install preset order.
-            if !UserDefaults.standard.bool(
-                forKey: "pb-jable-restore-v18183") {
-                UserDefaults.standard.set(
-                    true, forKey: "pb-jable-restore-v18183")
-                if !seeded.contains(where: {
-                    $0.name == "Jable" }) {
-                    if let preset = Self.presets.first(
-                        where: { $0.name == "Jable" }) {
-                        if let idx = seeded.firstIndex(
-                            where: { $0.kind == "ltx" }) {
-                            seeded.insert(preset, at: idx)
-                        } else {
-                            seeded.append(preset)
-                        }
-                    }
-                }
-            }
+            // Jable: removed as a preset again
+            // 2026-12-30 (challenge wall, 看不了）;
+            // the v1.8.183 restore seed is gone and
+            // the purge above drops existing preset
+            // copies. JableClient stays for a
+            // user-added copy.
             // JaponX seed (user-requested 2026-12-29):
             // insert ahead of LTX so existing installs
             // match the fresh-install preset order.
@@ -361,28 +444,15 @@ final class VideoSourceStore: ObservableObject {
                     seeded.append(preset)
                 }
             }
-            // v1.8.131: ONE interface domains recovered
-            // from the original IPA (api.* pool, all
-            // live-checked 2026-12-28); fill the empty
-            // ONE slot once, token stays user-filled.
-            if !UserDefaults.standard.bool(
-                forKey: "pb-one-v18131") {
-                UserDefaults.standard.set(
-                    true, forKey: "pb-one-v18131")
-                if let idx = seeded.firstIndex(where: {
-                    $0.kind == "one" && $0.preset
-                }) {
-                    if seeded[idx].apiBase.isEmpty {
-                        seeded[idx].apiBase =
-                            TokenAPIClient.oneAPIBases[0]
-                    }
-                    seeded[idx].enabled = true
-                    seeded[idx].note =
-                        "接口域名已预置，填 token 即可（源管理）"
-                } else if let preset = Self.presets
-                    .first(where: { $0.kind == "one" }) {
-                    seeded.append(preset)
-                }
+            // Final tombstone sweep: no seed block
+            // above (or added later with a fresh flag)
+            // may resurrect a user-deleted source.
+            seeded.removeAll { source in
+                Self.isTombstoned(
+                    name: source.name,
+                    apiBase: source.apiBase,
+                    kind: source.kind,
+                    deletedKeys: deletedKeys)
             }
             _sources = Published(initialValue: seeded)
             // Persist migrations/seeds immediately:
@@ -424,16 +494,12 @@ final class VideoSourceStore: ObservableObject {
             name: "采集源2",
             apiBase: "https://360zy.com/api.php/provide/vod/",
             enabled: true, preset: true),
-        // Jable restored v1.8.183 at the user's
-        // request (removed in the 2026-12-29 audit
-        // for its challenge wall; client was kept).
-        // Embedded XPath config in JableClient; if
-        // the wall bites again, 源管理 → 过验证.
-        VideoSource(
-            name: "Jable",
-            apiBase: "https://jable.tv",
-            enabled: true, preset: true, kind: "jable",
-            note: "被验证拦截时到源管理过验证后重试"),
+        // Jable: NOT a preset (2026-12-29 audit
+        // challenge wall; briefly restored v1.8.183,
+        // removed again 2026-12-30 — 看不了的源清掉
+        // 又回来）. JableClient stays for user-added
+        // copies; the init purge drops preset copies
+        // and tombstones keep deleted ones deleted.
         // JaponX (user-requested 2026-12-29, live-
         // checked same day): embedded-JSON catalog,
         // 主观视角 (tag 285) is the default category;
@@ -560,7 +626,7 @@ final class VideoSourceStore: ObservableObject {
         // sources (.md5 -> sibling index.js, .js -> JS
         // spider, .py -> server-executed spider).
         if let spider = SpiderSources.normalize(trimmed) {
-            sources.append(VideoSource(
+            let added = VideoSource(
                 name: name.isEmpty
                     ? (spider.kind == "py"
                         ? "py 源" : "JS 源") : name,
@@ -568,13 +634,24 @@ final class VideoSourceStore: ObservableObject {
                 kind: spider.kind,
                 note: spider.kind == "py"
                     ? "py 源在服务器后台执行"
-                    : "JS 源本地运行，首次加载下载脚本"))
+                    : "JS 源本地运行，首次加载下载脚本")
+            Self.clearTombstones(for: [added])
+            sources.append(added)
             return
         }
-        sources.append(VideoSource(
+        let added = VideoSource(
             name: name.isEmpty ? "自定义源" : name,
             apiBase: trimmed,
-            enabled: true))
+            enabled: true)
+        Self.clearTombstones(for: [added])
+        sources.append(added)
+    }
+
+    /// Config import is an explicit user re-add:
+    /// it clears tombstones for what it brings in.
+    func addImported(_ imported: [VideoSource]) {
+        Self.clearTombstones(for: imported)
+        sources.append(contentsOf: imported)
     }
 
     func move(from: IndexSet, to: Int) {
@@ -582,6 +659,14 @@ final class VideoSourceStore: ObservableObject {
     }
 
     func delete(at offsets: IndexSet) {
+        // Tombstone first: seeds / admin merge must
+        // not bring a deleted source back on the
+        // next launch (2026-12-30 report).
+        let removed = offsets.compactMap {
+            sources.indices.contains($0)
+                ? sources[$0] : nil
+        }
+        Self.recordDeleted(removed)
         sources.remove(atOffsets: offsets)
     }
 
@@ -707,6 +792,16 @@ final class VideoSourceStore: ObservableObject {
                 name: site.name, apiBase: apiBase,
                 enabled: true, kind: "js",
                 note: "CatPaw 站源（\(source.name)）")
+            // A deleted bundle child stays deleted;
+            // re-expanding the parent must not
+            // resurrect it.
+            if Self.isTombstoned(
+                name: child.name,
+                apiBase: child.apiBase,
+                kind: child.kind,
+                deletedKeys: Self.deletedSourceKeys()) {
+                continue
+            }
             sources.append(child)
             if firstChild == nil { firstChild = child }
         }

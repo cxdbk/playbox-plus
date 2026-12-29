@@ -75,6 +75,32 @@ enum SiteCookieStore {
 
     static func clear(host: String) {
         KeychainStore.set(nil, forKey: key(host: host))
+        UserDefaults.standard.removeObject(
+            forKey: loginMarkerKey(host: host))
+    }
+
+    /// Login-saved marker (JaponX, 2026-12-29):
+    /// anonymous session cookies are absorbed into
+    /// the saved header by normal page fetches, so
+    /// hasSaved alone cannot prove the user ever
+    /// logged in. The marker is set only when the
+    /// user saves from the in-app login page; the
+    /// cookie itself still lives in the Keychain.
+    /// Expiry is not detectable locally — status
+    /// text says re-login if VIP playback refuses.
+    static func loginMarkerKey(host: String) -> String {
+        "pb-site-login-saved-\(host.lowercased())"
+    }
+
+    static func markLoginSaved(host: String) {
+        UserDefaults.standard.set(
+            true, forKey: loginMarkerKey(host: host))
+    }
+
+    static func hasLoginSaved(host: String) -> Bool {
+        hasSaved(host: host)
+            && UserDefaults.standard.bool(
+                forKey: loginMarkerKey(host: host))
     }
 
     /// Build a Cookie header from web-view cookies whose

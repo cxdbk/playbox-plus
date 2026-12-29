@@ -10,7 +10,15 @@ import Foundation
 /// type,poster,subtitle,…}}; free items return an
 /// HLS src anonymously, VIP items answer
 /// "Please log in first" — surfaced honestly, never
-/// faked. 主观视角 is tag 285 (主観, 208 items at
+/// faked. Login (2026-12-29, user request): 源管理
+/// → JaponX → 登录 opens the site in-app, the user
+/// logs in with their own account (no built-in
+/// account, no paywall bypass), cookies save to
+/// the Keychain via SiteCookieStore and ride page
+/// fetches (SourceClients.fetchText) plus the play
+/// POST below; VIP playback then follows whatever
+/// the account is entitled to. 主观视角 is tag 285
+/// (主観, 208 items at
 /// check time, mostly VIP) and is the first/default
 /// category at the user's request.
 enum JaponXClient {
@@ -164,6 +172,52 @@ enum JaponXClient {
         }
         let playURL = base.appendingPathComponent(
             "frontend/play/\(id)")
+        // Login cookie rides the play POST too: the
+        // watch-page fetch above absorbed any rotated
+        // session into the Keychain header, and
+        // fetchText disabled shared cookie handling
+        // when a saved header exists, so without this
+        // the POST went out anonymous and VIP items
+        // refused even after in-app login.
+        let cookie = base.host.flatMap {
+            SiteCookieStore.savedHeader(host: $0)
+        }
+        let req = try makePlayRequest(
+            playURL: playURL, watchURL: watchURL,
+            csrf: csrf, type: type, cookie: cookie)
+        let (data, response) = try await URLSession
+            .shared.data(for: req)
+        if let http = response as? HTTPURLResponse,
+           let host = base.host {
+            let fields = http.allHeaderFields
+                .reduce(into: [String: String]()) {
+                    out, pair in
+                    if let key = pair.key as? String,
+                       let value = pair.value
+                           as? String {
+                        out[key] = value
+                    }
+                }
+            SiteCookieStore.absorbResponseCookies(
+                HTTPCookie.cookies(
+                    withResponseHeaderFields: fields,
+                    for: playURL),
+                host: host)
+        }
+        let status = (response as? HTTPURLResponse)?
+            .statusCode ?? 0
+        return try parsePlayResponse(data: data,
+                                     status: status)
+    }
+
+    /// Play POST exactly like the site player, with
+    /// the saved login cookie when present.
+    /// Fixture-tested (header wiring only; no cookie
+    /// value is ever logged).
+    static func makePlayRequest(
+        playURL: URL, watchURL: URL, csrf: String,
+        type: Int, cookie: String?) throws
+        -> URLRequest {
         var req = URLRequest(url: playURL)
         req.httpMethod = "POST"
         req.timeoutInterval = 20
@@ -175,20 +229,18 @@ enum JaponXClient {
                      forHTTPHeaderField: "X-CSRF-TOKEN")
         req.setValue(watchURL.absoluteString,
                      forHTTPHeaderField: "Referer")
-        req.setValue(
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 "
-            + "like Mac OS X) AppleWebKit/605.1.15 "
-            + "(KHTML, like Gecko) Version/16.0 "
-            + "Mobile/15E148 Safari/604.1",
-            forHTTPHeaderField: "User-Agent")
+        // Same UA the login page earned the cookie
+        // with (SiteVerificationView uses browserUA).
+        req.setValue(SiteCookieStore.browserUA,
+                     forHTTPHeaderField: "User-Agent")
+        if let cookie, !cookie.isEmpty {
+            req.httpShouldHandleCookies = false
+            req.setValue(cookie,
+                         forHTTPHeaderField: "Cookie")
+        }
         req.httpBody = try JSONSerialization.data(
             withJSONObject: ["type": type])
-        let (data, response) = try await URLSession
-            .shared.data(for: req)
-        let status = (response as? HTTPURLResponse)?
-            .statusCode ?? 0
-        return try parsePlayResponse(data: data,
-                                     status: status)
+        return req
     }
 
     /// {code,msg,data:{src,…}} -> stream URL, with
@@ -222,13 +274,17 @@ enum JaponXClient {
         if lower.contains("log in")
             || lower.contains("login")
             || code == -1 || code == 401 {
-            return "JaponX 这部是 VIP 片，未登录取不到"
-                + "播放地址（免费观看分类里的可直接播）"
+            return "JaponX 这部是 VIP 片：到源管理点"
+                + " JaponX「登录」，用自己的账号登录"
+                + "后重试；已登录还提示，说明账号没"
+                + "有 VIP 权限或登录已过期，重新登录"
+                + "试试（免费观看分类里的可直接播）"
         }
         if lower.contains("upgrade")
             || lower.contains("vip")
             || lower.contains("membership") {
             return "JaponX 这部需要 VIP 会员才能播放"
+                + "（已登录的账号权限不足）"
         }
         if code == 419 {
             return "JaponX 会话过期，重新点播放重试"

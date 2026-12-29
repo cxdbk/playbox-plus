@@ -112,7 +112,7 @@ struct SiteVerificationView: View {
             hostIndex += 1
             attempt += 1
             loadState = .loading
-            saved = SiteCookieStore.hasSaved(host: host)
+            saved = hasSavedForSource
             toast = .warn(
                 "\(reason)，自动换域名 \(host)")
         } else {
@@ -127,13 +127,38 @@ struct SiteVerificationView: View {
         attempt += 1
         pageClass = nil
         loadState = .loading
-        saved = SiteCookieStore.hasSaved(host: host)
+        saved = hasSavedForSource
     }
 
     // Split out of body (CI #139): the inline
     // concatenation made the whole body expression
     // too complex for the type checker.
+    private var isLoginSource: Bool {
+        source.kind == "japonx"
+    }
+
+    /// JaponX saved state means a login save, not
+    /// just an absorbed anonymous session cookie.
+    private var hasSavedForSource: Bool {
+        isLoginSource
+            ? SiteCookieStore.hasLoginSaved(host: host)
+            : SiteCookieStore.hasSaved(host: host)
+    }
+
     private var headerMessage: String {
+        if isLoginSource {
+            // No verified /login route (SPA shell):
+            // open the site itself and let the user
+            // tap its own 登录 entry — never guess a
+            // login URL, never prefill an account.
+            return "在下方网页里点站点自己的「登录」，"
+                + "用自己的账号登录（没有账号先注册，"
+                + "如有年龄确认先点确认）。登录完成、"
+                + "回到正常页面后点「保存登录 cookie」。"
+                + "之后 JaponX 列表、详情和取流都会带"
+                + "这份 cookie（存钥匙串，不回显），"
+                + "VIP 片按你的账号权限播放。"
+        }
         var text = "在下方网页里自己过验证 / 登录，完成后点"
             + "「保存验证 cookie」。之后该源请求会"
             + "复用这份 cookie（存钥匙串，不回显）。"
@@ -184,7 +209,9 @@ struct SiteVerificationView: View {
                 actionRow
             }
             .pbToast($toast)
-            .navigationTitle("\(source.name) 过验证")
+            .navigationTitle(isLoginSource
+                ? "\(source.name) 登录"
+                : "\(source.name) 过验证")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(
@@ -201,8 +228,7 @@ struct SiteVerificationView: View {
                 }
             }
             .onAppear {
-                saved = SiteCookieStore.hasSaved(
-                    host: host)
+                saved = hasSavedForSource
             }
             .task(id: attempt) {
                 // Stuck white screen: no finish event
@@ -343,7 +369,9 @@ struct SiteVerificationView: View {
             } label: {
                 Label(saved
                       ? "已保存，可重新保存"
-                      : "保存验证 cookie",
+                      : (isLoginSource
+                         ? "保存登录 cookie"
+                         : "保存验证 cookie"),
                       systemImage: "key.fill")
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
@@ -497,6 +525,10 @@ struct SiteVerificationView: View {
                         }
                         SiteCookieStore.save(
                             header: header, host: host)
+                        if self.isLoginSource {
+                            SiteCookieStore
+                                .markLoginSaved(host: host)
+                        }
                         // Redirects can land on www./a
                         // mirror: save under the actual
                         // final host too, and point
@@ -509,6 +541,11 @@ struct SiteVerificationView: View {
                             SiteCookieStore.save(
                                 header: header,
                                 host: finalHost)
+                            if self.isLoginSource {
+                                SiteCookieStore
+                                    .markLoginSaved(
+                                        host: finalHost)
+                            }
                             if source.kind == "javdb" {
                                 JavDBClient.workingHost =
                                     finalHost
@@ -518,9 +555,11 @@ struct SiteVerificationView: View {
                         }
                         saved = true
                         PBHaptics.success()
-                        toast = .ok(
-                            "验证 cookie 已保存到钥匙串，"
-                            + "回视频源刷新试试")
+                        toast = .ok(self.isLoginSource
+                            ? "登录 cookie 已保存到钥匙串，"
+                                + "回 JaponX 点 VIP 片试试"
+                            : "验证 cookie 已保存到钥匙串，"
+                                + "回视频源刷新试试")
                         onSaved()
                         done?()
                     }

@@ -319,7 +319,53 @@ final class ReverseSourceTests: XCTestCase {
                 data: vip, status: 200)) { error in
             XCTAssertTrue(error.localizedDescription
                 .contains("VIP"))
+            // Guides to the in-app login entry.
+            XCTAssertTrue(error.localizedDescription
+                .contains("源管理"))
+            XCTAssertTrue(error.localizedDescription
+                .contains("登录"))
         }
+        // Play POST carries the saved login cookie
+        // (fixture value only) + CSRF, same UA as
+        // the login page; anonymous stays cookieless.
+        let play = try JaponXClient.makePlayRequest(
+            playURL: URL(
+                string: "https://japonx.net"
+                    + "/frontend/play/abc123")!,
+            watchURL: URL(
+                string: "https://japonx.net"
+                    + "/watch/abc123")!,
+            csrf: "csrf-fixture", type: 2,
+            cookie: "session=fixture")
+        XCTAssertEqual(play.httpMethod, "POST")
+        XCTAssertEqual(
+            play.value(forHTTPHeaderField: "Cookie"),
+            "session=fixture")
+        XCTAssertFalse(play.httpShouldHandleCookies)
+        XCTAssertEqual(
+            play.value(
+                forHTTPHeaderField: "X-CSRF-TOKEN"),
+            "csrf-fixture")
+        XCTAssertEqual(
+            play.value(forHTTPHeaderField: "User-Agent"),
+            SiteCookieStore.browserUA)
+        let anon = try JaponXClient.makePlayRequest(
+            playURL: URL(
+                string: "https://japonx.net"
+                    + "/frontend/play/abc123")!,
+            watchURL: URL(
+                string: "https://japonx.net"
+                    + "/watch/abc123")!,
+            csrf: "csrf-fixture", type: 1,
+            cookie: nil)
+        XCTAssertNil(
+            anon.value(forHTTPHeaderField: "Cookie"))
+        // Login marker key is per-host, distinct
+        // from the cookie key itself.
+        XCTAssertEqual(
+            SiteCookieStore.loginMarkerKey(
+                host: "JaponX.net"),
+            "pb-site-login-saved-japonx.net")
     }
 }
 

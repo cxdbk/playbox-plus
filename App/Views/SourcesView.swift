@@ -1919,7 +1919,10 @@ private struct JavDBDomainRow: View {
     }
 }
 
-/// 过验证 entry for gated sources (ltx / javdb / jable).
+/// 过验证 entry for gated sources (ltx / javdb /
+/// jable); JaponX gets a 登录 entry instead — its
+/// VIP items need the user's own account session
+/// (2026-12-29), saved to the Keychain the same way.
 private struct SourceVerifyRow: View {
     let source: VideoSource
     let verifyRefresh: Int
@@ -1929,9 +1932,11 @@ private struct SourceVerifyRow: View {
         if isVerifiable {
             HStack(spacing: 8) {
                 Button(action: onVerify) {
-                    Label("过验证",
-                          systemImage:
-                            "shield.lefthalf.filled")
+                    Label(isLoginSource
+                          ? "登录" : "过验证",
+                          systemImage: isLoginSource
+                            ? "person.crop.circle"
+                            : "shield.lefthalf.filled")
                 }
                 .buttonStyle(.pbBordered())
                 .accessibilityIdentifier(
@@ -1941,9 +1946,13 @@ private struct SourceVerifyRow: View {
         }
     }
 
+    private var isLoginSource: Bool {
+        source.kind == "japonx"
+    }
+
     private var isVerifiable: Bool {
         source.kind == "ltx" || source.kind == "javdb"
-            || source.kind == "jable"
+            || source.kind == "jable" || isLoginSource
     }
 
     private var host: String {
@@ -1961,15 +1970,29 @@ private struct SourceVerifyRow: View {
     }
 
     private var hasSavedCookie: Bool {
+        // JaponX: anonymous session cookies are
+        // absorbed by page fetches, so only the
+        // login-saved marker proves a login save.
         verifyRefresh >= 0
-            && SiteCookieStore.hasSaved(host: host)
+            && (isLoginSource
+                ? SiteCookieStore.hasLoginSaved(
+                    host: host)
+                : SiteCookieStore.hasSaved(host: host))
     }
 
     private var statusText: some View {
         let saved = hasSavedCookie
-        let text = saved
-            ? "验证 cookie 已保存（钥匙串）"
-            : "未保存验证 cookie，被拦截时点过验证"
+        let text: String
+        if isLoginSource {
+            text = saved
+                ? "登录 cookie 已保存（钥匙串），"
+                    + "VIP 按账号权限播；过期重新登录"
+                : "未登录，VIP 片点登录用自己账号登录"
+        } else {
+            text = saved
+                ? "验证 cookie 已保存（钥匙串）"
+                : "未保存验证 cookie，被拦截时点过验证"
+        }
         let color: Color = saved ? .green : .orange
         return Text(text)
             .font(.caption2)

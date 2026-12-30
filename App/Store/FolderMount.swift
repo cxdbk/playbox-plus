@@ -1,30 +1,56 @@
 import Foundation
 
-/// 挂载文件夹 — SenPlayer shape (device-proven
-/// there; user installs via TrollStore, so a
-/// signing-identity refusal is ruled out):
+/// 挂载文件夹 — SenPlayer 6.2.3 包内实证
+/// (~/SenPlayer6.2.3.ipa 反汇编 + Info.plist/
+/// entitlements, 2026-12-30):
 ///   Info.plist: LSSupportsOpeningDocumentsInPlace
-///     + UIFileSharingEnabled, both true. No file
-///     entitlement, no public.folder document-type
-///     declaration (neither reference app has one).
-///   Pick: SwiftUI .fileImporter(
+///     + UIFileSharingEnabled, both true. No
+///     public.folder document-type declaration;
+///     per-extension Viewer/Default media entries,
+///     public.video/movie/iso-image Default with
+///     NO CFBundleTypeRole, UTImported only own
+///     subtitle + own movie type. Info.plist also
+///     literally carries the macOS sandbox keys
+///     com.apple.security.files.bookmarks.app-scope
+///     + com.apple.security.files.user-selected.
+///     read-write = true (inert on iOS, mirrored
+///     here for shape parity). Entitlements:
+///     application-identifier/team/iCloud/app-group,
+///     NO file entitlement — in-place grant needs
+///     none.
+///   Pick: page-root ZStack .fileImporter(
 ///     allowedContentTypes: [.folder],
-///     allowsMultipleSelection: false) from the
-///     local page's top-right menu — see
-///     FolderMountView for the entry, the card
-///     grid, and why the importer anchor/binding
-///     are kept structurally stable (the old
-///     点打开无反应 silent close).
-///   Grant: inside the importer completion,
-///     synchronously startAccessing + mint a
-///     minimalBookmark (plain bookmark, then
-///     session-only, as fallbacks). No runloop hop
-///     between the completion and the grant.
-///   Relaunch: resolve the bookmark, startAccessing,
-///     enumerate through NSFileCoordinator.
-/// The folder's security scope stays open while
-/// mounted (balanced on remove) so in-place
-/// playback never loses access mid-stream.
+///     allowsMultipleSelection: false), menu action
+///     sets the Bool synchronously — see
+///     FolderMountView for host/trigger alignment
+///     (the silent-close fix).
+///   Grant: handleMountFolder(_:) synchronously
+///     startAccessing + plain bookmarkData
+///     (options [], keys nil, relativeTo nil),
+///     then stopAccessing; relaunch resolves with
+///     options [] and re-mints plain when stale.
+///     Here: plain first, minimalBookmark only as
+///     fallback, resolve options [], stale re-mint
+///     plain. Deliberate deviation: the scope
+///     stays open while mounted (balanced on
+///     remove) instead of SenPlayer's stop-after-
+///     bookmark + re-resolve per access, so
+///     in-place playback never loses access
+///     mid-stream; listing scans through
+///     NSFileCoordinator in the background.
+/// Honest boundary: if silent-close persists
+/// after the host/trigger alignment, the picker
+/// channel is逐项 identical to SenPlayer's and
+/// the remaining cause is the system refusing
+/// the in-place grant for this install identity
+/// (device log signing diag: provision=false,
+/// appID=missing — SenPlayer's TrollStore install
+/// preserves its App Store application-identifier
+/// entitlement). No app code can mint that grant;
+/// the fix then is install/signing side
+/// (TrollStore install, or sign preserving an
+/// application-identifier entitlement), and the
+/// failureGuidance below says so on device.
 struct MountedFolder: Identifiable, Codable, Equatable {
     let id: UUID
     var name: String
@@ -80,6 +106,9 @@ final class MountedFolderStore: ObservableObject {
         + "文件和文件夹，确认 PlayBox+ 开关打开；"
         + "③若重装/换包后旧挂载失效，先移除旧挂载"
         + "再重新挂载（旧授权绑旧安装）；"
+        + "④若同机 SenPlayer 能挂、PlayBox+ 不能，"
+        + "是安装/签名身份问题（系统不给原地授权），"
+        + "请用巨魔安装本包或换保留签名的包再试；"
         + "新建文件夹也挂不上，把日志里 mount "
         + "fileImporter 那几行发出来判别（silent-close"
         + " 是系统没给授权，failed 带错误码）。"
@@ -135,26 +164,27 @@ final class MountedFolderStore: ObservableObject {
                 + Self.failureGuidance
         }
         // Bookmark is only for relaunch; it never
-        // vetoes a live readable grant. minimal
-        // first (the SenPlayer/rPlayer shape), plain
-        // next, session-only last.
+        // vetoes a live readable grant. Plain
+        // first — SenPlayer's exact mint (options
+        // [], keys nil, relativeTo nil) — then
+        // minimalBookmark, then session-only.
         var bookmark: Data?
-        var bookmarkKind = "minimal"
+        var bookmarkKind = "plain"
         do {
             bookmark = try url.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil)
-        } catch {
-            let minimalError = error.localizedDescription
-            bookmark = try? url.bookmarkData(
                 options: [],
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil)
-            bookmarkKind = bookmark == nil ? "none" : "plain"
+        } catch {
+            let plainError = error.localizedDescription
+            bookmark = try? url.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil)
+            bookmarkKind = bookmark == nil ? "none" : "minimal"
             AppLog.log(
-                "mount bookmark minimal failed ("
-                + minimalError + "), plain "
+                "mount bookmark plain failed ("
+                + plainError + "), minimal "
                 + (bookmark == nil ? "also failed" : "ok"),
                 category: "files", level: .warning)
         }
@@ -466,7 +496,7 @@ final class MountedFolderStore: ObservableObject {
         guard let bookmark = folders[index].bookmark,
               let url = try? URL(
                 resolvingBookmarkData: bookmark,
-                options: [.withoutUI],
+                options: [],
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale)
         else { return false }
@@ -479,7 +509,7 @@ final class MountedFolderStore: ObservableObject {
         if scoped { scopedIDs.insert(folders[index].id) }
         if stale,
            let fresh = try? url.bookmarkData(
-               options: .minimalBookmark,
+               options: [],
                includingResourceValuesForKeys: nil,
                relativeTo: nil) {
             folders[index].bookmark = fresh
@@ -500,7 +530,7 @@ final class MountedFolderStore: ObservableObject {
             var stale = false
             if let url = try? URL(
                 resolvingBookmarkData: bookmark,
-                options: [.withoutUI],
+                options: [],
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale) {
                 return Self.isPickerInboxCopy(url)

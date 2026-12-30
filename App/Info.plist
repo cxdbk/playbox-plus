@@ -291,8 +291,6 @@
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>video</string>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Default</string>
 			<key>LSItemContentTypes</key>
@@ -303,8 +301,6 @@
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>movie</string>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Default</string>
 			<key>LSItemContentTypes</key>
@@ -315,8 +311,6 @@
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>ISO file</string>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Default</string>
 			<key>LSItemContentTypes</key>
@@ -374,6 +368,14 @@
 		<string>processing</string>
 	</array>
 	<key>UIFileSharingEnabled</key>
+	<true/>
+	<!-- SenPlayer 6.2.3 Info.plist carries these two
+	     macOS sandbox keys literally (inert on iOS;
+	     mirrored for mount-shape parity, see
+	     App/Store/FolderMount.swift). -->
+	<key>com.apple.security.files.bookmarks.app-scope</key>
+	<true/>
+	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
 	<key>UILaunchScreen</key>
 	<dict>

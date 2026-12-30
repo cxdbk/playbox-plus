@@ -297,6 +297,136 @@ final class DownloadLandingTests: XCTestCase {
             try Data(contentsOf: old).count, 10)
     }
 
+    /// Original synchronous landing path: staging is
+    /// the first action in didFinishDownloadingTo and
+    /// moves tmp straight to the destination, creating
+    /// the destination folder like 1.3.0 did. Nothing
+    /// (lock/log/scan/probe) may run before this move:
+    /// the daemon tmp is only accessible during the
+    /// callback (真机 tmpSize=-1, moveItem 513).
+    func testStageSynchronouslyToDestination() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-stage-\(UUID().uuidString)",
+                isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let tmp = root.appendingPathComponent("new.tmp")
+        try fm.createDirectory(
+            at: root, withIntermediateDirectories: true)
+        try Data(repeating: 2, count: 50).write(to: tmp)
+        // Destination folder does not exist yet.
+        let dest = root
+            .appendingPathComponent(
+                "Downloads", isDirectory: true)
+            .appendingPathComponent("a.mp4")
+        let staged = DownloadLanding
+            .stageSynchronously(tmp: tmp, destination: dest)
+        XCTAssertEqual(staged, dest)
+        XCTAssertEqual(
+            try Data(contentsOf: dest).count, 50)
+        XCTAssertFalse(fm.fileExists(atPath: tmp.path))
+    }
+
+    /// Destination name already taken: staging lands
+    /// beside it without touching the old file, then
+    /// land() on the staged file replaces the stale
+    /// destination with the new download.
+    func testStageSynchronouslyBesideTakenDestination()
+        throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-stage-\(UUID().uuidString)",
+                isDirectory: true)
+        try fm.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let dest = dir.appendingPathComponent("a.mp4")
+        try Data(repeating: 1, count: 10).write(to: dest)
+        let tmp = dir.appendingPathComponent("new.tmp")
+        try Data(repeating: 2, count: 50).write(to: tmp)
+        let staged = try XCTUnwrap(DownloadLanding
+            .stageSynchronously(tmp: tmp, destination: dest))
+        XCTAssertNotEqual(staged, dest)
+        XCTAssertEqual(
+            try Data(contentsOf: dest).count, 10)
+        XCTAssertEqual(
+            try Data(contentsOf: staged).count, 50)
+        let landed = try DownloadLanding.land(
+            tmp: staged, destination: dest,
+            expectedSize: 50)
+        XCTAssertEqual(landed, dest)
+        XCTAssertEqual(
+            try Data(contentsOf: dest).count, 50)
+    }
+
+    /// Tmp already gone (twin delegate landed it):
+    /// staging must return nil and must NOT delete
+    /// the destination the twin just landed; land()
+    /// then reports it as already landed.
+    func testStageSynchronouslyTmpGoneKeepsDestination()
+        throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-stage-\(UUID().uuidString)",
+                isDirectory: true)
+        try fm.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let dest = dir.appendingPathComponent("a.mp4")
+        try Data(repeating: 1, count: 100).write(to: dest)
+        let gone = dir.appendingPathComponent("gone.tmp")
+        XCTAssertNil(DownloadLanding
+            .stageSynchronously(
+                tmp: gone, destination: dest))
+        XCTAssertEqual(
+            try Data(contentsOf: dest).count, 100)
+        let landed = try DownloadLanding.land(
+            tmp: gone, destination: dest,
+            expectedSize: 100)
+        XCTAssertEqual(landed, dest)
+    }
+
+    /// Destination folder refuses writes (513 wall):
+    /// staging still rescues the tmp file into
+    /// sandbox storage instead of losing it when the
+    /// delegate callback returns.
+    func testStageSynchronouslyReadOnlyDestinationDir()
+        throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-stage-\(UUID().uuidString)",
+                isDirectory: true)
+        let downloads = root.appendingPathComponent(
+            "Downloads", isDirectory: true)
+        try fm.createDirectory(
+            at: downloads,
+            withIntermediateDirectories: true)
+        defer {
+            try? fm.setAttributes(
+                [.posixPermissions: 0o755],
+                ofItemAtPath: downloads.path)
+            try? fm.removeItem(at: root)
+        }
+        try fm.setAttributes(
+            [.posixPermissions: 0o555],
+            ofItemAtPath: downloads.path)
+        let tmp = root.appendingPathComponent("new.tmp")
+        try Data(repeating: 2, count: 50).write(to: tmp)
+        let dest = downloads.appendingPathComponent(
+            "a.mp4")
+        let staged = try XCTUnwrap(DownloadLanding
+            .stageSynchronously(tmp: tmp, destination: dest))
+        defer { try? fm.removeItem(at: staged) }
+        XCTAssertNotEqual(staged, dest)
+        XCTAssertEqual(
+            try Data(contentsOf: staged).count, 50)
+        XCTAssertFalse(fm.fileExists(atPath: tmp.path))
+    }
+
     /// Pre-flight probe: a missing destination
     /// directory is created writable; a plain file
     /// blocking the path is moved aside, preserved.

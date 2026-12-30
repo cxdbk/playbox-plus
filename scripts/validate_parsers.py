@@ -475,9 +475,19 @@ def test_vr_ff_policy():
                      "public.iso-image"):
         check(f"Info.plist document type {expected}",
               expected in content)
-    check("Info.plist every doc type roled",
-          all(d.get("CFBundleTypeRole")
-              for d in plist.get("CFBundleDocumentTypes", [])))
+    # SenPlayer 6.2.3 plist: public.video/movie/
+    # iso-image entries have NO CFBundleTypeRole;
+    # per-extension entries are Viewer (checked
+    # below). Sandbox keys mirrored literally.
+    check("Info.plist video/movie/iso unroled (SenPlayer)",
+          all(not d.get("CFBundleTypeRole")
+              for d in plist.get("CFBundleDocumentTypes", [])
+              if set(d.get("LSItemContentTypes", []))
+              & {"public.video", "public.movie",
+                 "public.iso-image"}))
+    check("Info.plist SenPlayer sandbox keys",
+          plist.get("com.apple.security.files.bookmarks.app-scope") is True
+          and plist.get("com.apple.security.files.user-selected.read-write") is True)
     for banned in ("public.data", "public.item",
                    "public.audio", "public.folder"):
         check(f"Info.plist no broad {banned}",
@@ -551,19 +561,20 @@ def test_source_regressions():
           and "isTombstoned" in admin)
     mount = (root / "App/Views/FolderMountView.swift").read_text()
     mount_store = (root / "App/Store/FolderMount.swift").read_text()
-    # SenPlayer replication (user device demo:
-    # local-page top-right menu -> file picker ->
-    # open target folder -> folder card -> videos).
-    # Mount pick is SwiftUI .fileImporter single
-    # .folder; the old silent close (point-open no
-    # reaction) is guarded structurally: importer is
-    # the only presentation on the section root,
-    # its Bool is dedicated, the section sits
-    # outside the page LazyVStack, presentation is
-    # deferred past menu dismissal, and a stuck-true
-    # binding self-heals. Cancel vs refused grant
-    # discriminated by binding onChange + completion
-    # flag logs.
+    # SenPlayer 6.2.3 package replication (binary
+    # disassembly 2026-12-30): local-page Menu ->
+    # action sets Bool synchronously -> page-root
+    # ZStack .fileImporter [.folder]
+    # allowsMultipleSelection=false, Result<[URL]>
+    # completion -> folder card -> videos. The
+    # silent-close (iPad, picker presented, open
+    # closed it, no completion) guards: importer
+    # host is the page-root ZStack (not inside
+    # ScrollView), only presentation on that node,
+    # dedicated Bool owned by the page, direct
+    # trigger (no sleep), stuck-true self-heal.
+    # Cancel vs refused grant discriminated by
+    # binding onChange + completion flag logs.
     local_files = (root / "App/Views/LocalFilesView.swift").read_text()
     check("mount SenPlayer fileImporter channel",
           "mount-folder-add" in mount
@@ -580,6 +591,13 @@ def test_source_regressions():
           and "mount fileImporter silent-close" in mount
           and "mount fileImporter cancelled-quick" in mount
           and "binding stuck true" in mount
+          and "struct FolderMountImporter" in mount
+          and "host=page-root-zstack trigger=direct" in mount
+          and "FolderMountImporter(" in local_files
+          and "ZStack {" in local_files
+          and local_files.index("ZStack {")
+              < local_files.index("ScrollView {")
+          and "showFolderImporter: $showFolderImporter" in local_files
           and "LazyVGrid(" in mount
           and "mount-remove-" in mount
           and local_files.index("MountedFoldersSection(")
@@ -721,7 +739,7 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.238 (252)",
+    check("version 1.8.239 (253)",
           'MARKETING_VERSION: "1.8.238"' in project
           and 'CURRENT_PROJECT_VERSION: "252"' in project)
     # VLC caching split + mpv hwdec untouched
@@ -834,10 +852,68 @@ def test_mpv_tap_and_download_landing():
           and "NSUnderlyingErrorKey" in cloud
           and "verifyLanded" in cloud
           and "protectedDataAvailable" in cloud)
+    # Synchronous staging (original 1.3.0 path): the
+    # daemon tmp file is only accessible during
+    # didFinishDownloadingTo, so moveItem must be the
+    # first action there — before land()'s lock, log
+    # write, scan and probe (真机 tmpSize=-1, 513).
+    delegate = cloud.split(
+        "didFinishDownloadingTo location: URL) {", 1)[1]
+    check("download stages tmp synchronously first",
+          "stageSynchronously" in cloud
+          and delegate.index("stageSynchronously")
+              < delegate.index("DownloadLanding.land"))
+    stage = cloud.split(
+        "static func stageSynchronously(", 1)[1].split(
+        "static func land(tmp:", 1)[0]
+    check("staging moves tmp to destination first",
+          stage.index("moveItem(\n            at: tmp, to: destination)")
+              < stage.index("uniqueURL(for: destination)")
+          and "AppLog" not in stage
+          and "landLock" not in stage
+          and "probeWritable" not in stage)
     store = (root / "App/Store/TaskStore.swift").read_text()
     check("launch ensure uses prepare",
           "DownloadLanding.prepareDestinationDirectory("
               in store)
+
+
+# ---------------------------------------------------------------- mpv normal playback
+# Normal (non-VR) mpv卡, VLC smooth: gpu-next desktop
+# defaults (lanczos scale, HDR peak compute) at 3x
+# drawable via MoltenVK + videotoolbox-copy. Normal
+# path gets cheap bilinear scaling, decoder nonref
+# framedrop, 128MiB demuxer cache (cache=yes: max-bytes
+# is the bound, readahead is overridden by cache-secs)
+# and a 2x drawable cap; tap options stay tap-only.
+
+def test_mpv_normal_playback():
+    root = Path(__file__).resolve().parent.parent
+    mpv = (root / "App/Player/MPVBackend.swift").read_text()
+    normal = mpv.split("normalPlaybackOptions", 1)[1].split(
+        "init(panoramaTap", 1)[0]
+    check("mpv normal cheap scaling, no HDR peak compute",
+          '("scale", "bilinear")' in normal
+          and '("cscale", "bilinear")' in normal
+          and '("dscale", "bilinear")' in normal
+          and '("hdr-compute-peak", "no")' in normal)
+    check("mpv normal framedrop decoder nonref",
+          '("framedrop", "decoder+vo")' in normal
+          and '("vd-lavc-framedrop", "nonref")' in normal)
+    check("mpv normal audio sync, no interpolation",
+          '("video-sync", "audio")' in normal
+          and '("interpolation", "no")' in normal)
+    check("mpv normal cache 128MiB over shared 64MiB",
+          '("demuxer-max-bytes", "128MiB")' in normal
+          and '("cache-pause-wait", "2")' in normal
+          and "if !panoramaTap" in mpv)
+    check("mpv normal no tap options leak",
+          all(k not in normal for k in
+              ['"vo"', '"profile"', '"video-timing-offset"',
+               '"demuxer-readahead-secs"', '"hwdec"']))
+    check("mpv normal drawable capped 2x, tap uncapped",
+          "capsDrawableScale = !panoramaTap" in mpv
+          and "min(native, 2)" in mpv)
 
 
 def main():
@@ -850,6 +926,7 @@ def main():
     test_source_regressions()
     test_senplayer_safe_items()
     test_mpv_tap_and_download_landing()
+    test_mpv_normal_playback()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED: {FAILURES}")
         return 1

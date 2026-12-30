@@ -35,6 +35,11 @@ struct LocalFilesView<Route: Hashable>: View {
     /// (which would start playback under the menu).
     @State private var suppressTapUntil = Date.distantPast
     @State private var toast: PBToast?
+    /// Dedicated mount fileImporter Bool, owned
+    /// here so the importer host is the page-root
+    /// ZStack (SenPlayer FilePhyView shape), not
+    /// the mount section inside the ScrollView.
+    @State private var showFolderImporter = false
     @State private var playURL: URL?
     @State private var trimURL: URL?
     /// Custom swipe-to-delete offsets per file (run #41:
@@ -57,24 +62,29 @@ struct LocalFilesView<Route: Hashable>: View {
     }
 
     var body: some View {
+        // Page-root ZStack hosts the mount
+        // fileImporter (FolderMountImporter) as its
+        // only presentation — SenPlayer's
+        // FilePhyView shape. The ScrollView and
+        // its cover/sheet/dialogs are the inner
+        // node; the importer is NOT inside the
+        // scroll content any more (silent-close:
+        // picker presented, 「打开」 closed it with
+        // no completion, iPad split detail).
+        ZStack {
         ScrollView {
           VStack(alignment: .leading, spacing: 0) {
-            // Mount section OUTSIDE the LazyVStack:
-            // its .fileImporter presentation state
-            // must keep a stable identity while the
-            // picker is up. Inside a lazy container
-            // SwiftUI may dispose/recreate the section
-            // on page state refresh (theme, file-list
-            // reload, mounts publishing), orphaning
-            // the importer completion — the picker
-            // closed on 「打开」 with no callback and
-            // the binding stuck true. SenPlayer's
-            // local page keeps the mount entry/menu
-            // on the stable page structure the same
-            // way.
+            // Mount section OUTSIDE the LazyVStack,
+            // and its fileImporter is not here at
+            // all: the importer host is the page-root
+            // ZStack (FolderMountImporter), SenPlayer
+            // FilePhyView shape. This section only
+            // renders the menu/cards and flips the
+            // page-owned Bool synchronously.
             MountedFoldersSection(
                 mountedRoute: mountedRoute,
                 toast: $toast,
+                showFolderImporter: $showFolderImporter,
                 onCopyImported: { reload() })
             LazyVStack(alignment: .leading, spacing: 0) {
                 sectionHeader("已下载文件", id: "local-downloaded-section")
@@ -197,6 +207,10 @@ struct LocalFilesView<Route: Hashable>: View {
         } message: {
             Text("将删除：\(deleteTargets.map(\.lastPathComponent).joined(separator: "、"))，释放 \(ByteCountFormatter.string(fromByteCount: totalSize(deleteTargets), countStyle: .file))。云盘里的文件不受影响。")
         }
+        }
+        .modifier(FolderMountImporter(
+            isPresented: $showFolderImporter,
+            toast: $toast))
     }
 
     private struct PlayItem: Identifiable {

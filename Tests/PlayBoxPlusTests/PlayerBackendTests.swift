@@ -63,3 +63,65 @@ final class VLCNetworkCachingTests: XCTestCase {
         }
     }
 }
+
+/// mpv normal (non-VR) playback smoothness: gpu-next
+/// desktop defaults (lanczos + HDR peak compute at 3x
+/// drawable) made normal mpv卡 while VLC stayed smooth.
+/// The normal option list must stay cheap, and tap-only
+/// options must never leak into it.
+final class MPVNormalPlaybackTests: XCTestCase {
+    private var options: [String: String] {
+        Dictionary(uniqueKeysWithValues:
+            MPVBackend.normalPlaybackOptions)
+    }
+
+    func testCheapScalingAndNoHDRPeakCompute() {
+        XCTAssertEqual(options["scale"], "bilinear")
+        XCTAssertEqual(options["cscale"], "bilinear")
+        XCTAssertEqual(options["dscale"], "bilinear")
+        XCTAssertEqual(options["sigmoid-upscaling"], "no")
+        XCTAssertEqual(options["correct-downscaling"], "no")
+        XCTAssertEqual(options["linear-downscaling"], "no")
+        XCTAssertEqual(options["hdr-compute-peak"], "no")
+    }
+
+    func testFramedropDropsNonrefAtDecoder() {
+        XCTAssertEqual(options["framedrop"], "decoder+vo")
+        XCTAssertEqual(options["vd-lavc-framedrop"], "nonref")
+    }
+
+    func testAudioSyncNoInterpolation() {
+        XCTAssertEqual(options["video-sync"], "audio")
+        XCTAssertEqual(options["interpolation"], "no")
+    }
+
+    func testNetworkCacheAboveSharedVRCap() {
+        // cache=yes: demuxer-max-bytes is the real bound
+        // (cache-secs overrides readahead), so normal
+        // playback raises it over the shared 64MiB.
+        XCTAssertEqual(options["demuxer-max-bytes"], "128MiB")
+        XCTAssertEqual(options["cache-pause-wait"], "2")
+    }
+
+    func testNoTapOptionsLeakIntoNormal() {
+        for tapOnly in ["vo", "profile", "video-timing-offset",
+                        "video-latency-hacks", "osc",
+                        "osd-level", "sid",
+                        "demuxer-readahead-secs",
+                        "hwdec", "hwdec-image-format"] {
+            XCTAssertNil(options[tapOnly], tapOnly)
+        }
+    }
+
+    func testDrawableScaleCappedAt2xForNormalOnly() {
+        XCTAssertEqual(
+            MPVMetalView.drawableScale(native: 3, capped: true),
+            2)
+        XCTAssertEqual(
+            MPVMetalView.drawableScale(native: 2, capped: true),
+            2)
+        XCTAssertEqual(
+            MPVMetalView.drawableScale(native: 3, capped: false),
+            3)
+    }
+}

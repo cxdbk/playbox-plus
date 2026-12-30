@@ -619,6 +619,92 @@ enum DownloadLanding {
     /// (prepare never lands).
     private static let dirLock = NSLock()
 
+    /// FIRST action in didFinishDownloadingTo, before
+    /// any lock, log write, stat, scan, probe or
+    /// attribute change: synchronously move the
+    /// CFNetworkDownload tmp file into our sandbox.
+    /// This is the original (1.3.0/1.5.2) landing
+    /// path — createDirectory + moveItem immediately —
+    /// which downloaded fine on device. The tmp file
+    /// lives in the background-session daemon's
+    /// container and is only accessible during the
+    /// delegate callback; the later landing code put
+    /// landLock (held by another landing's copy /
+    /// directory repair), a synchronous AppLog disk
+    /// write, a protection-class change on the
+    /// daemon-owned tmp, directory scans and a write
+    /// probe BEFORE the move, and by the time moveItem
+    /// ran the tmp was gone/unreadable (真机:
+    /// tmpSize=-1 tmpReadable=false, moveItem 513
+    /// EPERM at 100%). A rename is instant; everything
+    /// else (repair, fallback, verify, logging) runs
+    /// afterwards on the staged sandbox file, whose
+    /// lifetime is ours. Returns where the file was
+    /// staged, or nil when every move refused (tmp
+    /// already gone — twin delegate — or protection
+    /// wall); the caller then runs the full land()
+    /// fallback, still synchronously in the callback.
+    /// Never deletes the destination on failure: when
+    /// tmp is gone because a twin delegate landed it,
+    /// the destination holds the finished file.
+    static func stageSynchronously(
+        tmp: URL, destination: URL) -> URL? {
+        let fm = FileManager.default
+        let parent = destination
+            .deletingLastPathComponent()
+        try? fm.createDirectory(
+            at: parent, withIntermediateDirectories: true)
+        // Original path: straight to the destination.
+        if (try? fm.moveItem(
+            at: tmp, to: destination)) != nil {
+            return destination
+        }
+        // Destination taken (stale file / folder owns
+        // the name / twin landed): stage beside it;
+        // land() then replaces or uniquifies.
+        let sibling = uniqueURL(for: destination)
+        if (try? fm.moveItem(at: tmp, to: sibling)) != nil {
+            return sibling
+        }
+        // Destination folder itself refuses (513
+        // protection / stale permissions): stage under
+        // a short ASCII name in the least-walled
+        // sandbox folders, tmp first. Fresh names, so
+        // removing a partial left by a failed
+        // cross-volume move is safe here.
+        let ext = destination.pathExtension
+        let shortName = "download-"
+            + "\(Int(Date().timeIntervalSince1970))-"
+            + String(UUID().uuidString.prefix(8))
+            + (ext.isEmpty ? "" : ".\(ext)")
+        var dirs = [fm.temporaryDirectory
+            .appendingPathComponent(
+                "PlayBoxDownloads", isDirectory: true)]
+        for searchPath in [FileManager.SearchPathDirectory
+                .applicationSupportDirectory,
+            .cachesDirectory] {
+            if let root = fm.urls(
+                for: searchPath,
+                in: .userDomainMask).first {
+                dirs.append(root.appendingPathComponent(
+                    "PlayBoxDownloads",
+                    isDirectory: true))
+            }
+        }
+        for dir in dirs {
+            try? fm.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            let target = dir
+                .appendingPathComponent(shortName)
+            if (try? fm.moveItem(
+                at: tmp, to: target)) != nil {
+                return target
+            }
+            try? fm.removeItem(at: target)
+        }
+        return nil
+    }
+
     static func land(tmp: URL, destination: URL,
                      expectedSize: Int64 = 0) throws -> URL {
         landLock.lock()
@@ -1378,12 +1464,66 @@ private final class DownloadDelegate: NSObject,
             return
         }
         do {
-            // Synchronous landing (with internal-storage
-            // fallback) before returning: the system deletes
-            // the CFNetworkDownload tmp file afterwards.
-            let landed = try DownloadLanding.land(
-                tmp: location, destination: destination,
-                expectedSize: expectedSize)
+            // Synchronous landing before returning: the
+            // system deletes the CFNetworkDownload tmp
+            // file afterwards. Stage it into our sandbox
+            // as the very first action (original
+            // createDirectory + moveItem path, no lock /
+            // log / scan / probe before the move), then
+            // run the repair/fallback landing on the
+            // staged file. Only when staging refused
+            // outright does land() see the daemon tmp.
+            let landed: URL
+            if let staged = DownloadLanding
+                .stageSynchronously(
+                    tmp: location,
+                    destination: destination) {
+                AppLog.log(
+                    "download staged synchronously: "
+                    + staged.path,
+                    category: "download")
+                if staged.standardizedFileURL
+                    == destination.standardizedFileURL {
+                    try? FileManager.default
+                        .setAttributes(
+                            [.protectionKey:
+                                FileProtectionType
+                                .completeUntilFirstUserAuthentication],
+                            ofItemAtPath: staged.path)
+                    landed = staged
+                } else {
+                    do {
+                        landed = try DownloadLanding.land(
+                            tmp: staged,
+                            destination: destination,
+                            expectedSize: expectedSize)
+                    } catch {
+                        // The file is already safe in
+                        // our sandbox; keeping the
+                        // staged path beats reporting a
+                        // finished download as failed
+                        // and losing track of it.
+                        guard FileManager.default
+                            .fileExists(
+                                atPath: staged.path)
+                        else { throw error }
+                        AppLog.log(
+                            "download kept at staged "
+                            + "path: \(staged.path) "
+                            + "error="
+                            + DownloadLanding
+                                .errorDescription(error),
+                            category: "download",
+                            level: .warning)
+                        landed = staged
+                    }
+                }
+            } else {
+                landed = try DownloadLanding.land(
+                    tmp: location,
+                    destination: destination,
+                    expectedSize: expectedSize)
+            }
             if landed.standardizedFileURL
                 != destination.standardizedFileURL {
                 AppLog.log(

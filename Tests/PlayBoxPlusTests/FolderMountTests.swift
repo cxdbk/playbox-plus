@@ -1,10 +1,11 @@
 import XCTest
 @testable import PlayBoxPlus
 
-/// 1.8.236 mount rewrite: canonical minimal shape
-/// (SenPlayer/rPlayer) — in-place + file sharing,
-/// NO public.folder declaration, single UIKit
-/// [.folder] asCopy=false channel.
+/// Mount shape vs SenPlayer 6.2.3 package
+/// (binary + Info.plist, 2026-12-30): in-place +
+/// file sharing, NO public.folder declaration,
+/// page-root ZStack .fileImporter [.folder]
+/// allowsMultipleSelection=false, plain bookmark.
 final class FolderMountTests: XCTestCase {
 
     func testPlistCanonicalMountShape() {
@@ -31,11 +32,36 @@ final class FolderMountTests: XCTestCase {
             XCTAssertFalse(contentTypes.contains(absent),
                            "\(absent) must stay undeclared")
         }
-        for entry in types {
-            XCTAssertNotNil(
+        // SenPlayer: per-extension entries are
+        // Viewer/Default; the public.video/movie/
+        // iso-image entries carry NO role.
+        for entry in types
+        where entry["CFBundleTypeExtensions"] != nil {
+            XCTAssertEqual(
                 entry["CFBundleTypeRole"] as? String,
-                "document type missing role")
+                "Viewer")
         }
+        for entry in types {
+            let contents = entry["LSItemContentTypes"]
+                as? [String] ?? []
+            if contents.contains(where: {
+                ["public.video", "public.movie",
+                 "public.iso-image"].contains($0)
+            }) {
+                XCTAssertNil(
+                    entry["CFBundleTypeRole"],
+                    "SenPlayer shape: no role on "
+                    + "\(contents)")
+            }
+        }
+        // SenPlayer Info.plist literally carries
+        // these macOS sandbox keys (inert on iOS).
+        XCTAssertEqual(
+            info?["com.apple.security.files.bookmarks.app-scope"]
+                as? Bool, true)
+        XCTAssertEqual(
+            info?["com.apple.security.files.user-selected.read-write"]
+                as? Bool, true)
         let imported = (info?["UTImportedTypeDeclarations"]
             as? [[String: Any]] ?? [])
             .compactMap { $0["UTTypeIdentifier"] as? String }

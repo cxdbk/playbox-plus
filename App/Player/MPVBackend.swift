@@ -134,9 +134,71 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// once instead of strdup/free per rendered frame.
     private var tapFormat: [CChar] = [98, 103, 114, 48, 0]
 
+    /// Normal-playback (non-VR) mpv options, applied in
+    /// setup() after the shared block so demuxer-max-bytes
+    /// overrides the shared 64MiB. Pure list so the exact
+    /// normal-path config is unit-testable and the tap
+    /// options (vo=libmpv, profile=sw-fast, video-timing-
+    /// offset) provably cannot leak into normal playback.
+    ///
+    /// Why: normal mpv卡 while VLC was smooth on the same
+    /// file/link. gpu-next defaults are desktop-grade —
+    /// lanczos upscale (chroma follows), hermite downscale,
+    /// sigmoid/correct/linear scaling tricks and per-frame
+    /// HDR peak compute — rendered through MoltenVK into a
+    /// full nativeScale drawable, on top of the
+    /// videotoolbox-copy frame copy + upload every frame.
+    /// VLC's vout is a plain bilinear pass over a zero-copy
+    /// surface. This is profile=fast minus its dither-off
+    /// (the target is an 8-bit SDR layer; dither keeps HDR
+    /// tone-mapped gradients from banding), so normal mpv
+    /// costs about what VLC costs. Trade-off: bilinear
+    /// upscale is softer than lanczos.
+    static let normalPlaybackOptions: [(String, String)] = [
+        ("scale", "bilinear"),
+        ("cscale", "bilinear"),
+        ("dscale", "bilinear"),
+        ("sigmoid-upscaling", "no"),
+        ("correct-downscaling", "no"),
+        ("linear-downscaling", "no"),
+        // Static metadata peak instead of a compute pass
+        // per frame; output is SDR bt.709/srgb anyway.
+        ("hdr-compute-peak", "no"),
+        // Default framedrop=vo still decodes + copies +
+        // uploads every late frame, so a render-bound
+        // stream snowballs. decoder+vo with nonref drops
+        // only non-reference frames before the copy-back.
+        ("framedrop", "decoder+vo"),
+        ("vd-lavc-framedrop", "nonref"),
+        // Explicit defaults: presentation follows the audio
+        // clock, no interpolation — the tap's pacing must
+        // never leak in here, and display-fps is not
+        // needed (or known) under audio sync.
+        ("video-sync", "audio"),
+        ("interpolation", "no"),
+        // cache=yes means cache-secs (default ~1000h)
+        // overrides demuxer-readahead-secs; the real
+        // network buffer bound is demuxer-max-bytes. The
+        // shared 64MiB (sized for VR memory) is under half
+        // mpv's 150MiB default — high-bitrate cloud links
+        // had only seconds of jitter headroom. Normal
+        // playback has no tap surfaces resident, so 128MiB
+        // is safe; tap keeps 64MiB.
+        ("demuxer-max-bytes", "128MiB"),
+        // Resume after a stall with 2s buffered instead of
+        // the 1s default, so a jittery link does not
+        // pause/resume in a stutter cycle (VLC buffers
+        // 1.5s on network streams).
+        ("cache-pause-wait", "2"),
+    ]
+
     init(panoramaTap: Bool = false) {
         self.panoramaTap = panoramaTap
         metalLayer = metalView.metalLayer
+        // Normal VO only: cap the drawable at 2x (see
+        // MPVMetalView.drawableScale). Tap mode renders
+        // into pixel buffers, never this layer.
+        metalView.capsDrawableScale = !panoramaTap
         metalView.frame = UIScreen.main.bounds
         metalView.syncDrawableSize()
         metalView.onWindow = { [weak self] in
@@ -348,6 +410,14 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         setOption(handle, "subs-fallback", "yes")
         setOption(handle, "cache", "yes")
         setOption(handle, "demuxer-max-bytes", "64MiB")
+        if !panoramaTap {
+            // After the shared block on purpose: the
+            // normal list raises demuxer-max-bytes to
+            // 128MiB over the shared VR-sized 64MiB.
+            for (name, value) in Self.normalPlaybackOptions {
+                setOption(handle, name, value)
+            }
+        }
         if mpv_initialize(handle) < 0 {
             mpv_terminate_destroy(handle)
             DispatchQueue.main.async {
@@ -788,6 +858,18 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         let target = url.isFileURL ? url.path : url.absoluteString
         command(["loadfile", target, "replace"])
         loaded = true
+        if !panoramaTap {
+            // Device diag: prove the normal-path config and
+            // capped drawable actually applied (mpv普通卡
+            // fix), instead of guessing from smoothness.
+            let drawable = metalLayer.drawableSize
+            AppLog.log(
+                "mpv normal vo=gpu-next scale=bilinear "
+                    + "framedrop=decoder+vo cache=128MiB "
+                    + "drawable=\(Int(drawable.width))x"
+                    + "\(Int(drawable.height))",
+                category: "player")
+        }
     }
 
     private func setPropertyString(_ name: String, _ value: String) {
@@ -1094,6 +1176,24 @@ final class MPVMetalView: UIView {
     var onWindow: (() -> Void)?
     var onLayout: (() -> Void)?
     private var lastSize: CGSize = .zero
+    /// Normal VO only (set by MPVBackend when not tap):
+    /// cap the drawable scale at 2x.
+    var capsDrawableScale = false
+
+    /// Drawable scale for the mpv VO surface. At
+    /// nativeScale 3 (iPhone Pro Max) gpu-next/MoltenVK
+    /// renders ~3.57Mpx every frame — upscale, colour
+    /// conversion and present — which is the render cost
+    /// behind normal-mode mpv卡/发热 while VLC (simple
+    /// bilinear vout) stayed smooth. 2x is ~1.59Mpx
+    /// (-55%), still above 1080p across in landscape and
+    /// retina-sharp for mpv-rendered subtitles; iPad is
+    /// nativeScale 2 already and unchanged. Pure so the
+    /// cap is unit-testable.
+    static func drawableScale(native: CGFloat,
+                              capped: Bool) -> CGFloat {
+        capped ? min(native, 2) : native
+    }
 
     func syncDrawableSize() {
         // No bounds yet: keep the previous drawable instead
@@ -1101,8 +1201,10 @@ final class MPVMetalView: UIView {
         // portrait full-screen size even in landscape /
         // iPad split view and baked a transposed swapchain.
         guard bounds.width > 1, bounds.height > 1 else { return }
-        let scale = window?.screen.nativeScale
-            ?? UIScreen.main.nativeScale
+        let scale = Self.drawableScale(
+            native: window?.screen.nativeScale
+                ?? UIScreen.main.nativeScale,
+            capped: capsDrawableScale)
         if metalLayer.contentsScale != scale {
             metalLayer.contentsScale = scale
         }

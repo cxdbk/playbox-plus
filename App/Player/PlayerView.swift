@@ -3234,7 +3234,9 @@ private struct PanoramaView: UIViewRepresentable {
             let tier = panoramaPresentTier(
                 sourceFPS: sourceFPS,
                 thermalState: thermal,
-                quality: quality)
+                quality: quality,
+                sourceWidth: (backend as? VRBackend)?
+                    .videoInfo?.width ?? 0)
             currentTier = tier
             currentSourceFPS = sourceFPS
             let backendID = backend.map {

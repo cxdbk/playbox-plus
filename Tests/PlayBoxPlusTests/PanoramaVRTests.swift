@@ -399,6 +399,18 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 0,
                                 thermalState: .nominal), 30)
+        // 8K huge frames cap at 30 even cool/original
+        // (footprint 1.2GB at tier60, 2026-12-30).
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 59.94,
+                                thermalState: .nominal,
+                                quality: .original,
+                                sourceWidth: 8192), 30)
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 59.94,
+                                thermalState: .nominal,
+                                quality: .original,
+                                sourceWidth: 3840), 60)
     }
 
     func testDrawableSizeCappedForIPad() {

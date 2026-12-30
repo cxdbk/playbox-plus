@@ -152,7 +152,13 @@ enum FolderPickerPresenter {
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: types,
             asCopy: false)
-        picker.allowsMultipleSelection = false
+        // rPlayer (8.1.0 strings) sets
+        // allowsMultipleSelection on its folder
+        // picker; value unknown, but multi-select
+        // changes the folder interaction (tick +
+        // 打开 vs navigate-in + 打开) and is the
+        // one picker parameter left differing.
+        picker.allowsMultipleSelection = folderOnly
         if !folderOnly {
             picker.shouldShowFileExtensions = true
         }
@@ -644,7 +650,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
+            allowsMultipleSelection: true
         ) { result in
             switch result {
             case .success(let urls):

@@ -492,7 +492,15 @@ final class PlayerController: ObservableObject {
         switchLastBytes = 0
         switchLastProgressAt = switchStartedAt
         switchLastDiagLogAt = .distantPast
+        // Intent, not poll state: mpv/VLC just
+        // loaded (buffering, not yet playing)
+        // read false here, VR pipeline autoplayed
+        // ~1s, then finishSwitch paused it and
+        // the clock froze at t=1s (2026-12-30).
         wasPlayingBeforeSwitch = isPlaying
+            || isBuffering
+            || (backend?.isPlaying ?? false)
+            || panoramaMode
         let startAt = currentTime
         backend?.pause()
         DispatchQueue.main.async { [weak self] in
@@ -1588,7 +1596,15 @@ final class VLCBackend: NSObject, PlayerBackend,
             // The purple-frame cause was callback
             // order, fixed in the installer; the
             // shader forces alpha opaque.
-            options["avcodec-hw"] = "videotoolbox"
+// 2026-12-30 purple screen with RV32
+            // negotiated: VT P010/BT.2020 surface
+            // converted to RV32 by libvlc is the
+            // remaining suspect (byte order and
+            // callback order already proven). Tap
+            // frames are capped 960 wide, software
+            // decode at that size is sustainable;
+            // normal VLC playback keeps hw.
+            options["avcodec-hw"] = "none"
         }
         if let ua = headers["User-Agent"] {
             options["http-user-agent"] = ua

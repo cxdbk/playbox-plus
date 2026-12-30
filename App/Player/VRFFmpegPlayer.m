@@ -333,14 +333,18 @@ static const NSUInteger kPBVRQueueCap = 2;
         @"stage=%@ attempt=%d elapsed=%.1fs bytes=%lld "
         @"packets=%lld decoded=%lld dropped=%lld "
         @"demuxPTS=%.1f clock=%.1f startOffset=%.1f "
-        @"seekTarget=%.1f seekRetries=%d",
+        @"seekTarget=%.1f seekRetries=%d playing=%d "
+        @"audioClock=%d engine=%d queued=%lu",
         stage ?: @"?", _openAttempt, elapsed,
         atomic_load(&_bytesRead),
         atomic_load(&_packetsRead),
         atomic_load(&_framesDecoded),
         atomic_load(&_framesDropped),
         _lastDemuxPTS, [self currentTime],
-        _startTimeOffset, _seekVerifyTarget, _seekRetries];
+        _startTimeOffset, _seekVerifyTarget, _seekRetries,
+        atomic_load(&_playing), _hasAudioClock,
+        _engine ? _engine.isRunning : NO,
+        (unsigned long)_frames.count];
 }
 - (long long)framesDecoded { return atomic_load(&_framesDecoded); }
 - (long long)framesDropped { return atomic_load(&_framesDropped); }
@@ -1268,6 +1272,20 @@ static int PBVRInterrupt(void *opaque) {
                     [_engine startAndReturnError:&err];
                 }
                 [_node play];
+                if (wallNow - _lastClockAdvanceAt > 6) {
+                    // Restart did not revive it: fall
+                    // back to wall clock rebased at the
+                    // frozen PTS. Silent-but-moving
+                    // beats a frozen picture forever.
+                    _hasAudioClock = NO;
+                    _clockBasePTS = clock;
+                    _pausedClock = clock;
+                    _wallStart = wallNow;
+                    _lastClockAdvanceAt = wallNow;
+                    NSLog(@"[PBVR] audio clock dead, "
+                          @"wall-clock fallback at %.2fs",
+                          clock);
+                }
             }
             if (wallNow - _lastDecodedAt > 3 &&
                 wallNow - _lastStallLogAt > 5) {

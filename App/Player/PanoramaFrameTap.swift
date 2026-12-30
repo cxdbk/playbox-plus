@@ -344,8 +344,14 @@ func panoramaOSTypeFourCC(_ pixelFormat: OSType) -> String {
 func panoramaPresentTier(
     sourceFPS: Double,
     thermalState: ProcessInfo.ThermalState,
-    quality: VRQuality = .balanced) -> Int {
-    let base = min(quality.presentCap,
+    quality: VRQuality = .balanced,
+    sourceWidth: Int = 0) -> Int {
+    // 8K frames are ~96MiB (P010): tier60 +
+    // full width footprint hit 1.2GB and the
+    // app relaunched (2026-12-30). Cap huge
+    // frames at 30; width/quality unchanged.
+    let hugeCap = sourceWidth >= 6144 ? 30 : 60
+    let base = min(quality.presentCap, hugeCap,
                    sourceFPS > 40 ? 60 : 30)
     switch thermalState {
     case .critical: return min(base, 20)
@@ -553,6 +559,14 @@ final class VLCVMemTap {
         lines: UnsafeMutablePointer<UInt32>?) -> UInt32 {
         guard let chroma, let width, let height,
               let pitches, let lines else { return 0 }
+        let incoming = String(
+            bytes: (0..<4).map {
+                UInt8(bitPattern: chroma[$0])
+            }, encoding: .ascii) ?? "?"
+        AppLog.log(
+            "VLC vmem setup incoming chroma=\(incoming) "
+            + "\(width.pointee)x\(height.pointee)",
+            category: "player")
         // 1280 cap for VLC vmem: the RV32 conversion
         // is CPU per pixel; 2048 + software decode
         // crashed on iPhone (v1.8.139). Hardware

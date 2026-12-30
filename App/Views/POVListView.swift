@@ -1209,6 +1209,7 @@ final class LTXVerifiedPage: NSObject,
     nonisolated static let maxCopyClicks = 3
     private var scanLoopStarted = false
     private var lastScanLogKey = ""
+    private var scrolledForLazyRender = false
     // Native diag convergence (1.8.171 log still
     // flooded): the JS cap is per-frame/per-load
     // (hook injects into every subframe, reload
@@ -1614,8 +1615,7 @@ final class LTXVerifiedPage: NSObject,
         'button,a,[role=button]');
       for (var i = 0; i < els.length; i++) {
         var label = String(els[i].textContent || '');
-        if (label.indexOf('复制 ed2k') >= 0
-            || label.indexOf('复制ed2k') >= 0) {
+        if (/复制\s*ed2k/i.test(label)) {
           els[i].click();
           return 'clicked:' + label.slice(0, 40);
         }
@@ -1647,8 +1647,7 @@ final class LTXVerifiedPage: NSObject,
           'button,a,[role=button]');
         for (var i = 0; i < els.length; i++) {
           var label = String(els[i].textContent || '');
-          if (label.indexOf('复制 ed2k') >= 0
-              || label.indexOf('复制ed2k') >= 0) {
+          if (/复制\s*ed2k/i.test(label)) {
             if (!seenAt) { seenAt = Date.now(); return; }
             if (Date.now() - seenAt < 2500) return;
             var body = String(document.body ? document.body.innerText : '');
@@ -1905,7 +1904,11 @@ final class LTXVerifiedPage: NSObject,
                     + "candidates=\(links.count) "
                     + "lengths=\(links.map(\.count)) "
                     + "gated=\(dict["gated"] as? Bool ?? false) "
-                    + "loginHint=\(dict["loginHint"] as? Bool ?? false)",
+                    + "loginHint=\(dict["loginHint"] as? Bool ?? false) "
+                    + "secureHint=\(dict["secureHint"] as? Bool ?? false) "
+                    + "hasCopyButton=\(dict["hasCopyButton"] as? Bool ?? false) "
+                    + "copyButtons=\(dict["copyButtons"] as? Int ?? -1) "
+                    + "ready=\(dict["readyState"] as? String ?? "?")",
                     category: "sources")
             }
             let gated = dict["gated"] as? Bool ?? false
@@ -2005,6 +2008,32 @@ final class LTXVerifiedPage: NSObject,
             if gated, elapsed >= 8 {
                 self.finish(.gated, reason: "gated")
                 return
+            }
+            // No copy button rendered at all (device
+            // 2026-12-30 WAAA-669: ed2kCount=0, data
+            // arrived in 1.6s, then 50s of polling a
+            // page with nothing to tap): this title
+            // carries no ed2k resource on LTX. Fail
+            // at 15s so the caller falls through to
+            // the magnet/detail path instead of
+            // burning 50s. Scroll once at ~3s first
+            // in case the resource block lazy-renders
+            // on intersection in the hidden webview.
+            if !hasCopyButton, !gated, !secureHint,
+               self.copyClickCount == 0 {
+                if elapsed >= 3,
+                   !self.scrolledForLazyRender {
+                    self.scrolledForLazyRender = true
+                    webView.evaluateJavaScript(
+                        "window.scrollTo(0, "
+                        + "document.body ? "
+                        + "document.body.scrollHeight : 0)")
+                }
+                if elapsed >= 15 {
+                    self.finish(.noLink,
+                                reason: "no-copy-button")
+                    return
+                }
             }
             // Hint still visible long after the one
             // reload (no re-tap is allowed into it):

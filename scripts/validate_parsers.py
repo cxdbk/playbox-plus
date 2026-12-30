@@ -489,6 +489,24 @@ def test_source_regressions():
           "主观视角·免费" in japonx
           and "freeVideos" in japonx
           and "section:vip" not in japonx)
+    # 2026-12-30 1.8.217 batch: mount diag/copy
+    # import, JavDB parked+backoff, JaponX default.
+    check("mount inPlace raw diag + copy import",
+          "inPlaceRaw" in mount
+          and "copy-import-videos" in mount
+          and "拷贝导入视频（不是挂载）" in mount
+          and "mount-inplace-missing" in mount)
+    check("javdb parked domain + backoff coalesce",
+          "parked_domain" in magnet
+          and "isParkedDomain" in magnet
+          and "failureBackoff" in magnet
+          and "javdb fetch coalesced" in magnet
+          and "javdb fetch suppressed" in magnet)
+    check("japonx free default + counted empty",
+          japonx.index('"section:free"')
+              < japonx.index("freePOVCategoryID,")
+          and "emptyAggregateError" in japonx
+          and "japonx list category=" in japonx)
     # Backend magnet endpoint parsers (fixtures, no
     # network): import admin.py as a module.
     import importlib.util

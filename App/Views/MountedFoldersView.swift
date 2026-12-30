@@ -164,14 +164,15 @@ enum FolderPickerPresenter {
         // in the log. Navigate-in + 打开 is the
         // single-select folder flow.
         picker.allowsMultipleSelection = false
-        let inPlace = Bundle.main.infoDictionary?[
-            "LSSupportsOpeningDocumentsInPlace"]
-            as? Bool ?? false
+        let inPlace = SigningDiagnostics
+            .inPlaceDeclared
         AppLog.log(
             "folder picker presenting "
             + "folderOnly=\(folderOnly) "
             + "asCopy=false multi=false "
             + "inPlace=\(inPlace) "
+            + "inPlaceRaw="
+            + SigningDiagnostics.inPlaceRaw + " "
             + "bundle="
             + (Bundle.main.bundleIdentifier ?? "?")
             + " types="
@@ -184,7 +185,7 @@ enum FolderPickerPresenter {
         // refused grant can be told apart from a
         // picker/declaration problem (see
         // SigningDiagnostics).
-        SigningDiagnostics.logOnce()
+        SigningDiagnostics.log()
         guard let top = topViewController(),
               !(top is UIDocumentPickerViewController)
         else {
@@ -346,21 +347,67 @@ private final class FolderPickerDelegate: NSObject,
 /// presence only; no certificate or profile
 /// contents are logged.
 enum SigningDiagnostics {
-    private static var logged = false
+    /// Tolerant plist bool: a re-signing tool that
+    /// rewrites Info.plist may store the value as
+    /// NSNumber or String instead of a plist bool;
+    /// the old `as? Bool` then read false even
+    /// though a value was present, which made the
+    /// 2026-12-30 log flip inPlace true->false
+    /// between two launches of the same build with
+    /// no way to tell "key stripped by the signer"
+    /// from "value type mangled". Fixture-tested.
+    static func boolValue(_ raw: Any?) -> Bool {
+        switch raw {
+        case let flag as Bool:
+            return flag
+        case let number as NSNumber:
+            return number.boolValue
+        case let text as String:
+            return ["true", "yes", "1"].contains(
+                text.lowercased()
+                    .trimmingCharacters(
+                        in: .whitespaces))
+        default:
+            return false
+        }
+    }
 
-    static func logOnce() {
-        guard !logged else { return }
-        logged = true
+    /// Raw installed value, type included:
+    /// "missing" = signer stripped the key (system
+    /// will copy to Inbox / refuse folder grants,
+    /// no app code can restore it); "String:true"
+    /// = value present but type-mangled.
+    static func rawDescription(_ raw: Any?) -> String {
+        guard let raw else { return "missing" }
+        return "\(type(of: raw)):\(raw)"
+    }
+
+    static var inPlaceDeclared: Bool {
+        boolValue(Bundle.main.infoDictionary?[
+            "LSSupportsOpeningDocumentsInPlace"])
+    }
+
+    static var inPlaceRaw: String {
+        rawDescription(Bundle.main.infoDictionary?[
+            "LSSupportsOpeningDocumentsInPlace"])
+    }
+
+    /// Logged on EVERY picker presentation (not
+    /// once per process): the inPlace flip was
+    /// only visible because the process relaunched
+    /// between attempts; a signer reinstall that
+    /// keeps the container must show up in the
+    /// next attempt's diag line.
+    static func log() {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"]
             as? String ?? "?"
         let build = info?["CFBundleVersion"]
             as? String ?? "?"
-        let inPlace = info?[
-            "LSSupportsOpeningDocumentsInPlace"]
-            as? Bool ?? false
-        let fileSharing = info?["UIFileSharingEnabled"]
-            as? Bool ?? false
+        let inPlace = boolValue(info?[
+            "LSSupportsOpeningDocumentsInPlace"])
+        let fileSharing = boolValue(
+            info?["UIFileSharingEnabled"])
         let docTypes = (info?["CFBundleDocumentTypes"]
             as? [[String: Any]] ?? []).map { entry in
             let name = entry["CFBundleTypeName"]
@@ -425,6 +472,7 @@ enum SigningDiagnostics {
             + "build=\(build) bundle="
             + (Bundle.main.bundleIdentifier ?? "?")
             + " inPlace=\(inPlace) "
+            + "inPlaceRaw=\(inPlaceRaw) "
             + "fileSharing=\(fileSharing) "
             + "provision=\(provision) "
             + "team=\(team) signingID=\(signingID) "
@@ -452,11 +500,18 @@ struct MountedFoldersSection<Route: Hashable>: View {
     @State private var showFileImporter = false
     @Binding var toast: PBToast?
     let mountedRoute: (MountedFolder) -> Route
+    /// Copy-import landed files in Downloads:
+    /// the host page reloads its 已下载文件 list
+    /// (it otherwise only reloads onAppear, so an
+    /// import from this section looked lost).
+    var onCopyImported: (() -> Void)?
 
     init(mountedRoute: @escaping (MountedFolder) -> Route,
-         toast: Binding<PBToast?>) {
+         toast: Binding<PBToast?>,
+         onCopyImported: (() -> Void)? = nil) {
         self.mountedRoute = mountedRoute
         _toast = toast
+        self.onCopyImported = onCopyImported
     }
 
     var body: some View {
@@ -630,6 +685,46 @@ struct MountedFoldersSection<Route: Hashable>: View {
             .padding(.horizontal, 20)
             .padding(.bottom, 6)
 
+            // Installed bundle lost the in-place
+            // declaration (signer stripped/mangled
+            // it — 2026-12-30 log: inPlace flipped
+            // true->false across a reinstall, then
+            // picks copied to Inbox and folder
+            // picks closed as cancelled). No app
+            // code can restore a stripped plist
+            // key; say so up front and point at
+            // the route that always works.
+            if !SigningDiagnostics.inPlaceDeclared {
+                Text("当前安装包缺少原地打开声明（LSSupportsOpeningDocumentsInPlace=\(SigningDiagnostics.inPlaceRaw)），多半是签名工具重签时剥掉或改坏的：这种包选文件夹会被系统关闭、选视频只会拷贝进沙盒，App 内改不了。请换不剥离该声明的签名方式重装；在此之前用下方「拷贝导入视频」打开本地视频（拷贝到 Downloads 播放，占空间，不是挂载）。")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                    .accessibilityIdentifier(
+                        "mount-inplace-missing")
+            }
+
+            HStack(spacing: 16) {
+                Button {
+                    PBHaptics.tap()
+                    copyImportVideos()
+                } label: {
+                    Label("拷贝导入视频（不是挂载）",
+                          systemImage:
+                            "square.and.arrow.down")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityIdentifier(
+                    "copy-import-videos")
+                Text("多选视频拷进 Downloads，下方「已下载文件」播放")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 6)
+
             if mounts.folders.isEmpty {
                 Text("挂载＝原地播放、不拷贝：点「挂载文件夹」进到目标文件夹，再点右上角「打开」完成授权；授权会记住，重启 App 还在。若点了「打开」选择器直接关闭，是系统没给原地授权（多见于重签名身份与 App 标识不一致），App 内无法修复。可改走：①粘贴挂载——在文件 App 长按文件夹点「拷贝」，回来点上方「粘贴挂载」；②文件 App 打开——长按视频或文件夹，选「用 PlayBox+ 打开」。①②同为原地授权，可能同样被系统拒绝。③拷贝导入（不是挂载）：在文件 App 把视频拷进 PlayBox+ 的 Downloads 文件夹（浏览→我的 iPad/iPhone→PlayBox+→Downloads），回本页下方「已下载文件」播放；会多占一份空间，但不依赖授权、一定能播。")
                     .font(.subheadline)
@@ -703,6 +798,101 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     + error.localizedDescription,
                     category: "files", level: .warning)
                 toast = .warn("没挂载上：系统选择器也没给原地授权。可试「粘贴挂载」或在文件 App 长按用 PlayBox+ 打开；要稳妥就拷贝导入到 Downloads，在「已下载文件」播放（占空间，不是挂载）。")
+            }
+        }
+    }
+
+    /// The always-works local-video route when
+    /// the in-place grant is refused/stripped:
+    /// asCopy=true multi-select (Audio Edit
+    /// device-proven shape, no grant needed),
+    /// each file moved into Downloads and played
+    /// from 已下载文件. Explicitly labelled
+    /// 拷贝导入， never a mount; costs a second
+    /// copy of the space.
+    private func copyImportVideos() {
+        AppLog.log(
+            "copy-import presenting asCopy=true "
+            + "multi=true inPlace="
+            + "\(SigningDiagnostics.inPlaceDeclared) "
+            + "inPlaceRaw="
+            + SigningDiagnostics.inPlaceRaw,
+            category: "files")
+        DocumentPickerPresenter.shared.present(
+            types: [.movie, .video,
+                    .audiovisualContent, .audio,
+                    .data],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .cancelled:
+                AppLog.log(
+                    "copy-import cancelled",
+                    category: "files")
+            case .failed(let message):
+                PBHaptics.warning()
+                toast = .warn(message)
+            case .picked(let urls):
+                store.ensureDownloadsDirectory()
+                var imported: [String] = []
+                var skipped: [String] = []
+                for url in urls {
+                    guard MountedFolderStore
+                        .mediaExtensions.contains(
+                            url.pathExtension
+                                .lowercased())
+                    else {
+                        skipped.append(
+                            url.lastPathComponent)
+                        continue
+                    }
+                    let destination = FileImportCoordinator
+                        .uniqueDestination(
+                            for: url.lastPathComponent,
+                            in: store
+                                .downloadsDirectory)
+                    do {
+                        // asCopy pick already lives
+                        // in the sandbox: move, not
+                        // copy, so no third copy.
+                        try FileManager.default
+                            .moveItem(
+                                at: url,
+                                to: destination)
+                        imported.append(
+                            destination
+                                .lastPathComponent)
+                    } catch {
+                        skipped.append(
+                            url.lastPathComponent)
+                        AppLog.log(
+                            "copy-import move failed "
+                            + url.lastPathComponent
+                            + ": "
+                            + error
+                                .localizedDescription,
+                            category: "files",
+                            level: .warning)
+                    }
+                }
+                AppLog.log(
+                    "copy-import done imported="
+                    + "\(imported.count) skipped="
+                    + "\(skipped.count) (not a mount)",
+                    category: "files")
+                if imported.isEmpty {
+                    PBHaptics.warning()
+                    toast = .warn(
+                        "没导入：选中的不是可播放的视频文件。")
+                } else {
+                    PBHaptics.success()
+                    onCopyImported?()
+                    toast = .ok(
+                        "已拷贝导入 \(imported.count) 个视频到下方「已下载文件」（占一份空间，不是挂载）"
+                        + (skipped.isEmpty
+                           ? ""
+                           : "；跳过 \(skipped.count) 个非视频/失败文件"))
+                }
             }
         }
     }

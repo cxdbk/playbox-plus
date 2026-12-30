@@ -309,6 +309,44 @@ final class MagnetSourcesTests: XCTestCase {
             .localizedDescription.contains("需要登录"))
     }
 
+    func testJavDBParkedDomainAndBackoff() {
+        // Lapsed numbered mirror serving a for-sale
+        // page (javdb36.com live 2026-12-30) is its
+        // own class, not no_content.
+        XCTAssertEqual(
+            JavDBClient.classify(
+                status: 200,
+                body: "<h1>This domain is for sale</h1>",
+                acceptPassed: false),
+            .parkedDomain)
+        XCTAssertTrue(JavDBClient.isParkedDomain(
+            html: "Buy this domain"))
+        XCTAssertFalse(JavDBClient.isParkedDomain(
+            html: "<title>JavDB</title>"))
+        // Content present beats a stray sale phrase.
+        XCTAssertEqual(
+            JavDBClient.classify(
+                status: 200,
+                body: "domain for sale"
+                    + "<a href=\"/v/abc\">x</a>",
+                acceptPassed: true),
+            .normal)
+        // Failure backoff window math.
+        let failedAt = Date(
+            timeIntervalSince1970: 1_000)
+        XCTAssertEqual(
+            JavDBClient.backoffRemaining(
+                failedAt: failedAt,
+                now: failedAt.addingTimeInterval(10)),
+            JavDBClient.failureBackoff - 10)
+        XCTAssertEqual(
+            JavDBClient.backoffRemaining(
+                failedAt: failedAt,
+                now: failedAt.addingTimeInterval(
+                    JavDBClient.failureBackoff + 5)),
+            0)
+    }
+
     func testJavDBSearchPageAcceptance() {
         XCTAssertTrue(JavDBClient.acceptsSearchPage(
             html: "<a href=\"/v/abc123\">"

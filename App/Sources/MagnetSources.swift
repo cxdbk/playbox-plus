@@ -576,6 +576,32 @@ enum LTXClient {
     }
 
 
+    private static let parkedHostsKey =
+        "pb-javdb-parked-hosts"
+
+    /// Mirrors seen serving a for-sale page in
+    /// the last 7 days (host -> epoch seconds).
+    static func parkedHosts(
+        now: Date = Date()) -> Set<String> {
+        let raw = UserDefaults.standard.dictionary(
+            forKey: parkedHostsKey) as? [String: Double]
+            ?? [:]
+        let cutoff = now.timeIntervalSince1970
+            - 7 * 24 * 3600
+        return Set(raw.filter { $0.value > cutoff }
+            .keys)
+    }
+
+    static func rememberParked(
+        host: String, now: Date = Date()) {
+        var raw = UserDefaults.standard.dictionary(
+            forKey: parkedHostsKey) as? [String: Double]
+            ?? [:]
+        raw[host] = now.timeIntervalSince1970
+        UserDefaults.standard.set(
+            raw, forKey: parkedHostsKey)
+    }
+
     static func list(source: VideoSource,
                      categoryID: String, page: Int)
         async throws
@@ -2043,8 +2069,28 @@ enum JavDBClient {
         case challenge
         case loginWall = "login_wall"
         case noContent = "no_content"
+        case parkedDomain = "parked_domain"
         case unreachable
         case upstream
+    }
+
+    /// Parked / for-sale domain page. Live check
+    /// 2026-12-30: javdb36.com (and by the same
+    /// 200/no-cards shape 37-40 in the device log)
+    /// now serves "This domain is for sale" — the
+    /// numbered mirrors have lapsed. Classifying
+    /// that as no_content kept rotating through
+    /// five dead domains on every request and the
+    /// final error blamed region block alone.
+    /// Fixture-tested.
+    static func isParkedDomain(html: String) -> Bool {
+        let lower = html.lowercased()
+        return lower.contains("this domain is for sale")
+            || lower.contains("domain is for sale")
+            || lower.contains("buy this domain")
+            || lower.contains("domain for sale")
+            || lower.contains("该域名出售")
+            || lower.contains("域名出售")
     }
 
     /// Strong login-wall markers only: a password
@@ -2088,6 +2134,9 @@ enum JavDBClient {
             return .challenge
         }
         if acceptPassed == true { return .normal }
+        if isParkedDomain(html: body) {
+            return .parkedDomain
+        }
         if status != 200 && status != 401 {
             return .upstream
         }
@@ -2118,6 +2167,7 @@ enum JavDBClient {
         case regionBlocked
         case challenge
         case noContent
+        case parkedDomain
         case upstream(status: Int, category: String)
 
         var pageClass: PageClass {
@@ -2127,6 +2177,7 @@ enum JavDBClient {
             case .regionBlocked: return .regionBlocked
             case .challenge: return .challenge
             case .noContent: return .noContent
+            case .parkedDomain: return .parkedDomain
             case .upstream(_, let category):
                 return PageClass(rawValue: category)
                     ?? .upstream
@@ -2247,20 +2298,124 @@ enum JavDBClient {
             throw BackendPageError.challenge
         case .noContent:
             throw BackendPageError.noContent
+        case .parkedDomain:
+            throw BackendPageError.parkedDomain
         default:
             throw BackendPageError.upstream(
                 status: status, category: category)
         }
     }
 
+    // MARK: Fetch coalescing + failure backoff
+    //
+    // 2026-12-30 device log: with the backend
+    // tunnel down (530) every list reload fired
+    // its own backend+6-domain rotation, several
+    // concurrently (one even cancelled another),
+    // repeating every few seconds. Same-path
+    // fetches now share one in-flight task, and a
+    // failed path is negative-cached for
+    // `failureBackoff` seconds: repeat callers get
+    // the same explicit error immediately instead
+    // of re-running the whole rotation. Success
+    // clears the entry; a manual refresh after
+    // the window retries for real.
+    static let failureBackoff: TimeInterval = 45
+    private static let fetchStateLock = NSLock()
+    private static var inFlightFetches:
+        [String: Task<String, Error>] = [:]
+    private static var failedFetches:
+        [String: (at: Date, message: String)] = [:]
+
+    /// Seconds of backoff left for a failure at
+    /// `failedAt`, 0 when the window has passed.
+    /// Fixture-tested.
+    static func backoffRemaining(
+        failedAt: Date, now: Date,
+        window: TimeInterval = failureBackoff)
+        -> TimeInterval {
+        max(0, window - now.timeIntervalSince(failedAt))
+    }
+
+    static func fetchPage(
+        path: String, source: VideoSource?,
+        preferredHost: String? = nil,
+        accept: ((String) -> Bool)? = nil)
+        async throws -> String {
+        let key = path + "|" + (preferredHost ?? "")
+        fetchStateLock.lock()
+        if let failed = failedFetches[key] {
+            let remaining = backoffRemaining(
+                failedAt: failed.at, now: Date())
+            if remaining > 0 {
+                fetchStateLock.unlock()
+                AppLog.log(
+                    "javdb fetch suppressed (backoff "
+                    + "\(Int(remaining.rounded()))s) "
+                    + "path=\(path)",
+                    category: "sources",
+                    level: .warning)
+                throw NSError(
+                    domain: "JavDB", code: -6,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            failed.message
+                            + "（已自动退避，约"
+                            + "\(Int(remaining.rounded()))"
+                            + "秒后下拉刷新重试，不用反复刷）"])
+            }
+            failedFetches[key] = nil
+        }
+        if let existing = inFlightFetches[key] {
+            fetchStateLock.unlock()
+            AppLog.log(
+                "javdb fetch coalesced path=\(path)",
+                category: "sources")
+            return try await existing.value
+        }
+        let task = Task<String, Error> {
+            try await fetchPageUncached(
+                path: path, source: source,
+                preferredHost: preferredHost,
+                accept: accept)
+        }
+        inFlightFetches[key] = task
+        fetchStateLock.unlock()
+        do {
+            let body = try await task.value
+            fetchStateLock.lock()
+            inFlightFetches[key] = nil
+            failedFetches[key] = nil
+            fetchStateLock.unlock()
+            return body
+        } catch {
+            fetchStateLock.lock()
+            inFlightFetches[key] = nil
+            // Cancellation is a superseded caller,
+            // not a source failure: never back off
+            // on it.
+            let ns = error as NSError
+            if !(error is CancellationError),
+               !(ns.domain == NSURLErrorDomain
+                 && ns.code == NSURLErrorCancelled) {
+                failedFetches[key] = (
+                    Date(), error.localizedDescription)
+            }
+            fetchStateLock.unlock()
+            throw error
+        }
+    }
+
     /// Fetch `path` ("/", "/search?q=…&f=all", "/v/{id}")
     /// rotating domains on region-block, 403/challenge,
-    /// other HTTP errors and network failures. The
-    /// first domain serving a normal 200 page wins and
-    /// is remembered. Final error: region-block beats
-    /// verification beats the last raw failure, because
-    /// it is the one with a different fix.
-    static func fetchPage(
+    /// parked domains, other HTTP errors and network
+    /// failures. The first domain serving a normal 200
+    /// page wins and is remembered; parked domains are
+    /// remembered and skipped for a week. Final error
+    /// names every wall actually hit (backend down /
+    /// region block / parked mirrors / login), because
+    /// each has a different fix.
+    private static func fetchPageUncached(
         path: String, source: VideoSource?,
         preferredHost: String? = nil,
         accept: ((String) -> Bool)? = nil)
@@ -2291,20 +2446,43 @@ enum JavDBClient {
         //   content-mismatch from the backend falls
         //   back to direct rotation (saved cookies
         //   may still work there).
+        var backendFailure: String?
         do {
             return try await fetchViaBackend(
                 path: path, accept: accept)
         } catch BackendPageError.loginWall {
             throw loginWallError()
         } catch let error as BackendPageError {
+            backendFailure = error.pageClass.rawValue
             AppLog.log(
                 "javdb backend \(error.pageClass.rawValue) "
                 + "path=\(path), falling back to "
                 + "direct rotation",
                 category: "sources", level: .warning)
         }
+        // Skip mirrors remembered as parked/for-sale
+        // (javdb36-40 lapsed, 2026-12-30) — except
+        // the head host, which may be the user's
+        // custom domain and must always be tried.
+        let parked = parkedHosts()
+        if hosts.count > 1, !parked.isEmpty {
+            let kept = hosts.enumerated().filter {
+                $0.offset == 0
+                    || !parked.contains($0.element)
+            }.map(\.element)
+            if kept.count < hosts.count {
+                AppLog.log(
+                    "javdb skipping parked host(s): "
+                    + hosts.filter {
+                        parked.contains($0)
+                    }.joined(separator: ","),
+                    category: "sources")
+                hosts = kept
+            }
+        }
         guard !hosts.isEmpty else { throw invalidBase() }
         var regionTried: [String] = []
+        var parkedTried: [String] = []
         var challengeStatus: Int?
         var loginTried: [String] = []
         var lastError: Error?
@@ -2325,6 +2503,7 @@ enum JavDBClient {
                     "javdb direct host=\(host) "
                     + "status=\(status) "
                     + "class=\(pageClass.rawValue) "
+                    + "bytes=\(body.utf8.count) "
                     + "path=\(path)",
                     category: "sources")
                 switch pageClass {
@@ -2340,6 +2519,14 @@ enum JavDBClient {
                     // and only report 需要登录 when no
                     // domain served the content.
                     loginTried.append(host)
+                    continue
+                case .parkedDomain:
+                    // Lapsed mirror serving a
+                    // for-sale page: remember it so
+                    // later rotations skip it, and
+                    // keep rotating.
+                    parkedTried.append(host)
+                    rememberParked(host: host)
                     continue
                 case .noContent:
                     // 200 but not the content we need
@@ -2380,8 +2567,49 @@ enum JavDBClient {
             }
         }
         if !regionTried.isEmpty {
-            throw regionBlockedError(
-                triedHosts: regionTried)
+            // Name every wall hit: backend down +
+            // region block + parked mirrors have
+            // different fixes, and blaming region
+            // alone sent the user node-hopping while
+            // the tunnel was down (2026-12-30).
+            var parts: [String] = []
+            if let backendFailure {
+                parts.append(
+                    "后台代理不可用（\(backendFailure)，"
+                    + "如隧道 530）")
+            }
+            parts.append(
+                "直连 \(regionTried.joined(separator: "、"))"
+                + " 被版权地区封锁")
+            if !parkedTried.isEmpty {
+                parts.append(
+                    "备用域名 \(parkedTried.joined(separator: "、"))"
+                    + " 已失效（域名出售停放页）")
+            }
+            throw NSError(
+                domain: "JavDB", code: -2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "JavDB 刷不出来："
+                    + parts.joined(separator: "；")
+                    + "。后台恢复后下拉刷新即可；或换"
+                    + "一个地区的代理节点直连；也可在"
+                    + "源管理给 JavDB 填能打开的自定义"
+                    + "域名。反复过验证解决不了地区封锁"
+                    + "和后台故障。"])
+        }
+        if !parkedTried.isEmpty, lastError == nil,
+           loginTried.isEmpty, challengeStatus == nil {
+            throw NSError(
+                domain: "JavDB", code: -7,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "JavDB 备用域名已失效（"
+                    + parkedTried.joined(separator: "、")
+                    + " 是域名出售停放页）"
+                    + (backendFailure.map {
+                        "，后台代理也不可用（\($0)）"
+                    } ?? "")
+                    + "。后台恢复后下拉刷新，或在源管理"
+                    + "填能打开的自定义域名。"])
         }
         if !loginTried.isEmpty {
             throw loginWallError()
@@ -2398,6 +2626,32 @@ enum JavDBClient {
                     + "当前优先域名，cookie 按域名保存。"])
         }
         throw lastError ?? invalidBase()
+    }
+
+    private static let parkedHostsKey =
+        "pb-javdb-parked-hosts"
+
+    /// Mirrors seen serving a for-sale page in
+    /// the last 7 days (host -> epoch seconds).
+    static func parkedHosts(
+        now: Date = Date()) -> Set<String> {
+        let raw = UserDefaults.standard.dictionary(
+            forKey: parkedHostsKey) as? [String: Double]
+            ?? [:]
+        let cutoff = now.timeIntervalSince1970
+            - 7 * 24 * 3600
+        return Set(raw.filter { $0.value > cutoff }
+            .keys)
+    }
+
+    static func rememberParked(
+        host: String, now: Date = Date()) {
+        var raw = UserDefaults.standard.dictionary(
+            forKey: parkedHostsKey) as? [String: Double]
+            ?? [:]
+        raw[host] = now.timeIntervalSince1970
+        UserDefaults.standard.set(
+            raw, forKey: parkedHostsKey)
     }
 
     static func list(source: VideoSource,

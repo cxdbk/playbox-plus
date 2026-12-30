@@ -22,9 +22,23 @@ import Foundation
 /// Free-only (user request 2026-12-30): lists and
 /// search drop every VIP item, the VIP-heavy
 /// sections （最新上架/精选/排行/全部） are gone,
-/// and 主观视角·免费 is its own first/default
-/// category, aggregated across the tag's pages so
-/// the free subset is not scattered one-per-page.
+/// and 主观视角·免费 is its own category,
+/// aggregated across the tag's pages so the free
+/// subset is not scattered one-per-page.
+/// 2026-12-30 device report "刷不出来" with zero
+/// japonx log lines: live check showed the POV
+/// tag's 210 items are ALL vip=true (free=0 on
+/// all 18 pages) while 免费观看 holds 19 free
+/// items — the default category aggregated 18
+/// pages into an empty grid and nothing logged
+/// why. So 免费观看 is now the first/default
+/// category, 主观视角·免费 stays second and
+/// reports its scanned/total/free counts as an
+/// explicit error instead of an empty grid, the
+/// aggregate scan is concurrency-bounded with
+/// single-attempt page fetches and a short
+/// result cache, and every list/search/fetch
+/// outcome logs under category "sources".
 enum JaponXClient {
     static let povTagID = "285"
     /// 主观视角·免费 category id (tag 285, free
@@ -37,17 +51,20 @@ enum JaponXClient {
     /// cap covers it whole.
     static let aggregatePages = 20
 
-    /// Fixed head categories: 主观视角·免费 first
-    /// so it is the default landing category (the
-    /// list view truncates to categories.first),
-    /// then 免费观看. Site tag categories are
-    /// appended by categories(source:) when
-    /// reachable; their lists are free-filtered too.
+    /// Fixed head categories: 免费观看 first so
+    /// the default landing category (the list view
+    /// truncates to categories.first) actually has
+    /// free items — 主观视角·免费 aggregated to
+    /// zero on 2026-12-30 (tag 285 all VIP) and
+    /// landing on it read as "源刷不出来". Site tag
+    /// categories are appended by categories(
+    /// source:) when reachable; their lists are
+    /// free-filtered too.
     static let headCategories: [SourceCategory] = [
-        SourceCategory(id: freePOVCategoryID,
-                       name: "主观视角·免费"),
         SourceCategory(id: "section:free",
                        name: "免费观看"),
+        SourceCategory(id: freePOVCategoryID,
+                       name: "主观视角·免费"),
     ]
 
     /// Free unless a VIP marker says otherwise
@@ -96,10 +113,11 @@ enum JaponXClient {
         // Site tag categories ride the /browse shell;
         // failure keeps the fixed head (POV default
         // must never depend on this fetch).
-        if let page = try? await fetchPage(
-            source: source, path: "/browse"),
-           let cats = page["categories"]
-               as? [[String: Any]] {
+        do {
+            let page = try await fetchPage(
+                source: source, path: "/browse")
+            let cats = page["categories"]
+                as? [[String: Any]] ?? []
             for cat in cats {
                 guard let id = string(cat["id"]),
                       let label = string(cat["label"]),
@@ -108,80 +126,245 @@ enum JaponXClient {
                 out.append(SourceCategory(
                     id: "tag:\(id)", name: label))
             }
+            AppLog.log(
+                "japonx categories ok count="
+                + "\(out.count)",
+                category: "sources")
+        } catch {
+            AppLog.log(
+                "japonx categories fetch failed: "
+                + error.localizedDescription
+                + " (keeping fixed head categories)",
+                category: "sources", level: .warning)
         }
         return out
     }
 
+    /// Aggregate-scan result cache (category ->
+    /// videos + when). Re-entering 主观视角·免费
+    /// rescanned all 18 tag pages every time;
+    /// cache non-empty results 10 min and the
+    /// all-VIP empty result 2 min (long enough to
+    /// stop re-entry storms, short enough that a
+    /// pull-refresh after the site adds free POV
+    /// items is not stuck on a stale empty).
+    private static let aggregateCacheLock = NSLock()
+    private static var aggregateCache:
+        [String: (at: Date, videos: [SourceVideo])] = [:]
+
+    static func aggregateCacheTTL(
+        videoCount: Int) -> TimeInterval {
+        videoCount > 0 ? 600 : 120
+    }
+
+    private static func cachedAggregate(
+        categoryID: String) -> [SourceVideo]? {
+        aggregateCacheLock.lock()
+        defer { aggregateCacheLock.unlock() }
+        guard let entry = aggregateCache[categoryID],
+              Date().timeIntervalSince(entry.at)
+                < aggregateCacheTTL(
+                    videoCount: entry.videos.count)
+        else { return nil }
+        return entry.videos
+    }
+
+    private static func storeAggregate(
+        categoryID: String, videos: [SourceVideo]) {
+        aggregateCacheLock.lock()
+        defer { aggregateCacheLock.unlock() }
+        aggregateCache[categoryID] = (Date(), videos)
+    }
+
     /// Free-only list. 免费观看 paginates normally
     /// (still filtered, in case a VIP item leaks
-    /// in). Tag categories — 主观视角·免费 first —
-    /// aggregate the free subset across up to
-    /// `aggregatePages` listing pages in parallel
-    /// and return it as one page, because per-page
-    /// filtering left most pages empty (POV tag is
-    /// mostly VIP) and the grid has no dedupe for
-    /// overlapping scan-ahead pages.
+    /// in). Tag categories aggregate the free
+    /// subset across up to `aggregatePages` listing
+    /// pages (concurrency-bounded, single-attempt
+    /// fetches) and return it as one page, because
+    /// per-page filtering left most pages empty
+    /// (POV tag is mostly VIP) and the grid has no
+    /// dedupe for overlapping scan-ahead pages.
+    /// An aggregate that scans to zero free items
+    /// throws a counted, explicit error instead of
+    /// returning an empty grid that reads as a
+    /// broken source (2026-12-30: tag 285 = 210
+    /// items, all VIP).
     static func list(source: VideoSource,
                      categoryID: String, page: Int)
         async throws
         -> (videos: [SourceVideo], pageCount: Int) {
         if categoryID == "section:free" {
-            let (videos, last) = try await fetchListPage(
+            let outcome = try await fetchListPage(
                 source: source,
                 categoryID: categoryID, page: page)
-            return (videos, max(last, page))
+            AppLog.log(
+                "japonx list category=section:free "
+                + "page=\(page) items="
+                + "\(outcome.total) free="
+                + "\(outcome.videos.count) lastPage="
+                + "\(outcome.lastPage)",
+                category: "sources")
+            return (outcome.videos,
+                    max(outcome.lastPage, page))
         }
         // Old stored categories (tag:285 / section:
         // vip / all …) land on 主观视角·免费.
         let effective = categoryID.hasPrefix("tag:")
             ? categoryID : freePOVCategoryID
         guard page <= 1 else { return ([], 1) }
-        let (first, last) = try await fetchListPage(
+        if let cached = cachedAggregate(
+            categoryID: effective) {
+            AppLog.log(
+                "japonx list category=\(effective) "
+                + "cache hit free=\(cached.count)",
+                category: "sources")
+            if cached.isEmpty {
+                throw emptyAggregateError(
+                    categoryID: effective,
+                    scannedPages: 0, total: 0)
+            }
+            return (cached, 1)
+        }
+        let first = try await fetchListPage(
             source: source,
             categoryID: effective, page: 1)
-        let scanLast = min(max(last, 1), aggregatePages)
-        guard scanLast > 1 else { return (first, 1) }
-        let rest = await withTaskGroup(
-            of: (Int, [SourceVideo]).self
-        ) { group in
-            for scanPage in 2...scanLast {
-                group.addTask {
-                    let videos = (try? await
-                        fetchListPage(
+        let scanLast = min(
+            max(first.lastPage, 1), aggregatePages)
+        var byPage: [Int: [SourceVideo]] = [
+            1: first.videos]
+        var totalItems = first.total
+        var failedPages = 0
+        if scanLast > 1 {
+            // Bounded window of 4: the old unbounded
+            // group fired 17 page fetches at once,
+            // each with fetchText's 4 attempts x 15s
+            // — a self-inflicted storm through the
+            // user's proxy that could hang the list
+            // for minutes with no log line.
+            let pages = Array(2...scanLast)
+            let outcomes = await withTaskGroup(
+                of: (Int, Int, [SourceVideo]?).self
+            ) { group in
+                var nextIndex = 0
+                var collected:
+                    [(Int, Int, [SourceVideo]?)] = []
+                while nextIndex < min(4, pages.count) {
+                    let scanPage = pages[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        await Self.aggregatePage(
                             source: source,
                             categoryID: effective,
-                            page: scanPage).videos) ?? []
-                    return (scanPage, videos)
+                            page: scanPage)
+                    }
                 }
+                for await outcome in group {
+                    collected.append(outcome)
+                    if nextIndex < pages.count {
+                        let scanPage = pages[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            await Self.aggregatePage(
+                                source: source,
+                                categoryID: effective,
+                                page: scanPage)
+                        }
+                    }
+                }
+                return collected
             }
-            var byPage: [Int: [SourceVideo]] = [:]
-            for await (scanPage, videos) in group {
-                byPage[scanPage] = videos
-            }
-            return (2...scanLast).flatMap {
-                byPage[$0] ?? []
+            for (scanPage, total, videos) in outcomes {
+                totalItems += total
+                if let videos {
+                    byPage[scanPage] = videos
+                } else {
+                    failedPages += 1
+                }
             }
         }
         var seen = Set<String>()
-        let videos = (first + rest).filter {
-            seen.insert($0.vodID).inserted
+        let videos = (1...scanLast)
+            .flatMap { byPage[$0] ?? [] }
+            .filter { seen.insert($0.vodID).inserted }
+        AppLog.log(
+            "japonx list category=\(effective) "
+            + "scannedPages=\(scanLast) items="
+            + "\(totalItems) free=\(videos.count) "
+            + "failedPages=\(failedPages)",
+            category: "sources")
+        // Only cache a complete scan: a partial
+        // failure must not pin an empty/short list.
+        if failedPages == 0 {
+            storeAggregate(
+                categoryID: effective, videos: videos)
+        }
+        if videos.isEmpty {
+            throw emptyAggregateError(
+                categoryID: effective,
+                scannedPages: scanLast,
+                total: totalItems)
         }
         return (videos, 1)
     }
 
+    /// One aggregate scan page: single attempt,
+    /// failure logged and reported as nil videos
+    /// (never silently swallowed).
+    private static func aggregatePage(
+        source: VideoSource, categoryID: String,
+        page: Int)
+        async -> (Int, Int, [SourceVideo]?) {
+        do {
+            let outcome = try await fetchListPage(
+                source: source,
+                categoryID: categoryID,
+                page: page, attempts: 1)
+            return (page, outcome.total,
+                    outcome.videos)
+        } catch {
+            AppLog.log(
+                "japonx aggregate page \(page) "
+                + "failed: "
+                + error.localizedDescription,
+                category: "sources", level: .warning)
+            return (page, 0, nil)
+        }
+    }
+
+    static func emptyAggregateError(
+        categoryID: String, scannedPages: Int,
+        total: Int) -> NSError {
+        let name = categoryID == freePOVCategoryID
+            ? "主观视角" : "该分类"
+        let scanned = scannedPages > 0
+            ? "已扫 \(scannedPages) 页共 \(total) 部，"
+            : ""
+        return error(
+            "JaponX \(name)目前没有免费片：\(scanned)"
+            + "全部是 VIP（只显示免费片，不爬付费内容）。"
+            + "切到「免费观看」分类有免费片可直接播；"
+            + "主观视角要看需到源管理登录自己的 "
+            + "VIP 账号。")
+    }
+
     private static func fetchListPage(
         source: VideoSource, categoryID: String,
-        page: Int) async throws
-        -> (videos: [SourceVideo], lastPage: Int) {
+        page: Int, attempts: Int = 2)
+        async throws
+        -> (videos: [SourceVideo], total: Int,
+            lastPage: Int) {
         let query = listQuery(categoryID: categoryID,
                               page: page)
         let root = try await fetchPage(
-            source: source, path: "/browse?\(query)")
+            source: source, path: "/browse?\(query)",
+            attempts: attempts)
         let catalog = root["catalog"]
             as? [String: Any] ?? [:]
         let items = catalog["items"]
             as? [[String: Any]] ?? []
         return (freeVideos(items: items, source: source),
+                items.count,
                 int(catalog["lastPage"]) ?? page)
     }
 
@@ -214,7 +397,13 @@ enum JaponXClient {
             as? [String: Any] ?? [:]
         let items = catalog["items"]
             as? [[String: Any]] ?? []
-        return freeVideos(items: items, source: source)
+        let videos = freeVideos(
+            items: items, source: source)
+        AppLog.log(
+            "japonx search items=\(items.count) "
+            + "free=\(videos.count)",
+            category: "sources")
+        return videos
     }
 
     static func detail(source: VideoSource,
@@ -394,16 +583,32 @@ enum JaponXClient {
     // MARK: Page fetch + embedded JSON
 
     static func fetchPage(source: VideoSource,
-                          path: String) async throws
-        -> [String: Any] {
+                          path: String,
+                          attempts: Int = 2)
+        async throws -> [String: Any] {
         let base = base(source: source)
         guard let url = URL(
             string: base.absoluteString + path)
         else { throw error("JaponX 地址无效") }
-        let html = try await SourceClients.fetchText(
-            url, referer: base.absoluteString + "/")
+        let html: String
+        do {
+            html = try await SourceClients.fetchText(
+                url, referer: base.absoluteString + "/",
+                attempts: attempts, timeout: 12)
+        } catch {
+            AppLog.log(
+                "japonx fetch failed path=\(path): "
+                + error.localizedDescription,
+                category: "sources", level: .warning)
+            throw error
+        }
         guard let root = embeddedJSON(html: html)
         else {
+            AppLog.log(
+                "japonx fetch no embedded JSON "
+                + "path=\(path) bytes="
+                + "\(html.utf8.count)",
+                category: "sources", level: .warning)
             throw error("JaponX 页面没解析到数据"
                         + "（可能被拦截，换节点重试）")
         }

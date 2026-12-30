@@ -275,14 +275,33 @@ final class ReverseSourceTests: XCTestCase {
     }
 
     func testJaponXEmbeddedParseAndPOVDefault() throws {
-        // Free-only (2026-12-30): 主观视角·免费 is
-        // its own first/default category, then
-        // 免费观看； no VIP-heavy sections remain.
+        // Free-only: 免费观看 is the first/default
+        // category (tag 285 aggregated to zero free
+        // items on 2026-12-30 — landing on
+        // 主观视角·免费 read as a broken source),
+        // 主观视角·免费 second; no VIP sections.
         XCTAssertEqual(JaponXClient.headCategories
             .map(\.name),
-            ["主观视角·免费", "免费观看"])
+            ["免费观看", "主观视角·免费"])
         XCTAssertEqual(JaponXClient.headCategories
-            .first?.id, "free-pov")
+            .first?.id, "section:free")
+        // Empty aggregate explains itself with
+        // counts and points at 免费观看.
+        let empty = JaponXClient.emptyAggregateError(
+            categoryID: "free-pov",
+            scannedPages: 18, total: 210)
+        XCTAssertTrue(empty.localizedDescription
+            .contains("没有免费片"))
+        XCTAssertTrue(empty.localizedDescription
+            .contains("210"))
+        XCTAssertTrue(empty.localizedDescription
+            .contains("免费观看"))
+        XCTAssertEqual(
+            JaponXClient.aggregateCacheTTL(
+                videoCount: 3), 600)
+        XCTAssertEqual(
+            JaponXClient.aggregateCacheTTL(
+                videoCount: 0), 120)
         XCTAssertEqual(
             JaponXClient.listQuery(
                 categoryID: "free-pov", page: 2),

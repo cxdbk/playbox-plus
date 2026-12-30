@@ -1020,15 +1020,28 @@ static int PBVRInterrupt(void *opaque) {
     _actx = [self openDecoder:stream video:NO];
     if (!_actx) return NO;
     AVChannelLayout outLayout = AV_CHANNEL_LAYOUT_STEREO;
+    // Pitch guard: resample from the stream's real
+    // sample rate (codecpar), not a possibly stale
+    // decoder value; a 44100-as-48000 mismatch
+    // shifts pitch up ~9% （音调不对）.
+    int srcRate = stream->codecpar->sample_rate > 0
+        ? stream->codecpar->sample_rate
+        : _actx->sample_rate;
+    if (srcRate <= 0) srcRate = 48000;
+    _actx->sample_rate = srcRate;
+    NSLog(@"[PBVR] audio srcRate=%d channels=%d fmt=%d",
+          srcRate, _actx->ch_layout.nb_channels,
+          _actx->sample_fmt);
     int ret = swr_alloc_set_opts2(&_swr, &outLayout, AV_SAMPLE_FMT_FLT,
         48000, &_actx->ch_layout, _actx->sample_fmt,
-        _actx->sample_rate, 0, NULL);
+        srcRate, 0, NULL);
     if (ret < 0 || swr_init(_swr) < 0) return NO;
     if (!_engine) {
         _engine = [AVAudioEngine new];
         _node = [AVAudioPlayerNode new];
         _pitch = [AVAudioUnitTimePitch new];
         _pitch.rate = _rate;
+        _pitch.pitch = 0; // cents: never shift pitch
         // At 1.0x the time-pitch unit only adds its
         // lookahead latency and processing to every
         // buffer; bypass it until the user actually
@@ -1044,6 +1057,9 @@ static int PBVRInterrupt(void *opaque) {
                   format:_audioFormat];
         AVAudioSession *session = AVAudioSession.sharedInstance;
         [session setCategory:AVAudioSessionCategoryPlayback error:nil];
+        // Pin hardware rate to the PCM rate so the
+        // mixer does not reinterpret 48k buffers.
+        [session setPreferredSampleRate:48000 error:nil];
         // ~20ms IO buffer instead of the ~5-10ms
         // default: under 8K decode + Metal load the
         // render callback missed the smaller quantum
@@ -2353,6 +2369,7 @@ static int PBVRDepthForOSType(OSType type) {
     _rate = rate;
     if (_pitch) {
         _pitch.rate = rate;
+        _pitch.pitch = 0;
         _pitch.bypass = fabsf(rate - 1.0f) < 0.01f;
     }
 }

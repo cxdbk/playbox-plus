@@ -2113,6 +2113,16 @@ enum JavDBClient {
         if status != 200 && status != 401 {
             return .upstream
         }
+        // Every normal JavDB page carries a login
+        // modal (password field + captcha); that
+        // alone is not a login wall. Content cards
+        // or magnets present = normal page served
+        // via backend proxy, no verification needed.
+        let lowerBody = body.lowercased()
+        if lowerBody.contains("/v/")
+            || lowerBody.contains("magnet:") {
+            return status == 200 ? .normal : .upstream
+        }
         if isLoginWall(html: body) { return .loginWall }
         if acceptPassed == false { return .noContent }
         return status == 200 ? .normal : .upstream
@@ -2421,8 +2431,23 @@ enum JavDBClient {
         //   may still work there).
         var backendFailure: String?
         do {
-            return try await fetchViaBackend(
-                path: path, accept: accept)
+            do {
+                let body = try await fetchViaBackend(
+                    path: path, accept: accept)
+                AppLog.log(
+                    "javdb via backend proxy ok "
+                    + "path=\(path) bytes=\(body.utf8.count)",
+                    category: "sources")
+                return body
+            } catch BackendPageError.unreachable {
+                // Tunnel hiccup: retry backend once
+                // before direct rotation hits the
+                // verification/region wall.
+                try await Task.sleep(
+                    nanoseconds: 800_000_000)
+                return try await fetchViaBackend(
+                    path: path, accept: accept)
+            }
         } catch BackendPageError.loginWall {
             throw loginWallError()
         } catch let error as BackendPageError {

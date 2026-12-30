@@ -366,6 +366,16 @@ def kept_count(source_fps, present_fps, rate=1.0, seconds=2.0):
         last = pts
     return kept
 
+def should_hold_audio(ahead, holding, eof, demux_ahead, rate):
+    if eof:
+        return False
+    if demux_ahead > 2.0:
+        return False
+    if holding:
+        return ahead < 0.75 * min(2.0, max(1.0, rate))
+    return ahead <= 0.05
+
+
 def test_vr_ff_policy():
     mb = 1024 * 1024
     check("VR resident bytes 8Kx3",
@@ -393,7 +403,35 @@ def test_vr_ff_policy():
           str(kept_count(59.94, 30, rate=2)))
     check("VR thinning seek-back keeps frame",
           not should_drop(5, 100, 30, 1))
+    # VR audio rebuffer gate (1.8.232 卡变声): hold the
+    # node until a 0.75s cushion, re-hold near dry,
+    # never at EOF or when demux is far past the clock.
+    check("VR audio prebuffer holds",
+          should_hold_audio(0, True, False, 0, 1)
+          and should_hold_audio(0.74, True, False, 0.8, 1)
+          and not should_hold_audio(0.75, True, False, 0.8, 1))
+    check("VR audio rebuffer hysteresis",
+          not should_hold_audio(0.2, False, False, 0.3, 1)
+          and should_hold_audio(0.05, False, False, 0.1, 1))
+    check("VR audio gate EOF/demux-ahead escape",
+          not should_hold_audio(0, True, True, 0, 1)
+          and not should_hold_audio(0, True, False, 2.5, 1))
+    check("VR audio gate 2x cushion",
+          should_hold_audio(1.0, True, False, 1.2, 2)
+          and not should_hold_audio(1.5, True, False, 1.7, 2))
     root = Path(__file__).resolve().parent.parent
+    # Resampler output must be planar FLTP to match
+    # non-interleaved floatChannelData planes; packed
+    # FLT wrote interleaved L/R into channel 0 only
+    # (double-rate 变声 one ear, silence the other).
+    vr_m = (root / "App/Player/VRFFmpegPlayer.m").read_text()
+    check("VR audio resampler planar FLTP",
+          "AV_SAMPLE_FMT_FLTP, 48000" in vr_m
+          and "AV_SAMPLE_FMT_FLT," not in vr_m
+          and "AV_SAMPLE_FMT_FLT)" not in vr_m)
+    check("VR audio resampler from decoded frame",
+          "ensureResamplerForFrame" in vr_m
+          and "_actx->sample_rate = srcRate" not in vr_m)
     plist = plistlib.loads((root / "App/Info.plist").read_bytes())
     check("Info.plist in-place opening",
           plist.get("LSSupportsOpeningDocumentsInPlace") is True)

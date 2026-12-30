@@ -920,6 +920,68 @@ final class VRFFmpegPolicyTests: XCTestCase {
                     1024 * 1024, audioAhead: 2.0))
     }
 
+    // 1.8.232 VR音频卡变声: node played into an empty
+    // queue (timeline advances through silence, clock
+    // drifts) and resampler output was packed FLT
+    // into planar buffers. Gate + anchor policy here;
+    // FLTP is pinned in validate_parsers.py.
+    func testAudioRebufferGateHysteresis() {
+        typealias P = PBVRFFmpegPlayer
+        // Prebuffer: hold until 0.75s scheduled.
+        XCTAssertTrue(P.shouldHoldAudio(
+            withAhead: 0, holding: true, eof: false,
+            demuxAhead: 0, rate: 1))
+        XCTAssertTrue(P.shouldHoldAudio(
+            withAhead: 0.74, holding: true, eof: false,
+            demuxAhead: 0.8, rate: 1))
+        XCTAssertFalse(P.shouldHoldAudio(
+            withAhead: 0.75, holding: true, eof: false,
+            demuxAhead: 0.8, rate: 1))
+        // Playing with cushion: no hold; re-hold only
+        // as the queue is about to run dry.
+        XCTAssertFalse(P.shouldHoldAudio(
+            withAhead: 1.5, holding: false, eof: false,
+            demuxAhead: 2, rate: 1))
+        XCTAssertFalse(P.shouldHoldAudio(
+            withAhead: 0.2, holding: false, eof: false,
+            demuxAhead: 0.3, rate: 1))
+        XCTAssertTrue(P.shouldHoldAudio(
+            withAhead: 0.05, holding: false, eof: false,
+            demuxAhead: 0.1, rate: 1))
+        // EOF: play the tail out, never hold.
+        XCTAssertFalse(P.shouldHoldAudio(
+            withAhead: 0, holding: true, eof: true,
+            demuxAhead: 0, rate: 1))
+        // Demux >2s past clock with nothing scheduled:
+        // silent stretch / audio ended — holding would
+        // deadlock the clock.
+        XCTAssertFalse(P.shouldHoldAudio(
+            withAhead: 0, holding: true, eof: false,
+            demuxAhead: 2.5, rate: 1))
+        // 2x rate needs double content cushion.
+        XCTAssertTrue(P.shouldHoldAudio(
+            withAhead: 1.0, holding: true, eof: false,
+            demuxAhead: 1.2, rate: 2))
+        XCTAssertFalse(P.shouldHoldAudio(
+            withAhead: 1.5, holding: true, eof: false,
+            demuxAhead: 1.7, rate: 2))
+    }
+
+    func testAudioClockAnchor() {
+        // First frame after a backward seek lands at
+        // 21.5 for a 24 target: base is the landing
+        // PTS, not the target.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.audioClockBase(
+                forFramePTS: 21.5, scheduledFrames: 0),
+            21.5)
+        // 0.5s already scheduled ahead of the frame.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.audioClockBase(
+                forFramePTS: 21.5, scheduledFrames: 24000),
+            21.0)
+    }
+
     func testReleaseOldBackendEarlyMatrix() {
         typealias C = PlayerController
         // mpv -> VR and VR -> VR: two 8K decoders

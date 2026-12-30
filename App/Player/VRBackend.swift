@@ -218,6 +218,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 + "t=\(Int(player.currentTime))s "
                 + "audioAhead="
                 + "\(String(format: "%.2f", player.audioAheadSeconds))s "
+                + "audioUnderruns=\(player.audioUnderruns) "
                 + "pktQueue=\(player.videoPacketQueueBytes / 1024)KB "
                 + "footprint=\(Self.footprintMB())MB",
                 category: "player")

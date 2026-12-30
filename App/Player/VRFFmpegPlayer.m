@@ -195,6 +195,20 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     // unit underran on any decode/network hiccup.
     AVAudioPCMBuffer *_pcmPending;
     int _pcmPendingFrames;
+    // Resampler input as actually decoded (demux
+    // thread): built/rebuilt from the first frame
+    // and on any mid-stream format change, never
+    // from codecpar — see ensureResamplerForFrame:.
+    int _swrInRate;
+    int _swrInFormat;
+    AVChannelLayout _swrInLayout;
+    BOOL _swrInLayoutValid;
+    int _audioSrcChannels;    // diag, demux-written
+    BOOL _audioAnchorPending; // first frame sets base
+    BOOL _audioHolding;       // prebuffer/rebuffer gate
+    BOOL _resamplerFailed;    // latch: no per-frame retry
+    double _nextAudioPTS;     // expected next frame PTS
+    atomic_llong _audioUnderruns;
     // Compressed video packet queue between the demux
     // thread (producer) and the video decode thread
     // (consumer), guarded by _packetLock. _generation
@@ -310,6 +324,11 @@ static const NSUInteger kPBVRQueueCap = 2;
         _seekVerifyTarget = -1;
         atomic_init(&_framesDecoded, 0);
         atomic_init(&_framesDropped, 0);
+        atomic_init(&_audioUnderruns, 0);
+        _audioHolding = YES; // prebuffer before 1st play
+        _audioAnchorPending = YES;
+        _nextAudioPTS = -1;
+        _swrInFormat = -1;
         _lastDemuxPTS = -1;
         _lastDecodedAt = [NSDate timeIntervalSinceReferenceDate];
         _lastClockAdvanceAt = _lastDecodedAt;
@@ -344,6 +363,23 @@ static const NSUInteger kPBVRQueueCap = 2;
             addObserver:self
                selector:@selector(thermalChanged)
                    name:NSProcessInfoThermalStateDidChangeNotification
+                 object:nil];
+        // AVAudioEngine stops itself when the hardware
+        // configuration changes (route/sample-rate:
+        // headphones, Bluetooth) and the session is
+        // interrupted by calls/Siri; nothing restarted
+        // it, so audio died and the master clock froze
+        // until the watchdog fell back to silent wall
+        // clock. Restart + resume in the handler.
+        [[NSNotificationCenter defaultCenter]
+            addObserver:self
+               selector:@selector(audioEngineConfigChanged:)
+                   name:AVAudioEngineConfigurationChangeNotification
+                 object:nil];
+        [[NSNotificationCenter defaultCenter]
+            addObserver:self
+               selector:@selector(audioSessionInterrupted:)
+                   name:AVAudioSessionInterruptionNotification
                  object:nil];
     }
     return self;
@@ -382,7 +418,9 @@ static const NSUInteger kPBVRQueueCap = 2;
         @"demuxPTS=%.1f clock=%.1f startOffset=%.1f "
         @"seekTarget=%.1f seekRetries=%d playing=%d "
         @"audioClock=%d engine=%d queued=%lu "
-        @"audioAhead=%.2fs pktQueue=%lldKB",
+        @"audioAhead=%.2fs pktQueue=%lldKB "
+        @"audioSrc=%dHz/%dch/fmt%d hold=%d underruns=%lld "
+        @"pitchRate=%.2f bypass=%d sessionRate=%.0f",
         stage ?: @"?", _openAttempt, elapsed,
         atomic_load(&_bytesRead),
         atomic_load(&_packetsRead),
@@ -394,7 +432,12 @@ static const NSUInteger kPBVRQueueCap = 2;
         _engine ? _engine.isRunning : NO,
         (unsigned long)_frames.count,
         [self audioAheadSeconds],
-        [self videoPacketQueueBytes] / 1024];
+        [self videoPacketQueueBytes] / 1024,
+        _swrInRate, _audioSrcChannels, _swrInFormat,
+        _audioHolding, atomic_load(&_audioUnderruns),
+        _pitch ? _pitch.rate : _rate,
+        _pitch ? _pitch.bypass : NO,
+        AVAudioSession.sharedInstance.sampleRate];
 }
 - (long long)framesDecoded { return atomic_load(&_framesDecoded); }
 - (long long)framesDropped { return atomic_load(&_framesDropped); }
@@ -553,6 +596,79 @@ static const NSUInteger kPBVRQueueCap = 2;
     return retries < 1 ? 1 : 2;
 }
 
++ (BOOL)shouldHoldAudioWithAhead:(double)audioAhead
+                         holding:(BOOL)holding
+                             eof:(BOOL)eof
+                      demuxAhead:(double)demuxAhead
+                            rate:(double)rate {
+    if (eof) return NO; // play the tail out
+    // Demux already >2s past the clock yet nothing
+    // scheduled for that window: silent stretch or
+    // the audio track ended early. Holding would
+    // freeze the clock and backpressure demux
+    // forever, so let the clock run through it.
+    if (demuxAhead > 2.0) return NO;
+    if (holding) {
+        // Release only with a real cushion; at 2x the
+        // same content seconds are half the wall time.
+        double release = 0.75 * MIN(2.0, MAX(1.0, rate));
+        return audioAhead < release;
+    }
+    // Re-hold just before the queue runs dry, not
+    // after: once the node renders silence its
+    // timeline has already drifted from content.
+    return audioAhead <= 0.05;
+}
+
++ (double)audioClockBaseForFramePTS:(double)pts
+                    scheduledFrames:(long long)frames {
+    return pts - (double)frames / 48000.0;
+}
+
+- (long long)audioUnderruns {
+    return atomic_load(&_audioUnderruns);
+}
+
+/// Engine stopped by a hardware configuration
+/// change, or session interruption ended: reactivate
+/// and restart, resuming the node only if playback
+/// wants it and the rebuffer gate is not holding it.
+- (void)restartAudioEngineIfNeeded:(NSString *)why {
+    if (!_engine || atomic_load(&_abort)) return;
+    if (_engine.isRunning) return;
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    [session setCategory:AVAudioSessionCategoryPlayback
+                   error:nil];
+    [session setActive:YES error:nil];
+    NSError *err = nil;
+    if (![_engine startAndReturnError:&err]) {
+        NSLog(@"[PBVR] audio engine restart (%@) "
+              @"failed: %@", why, err);
+        return;
+    }
+    NSLog(@"[PBVR] audio engine restarted (%@) "
+          @"sessionRate=%.0f", why, session.sampleRate);
+    if (atomic_load(&_playing) && !_audioHolding)
+        [_node play];
+}
+- (void)audioEngineConfigChanged:(NSNotification *)note {
+    if (note.object && note.object != _engine) return;
+    [self restartAudioEngineIfNeeded:@"config-change"];
+}
+- (void)audioSessionInterrupted:(NSNotification *)note {
+    NSNumber *type = note.userInfo[
+        AVAudioSessionInterruptionTypeKey];
+    if (type.unsignedIntegerValue
+            != AVAudioSessionInterruptionTypeEnded)
+        return;
+    NSNumber *options = note.userInfo[
+        AVAudioSessionInterruptionOptionKey];
+    if (!(options.unsignedIntegerValue
+            & AVAudioSessionInterruptionOptionShouldResume))
+        return;
+    [self restartAudioEngineIfNeeded:@"interruption-ended"];
+}
+
 - (NSArray<NSNumber *> *)audioTrackIDs { return _audioTrackIDs; }
 - (NSArray<NSString *> *)audioTrackNames { return _audioTrackNames; }
 - (double)audioAheadSeconds {
@@ -584,6 +700,16 @@ static const NSUInteger kPBVRQueueCap = 2;
     AVAudioTime *pt = [_node playerTimeForNodeTime:t];
     if (!pt) return _clockBasePTS;
     return _clockBasePTS + (double)pt.sampleTime / 48000.0;
+}
+
+/// Samples the node timeline has already rendered
+/// (including underrun silence), 0 if unknown.
+- (long long)nodeSampleTime {
+    if (!_node) return 0;
+    AVAudioTime *t = _node.lastRenderTime;
+    if (!t || !t.isSampleTimeValid) return 0;
+    AVAudioTime *pt = [_node playerTimeForNodeTime:t];
+    return pt ? (long long)pt.sampleTime : 0;
 }
 
 - (double)currentTime {
@@ -1019,23 +1145,26 @@ static int PBVRInterrupt(void *opaque) {
 - (BOOL)setupAudio:(AVStream *)stream {
     _actx = [self openDecoder:stream video:NO];
     if (!_actx) return NO;
-    AVChannelLayout outLayout = AV_CHANNEL_LAYOUT_STEREO;
-    // Pitch guard: resample from the stream's real
-    // sample rate (codecpar), not a possibly stale
-    // decoder value; a 44100-as-48000 mismatch
-    // shifts pitch up ~9% （音调不对）.
-    int srcRate = stream->codecpar->sample_rate > 0
-        ? stream->codecpar->sample_rate
-        : _actx->sample_rate;
-    if (srcRate <= 0) srcRate = 48000;
-    _actx->sample_rate = srcRate;
-    NSLog(@"[PBVR] audio srcRate=%d channels=%d fmt=%d",
-          srcRate, _actx->ch_layout.nb_channels,
-          _actx->sample_fmt);
-    int ret = swr_alloc_set_opts2(&_swr, &outLayout, AV_SAMPLE_FMT_FLT,
-        48000, &_actx->ch_layout, _actx->sample_fmt,
-        srcRate, 0, NULL);
-    if (ret < 0 || swr_init(_swr) < 0) return NO;
+    _resamplerFailed = NO;
+    // No resampler here: codecpar is a container hint,
+    // not the decoded truth. HE-AAC SBR doubles the
+    // rate (codecpar 24k, frames 48k), parametric
+    // stereo doubles channels (codecpar mono, frames
+    // stereo), codecpar format is often NONE, and
+    // layouts may be unspecified — keying swresample
+    // off any of those resamples at the wrong rate /
+    // reads the wrong planes (变声, garble, or swr
+    // init failure = silent VR). The resampler is
+    // built from the first decoded frame and rebuilt
+    // on format change (ensureResamplerForFrame:),
+    // the audio analogue of get_format for video.
+    // The old code also forced _actx->sample_rate =
+    // codecpar, corrupting every later rate use.
+    NSLog(@"[PBVR] audio codecpar hint rate=%d "
+          @"channels=%d fmt=%d (frame decides)",
+          stream->codecpar->sample_rate,
+          stream->codecpar->ch_layout.nb_channels,
+          stream->codecpar->format);
     if (!_engine) {
         _engine = [AVAudioEngine new];
         _node = [AVAudioPlayerNode new];
@@ -1076,6 +1205,17 @@ static int PBVRInterrupt(void *opaque) {
         NSLog(@"[PBVR] audio engine start failed: %@", err);
         return NO;
     }
+    // Preferred 48k is a request, not a guarantee
+    // (Bluetooth routes run 44.1k): the mixer SRCs
+    // 48k buffers to the hardware rate, which is
+    // pitch-correct, but log the real rate so a
+    // device log can separate route SRC from a
+    // resampler fault.
+    NSLog(@"[PBVR] audio engine running sessionRate=%.0f "
+          @"ioBuffer=%.3fs pitchRate=%.2f bypass=%d",
+          AVAudioSession.sharedInstance.sampleRate,
+          AVAudioSession.sharedInstance.IOBufferDuration,
+          _pitch.rate, _pitch.bypass);
     _hasAudioClock = YES;
     return YES;
 }
@@ -1344,9 +1484,16 @@ static int PBVRInterrupt(void *opaque) {
     if (_vctx) avcodec_flush_buffers(_vctx);
     [_videoCodecLock unlock];
     if (_actx) avcodec_flush_buffers(_actx);
+    // Resampler delay line holds pre-seek samples:
+    // without a reset they are prepended to the
+    // post-seek audio (click/echo of the old spot).
+    if (_swr) { swr_close(_swr); swr_init(_swr); }
     // Unscheduled coalesced PCM is pre-seek audio.
     _pcmPending = nil;
     _pcmPendingFrames = 0;
+    _nextAudioPTS = -1;
+    _audioAnchorPending = YES;
+    _resamplerFailed = NO; // one retry per seek
     [_lock lock];
     [_frames removeAllObjects];
     _currentFrame = nil;
@@ -1361,7 +1508,16 @@ static int PBVRInterrupt(void *opaque) {
     _lastDecodedAt = _wallStart;
     _lastClockAdvanceAt = _wallStart;
     atomic_store(&_eof, false);
-    if (atomic_load(&_playing) && _node) [_node play];
+    // Do not play the node here: it would render
+    // silence into an empty queue and its timeline
+    // (the master clock) would run ahead of the
+    // first scheduled sample. The decodeLoop
+    // prebuffer gate plays it once ~0.75s of PCM
+    // is scheduled; node stop above reset its
+    // sample time, so the anchor stays exact.
+    _audioHolding = YES;
+    atomic_store(&_buffering,
+                 atomic_load(&_playing));
 }
 
 - (void)decodeLoop {
@@ -1378,6 +1534,7 @@ static int PBVRInterrupt(void *opaque) {
             (unsigned)aswitch < _fmt->nb_streams) {
             if (_actx) avcodec_free_context(&_actx);
             if (_swr) swr_free(&_swr);
+            _swrInLayoutValid = NO;
             _audioStream = [self setupAudio:_fmt->streams[aswitch]]
                 ? aswitch : -1;
             seek = [self currentTime];
@@ -1387,7 +1544,7 @@ static int PBVRInterrupt(void *opaque) {
             _seekRetries = 0;
             _seekVerified = seek <= 1;
             [self doSeek:seek];
-            nodePlaying = atomic_load(&_playing);
+            nodePlaying = NO; // gate replays after cushion
         }
         // Presentation-tier policy: post-decode
         // thinning in handleVideoFrame only. Decoder
@@ -1422,6 +1579,12 @@ static int PBVRInterrupt(void *opaque) {
         if (atomic_load(&_playing)) {
             if (fabs(clock - _lastClockValue) > 0.001) {
                 _lastClockValue = clock;
+                _lastClockAdvanceAt = wallNow;
+            } else if (_audioHolding) {
+                // Clock frozen on purpose by the
+                // prebuffer/rebuffer gate: not a dead
+                // engine. Keep the watchdog timer fresh
+                // so it does not fire on resume.
                 _lastClockAdvanceAt = wallNow;
             } else if (_hasAudioClock &&
                        wallNow - _lastClockAdvanceAt > 3 &&
@@ -1494,12 +1657,50 @@ static int PBVRInterrupt(void *opaque) {
                 (!_hasAudioClock && _lastDemuxPTS >= 0 &&
                  _lastDemuxPTS - clock > 1.0)) {
                 [self flushPendingAudio];
+                atomic_store(&_buffering, false);
                 [NSThread sleepForTimeInterval:0.05];
                 continue;
             }
         } else {
-            if (!nodePlaying && _node) {
-                [_node play]; nodePlaying = YES;
+            // Prebuffer/rebuffer gate: never play the
+            // node into an empty/thin queue. Its
+            // timeline advances through underrun
+            // silence, so each network/decode hiccup
+            // both gapped the audio （卡） and offset
+            // the master clock from the content by
+            // the gap. Holding pauses the node
+            // (freezing playerTime) until demux has
+            // rebuilt a ~0.75s cushion.
+            double demuxAhead = _lastDemuxPTS >= 0
+                ? _lastDemuxPTS - clock : 0;
+            BOOL hold = _hasAudioClock && _node &&
+                [PBVRFFmpegPlayer
+                    shouldHoldAudioWithAhead:audioAhead
+                                     holding:_audioHolding
+                                         eof:atomic_load(&_demuxEOF)
+                                  demuxAhead:demuxAhead
+                                        rate:_rate];
+            if (hold != _audioHolding) {
+                if (hold && nodePlaying)
+                    atomic_fetch_add(&_audioUnderruns, 1);
+                NSLog(@"[PBVR] audio %@ ahead=%.2fs "
+                      @"demuxAhead=%.2fs underruns=%lld",
+                      hold ? @"hold (rebuffer)"
+                           : @"release",
+                      audioAhead, demuxAhead,
+                      atomic_load(&_audioUnderruns));
+                _audioHolding = hold;
+            }
+            if (hold) {
+                if (nodePlaying) {
+                    [_node pause]; nodePlaying = NO;
+                }
+                atomic_store(&_buffering, true);
+            } else {
+                if (!nodePlaying && _node) {
+                    [_node play]; nodePlaying = YES;
+                }
+                atomic_store(&_buffering, false);
             }
             // Demux backpressure is by the audio clock
             // and the compressed packet queue ONLY —
@@ -1596,7 +1797,11 @@ static int PBVRInterrupt(void *opaque) {
         _readErrorStreak = 0;
         atomic_fetch_add(&_bytesRead, pkt->size);
         atomic_fetch_add(&_packetsRead, 1);
-        atomic_store(&_buffering, false);
+        // A packet arriving is not "buffered": while
+        // the gate holds the node for a cushion the
+        // UI must keep showing buffering.
+        if (!_audioHolding)
+            atomic_store(&_buffering, false);
         if (pkt->pts != AV_NOPTS_VALUE &&
             pkt->stream_index >= 0 &&
             (unsigned)pkt->stream_index < _fmt->nb_streams) {
@@ -2233,11 +2438,226 @@ static int PBVRDepthForOSType(OSType type) {
     _pcmPendingFrames = 0;
 }
 
+/// Build/rebuild the resampler from the decoded
+/// frame's real rate/layout/format. Demux thread.
+///
+/// ROOT CAUSE of VR 变声+卡 (1.8.232 device): the old
+/// resampler output AV_SAMPLE_FMT_FLT — packed/
+/// interleaved float — into a non-interleaved
+/// AVAudioPCMBuffer, passing floatChannelData[0]/[1]
+/// as if they were planes. swresample honours the
+/// format, not the pointer count: it wrote L,R,L,R…
+/// interleaved into channel 0 only (2*got floats,
+/// overflowing the channel allocation on the
+/// oversized-frame path) and never touched channel
+/// 1. The node then played channel 0's interleaved
+/// sequence as a mono stream — speech at double
+/// rate/pitch in one ear, silence/garbage in the
+/// other, chopped at every buffer boundary. Output
+/// must be AV_SAMPLE_FMT_FLTP (planar) to match
+/// floatChannelData planes.
+///
+/// Input side likewise comes from the frame, not
+/// codecpar (HE-AAC SBR/PS doubling, NONE format,
+/// unspecified layout — see setupAudio:).
+- (BOOL)ensureResamplerForFrame:(AVFrame *)frame {
+    int rate = frame->sample_rate > 0
+        ? frame->sample_rate
+        : (_actx ? _actx->sample_rate : 0);
+    int format = frame->format;
+    AVChannelLayout layout = {0};
+    if (frame->ch_layout.nb_channels > 0) {
+        if (av_channel_layout_copy(&layout,
+                                   &frame->ch_layout) < 0)
+            return NO;
+    } else if (_actx &&
+               _actx->ch_layout.nb_channels > 0) {
+        if (av_channel_layout_copy(&layout,
+                                   &_actx->ch_layout) < 0)
+            return NO;
+    }
+    if (layout.nb_channels <= 0 || rate <= 0 ||
+        format < 0) {
+        av_channel_layout_uninit(&layout);
+        return NO;
+    }
+    if (layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+        int channels = layout.nb_channels;
+        av_channel_layout_uninit(&layout);
+        av_channel_layout_default(&layout, channels);
+    }
+    if (_swr && _swrInLayoutValid &&
+        _swrInRate == rate && _swrInFormat == format &&
+        av_channel_layout_compare(&_swrInLayout,
+                                  &layout) == 0) {
+        av_channel_layout_uninit(&layout);
+        return YES;
+    }
+    // Format changed (or first frame): already-
+    // converted PCM stays valid, hand it over, then
+    // rebuild. The old delay line (~ms) is dropped
+    // with the old context rather than converted
+    // under the wrong input description.
+    [self flushPendingAudio];
+    if (_swr) swr_free(&_swr);
+    AVChannelLayout outLayout = AV_CHANNEL_LAYOUT_STEREO;
+    int ret = swr_alloc_set_opts2(
+        &_swr, &outLayout, AV_SAMPLE_FMT_FLTP, 48000,
+        &layout, (enum AVSampleFormat)format, rate,
+        0, NULL);
+    if (ret >= 0 && _swr) {
+        // 5.1->stereo downmix must not clip: normalise
+        // rematrix coefficients to max 1.0 instead of
+        // letting centre+fronts sum past full scale
+        // (distortion read as 变声 on loud dialogue).
+        av_opt_set_double(_swr, "rematrix_maxval",
+                          1.0, 0);
+        ret = swr_init(_swr);
+    }
+    if (ret < 0 || !_swr) {
+        NSLog(@"[PBVR] audio resampler init failed "
+              @"rate=%d channels=%d fmt=%s ret=%d",
+              rate, layout.nb_channels,
+              av_get_sample_fmt_name(
+                  (enum AVSampleFormat)format) ?: "?",
+              ret);
+        if (_swr) swr_free(&_swr);
+        av_channel_layout_uninit(&layout);
+        _swrInLayoutValid = NO;
+        _resamplerFailed = YES;
+        // Silent-but-moving beats a frozen clock:
+        // demux pacing falls back to demuxPTS and
+        // the wall clock, rebased at the current
+        // position (an unrebased wall clock would
+        // jump by the whole session length).
+        double clock = [self currentTime];
+        _hasAudioClock = NO;
+        _audioHolding = NO;
+        _clockBasePTS = clock;
+        _pausedClock = clock;
+        _wallStart = [NSDate timeIntervalSinceReferenceDate];
+        return NO;
+    }
+    if (_swrInLayoutValid)
+        av_channel_layout_uninit(&_swrInLayout);
+    av_channel_layout_copy(&_swrInLayout, &layout);
+    av_channel_layout_uninit(&layout);
+    _swrInLayoutValid = YES;
+    _swrInRate = rate;
+    _swrInFormat = format;
+    _hasAudioClock = YES; // seek-retry recovery
+    _audioSrcChannels = _swrInLayout.nb_channels;
+    NSLog(@"[PBVR] audio resampler in=%dHz/%dch/%s "
+          @"out=48000Hz/2ch/fltp",
+          rate, _audioSrcChannels,
+          av_get_sample_fmt_name(
+              (enum AVSampleFormat)format) ?: "?");
+    return YES;
+}
+
+/// Schedule silence (timestamp-gap filler) through
+/// the same coalescing buffer/accounting as PCM,
+/// so the sample-count clock stays aligned with
+/// content PTS across a discontinuity. Demux thread.
+- (void)scheduleSilenceFrames:(long long)frames {
+    const int capacity = 8192;
+    while (frames > 0 && _node) {
+        if (!_pcmPending) {
+            _pcmPending = [[AVAudioPCMBuffer alloc]
+                initWithPCMFormat:_audioFormat
+                    frameCapacity:capacity];
+            _pcmPendingFrames = 0;
+            if (!_pcmPending ||
+                !_pcmPending.floatChannelData) {
+                _pcmPending = nil;
+                return;
+            }
+        }
+        int chunk = (int)MIN(frames,
+            (long long)(capacity - _pcmPendingFrames));
+        memset(_pcmPending.floatChannelData[0]
+                   + _pcmPendingFrames,
+               0, chunk * sizeof(float));
+        memset(_pcmPending.floatChannelData[1]
+                   + _pcmPendingFrames,
+               0, chunk * sizeof(float));
+        _pcmPendingFrames += chunk;
+        frames -= chunk;
+        if (_pcmPendingFrames >= 4096)
+            [self flushPendingAudio];
+    }
+}
+
 - (void)handleAudioFrame:(AVFrame *)frame {
-    if (!_swr || !_node) return;
+    if (!_node || frame->nb_samples <= 0 ||
+        _resamplerFailed)
+        return;
+    if (![self ensureResamplerForFrame:frame]) return;
+    int srcRate = _swrInRate;
+    // Frame PTS validity: ptsOf: substitutes the
+    // clock for NOPTS, which would fake an anchor /
+    // gap. Only a real timestamp may anchor or gap.
+    int64_t ts = frame->best_effort_timestamp;
+    if (ts == AV_NOPTS_VALUE) ts = frame->pts;
+    BOOL hasPTS = ts != AV_NOPTS_VALUE &&
+        _audioStream >= 0 &&
+        (unsigned)_audioStream < _fmt->nb_streams;
+    double framePTS = hasPTS
+        ? [PBVRFFmpegPlayer
+              normalizedPTS:ts * av_q2d(
+                  _fmt->streams[_audioStream]->time_base)
+                     offset:_startTimeOffset]
+        : -1;
+    if (hasPTS && _audioAnchorPending) {
+        [_lock lock];
+        long long scheduled = _scheduledFrames;
+        [_lock unlock];
+        // If the node already rendered silence past
+        // the scheduled count (first audio arrived
+        // late, gate released on demuxAhead), anchor
+        // against the rendered position or the clock
+        // stays offset by that silence forever.
+        long long timeline = MAX(scheduled
+                                     + _pcmPendingFrames,
+                                 [self nodeSampleTime]);
+        _clockBasePTS = [PBVRFFmpegPlayer
+            audioClockBaseForFramePTS:framePTS
+                      scheduledFrames:timeline];
+        _audioAnchorPending = NO;
+        NSLog(@"[PBVR] audio clock anchored pts=%.2f "
+              @"base=%.2f", framePTS, _clockBasePTS);
+    } else if (hasPTS && _nextAudioPTS >= 0) {
+        double gap = framePTS - _nextAudioPTS;
+        if (gap > 0.25 && gap <= 3.0) {
+            // Timestamp discontinuity (segment join,
+            // dropped packets): concatenated PCM
+            // would pull every later sample — and
+            // the clock — gap-seconds ahead of the
+            // video. Fill with silence instead.
+            NSLog(@"[PBVR] audio PTS gap %.2fs at "
+                  @"%.2f, inserting silence",
+                  gap, framePTS);
+            [self scheduleSilenceFrames:
+                (long long)llround(gap * 48000.0)];
+        } else if (gap < -0.25 || gap > 3.0) {
+            // Backward/huge jump without a seek:
+            // accept the new timeline position for
+            // gap purposes; do not drop audio
+            // waiting for PTS to catch up.
+            NSLog(@"[PBVR] audio PTS jump %.2fs at "
+                  @"%.2f (expected %.2f)",
+                  gap, framePTS, _nextAudioPTS);
+        }
+    }
+    if (hasPTS)
+        _nextAudioPTS = framePTS
+            + (double)frame->nb_samples / srcRate;
+    else if (_nextAudioPTS >= 0)
+        _nextAudioPTS +=
+            (double)frame->nb_samples / srcRate;
     int outSamples = (int)av_rescale_rnd(
-        swr_get_delay(_swr, _actx->sample_rate) + frame->nb_samples,
-        48000, _actx->sample_rate, AV_ROUND_UP);
+        swr_get_delay(_swr, srcRate) + frame->nb_samples,
+        48000, srcRate, AV_ROUND_UP);
     if (outSamples <= 0) return;
     // Coalesce ~21ms AAC frames into ~85ms buffers
     // (4096 frames @48kHz) before scheduleBuffer:
@@ -2261,7 +2681,11 @@ static int PBVRDepthForOSType(OSType type) {
         int got = swr_convert(_swr, out, outSamples,
                               (const uint8_t **)frame->data,
                               frame->nb_samples);
-        if (got <= 0) return;
+        if (got < 0) {
+            NSLog(@"[PBVR] swr_convert error %d", got);
+            return;
+        }
+        if (got == 0) return; // held in delay line
         pcm.frameLength = got;
         [_lock lock]; _scheduledFrames += got; [_lock unlock];
         [_node scheduleBuffer:pcm completionHandler:nil];
@@ -2289,7 +2713,11 @@ static int PBVRDepthForOSType(OSType type) {
                           capacity - _pcmPendingFrames,
                           (const uint8_t **)frame->data,
                           frame->nb_samples);
-    if (got <= 0) return;
+    if (got < 0) {
+        NSLog(@"[PBVR] swr_convert error %d", got);
+        return;
+    }
+    if (got == 0) return; // held in delay line
     _pcmPendingFrames += got;
     if (_pcmPendingFrames >= 4096)
         [self flushPendingAudio];
@@ -2394,6 +2822,10 @@ static int PBVRDepthForOSType(OSType type) {
     if (_vctx) avcodec_free_context(&_vctx);
     if (_actx) avcodec_free_context(&_actx);
     if (_swr) swr_free(&_swr);
+    if (_swrInLayoutValid) {
+        av_channel_layout_uninit(&_swrInLayout);
+        _swrInLayoutValid = NO;
+    }
     if (_fmt) avformat_close_input(&_fmt);
 }
 

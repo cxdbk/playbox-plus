@@ -82,6 +82,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Compressed video packets queued between demux
 /// and the video decode thread, in bytes.
 @property (nonatomic, readonly) long long videoPacketQueueBytes;
+/// Times scheduled audio ran dry mid-playback and
+/// the node was held to rebuild a cushion (the
+/// audible 卡顿 count, for the device log).
+@property (nonatomic, readonly) long long audioUnderruns;
 
 - (void)loadURL:(NSURL *)url
         headers:(NSDictionary<NSString *, NSString *> *)headers
@@ -203,6 +207,33 @@ NS_ASSUME_NONNULL_BEGIN
                  lastKeptPTS:(double)lastKeptPTS
                   presentFPS:(double)presentFPS
                         rate:(double)rate;
+/// Audio prebuffer/rebuffer gate (hysteresis): hold
+/// the player node paused until ~0.75 content-seconds
+/// of PCM are scheduled, and re-hold when the cushion
+/// drains to ~0.05s. AVAudioPlayerNode's timeline
+/// keeps advancing through silence when its queue
+/// underruns, so playing into an empty queue both
+/// gaps the audio and permanently offsets the master
+/// clock from the audio content. Holding freezes
+/// playerTime while demux rebuilds the cushion.
+/// Never hold at demux EOF (play the tail out) or
+/// when demux is already >2s past the clock with no
+/// audio scheduled for that window (silent stretch /
+/// audio track ended: freezing would deadlock).
++ (BOOL)shouldHoldAudioWithAhead:(double)audioAhead
+                         holding:(BOOL)holding
+                             eof:(BOOL)eof
+                      demuxAhead:(double)demuxAhead
+                            rate:(double)rate;
+/// Master-clock base anchored on the first audio
+/// frame after load/seek: that frame's PTS minus the
+/// PCM already scheduled ahead of it. Anchoring on
+/// the seek target instead assumed the first audio
+/// sample sat exactly on target; a backward seek
+/// lands on an earlier keyframe/audio packet, so
+/// clock and content were offset by the landing gap.
++ (double)audioClockBaseForFramePTS:(double)pts
+                    scheduledFrames:(long long)frames;
 /// Latest frame due at the audio clock (NV12, IOSurface when
 /// hardware decoded). Main thread, non-blocking.
 - (nullable CVPixelBufferRef)nextPanoramaFrame CF_RETURNS_RETAINED;

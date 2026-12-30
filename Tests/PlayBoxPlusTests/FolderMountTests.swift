@@ -71,6 +71,25 @@ final class FolderMountTests: XCTestCase {
              "com.blmay.playboxplus.subtitle"])
     }
 
+    /// 1.8.241: cancelled-after-Open on a folder
+    /// pick = refused in-place grant (identity-less
+    /// package), surfaced as failure; quick cancels
+    /// and asCopy picks stay silent.
+    func testCancelIsRefusedGrant() {
+        XCTAssertTrue(DocumentPickerPresenter
+            .cancelIsRefusedGrant(
+                asCopy: false, openSeconds: 3))
+        XCTAssertTrue(DocumentPickerPresenter
+            .cancelIsRefusedGrant(
+                asCopy: false, openSeconds: 13))
+        XCTAssertFalse(DocumentPickerPresenter
+            .cancelIsRefusedGrant(
+                asCopy: false, openSeconds: 1))
+        XCTAssertFalse(DocumentPickerPresenter
+            .cancelIsRefusedGrant(
+                asCopy: true, openSeconds: 13))
+    }
+
     @MainActor
     func testMountListAndRemove() async throws {
         let fm = FileManager.default

@@ -593,7 +593,6 @@ final class DocumentPickerPresenter: NSObject,
         picker.delegate = self
         picker.allowsMultipleSelection =
             request.allowsMultipleSelection
-        picker.shouldShowFileExtensions = true
         picker.modalPresentationStyle = .automatic
         picker.isModalInPresentation = false
         picker.presentationController?.delegate = self
@@ -664,15 +663,40 @@ final class DocumentPickerPresenter: NSObject,
         }
     }
 
+    /// A folder pick (asCopy=false) that comes back
+    /// cancelled after the user had time to navigate
+    /// and tap Open is the system refusing the
+    /// in-place grant, not a user cancel (device logs
+    /// 1.8.240: cancelled at openSeconds 3-13 after
+    /// tapping Open, repeatedly; root cause was the
+    /// identity-less package, see
+    /// docs/MOUNT-ENTITLEMENTS-20261230.md). Surface
+    /// it as a failure with guidance instead of
+    /// silently doing nothing. Quick cancels and
+    /// asCopy picks stay silent cancels.
+    static func cancelIsRefusedGrant(
+        asCopy: Bool, openSeconds: Int) -> Bool {
+        !asCopy && openSeconds >= 2
+    }
+
     func documentPickerWasCancelled(
         _ controller: UIDocumentPickerViewController) {
+        let seconds = openSeconds
         AppLog.log(
             "\(context) picker cancelled "
             + "channel=uikit-document-picker "
             + "asCopy=\(asCopy) "
-            + "openSeconds=\(openSeconds)",
+            + "openSeconds=\(seconds)",
             category: "files")
-        finish(.cancelled)
+        if Self.cancelIsRefusedGrant(
+            asCopy: asCopy, openSeconds: seconds) {
+            finish(.failed(
+                "选择器按取消返回了（openSeconds="
+                + "\(seconds)）。若你刚点了「打开」，"
+                + "是系统拒绝了原地授权，不是你取消的。"))
+        } else {
+            finish(.cancelled)
+        }
     }
 
     func presentationControllerDidDismiss(

@@ -72,6 +72,11 @@ test -n "$APP_PATH"
 rm -rf build/Payload build/PlayBoxPlus-unsigned.ipa
 mkdir -p build/Payload
 cp -R "$APP_PATH" build/Payload/
+# Identity entitlements (application-identifier) via
+# ldid fake-sign; without them TrollStore installs an
+# identity-less app and iOS refuses the folder picker's
+# in-place grant. See docs/MOUNT-ENTITLEMENTS-20261230.md.
+bash scripts/fake-sign-app.sh build/Payload/PlayBoxPlus.app
 (cd build && zip -qr PlayBoxPlus-unsigned.ipa Payload)
 ls -lh build/PlayBoxPlus-unsigned.ipa
 

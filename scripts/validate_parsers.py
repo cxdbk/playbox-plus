@@ -598,6 +598,32 @@ def test_source_regressions():
           and "documentPickerWasCancelled" in file_import
           and "presentationControllerDidDismiss" in file_import
           and "asCopy: request.asCopy" in file_import)
+    # 1.8.241 mount root cause: identity-less
+    # package (no LC_CODE_SIGNATURE/entitlements)
+    # -> TrollStore had no application-identifier
+    # to preserve -> in-place folder grant refused
+    # as cancelled. Packaging must ldid fake-sign
+    # Packaging/PlayBoxPlus.entitlements (suffix ==
+    # bundle id) in every CI path, with a hard gate.
+    ents = plistlib.loads(
+        (root / "Packaging/PlayBoxPlus.entitlements")
+        .read_bytes())
+    fake_sign = (root / "scripts/fake-sign-app.sh").read_text()
+    ci_paths = [
+        (root / ".github/workflows/build-ipa.yml").read_text(),
+        (root / "scripts/ci-build-unsigned.sh").read_text(),
+        (root / "codemagic.yaml").read_text(),
+    ]
+    check("mount identity entitlements fake-signed",
+          ents.get("application-identifier")
+              == "PLAYBOX001.com.blmay.playboxplus"
+          and ents.get("com.apple.developer.team-identifier")
+              == "PLAYBOX001"
+          and "ldid -S" in fake_sign
+          and "PLAYBOX001.com.blmay.playboxplus" in fake_sign
+          and all("fake-sign-app.sh" in c for c in ci_paths)
+          and "cancelIsRefusedGrant" in file_import
+          and "shouldShowFileExtensions" not in file_import)
     # 2026-12-30 batch: JavDB magnet fallback paths,
     # detail play button, JaponX free-only.
     magnet = (root / "App/Sources/MagnetSources.swift").read_text()

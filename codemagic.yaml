@@ -86,6 +86,10 @@ workflows:
           test -n "$APP_PATH"
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
+          # ldid fake-sign identity entitlements
+          # (application-identifier); see
+          # docs/MOUNT-ENTITLEMENTS-20261230.md.
+          bash scripts/fake-sign-app.sh build/Payload/PlayBoxPlus.app
           cd build && zip -r PlayBoxPlus-unsigned.ipa Payload
       # Gate: a finished build must mean tests passed. Previously
       # the smoke script swallowed xcodebuild failures, so a

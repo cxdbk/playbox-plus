@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Identity entitlements fake-signed into the main
+  executable at packaging time (scripts/fake-sign-app.sh,
+  ldid). Root cause of the folder-mount failure
+  (docs/MOUNT-ENTITLEMENTS-20261230.md): the CI build
+  used CODE_SIGNING_ALLOWED=NO, so the shipped binary
+  had NO LC_CODE_SIGNATURE and NO entitlements at all.
+  TrollStore preserves entitlements already on the
+  binary when it re-signs on install; with none present
+  the installed app had no application-identifier, and
+  iOS refused the document picker's in-place (asCopy=
+  false) folder grant by returning documentPickerWas-
+  Cancelled after the user tapped Open. SenPlayer's
+  App Store binary carries application-identifier
+  <team>.com.wuziqi.SenPlayer (suffix == bundle id),
+  which is why the same device mounts fine there.
+
+  PLAYBOX001 is a fixed 10-character fake team prefix;
+  the suffix MUST stay equal to PRODUCT_BUNDLE_IDENTIFIER
+  (com.blmay.playboxplus) or the picker grant breaks
+  again. Certificate signers (Feather/AltStore/lssign)
+  replace these with their profile's entitlements; that
+  is fine as long as their application-identifier suffix
+  also matches the bundle id they install.
+-->
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>PLAYBOX001.com.blmay.playboxplus</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>PLAYBOX001</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>PLAYBOX001.com.blmay.playboxplus</string>
+	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.blmay.playboxplus</string>
+	</array>
+</dict>
+</plist>

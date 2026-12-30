@@ -120,6 +120,12 @@ jobs:
           test -n "$APP_PATH"
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
+          # ldid fake-sign identity entitlements
+          # (application-identifier); identity-less
+          # installs get the folder-picker in-place
+          # grant refused. See
+          # docs/MOUNT-ENTITLEMENTS-20261230.md.
+          bash scripts/fake-sign-app.sh build/Payload/PlayBoxPlus.app
           cd build && zip -r PlayBoxPlus-unsigned.ipa Payload
       - name: Export simulator screenshots
         if: always()

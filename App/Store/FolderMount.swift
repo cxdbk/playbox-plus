@@ -37,19 +37,21 @@ import Foundation
 ///     in-place playback never loses access
 ///     mid-stream; listing scans through
 ///     NSFileCoordinator in the background.
-/// Honest boundary: if the UIKit channel also
-/// returns no grant (picked never logs, or add
-/// refuses unreadable), the remaining cause is
-/// the system refusing
-/// the in-place grant for this install identity
-/// (device log signing diag: provision=false,
-/// appID=missing — SenPlayer's TrollStore install
-/// preserves its App Store application-identifier
-/// entitlement). No app code can mint that grant;
-/// the fix then is install/signing side
-/// (TrollStore install, or sign preserving an
-/// application-identifier entitlement), and the
-/// failureGuidance below says so on device.
+/// Root cause found 1.8.241: the UIKit channel
+/// also returned cancelled after tapping Open
+/// (openSeconds 3-13). The shipped binary had NO
+/// code signature / entitlements at all (CI
+/// CODE_SIGNING_ALLOWED=NO), so TrollStore had no
+/// application-identifier to preserve and iOS
+/// refused the in-place grant for the identity-
+/// less install. Packaging now ldid fake-signs
+/// Packaging/PlayBoxPlus.entitlements
+/// (application-identifier suffix == bundle id)
+/// into the main executable; see
+/// docs/MOUNT-ENTITLEMENTS-20261230.md. A
+/// cancelled-after-Open now surfaces as a failure
+/// with guidance (DocumentPickerPresenter), never
+/// a silent no-op.
 struct MountedFolder: Identifiable, Codable, Equatable {
     let id: UUID
     var name: String
@@ -114,8 +116,10 @@ final class MountedFolderStore: ObservableObject {
         + "③若重装/换包后旧挂载失效，先移除旧挂载"
         + "再重新挂载（旧授权绑旧安装）；"
         + "④若同机 SenPlayer 能挂、PlayBox+ 不能，"
-        + "是安装/签名身份问题（系统不给原地授权），"
-        + "请用巨魔安装本包或换保留签名的包再试；"
+        + "是安装/签名身份问题（系统不给原地授权）："
+        + "请用巨魔重新安装 1.8.241 或更新的包"
+        + "（旧包没有签名身份，挂载必被拒），"
+        + "或换保留签名的包再试；"
         + "新建文件夹也挂不上，把日志里 mount "
         + "picker 那几行发出来判别（channel="
         + "uikit-document-picker：picked 是选到了、"

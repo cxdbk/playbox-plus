@@ -622,9 +622,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.226 (240)",
-          'MARKETING_VERSION: "1.8.226"' in project
-          and 'CURRENT_PROJECT_VERSION: "240"' in project)
+    check("version 1.8.227 (241)",
+          'MARKETING_VERSION: "1.8.227"' in project
+          and 'CURRENT_PROJECT_VERSION: "241"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

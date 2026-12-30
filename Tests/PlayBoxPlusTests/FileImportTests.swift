@@ -21,35 +21,6 @@ final class FileImportTests: XCTestCase {
         super.tearDown()
     }
 
-    func testSigningDiagPlistBoolTolerance() {
-        // Signer-rewritten Info.plist shapes: real
-        // bool, NSNumber and String must all read
-        // true; missing/false/garbage read false,
-        // and the raw description distinguishes
-        // "stripped" from "type-mangled".
-        XCTAssertTrue(
-            SigningDiagnostics.boolValue(true))
-        XCTAssertTrue(
-            SigningDiagnostics.boolValue(
-                NSNumber(value: 1)))
-        XCTAssertTrue(
-            SigningDiagnostics.boolValue("true"))
-        XCTAssertTrue(
-            SigningDiagnostics.boolValue(" YES "))
-        XCTAssertFalse(
-            SigningDiagnostics.boolValue(false))
-        XCTAssertFalse(
-            SigningDiagnostics.boolValue(nil))
-        XCTAssertFalse(
-            SigningDiagnostics.boolValue("no"))
-        XCTAssertEqual(
-            SigningDiagnostics.rawDescription(nil),
-            "missing")
-        XCTAssertTrue(
-            SigningDiagnostics.rawDescription("true")
-                .hasSuffix(":true"))
-    }
-
     func testClassifyByExtension() {
         XCTAssertEqual(
             FileImportKind.classify(

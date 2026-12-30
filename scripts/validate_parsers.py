@@ -403,12 +403,19 @@ def test_vr_ff_policy():
                for t in d.get("LSItemContentTypes", [])]
     # rPlayer 8.1.0 shape (2026-12-30): ONE broad
     # document type (public.data/item/movie/video
-    # + folder/audio), no CFBundleTypeRole on it.
-    # Broad public.data covers mkv/rmvb/flv/m2ts;
-    # redeclaring other owners' UTIs (org.matroska.mkv
-    # etc.) as imported types is gone — a poisoned
-    # imported declaration can break LaunchServices
+    # + folder/audio). Broad public.data covers
+    # mkv/rmvb/flv/m2ts; redeclaring other owners'
+    # UTIs (org.matroska.mkv etc.) as imported
+    # types is gone — a poisoned imported
+    # declaration can break LaunchServices
     # resolution for the in-place picker grant.
+    # Deviation from rPlayer (which omits it):
+    # CFBundleTypeRole=Viewer on the broad entry —
+    # Apple requires the key and 1.8.220 logged
+    # video:MISSING with the folder picker closing
+    # as cancelled. public.folder stays declared
+    # so the folderOnly picker's [.folder] agrees
+    # with the declaration.
     for expected in ("public.data", "public.item",
                      "public.movie", "public.video",
                      "public.audio", "public.folder"):
@@ -416,9 +423,14 @@ def test_vr_ff_policy():
               expected in content)
     broad = [d for d in plist.get("CFBundleDocumentTypes", [])
              if "public.data" in d.get("LSItemContentTypes", [])]
-    check("Info.plist broad type single no role",
+    check("Info.plist broad type single Viewer role",
           len(broad) == 1
-          and "CFBundleTypeRole" not in broad[0])
+          and broad[0].get("CFBundleTypeRole") == "Viewer"
+          and "public.folder"
+          in broad[0].get("LSItemContentTypes", []))
+    check("Info.plist every document type has role",
+          all(d.get("CFBundleTypeRole")
+              for d in plist.get("CFBundleDocumentTypes", [])))
     imported = [d.get("UTTypeIdentifier")
                 for d in plist.get("UTImportedTypeDeclarations", [])]
     # Only our own torrent type stays imported;
@@ -444,9 +456,23 @@ def test_source_regressions():
           "indexOf('安全会话') >= 0" not in pov)
     check("LTX secureHint visible phrases",
           "安全会话未建立" in pov and "innerText" in pov)
-    check("LTX reload grace policy",
-          "maxSessionReloads = 1" in pov
-          and "secureReloadGrace" in pov)
+    # 2026-12-30 14:40 log: secureHint is a
+    # persistent banner; reloading for it
+    # (clicks=2 reloads=1 waited=30s) broke
+    # the 1.8.214 clicks=1 reloads=0 ~3s path.
+    # Policy: never reload for the hint, re-tap
+    # behind it until the intercept lands.
+    auto = pov.split("struct LTXManualPageView")[0]
+    check("LTX no secureHint reload, reclick policy",
+          "webView.reload()" not in auto
+          and "reclickInterval: TimeInterval = 6" in pov
+          and "maxCopyClicks = 8" in pov)
+    src_view = (root / "App/Views/SourcesView.swift").read_text()
+    check("JavDB detail play button always visible",
+          "source-play-magnet" in src_view
+          and "isMagnetPlaySource" in src_view
+          and "pbProminent" in src_view
+          and "magnetsByCode(code)" in src_view)
     sources = (root / "App/Sources/VideoSources.swift").read_text()
     check("deleted-source tombstones",
           "pb-deleted-sources-v1" in sources

@@ -19,6 +19,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     private var lastDecoded: Int64 = 0
     private var lastQualityNotice: String?
     private var lastQuality: VRQuality?
+    private var didLoad = false
 
     private var memoryObserver: NSObjectProtocol?
     init() {
@@ -97,6 +98,17 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     }
 
     func load(url: URL, headers: [String: String], startAt: Double) {
+        // One backend, one pipeline: a duplicate load
+        // (double VR entry) must not spawn a second
+        // demux/decode pair resident beside the first
+        // — two 8K pipelines is the ~1.2GB footprint
+        // jetsam shape in the 2026-12-30 mpv VR log.
+        guard !didLoad else {
+            AppLog.log("VR pipeline duplicate load ignored",
+                       category: "player", level: .warning)
+            return
+        }
+        didLoad = true
         blankView.backgroundColor = .black
         let scheme = url.scheme ?? "?"
         AppLog.log(
@@ -204,6 +216,9 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 + "cap=\(player.scaleCapWidth) "
                 + "hw=\(player.hardwareDecoded) "
                 + "t=\(Int(player.currentTime))s "
+                + "audioAhead="
+                + "\(String(format: "%.2f", player.audioAheadSeconds))s "
+                + "pktQueue=\(player.videoPacketQueueBytes / 1024)KB "
                 + "footprint=\(Self.footprintMB())MB",
                 category: "player")
             lastFrameLogAt = now

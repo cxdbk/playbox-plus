@@ -895,4 +895,63 @@ final class VRFFmpegPolicyTests: XCTestCase {
         XCTAssertFalse(PlayerController.vrSwitchTimedOut(
             elapsed: 26, secondsSinceProgress: 4))
     }
+
+    func testPacketQueueBackpressureKeepsAudioFed() {
+        let heavy: Int64 = 65 * 1024 * 1024
+        // Byte-heavy queue + healthy audio cushion:
+        // pace demux.
+        XCTAssertTrue(
+            PBVRFFmpegPlayer
+                .shouldBackpressurePacketQueueBytes(
+                    heavy, audioAhead: 1.0))
+        // Audio cushion thin: demux must keep reading
+        // to reach the next audio packets, whatever
+        // the video packet queue looks like — pacing
+        // here is what capped audio at ~0.25s and
+        // stuttered it (2026-12-30 VLC VR log).
+        XCTAssertFalse(
+            PBVRFFmpegPlayer
+                .shouldBackpressurePacketQueueBytes(
+                    heavy, audioAhead: 0.25))
+        // Light queue never paces demux.
+        XCTAssertFalse(
+            PBVRFFmpegPlayer
+                .shouldBackpressurePacketQueueBytes(
+                    1024 * 1024, audioAhead: 2.0))
+    }
+
+    func testReleaseOldBackendEarlyMatrix() {
+        typealias C = PlayerController
+        // mpv -> VR and VR -> VR: two 8K decoders
+        // resident was the ~1.2GB jetsam shape.
+        XCTAssertTrue(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: true,
+            oldIsVRPipeline: false, oldIsMPV: true,
+            incomingIsMPV: false))
+        XCTAssertTrue(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: true,
+            oldIsVRPipeline: true, oldIsMPV: false,
+            incomingIsMPV: true))
+        // VLC -> VR stayed at ~940MB on device: keep
+        // the old picture up until the swap.
+        XCTAssertFalse(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: true,
+            oldIsVRPipeline: false, oldIsMPV: false,
+            incomingIsMPV: false))
+        // Leaving VR into mpv is the same peak in
+        // reverse; into VLC/system is not.
+        XCTAssertTrue(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: false,
+            oldIsVRPipeline: true, oldIsMPV: false,
+            incomingIsMPV: true))
+        XCTAssertFalse(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: false,
+            oldIsVRPipeline: true, oldIsMPV: false,
+            incomingIsMPV: false))
+        // Normal kernel switches untouched.
+        XCTAssertFalse(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: false,
+            oldIsVRPipeline: false, oldIsMPV: true,
+            incomingIsMPV: false))
+    }
 }

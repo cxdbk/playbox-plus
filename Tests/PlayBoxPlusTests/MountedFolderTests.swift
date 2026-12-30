@@ -18,11 +18,17 @@ final class MountedFolderTests: XCTestCase {
 
     /// rPlayer 8.1.0 shape (2026-12-30对照）: one
     /// broad document type (public.data/item/
-    /// movie/video + folder/audio, no role) and
-    /// no imported declarations redeclaring other
-    /// owners' UTIs — broad public.data covers
-    /// mkv/rmvb/flv/m2ts. Only our torrent type
-    /// stays imported.
+    /// movie/video + folder/audio) and no imported
+    /// declarations redeclaring other owners' UTIs
+    /// — broad public.data covers mkv/rmvb/flv/
+    /// m2ts. Only our torrent type stays imported.
+    /// Deviation from rPlayer: CFBundleTypeRole=
+    /// Viewer on the broad entry (Apple requires
+    /// the key; 1.8.220 logged video:MISSING with
+    /// the folder picker closing as cancelled).
+    /// public.folder must stay declared so the
+    /// folderOnly picker's [.folder] agrees with
+    /// the declaration.
     func testDocumentTypesDeclareVideoAudio() {
         let types = Bundle.main.infoDictionary?[
             "CFBundleDocumentTypes"]
@@ -38,6 +44,24 @@ final class MountedFolderTests: XCTestCase {
                 contentTypes.contains(expected),
                 "missing document type \(expected)")
         }
+        // Every entry carries a role; the broad
+        // entry that declares public.folder (the
+        // folder picker's only type) is Viewer.
+        for entry in types {
+            XCTAssertNotNil(
+                entry["CFBundleTypeRole"] as? String,
+                "document type "
+                    + "\(entry["CFBundleTypeName"] ?? "?")"
+                    + " missing CFBundleTypeRole")
+        }
+        let broad = types.filter {
+            ($0["LSItemContentTypes"] as? [String] ?? [])
+                .contains("public.folder")
+        }
+        XCTAssertEqual(broad.count, 1)
+        XCTAssertEqual(
+            broad.first?["CFBundleTypeRole"] as? String,
+            "Viewer")
         let imported = Bundle.main.infoDictionary?[
             "UTImportedTypeDeclarations"]
             as? [[String: Any]] ?? []

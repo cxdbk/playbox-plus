@@ -279,15 +279,18 @@ final class POVMagnetTests: XCTestCase {
             "indexOf('安全会话') >= 0"))
         XCTAssertTrue(script.contains("安全会话未建立"))
         XCTAssertTrue(script.contains("innerText"))
-        // Reload/click policy bounds.
-        XCTAssertEqual(
-            LTXVerifiedPage.maxSessionReloads, 1)
-        XCTAssertGreaterThanOrEqual(
-            LTXVerifiedPage.secureReloadGrace, 10)
-        XCTAssertGreaterThanOrEqual(
-            LTXVerifiedPage.reclickInterval, 15)
+        // Re-click policy bounds (2026-12-30
+        // 14:40 log): secureHint is a persistent
+        // banner — never reload for it (reloads=1
+        // + clicks=2 + waited=30s, four titles),
+        // re-tap behind it every few seconds so
+        // the first tap after the session
+        // establishes takes the 1.8.214 ~3s
+        // intercept path (clicks=1 reloads=0).
         XCTAssertLessThanOrEqual(
-            LTXVerifiedPage.maxCopyClicks, 3)
+            LTXVerifiedPage.reclickInterval, 8)
+        XCTAssertGreaterThanOrEqual(
+            LTXVerifiedPage.maxCopyClicks, 6)
         XCTAssertTrue(script.contains("hasCopyButton"))
     }
 
@@ -319,6 +322,8 @@ final class POVMagnetTests: XCTestCase {
         XCTAssertTrue(early.contains("ed2k/i"))
         XCTAssertTrue(early.contains("early-click"))
         XCTAssertTrue(early.contains("250"))
+        // Hint must not postpone the first tap.
+        XCTAssertFalse(early.contains("安全会话未建立"))
     }
 }
 

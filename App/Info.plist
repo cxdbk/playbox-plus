@@ -40,22 +40,37 @@
 		<!-- In-place document opening (folder mount,
 		     Files-app "open with"), rPlayer 8.1.0
 		     shape (2026-12-30对照）: ONE broad
-		     document type, no CFBundleTypeRole,
-		     public.data/item/movie/video (+folder/
-		     audio for mounts). The previous five
-		     Viewer-role entries plus imported
-		     declarations redeclaring other owners'
-		     UTIs (org.matroska.mkv etc.) are gone:
-		     broad public.data covers mkv/rmvb/flv/
-		     m2ts selection and open-with, and a
-		     poisoned imported declaration can break
+		     document type, public.data/item/movie/
+		     video (+folder/audio for mounts; rPlayer
+		     itself declares data/item/movie/video/
+		     image and no folder). The previous five
+		     entries plus imported declarations
+		     redeclaring other owners' UTIs
+		     (org.matroska.mkv etc.) are gone: broad
+		     public.data covers mkv/rmvb/flv/m2ts
+		     selection and open-with, and a poisoned
+		     imported declaration can break
 		     LaunchServices resolution for the
 		     in-place picker grant （打开关闭为取消）.
 		     Only our own torrent type stays in
-		     UTImportedTypeDeclarations below. -->
+		     UTImportedTypeDeclarations below.
+		     CFBundleTypeRole is the one deliberate
+		     deviation from rPlayer (which omits it):
+		     Apple requires the role key, and the
+		     1.8.220 device log shows this entry as
+		     video:MISSING:... with the folder picker
+		     (types=public.folder, declared right
+		     here) still closing as cancelled, while
+		     copy-import (asCopy=true) picks fine.
+		     Viewer = read/present in place, which is
+		     what a mount does; adding it is the only
+		     declaration delta from 1.8.220 so the
+		     next device log isolates it. -->
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>video</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>

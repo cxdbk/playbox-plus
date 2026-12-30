@@ -1184,29 +1184,30 @@ final class LTXVerifiedPage: NSObject,
     private var reloadedForSession = 0
     private var lastClickAt = Date.distantPast
     private var copyClickCount = 0
-    /// secureHint state on the previous scan, and
-    /// whether it first appeared after a copy tap
-    /// (the page answering that tap with 安全会话
-    /// 未建立）. A hint that was already visible
-    /// before the tap, or script text mentioning
-    /// 安全会话， must never trigger a reload.
-    private var lastSecureHint = false
-    private var secureHintAfterClick = false
-
-    /// Reload/click policy (2026-12-30 log:
-    /// reloads at click+3s killed in-flight copy
-    /// requests, re-clicks every 7s kept resetting
-    /// the session, 50s total failure):
-    /// - at most ONE session reload per fetch;
-    /// - only when the failure hint appeared after
-    ///   the tap AND the tap has had a full grace
-    ///   window to answer;
-    /// - re-clicks spaced out, capped, so a slow
-    ///   handshake is not stomped by our own taps.
-    nonisolated static let maxSessionReloads = 1
-    nonisolated static let secureReloadGrace: TimeInterval = 12
-    nonisolated static let reclickInterval: TimeInterval = 15
-    nonisolated static let maxCopyClicks = 3
+    /// Re-click policy (2026-12-30 14:40 device
+    /// log, 1.8.220): every fetch clicked at ~3s,
+    /// the visible 安全会话未建立 hint appeared
+    /// ~3s after the tap and then STAYED, native
+    /// reloaded once at click+12s, clicked again,
+    /// hint again, failed at waited=30s
+    /// (clicks=2 reloads=1, four titles in a row).
+    /// The same code succeeded in 1.8.214
+    /// (clicks=1 reloads=0, ~3s) only when the
+    /// intercept landed before the hint. The hint
+    /// is a persistent banner, not proof the tap
+    /// failed for good: the session handshake can
+    /// finish behind it, and reloading throws that
+    /// progress away and re-arms the same early
+    /// tap into the same not-ready session.
+    /// So: NEVER reload for secureHint. Keep the
+    /// page, wait for the hook intercept, and
+    /// re-tap LTX's own copy button every few
+    /// seconds (hint visible or not) — the first
+    /// tap after the session establishes takes
+    /// the proven ~3s intercept path. Single
+    /// user-requested title only, capped taps.
+    nonisolated static let reclickInterval: TimeInterval = 6
+    nonisolated static let maxCopyClicks = 8
     private var scanLoopStarted = false
     private var lastScanLogKey = ""
     private var scrolledForLazyRender = false
@@ -1650,11 +1651,12 @@ final class LTXVerifiedPage: NSObject,
           if (/复制\\s*ed2k/i.test(label)) {
             if (!seenAt) { seenAt = Date.now(); return; }
             if (Date.now() - seenAt < 2500) return;
-            var body = String(document.body ? document.body.innerText : '');
-            if (body.indexOf('重新建立安全会话') >= 0
-                || body.indexOf('安全会话未建立') >= 0) {
-              seenAt = Date.now(); return;
-            }
+            // Tap even if the 安全会话 hint is
+            // already visible: it is a persistent
+            // banner (14:40 log), and postponing
+            // for it can starve the first tap
+            // forever. Native re-taps every 6s if
+            // this tap is refused.
             clearInterval(timer);
             try {
               window.webkit.messageHandlers.pbLTXCopy
@@ -1918,67 +1920,21 @@ final class LTXVerifiedPage: NSObject,
                 dict["hasCopyButton"] as? Bool ?? false
             // Link is requested on copy tap, not in
             // DOM: tap LTX's own button and let the
-            // hook forward the result. Reload policy
-            // (2026-12-30 log, attempts=17 waited=50s):
-            // the old code reloaded 3s after any tap
-            // while a bare 安全会话 substring kept
-            // secureHint permanently true, killing
-            // each in-flight copy request and
-            // restarting the handshake, then re-tapped
-            // every 7s. Now: reload at most once, only
-            // when the visible failure hint first
-            // appeared AFTER the tap and the tap has
-            // had a full grace window to answer.
+            // hook forward the result. secureHint
+            // NEVER reloads and never blocks a tap
+            // (see reclickInterval): it is logged
+            // for diagnosis only. The in-page
+            // watcher normally taps first (~3s,
+            // the 1.8.214 success path) and sets
+            // clickedCopy via its diag message;
+            // native then re-taps every
+            // reclickInterval until the intercept
+            // lands or the tap cap / 50s bound hits.
             let elapsed = Date()
                 .timeIntervalSince(self.startedAt)
             let sinceClick = Date()
                 .timeIntervalSince(self.lastClickAt)
-            if secureHint, !self.lastSecureHint,
-               self.clickedCopy {
-                self.secureHintAfterClick = true
-            }
-            self.lastSecureHint = secureHint
-            if secureHint, self.secureHintAfterClick,
-               self.reloadedForSession
-                   < Self.maxSessionReloads,
-               self.clickedCopy,
-               sinceClick >= Self.secureReloadGrace {
-                self.reloadedForSession += 1
-                self.clickedCopy = false
-                self.secureHintAfterClick = false
-                self.lastSecureHint = false
-                self.attempts = 0
-                self.scanLoopStarted = false
-                self.lastScanLogKey = ""
-                AppLog.log(
-                    "LTX secure session hint after click, "
-                    + "reload once clicks="
-                    + "\(self.copyClickCount)",
-                    category: "sources")
-                webView.reload()
-                return
-            }
-            // Session still refusing after the one
-            // reload + a fresh tap + grace: fail fast
-            // to the manual page (.gated) instead of
-            // burning the full 50s tapping.
-            if secureHint, self.secureHintAfterClick,
-               self.reloadedForSession
-                   >= Self.maxSessionReloads,
-               self.clickedCopy,
-               sinceClick >= Self.secureReloadGrace {
-                self.finish(.gated,
-                            reason: "secure-session")
-                return
-            }
-            // Fallback tap only: the in-page watcher
-            // normally taps seconds earlier and sets
-            // clickedCopy via its diag message. Never
-            // tap into a visible 安全会话未建立 hint
-            // (the page just told us the session is
-            // not ready), and space re-taps out so a
-            // slow handshake is not stomped.
-            if !gated, !secureHint, hasCopyButton,
+            if !gated, hasCopyButton,
                self.copyClickCount < Self.maxCopyClicks,
                (!self.clickedCopy
                 || sinceClick >= Self.reclickInterval),
@@ -1988,7 +1944,8 @@ final class LTXVerifiedPage: NSObject,
                 self.lastClickAt = Date()
                 AppLog.log(
                     "LTX tapping page copy button #"
-                    + "\(self.copyClickCount)",
+                    + "\(self.copyClickCount)"
+                    + " secureHint=\(secureHint)",
                     category: "sources")
                 // Re-inject hook first (guard makes it
                 // a no-op if already in), then tap and
@@ -2019,7 +1976,7 @@ final class LTXVerifiedPage: NSObject,
             // burning 50s. Scroll once at ~3s first
             // in case the resource block lazy-renders
             // on intersection in the hidden webview.
-            if !hasCopyButton, !gated, !secureHint,
+            if !hasCopyButton, !gated,
                self.copyClickCount == 0 {
                 if elapsed >= 3,
                    !self.scrolledForLazyRender {
@@ -2035,15 +1992,11 @@ final class LTXVerifiedPage: NSObject,
                     return
                 }
             }
-            // Hint still visible long after the one
-            // reload (no re-tap is allowed into it):
-            // hand over to the manual page at 35s
-            // instead of idling to 50s.
-            if elapsed >= 50
-                || (secureHint
-                    && self.reloadedForSession
-                        >= Self.maxSessionReloads
-                    && elapsed >= 35) {
+            // Full window for the intercept: taps
+            // continue behind a persistent hint
+            // until 50s, then hand over to the
+            // manual page (.gated) as before.
+            if elapsed >= 50 {
                 self.finish(
                     gated || secureHint
                         ? .gated : .noLink,

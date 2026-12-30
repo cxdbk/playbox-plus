@@ -816,21 +816,63 @@ struct SourceDetailView: View {
         .accessibilityLabel("复制磁链")
     }
 
-    /// JavDB/LTX 详情播放按钮 (2026-12-30): 取链
-    /// （JavDB + 内置备用源）后直接弹云播/本地播
-    /// 入口，不用先点「取磁链」再找磁链条目。
+    /// JavDB/LTX detail? Kind is the normal path,
+    /// but a favorite snapshot saved before
+    /// sourceKind existed (or a renamed source)
+    /// must not lose the play button: placeholder
+    /// episodes and the source name also count.
+    private var isMagnetPlaySource: Bool {
+        if video.sourceKind == "javdb"
+            || video.sourceKind == "ltx" {
+            return true
+        }
+        let placeholder = video.lines
+            .flatMap({ $0.episodes })
+            .contains {
+                $0.url.hasPrefix("javdbpage://")
+                    || $0.url.hasPrefix("javdbdetail://")
+                    || $0.url.hasPrefix("ltxdetail://")
+            }
+        if placeholder { return true }
+        let name = video.sourceName.lowercased()
+        return name.contains("javdb")
+            || name.contains("ltx")
+    }
+
+    private var isJavDBSource: Bool {
+        if video.sourceKind == "javdb" { return true }
+        return video.sourceName.lowercased()
+            .contains("javdb")
+    }
+
+    /// JavDB/LTX 详情播放按钮：常驻可见，不依赖
+    /// 取链成功才显示 (2026-12-30 真机报「JavDB
+    /// 没有播放按钮」: the old button sat small
+    /// beside 收藏 in the header and its label
+    /// was REPLACED by a bare spinner for the
+    /// whole auto 取链 on entry, so while JavDB
+    /// 取链 hung/failed there was no visible
+    /// 播放 at all). Now a full-width prominent
+    /// row under the header card, label always
+    /// 播放 (spinner rides beside it, never
+    /// instead of it), tappable while the auto
+    /// fetch runs (tap queues the choice).
     private var magnetPlayButton: some View {
         Button {
             playMagnet()
         } label: {
-            if fetchingPlay || loadingDetail {
-                ProgressView().controlSize(.small)
-            } else {
-                Label("播放", systemImage: "play.fill")
-                    .padding(.vertical, 2)
+            HStack(spacing: 8) {
+                if fetchingPlay || loadingDetail {
+                    ProgressView().controlSize(.small)
+                }
+                Label(
+                    fetchingPlay ? "取链中…" : "播放",
+                    systemImage: "play.fill")
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
         }
-        .buttonStyle(.pbBordered())
+        .buttonStyle(.pbProminent())
         .disabled(fetchingPlay)
         .accessibilityIdentifier("source-play-magnet")
         .accessibilityLabel("播放")
@@ -851,6 +893,50 @@ struct SourceDetailView: View {
         PBHaptics.tap()
         if loadingDetail {
             pendingPlayChoice = true
+            return
+        }
+        // JavDB: raced multi-route by 番号 first
+        // (JavDB search→detail vs 内置备用源
+        // JavBus/Sukebei, first complete magnet
+        // wins — magnetsByCode). The auto detail
+        // fetch on entry already tried the direct
+        // detail page, so re-running only that on
+        // 播放 repeated the same failure; it stays
+        // as the fallback if the race also fails.
+        // Single user-tapped title, never bulk.
+        // Success pops the same 云播/本地播 choice.
+        if isJavDBSource,
+           let code = CodeMagnetClient
+               .normalizedCode(from: video.intro)
+               ?? CodeMagnetClient
+                   .normalizedCode(from: video.title) {
+            Task {
+                do {
+                    let magnets = try await JavDBClient
+                        .magnetsByCode(code)
+                    if let magnet = magnets.first(
+                        where: {
+                            MagnetLinkEpisodes
+                                .isCompleteDownloadLink(
+                                    $0.url)
+                        }) {
+                        video.lines = [PlayLine(
+                            name: "磁链",
+                            episodes: magnets)]
+                        fetchingPlay = false
+                        cloudChoice = magnet
+                        return
+                    }
+                } catch {
+                    AppLog.log(
+                        "JavDB play magnetsByCode failed, "
+                        + "falling back to detail",
+                        category: "sources")
+                }
+                resolveMagnetDetail(openChoice: true) {
+                    fetchingPlay = false
+                }
+            }
             return
         }
         resolveMagnetDetail(openChoice: true) {
@@ -936,10 +1022,6 @@ struct SourceDetailView: View {
                     }
                     HStack(spacing: 8) {
                         favoriteButton
-                        if ["javdb", "ltx"].contains(
-                            video.sourceKind) {
-                            magnetPlayButton
-                        }
                         if video.sourceKind == "japonx" {
                             japonxMagnetButton
                         }
@@ -948,6 +1030,9 @@ struct SourceDetailView: View {
                     Spacer(minLength: 0)
                 }
                 .pbCard()
+                if isMagnetPlaySource {
+                    magnetPlayButton
+                }
                 ForEach(video.lines) { line in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(line.name).font(.headline)
@@ -1223,8 +1308,7 @@ struct SourceDetailView: View {
                 page: String(
                     episode.url.dropFirst(11)))
         }
-        let needsMagnetDetail =
-            ["ltx", "javdb"].contains(video.sourceKind)
+        let needsMagnetDetail = isMagnetPlaySource
             && video.lines.flatMap({ $0.episodes })
                 .contains {
                     $0.url.hasPrefix("javdbpage://")
@@ -1261,6 +1345,13 @@ struct SourceDetailView: View {
                         .isCompleteDownloadLink($0.url)
                 }) {
                 cloudChoice = magnet
+            } else {
+                // Tapped 播放 while the auto fetch
+                // ran and it came back empty: run
+                // the play routes (JavDB multi-route
+                // race / detail) instead of making
+                // the user tap again.
+                playMagnet()
             }
         }
     }

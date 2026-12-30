@@ -143,6 +143,26 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
 - (void)dealloc { if (_buffer) CVPixelBufferRelease(_buffer); }
 @end
 
+/// One compressed video packet waiting for the video
+/// decode thread. Demux and video decode run on
+/// separate threads (see decodeLoop): demux paces
+/// itself by the audio clock / packet-queue bound
+/// only, so scheduling audio never waits behind an
+/// 8K VideoToolbox decode burst, and video decode
+/// paces itself by the presentation queue only, so
+/// demuxing ~1-2s ahead for audio does not decode
+/// (and drop) a second of 8K frames to get there.
+/// Compressed packets are ~100KB where a decoded
+/// 8K P010 surface is ~96MiB, so a 2.5s packet
+/// queue costs megabytes, not resident frames.
+@interface PBVRPacketBox : NSObject
+@property (nonatomic) AVPacket *packet;
+@property (nonatomic) int generation;
+@end
+@implementation PBVRPacketBox
+- (void)dealloc { if (_packet) av_packet_free(&_packet); }
+@end
+
 @interface PBVRFFmpegPlayer () {
     AVFormatContext *_fmt;
     AVCodecContext *_vctx;
@@ -169,6 +189,27 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     AVAudioUnitTimePitch *_pitch;
     AVAudioFormat *_audioFormat;
     long long _scheduledFrames; // guarded by _lock
+    // Coalesced PCM awaiting scheduleBuffer (demux
+    // thread only): AAC frames are ~21ms, and queueing
+    // dozens of 21ms buffers through the time-pitch
+    // unit underran on any decode/network hiccup.
+    AVAudioPCMBuffer *_pcmPending;
+    int _pcmPendingFrames;
+    // Compressed video packet queue between the demux
+    // thread (producer) and the video decode thread
+    // (consumer), guarded by _packetLock. _generation
+    // bumps on every seek so packets/frames from
+    // before the seek can never land after it.
+    NSLock *_packetLock;
+    NSMutableArray<PBVRPacketBox *> *_videoPackets;
+    long long _videoPacketBytes;
+    atomic_int _generation;
+    atomic_bool _demuxEOF;
+    // Serialises _vctx use: video decode thread vs
+    // doSeek's flush on the demux thread.
+    NSLock *_videoCodecLock;
+    dispatch_semaphore_t _videoThreadDone;
+    int _decodingGeneration; // video thread only
     BOOL _started;
     VTPixelTransferSessionRef _transfer;
     CVPixelBufferPoolRef _scalePool;
@@ -201,7 +242,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     double _lastClockValue;   // frozen-audio-clock watchdog
     double _lastClockAdvanceAt;
     double _lastClockRestartAt;
-    long long _sendFailures;  // decode thread only
+    atomic_llong _sendFailures; // demux + video threads
     int _readErrorStreak;     // decode thread only
     double _lastReadErrorLogAt;
     // First-frame stall diagnostics + seek landing
@@ -248,6 +289,12 @@ static const NSUInteger kPBVRQueueCap = 2;
 - (instancetype)init {
     if ((self = [super init])) {
         _lock = [NSLock new];
+        _packetLock = [NSLock new];
+        _videoCodecLock = [NSLock new];
+        _videoPackets = [NSMutableArray array];
+        atomic_init(&_generation, 0);
+        atomic_init(&_demuxEOF, false);
+        atomic_init(&_sendFailures, 0);
         _frames = [NSMutableArray array];
         _videoStream = -1; _audioStream = -1;
         _seekRequest = -1; _audioSwitchRequest = -1;
@@ -334,7 +381,8 @@ static const NSUInteger kPBVRQueueCap = 2;
         @"packets=%lld decoded=%lld dropped=%lld "
         @"demuxPTS=%.1f clock=%.1f startOffset=%.1f "
         @"seekTarget=%.1f seekRetries=%d playing=%d "
-        @"audioClock=%d engine=%d queued=%lu",
+        @"audioClock=%d engine=%d queued=%lu "
+        @"audioAhead=%.2fs pktQueue=%lldKB",
         stage ?: @"?", _openAttempt, elapsed,
         atomic_load(&_bytesRead),
         atomic_load(&_packetsRead),
@@ -344,7 +392,9 @@ static const NSUInteger kPBVRQueueCap = 2;
         _startTimeOffset, _seekVerifyTarget, _seekRetries,
         atomic_load(&_playing), _hasAudioClock,
         _engine ? _engine.isRunning : NO,
-        (unsigned long)_frames.count];
+        (unsigned long)_frames.count,
+        [self audioAheadSeconds],
+        [self videoPacketQueueBytes] / 1024];
 }
 - (long long)framesDecoded { return atomic_load(&_framesDecoded); }
 - (long long)framesDropped { return atomic_load(&_framesDropped); }
@@ -482,6 +532,19 @@ static const NSUInteger kPBVRQueueCap = 2;
     return pts - offset;
 }
 
++ (BOOL)shouldBackpressurePacketQueueBytes:(long long)bytes
+                               audioAhead:(double)audioAhead {
+    // Soft byte bound on the compressed video packet
+    // queue (64MiB ≈ 2.5s even at ~200Mbps). It only
+    // paces demux when audio already has >0.5s
+    // scheduled: below that, demux must keep reading
+    // to reach the next audio packets or the master
+    // clock starves — the exact audio卡顿 this queue
+    // exists to fix. The 2.5s demuxPTS hard bound
+    // still caps total run-ahead either way.
+    return bytes > 64LL * 1024 * 1024 && audioAhead > 0.5;
+}
+
 + (int)seekLandingActionForPTS:(double)pts
                         target:(double)target
                        retries:(int)retries {
@@ -492,6 +555,19 @@ static const NSUInteger kPBVRQueueCap = 2;
 
 - (NSArray<NSNumber *> *)audioTrackIDs { return _audioTrackIDs; }
 - (NSArray<NSString *> *)audioTrackNames { return _audioTrackNames; }
+- (double)audioAheadSeconds {
+    if (!_hasAudioClock) return 0;
+    [_lock lock]; long long scheduled = _scheduledFrames;
+    [_lock unlock];
+    return (double)scheduled / 48000.0
+        - ([self currentTime] - _clockBasePTS);
+}
+- (long long)videoPacketQueueBytes {
+    [_packetLock lock];
+    long long bytes = _videoPacketBytes;
+    [_packetLock unlock];
+    return bytes;
+}
 
 - (double)audioClock {
     if (!_hasAudioClock || !_node) {
@@ -858,6 +934,18 @@ static int PBVRInterrupt(void *opaque) {
 - (void)loadURL:(NSURL *)url
         headers:(NSDictionary<NSString *, NSString *> *)headers
         startAt:(double)startAt {
+    // One pipeline instance, one demux thread: a
+    // duplicate load (double VR entry tap reaching
+    // here twice) would spawn a second demux+decode
+    // pair on the same _fmt/_vctx ivars — two 8K
+    // pipelines resident is the jetsam shape in the
+    // 2026-12-30 mpv VR log (footprint ~1.2GB, app
+    // relaunched seconds later). Callers recreate
+    // the backend for a genuinely new load.
+    if (_started) {
+        NSLog(@"[PBVR] duplicate load ignored");
+        return;
+    }
     _pausedClock = startAt;
     _clockBasePTS = startAt;
     _wallStart = [NSDate timeIntervalSinceReferenceDate];
@@ -941,6 +1029,11 @@ static int PBVRInterrupt(void *opaque) {
         _node = [AVAudioPlayerNode new];
         _pitch = [AVAudioUnitTimePitch new];
         _pitch.rate = _rate;
+        // At 1.0x the time-pitch unit only adds its
+        // lookahead latency and processing to every
+        // buffer; bypass it until the user actually
+        // changes rate (setRate un-bypasses).
+        _pitch.bypass = fabsf(_rate - 1.0f) < 0.01f;
         _audioFormat = [[AVAudioFormat alloc]
             initWithCommonFormat:AVAudioPCMFormatFloat32
                       sampleRate:48000 channels:2 interleaved:NO];
@@ -951,6 +1044,15 @@ static int PBVRInterrupt(void *opaque) {
                   format:_audioFormat];
         AVAudioSession *session = AVAudioSession.sharedInstance;
         [session setCategory:AVAudioSessionCategoryPlayback error:nil];
+        // ~20ms IO buffer instead of the ~5-10ms
+        // default: under 8K decode + Metal load the
+        // render callback missed the smaller quantum
+        // and the node glitched (音频卡) even with PCM
+        // scheduled. Only raise, never shrink another
+        // kernel's larger setting.
+        if (session.preferredIOBufferDuration < 0.02)
+            [session setPreferredIOBufferDuration:0.02
+                                            error:nil];
         [session setActive:YES error:nil];
     }
     NSError *err = nil;
@@ -1171,7 +1273,24 @@ static int PBVRInterrupt(void *opaque) {
         }
     }
     if (startAt > 1) [self doSeek:startAt];
+    // Video decode on its own thread from here on:
+    // this (demux) thread only reads packets and
+    // decodes/schedules audio, so audio scheduling
+    // never queues behind 8K VT decode bursts.
+    _videoThreadDone = dispatch_semaphore_create(0);
+    NSThread *videoThread = [[NSThread alloc]
+        initWithBlock:^{ [self videoDecodeLoop]; }];
+    videoThread.name = @"pb-vr-video";
+    videoThread.qualityOfService =
+        NSQualityOfServiceUserInteractive;
+    [videoThread start];
     [self decodeLoop];
+    // Demux exited (abort/fail): stop the video
+    // thread and join it before freeing codecs it
+    // may still be decoding into.
+    atomic_store(&_abort, true);
+    dispatch_semaphore_wait(_videoThreadDone,
+                            DISPATCH_TIME_FOREVER);
     [self cleanupFFmpeg];
 }
 
@@ -1192,8 +1311,26 @@ static int PBVRInterrupt(void *opaque) {
     NSLog(@"[PBVR] seek to %.1fs offset=%.1f ret=%d",
           seconds, _startTimeOffset, seekRet);
     [self setStage:seekRet < 0 ? @"seek-failed" : @"seek"];
+    // Invalidate everything queued/decoding from
+    // before the seek BEFORE flushing: generation
+    // bump + packet-queue clear first, then flush
+    // the video codec under its lock (the video
+    // thread may be mid-decode of a pre-seek packet;
+    // its frame is dropped by the generation check
+    // in handleVideoFrame).
+    atomic_fetch_add(&_generation, 1);
+    atomic_store(&_demuxEOF, false);
+    [_packetLock lock];
+    [_videoPackets removeAllObjects];
+    _videoPacketBytes = 0;
+    [_packetLock unlock];
+    [_videoCodecLock lock];
     if (_vctx) avcodec_flush_buffers(_vctx);
+    [_videoCodecLock unlock];
     if (_actx) avcodec_flush_buffers(_actx);
+    // Unscheduled coalesced PCM is pre-seek audio.
+    _pcmPending = nil;
+    _pcmPendingFrames = 0;
     [_lock lock];
     [_frames removeAllObjects];
     _currentFrame = nil;
@@ -1318,15 +1455,12 @@ static int PBVRInterrupt(void *opaque) {
                       (unsigned long)q, _lastDemuxPTS,
                       atomic_load(&_framesDecoded),
                       atomic_load(&_framesDropped),
-                      _sendFailures, [self scaleCapWidth],
+                      atomic_load(&_sendFailures),
+                      [self scaleCapWidth],
                       atomic_load(&_presentFPS));
             }
         }
         [_lock lock];
-        NSUInteger queued = _frames.count;
-        BOOL hasCurrent = _currentFrame != nil;
-        double lastPTS = queued
-            ? _frames.lastObject.pts : clock;
         long long scheduled = _scheduledFrames;
         [_lock unlock];
         double audioAhead = _hasAudioClock
@@ -1334,12 +1468,16 @@ static int PBVRInterrupt(void *opaque) {
               (clock - _clockBasePTS) : 999;
         if (!atomic_load(&_playing)) {
             if (nodePlaying) { [_node pause]; nodePlaying = NO; }
-            // Paused: still decode one poster frame
-            // (seek preview / first frame), then stop.
-            // Audio prefetch is capped so a sparse video
-            // track cannot run the demux away.
-            if (queued >= 1 || hasCurrent ||
-                audioAhead > 1.0) {
+            // Paused: prefetch ~1s of audio + the
+            // packets the video thread needs for one
+            // poster frame, then stop. A seek resets
+            // scheduled/demuxPTS, which reopens this.
+            // No-audio sources pace on demuxPTS instead
+            // (audioAhead is 999 there).
+            if ((_hasAudioClock && audioAhead > 1.0) ||
+                (!_hasAudioClock && _lastDemuxPTS >= 0 &&
+                 _lastDemuxPTS - clock > 1.0)) {
+                [self flushPendingAudio];
                 [NSThread sleepForTimeInterval:0.05];
                 continue;
             }
@@ -1347,48 +1485,46 @@ static int PBVRInterrupt(void *opaque) {
             if (!nodePlaying && _node) {
                 [_node play]; nodePlaying = YES;
             }
-            // Backpressure by consumption + audio clock:
-            // produce only what presentation is about to
-            // consume (<=2 queued, <=0.10s ahead of the
-            // clock; +1 current = 3 resident). Exception:
-            // never starve audio for the video queue —
-            // if scheduled audio runs low, keep demuxing
-            // (overflow frames are thinned/dropped in
-            // handleVideoFrame) or the master clock
-            // stalls and nothing can advance.
-            double videoAhead = queued ? lastPTS - clock : 0;
+            // Demux backpressure is by the audio clock
+            // and the compressed packet queue ONLY —
+            // never by the presentation frame queue.
+            // The old single-thread loop slept whenever
+            // 2 frames were queued and audioAhead
+            // exceeded 0.25s, which pinned scheduled
+            // audio at a ~0.25s cushion: any 8K decode
+            // burst or network jitter underran the
+            // audio node （音频很卡） while the picture
+            // repeated its last frame at 27-30fps and
+            // looked fine (2026-12-30 VLC VR log:
+            // decoded 21-30, present 27-30, audio
+            // stuttering). Video packets now queue
+            // compressed for the video thread, which
+            // paces decode by presentation; demux can
+            // hold a real 1-2s audio cushion.
             // Hard bound first: demux/audio may not run
-            // away from the clock even when the video
-            // queue is empty (lag-drop) or packets are
-            // being discarded (decoder EAGAIN). Without
-            // it, scheduled audio PCM grew unbounded.
-            // Never backpressure before the first
-            // frame: the clock cannot advance until
-            // demux schedules audio, and a seek that
-            // landed behind the clock needs demux to
-            // run faster than realtime to catch up.
-            // Pacing it to the audio clock made
-            // first-frame latency ~= startAt seconds
-            // (24s in the 2026-12-30 log). KSPlayer
-            // demuxes into expanding packet queues
-            // independently of presentation.
+            // away from the clock. Without it,
+            // scheduled audio PCM grew unbounded
+            // (footprint 3.2GB, 1.8.186 log). Never
+            // backpressure before the first frame:
+            // the clock cannot advance until demux
+            // schedules audio, and a seek that landed
+            // behind the clock needs demux to run
+            // faster than realtime to catch up.
             if ([PBVRFFmpegPlayer
                     shouldBackpressureDemuxPTS:_lastDemuxPTS
                                          clock:clock
                                 hasVideoOutput:_hasVideoOutput] ||
                 (_hasVideoOutput && _hasAudioClock &&
-                 audioAhead > 2.0)) {
+                 audioAhead > 2.0) ||
+                [PBVRFFmpegPlayer
+                    shouldBackpressurePacketQueueBytes:
+                        [self videoPacketQueueBytes]
+                    audioAhead:audioAhead]) {
+                // Caught up: hand the node whatever PCM
+                // is coalesced instead of holding <85ms
+                // back while sleeping.
+                [self flushPendingAudio];
                 [NSThread sleepForTimeInterval:0.005];
-                continue;
-            }
-            if (_hasVideoOutput &&
-                (queued >= [self queueCap] ||
-                 videoAhead > 0.25) &&
-                audioAhead > 0.25) {
-                // 1ms poll: 5ms sleep quantised decode
-                // refill to ~half a 60fps frame period
-                // and juddered when queue is 1 deep.
-                [NSThread sleepForTimeInterval:0.001];
                 continue;
             }
         }
@@ -1427,18 +1563,18 @@ static int PBVRInterrupt(void *opaque) {
                 }
             }
             if (ret == AVERROR_EOF) {
-                [self drainDecoder:_vctx frame:frame video:YES];
-                atomic_store(&_eof, true);
-                atomic_store(&_playing, false);
-                _pausedClock = _duration;
+                // The video thread drains its decoder
+                // once the packet queue empties and
+                // only then flips _eof/playing: flipping
+                // here would freeze the clock with up
+                // to 2.5s of queued video unshown.
+                [self flushPendingAudio];
+                atomic_store(&_demuxEOF, true);
             }
             av_packet_unref(pkt);
             [NSThread sleepForTimeInterval:0.1];
-            if (atomic_load(&_eof)) {
-                // Stay alive for a seek back from the end.
-                [_lock lock]; BOOL pending = _seekRequest >= 0; [_lock unlock];
-                if (!pending) continue;
-            }
+            // Stay alive for a seek back from the end
+            // (the loop head consumes the request).
             continue;
         }
         _readErrorStreak = 0;
@@ -1496,8 +1632,18 @@ static int PBVRInterrupt(void *opaque) {
             }
         }
         if (pkt->stream_index == _videoStream) {
-            [self decodePacket:pkt context:_vctx
-                         video:YES frame:frame];
+            // Queue compressed for the video thread;
+            // never decode video on the demux thread.
+            AVPacket *clone = av_packet_clone(pkt);
+            if (clone) {
+                PBVRPacketBox *box = [PBVRPacketBox new];
+                box.packet = clone;
+                box.generation = atomic_load(&_generation);
+                [_packetLock lock];
+                [_videoPackets addObject:box];
+                _videoPacketBytes += clone->size;
+                [_packetLock unlock];
+            }
         } else if (pkt->stream_index == _audioStream && _actx) {
             [self decodePacket:pkt context:_actx
                          video:NO frame:frame];
@@ -1506,6 +1652,83 @@ static int PBVRInterrupt(void *opaque) {
     }
     av_packet_free(&pkt);
     av_frame_free(&frame);
+}
+
+/// Video decode thread: paced by the presentation
+/// queue only (<=2 queued frames, <=0.25s ahead of
+/// the clock; +1 current = 3 resident 8K surfaces),
+/// or by one poster frame while paused. This is
+/// the pacing the old single thread applied to
+/// demux itself, which starved audio (see
+/// decodeLoop); applied here it only paces decode,
+/// while demux/audio run ahead into the compressed
+/// packet queue and the node's PCM queue.
+- (void)videoDecodeLoop {
+    AVFrame *frame = av_frame_alloc();
+    BOOL eofDrained = NO;
+    int drainedGeneration = -1;
+    while (!atomic_load(&_abort)) {
+        double clock = [self currentTime];
+        [_lock lock];
+        NSUInteger queued = _frames.count;
+        BOOL hasCurrent = _currentFrame != nil;
+        double lastPTS = queued
+            ? _frames.lastObject.pts : clock;
+        [_lock unlock];
+        BOOL playing = atomic_load(&_playing);
+        if (_hasVideoOutput && playing &&
+            (queued >= [self queueCap] ||
+             lastPTS - clock > 0.25)) {
+            [NSThread sleepForTimeInterval:0.001];
+            continue;
+        }
+        if (!playing && _hasVideoOutput &&
+            (queued >= 1 || hasCurrent)) {
+            // Paused with a poster frame up: do not
+            // decode ahead (resident surfaces). A seek
+            // clears frames/current, reopening this.
+            [NSThread sleepForTimeInterval:0.01];
+            continue;
+        }
+        [_packetLock lock];
+        PBVRPacketBox *box = _videoPackets.firstObject;
+        if (box) {
+            [_videoPackets removeObjectAtIndex:0];
+            _videoPacketBytes -= box.packet->size;
+            if (_videoPacketBytes < 0) _videoPacketBytes = 0;
+        }
+        [_packetLock unlock];
+        if (!box) {
+            int generation = atomic_load(&_generation);
+            if (atomic_load(&_demuxEOF) &&
+                !(eofDrained &&
+                  drainedGeneration == generation)) {
+                eofDrained = YES;
+                drainedGeneration = generation;
+                _decodingGeneration = generation;
+                [_videoCodecLock lock];
+                [self drainDecoder:_vctx frame:frame
+                             video:YES];
+                [_videoCodecLock unlock];
+                atomic_store(&_eof, true);
+                atomic_store(&_playing, false);
+                _pausedClock = _duration;
+            }
+            [NSThread sleepForTimeInterval:0.005];
+            continue;
+        }
+        if (box.generation != atomic_load(&_generation))
+            continue; // pre-seek packet, box frees it
+        _decodingGeneration = box.generation;
+        [_videoCodecLock lock];
+        if (box.generation == atomic_load(&_generation))
+            [self decodePacket:box.packet context:_vctx
+                         video:YES frame:frame];
+        [_videoCodecLock unlock];
+    }
+    av_frame_free(&frame);
+    if (_videoThreadDone)
+        dispatch_semaphore_signal(_videoThreadDone);
 }
 
 /// Send one packet, draining on EAGAIN and retrying
@@ -1528,14 +1751,15 @@ static int PBVRInterrupt(void *opaque) {
         ret = avcodec_send_packet(ctx, pkt);
     }
     if (ret < 0) {
-        _sendFailures++;
-        if (_sendFailures % 100 == 1) {
+        long long failures =
+            atomic_fetch_add(&_sendFailures, 1) + 1;
+        if (failures % 100 == 1) {
             char buf[128];
             av_strerror(ret, buf, sizeof(buf));
             NSLog(@"[PBVR] send_packet %@ error %d (%s) "
                   @"failures=%lld",
                   video ? @"video" : @"audio", ret, buf,
-                  _sendFailures);
+                  failures);
         }
         return;
     }
@@ -1739,6 +1963,11 @@ static int PBVRDepthForOSType(OSType type) {
 }
 
 - (void)handleVideoFrame:(AVFrame *)frame {
+    // Decoded from a pre-seek packet while doSeek
+    // flushed on the demux thread: never enqueue it
+    // after the seek cleared the queue.
+    if (_decodingGeneration != atomic_load(&_generation))
+        return;
     double pts = [self ptsOf:frame stream:_videoStream];
     CVPixelBufferRef buffer = NULL;
     atomic_fetch_add(&_framesDecoded, 1);
@@ -1967,24 +2196,87 @@ static int PBVRDepthForOSType(OSType type) {
     return buffer;
 }
 
+/// Hand the coalesced PCM to the node. Called when
+/// ~85ms has accumulated, and by the demux loop
+/// whenever it is about to sleep (caught up / EOF)
+/// so a partial buffer is never held back while
+/// the node drains toward underrun. Demux thread.
+- (void)flushPendingAudio {
+    if (!_pcmPending || _pcmPendingFrames <= 0 || !_node) {
+        _pcmPending = nil;
+        _pcmPendingFrames = 0;
+        return;
+    }
+    _pcmPending.frameLength = _pcmPendingFrames;
+    [_lock lock];
+    _scheduledFrames += _pcmPendingFrames;
+    [_lock unlock];
+    [_node scheduleBuffer:_pcmPending
+        completionHandler:nil];
+    _pcmPending = nil;
+    _pcmPendingFrames = 0;
+}
+
 - (void)handleAudioFrame:(AVFrame *)frame {
     if (!_swr || !_node) return;
     int outSamples = (int)av_rescale_rnd(
         swr_get_delay(_swr, _actx->sample_rate) + frame->nb_samples,
         48000, _actx->sample_rate, AV_ROUND_UP);
     if (outSamples <= 0) return;
-    AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc]
-        initWithPCMFormat:_audioFormat frameCapacity:outSamples];
-    if (!pcm || !pcm.floatChannelData) return;
-    uint8_t *out[2] = { (uint8_t *)pcm.floatChannelData[0],
-                        (uint8_t *)pcm.floatChannelData[1] };
-    int got = swr_convert(_swr, out, outSamples,
+    // Coalesce ~21ms AAC frames into ~85ms buffers
+    // (4096 frames @48kHz) before scheduleBuffer:
+    // dozens of tiny buffers queued through the
+    // time-pitch unit glitched on any hiccup, and
+    // each scheduleBuffer is node-queue churn on
+    // the demux thread. Capacity 8192 leaves room
+    // for a resampler-delay burst on top.
+    const int capacity = 8192;
+    if (outSamples > capacity) {
+        // Oversized single frame: flush, then the
+        // direct path below at exact size.
+        [self flushPendingAudio];
+        AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc]
+            initWithPCMFormat:_audioFormat
+                frameCapacity:outSamples];
+        if (!pcm || !pcm.floatChannelData) return;
+        uint8_t *out[2] = {
+            (uint8_t *)pcm.floatChannelData[0],
+            (uint8_t *)pcm.floatChannelData[1] };
+        int got = swr_convert(_swr, out, outSamples,
+                              (const uint8_t **)frame->data,
+                              frame->nb_samples);
+        if (got <= 0) return;
+        pcm.frameLength = got;
+        [_lock lock]; _scheduledFrames += got; [_lock unlock];
+        [_node scheduleBuffer:pcm completionHandler:nil];
+        return;
+    }
+    if (_pcmPending &&
+        _pcmPendingFrames + outSamples > capacity)
+        [self flushPendingAudio];
+    if (!_pcmPending) {
+        _pcmPending = [[AVAudioPCMBuffer alloc]
+            initWithPCMFormat:_audioFormat
+                frameCapacity:capacity];
+        _pcmPendingFrames = 0;
+        if (!_pcmPending || !_pcmPending.floatChannelData) {
+            _pcmPending = nil;
+            return;
+        }
+    }
+    uint8_t *out[2] = {
+        (uint8_t *)(_pcmPending.floatChannelData[0]
+                    + _pcmPendingFrames),
+        (uint8_t *)(_pcmPending.floatChannelData[1]
+                    + _pcmPendingFrames) };
+    int got = swr_convert(_swr, out,
+                          capacity - _pcmPendingFrames,
                           (const uint8_t **)frame->data,
                           frame->nb_samples);
     if (got <= 0) return;
-    pcm.frameLength = got;
-    [_lock lock]; _scheduledFrames += got; [_lock unlock];
-    [_node scheduleBuffer:pcm completionHandler:nil];
+    _pcmPendingFrames += got;
+    if (_pcmPendingFrames >= 4096)
+        [self flushPendingAudio];
 }
 
 - (CVPixelBufferRef)nextPanoramaFrame {
@@ -2059,17 +2351,27 @@ static int PBVRDepthForOSType(OSType type) {
         _wallStart = [NSDate timeIntervalSinceReferenceDate];
     }
     _rate = rate;
-    if (_pitch) _pitch.rate = rate;
+    if (_pitch) {
+        _pitch.rate = rate;
+        _pitch.bypass = fabsf(rate - 1.0f) < 0.01f;
+    }
 }
 - (void)selectAudioTrack:(int)streamIndex {
     [_lock lock]; _audioSwitchRequest = streamIndex; [_lock unlock];
 }
 
 - (void)cleanupFFmpeg {
-    // Decode thread owns _transfer/_scalePool (created
-    // and used in downscaleIfNeeded): release them
-    // here, not in teardown on the main thread, where
+    // Video decode thread owns _transfer/_scalePool
+    // (created and used in downscaleIfNeeded) and is
+    // joined before this runs: release them here,
+    // not in teardown on the main thread, where
     // releasing raced an in-flight transfer (UAF).
+    [_packetLock lock];
+    [_videoPackets removeAllObjects];
+    _videoPacketBytes = 0;
+    [_packetLock unlock];
+    _pcmPending = nil;
+    _pcmPendingFrames = 0;
     if (_transfer) { CFRelease(_transfer); _transfer = NULL; }
     if (_scalePool) { CFRelease(_scalePool); _scalePool = NULL; }
     if (_vctx) avcodec_free_context(&_vctx);

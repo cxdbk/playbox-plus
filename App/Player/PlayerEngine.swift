@@ -406,11 +406,69 @@ final class PlayerController: ObservableObject {
         panoramaMode = enabled
     }
 
+    /// Release the outgoing backend BEFORE the
+    /// incoming one loads, instead of keeping it
+    /// paused-but-resident until the swap: when
+    /// either side is the VR pipeline and the other
+    /// is mpv (or another VR pipeline), both hold
+    /// 8K decoder surfaces at once. Device log
+    /// 2026-12-30: mpv -> VR footprint 1177-1197MB
+    /// vs VLC -> VR 933-940MB, app relaunched ~7s
+    /// after first frame twice (jetsam shape);
+    /// mpv's teardown is also async, so starting it
+    /// before the VR load lets it free during the
+    /// ~2.5s open instead of after the swap. VLC
+    /// as the outgoing kernel stays resident (its
+    /// footprint was safe and the last frame stays
+    /// up); the switching card covers the gap here.
+    static func shouldReleaseOldBackendEarly(
+        incomingIsVRPipeline: Bool,
+        oldIsVRPipeline: Bool,
+        oldIsMPV: Bool,
+        incomingIsMPV: Bool) -> Bool {
+        if incomingIsVRPipeline {
+            return oldIsVRPipeline || oldIsMPV
+        }
+        // Leaving VR into mpv is the same peak in
+        // reverse: VR surfaces resident while mpv
+        // opens its own 8K decoder.
+        return oldIsVRPipeline && incomingIsMPV
+    }
+
     func setPanoramaMode(_ enabled: Bool) {
+        if isSwitchingKernel, enabled == incomingPanoramaMode {
+            // Re-entry in the direction already in
+            // flight (double VR tap 14:35:46 + 47 in
+            // the 2026-12-30 log): the incoming
+            // pipeline already serves this mode, so
+            // cancel any queued opposite switch
+            // instead of queueing a second recreate
+            // behind it — a queued recreate is a
+            // second 8K pipeline resident beside the
+            // first. Only cancel the queue when the
+            // mode actually flipped away and back —
+            // a plain duplicate entry must not eat a
+            // legitimately queued kernel switch.
+            if panoramaMode != enabled {
+                panoramaMode = enabled
+                pendingKernel = nil
+            }
+            return
+        }
         guard panoramaMode != enabled else { return }
         panoramaMode = enabled
         if enabled { vrPipelineFailed = false }
-        guard backend != nil, url != nil else { return }
+        guard url != nil else { return }
+        if backend == nil {
+            // Old backend was released early for the
+            // in-flight switch: queue the recreate
+            // behind it (drainPendingKernel sees the
+            // panorama-mode mismatch and rebuilds),
+            // or the incoming pipeline would keep
+            // playing in the mode the user just left.
+            if isSwitchingKernel { pendingKernel = kernel }
+            return
+        }
         // Recreate at the same position: entering VR swaps
         // in the FFmpeg pipeline, leaving swaps the
         // original kernel back. Queued behind an in-flight
@@ -508,6 +566,27 @@ final class PlayerController: ObservableObject {
             let created = self.makeBackend(resolved)
             created.setAspect(self.aspect)
             created.setRate(self.rate)
+            if Self.shouldReleaseOldBackendEarly(
+                incomingIsVRPipeline: created is VRBackend,
+                oldIsVRPipeline: self.backend is VRBackend,
+                oldIsMPV: self.backend is MPVBackend,
+                incomingIsMPV: resolved == .mpv),
+               let old = self.backend {
+                // Free the outgoing 8K decoder before
+                // the incoming pipeline allocates its
+                // own (see shouldReleaseOldBackendEarly).
+                // backend=nil is safe here: poll()
+                // returns after finishSwitchIfReady,
+                // and the failure path recreates the
+                // original kernel when backend is nil.
+                self.backend = nil
+                old.teardown()
+                AppLog.log(
+                    "kernel switch released old backend "
+                    + "early footprint="
+                    + "\(VRBackend.footprintMB())MB",
+                    category: "player")
+            }
             self.incomingBackend = created
             self.incomingKernel = resolved
             self.incomingPanoramaMode = self.panoramaMode
@@ -589,7 +668,8 @@ final class PlayerController: ObservableObject {
             AppLog.log(
                 "kernel switch ready -> \(target.label) "
                 + "panorama=\(panoramaMode) "
-                + "vrPipeline=\(incoming is VRBackend)",
+                + "vrPipeline=\(incoming is VRBackend) "
+                + "footprint=\(VRBackend.footprintMB())MB",
                 category: "player")
             objectWillChange.send()
             drainPendingKernel()
@@ -626,7 +706,17 @@ final class PlayerController: ObservableObject {
                 switchKernel(kernel, forceRecreate: true)
             } else {
                 stallHint = "内核切换失败，已恢复原内核"
-                if wasPlayingBeforeSwitch { backend?.play() }
+                if backend == nil {
+                    // Old backend was released early
+                    // (mpv/VR memory peak): there is
+                    // nothing to resume, recreate the
+                    // original kernel at the switch
+                    // position instead of stranding a
+                    // black player with no backend.
+                    activate(kernel, startAt: currentTime)
+                } else if wasPlayingBeforeSwitch {
+                    backend?.play()
+                }
                 objectWillChange.send()
                 drainPendingKernel()
             }

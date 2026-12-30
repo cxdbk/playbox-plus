@@ -129,11 +129,12 @@ enum FolderPickerPresenter {
         // all (defaults). Its Info.plist declares
         // ONE broad document type (public.data /
         // public.item / public.movie / public.video
-        // / public.image, no CFBundleTypeRole) and
-        // no UTImportedTypeDeclarations. Ours had
+        // / public.image, no CFBundleTypeRole, and
+        // notably NO public.folder) and no
+        // UTImportedTypeDeclarations. Ours had
         // drifted to the opposite shape: multi-
-        // select folder picker, five Viewer-role
-        // document types, and imported declarations
+        // select folder picker, five document
+        // types, and imported declarations
         // redeclaring other owners' UTIs
         // (org.matroska.mkv, com.adobe.flash.video,
         // …) — each a LaunchServices-resolution
@@ -142,6 +143,26 @@ enum FolderPickerPresenter {
         // mkv/rmvb/flv/m2ts selectable with no
         // imported declarations; the pick handler
         // validates the extension before mounting.
+        // Picker-vs-declaration: folderOnly passes
+        // exactly [.folder] and public.folder IS
+        // declared in Info.plist, so the two agree;
+        // rPlayer passing UTTypeFolder without
+        // declaring public.folder at all shows the
+        // picker list need not mirror the declared
+        // document types (declaration governs
+        // open-with routing, picker types govern
+        // selectability). The one deviation from
+        // rPlayer is CFBundleTypeRole=Viewer on
+        // the broad entry: Apple requires the key
+        // and 1.8.220 logged video:MISSING with
+        // 打开 still closing as cancelled (copy-
+        // import asCopy=true unaffected). Role is
+        // a correctness fix, not a proven cause —
+        // pre-1.8.215 Viewer-role builds cancelled
+        // too, and rPlayer omits it — so it is the
+        // only declaration delta, for a clean
+        // next-log comparison (docTypes should
+        // read video:Viewer:...).
         let mediaTypes: [UTType] =
             [.movie, .video, .audiovisualContent,
              .audio, .data]

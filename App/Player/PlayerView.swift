@@ -2304,6 +2304,26 @@ struct PlayerView: View {
     }
 
     private func toggleVR() {
+        // No VR toggle while a kernel switch is in
+        // flight: the 2026-12-30 log shows VR entry
+        // at 14:35:46 and again at 14:35:47 (the
+        // picture does not change until the pipeline
+        // swaps in ~2.5s later, so it reads as a dead
+        // tap and invites a second one). The second
+        // tap flips vrEnabled off/on against the
+        // in-flight switch and queues recreates
+        // behind it — extra 8K pipelines resident
+        // beside the first is the jetsam shape. The
+        // switch is bounded (progress-aware timeout);
+        // the tap works again the moment it settles.
+        guard !controller.isSwitchingKernel else {
+            AppLog.log(
+                "VR toggle ignored while kernel switching",
+                category: "player", level: .warning)
+            flashHUD("正在切换内核，稍后再点VR")
+            scheduleHideControls()
+            return
+        }
         resetZoom(animated: false)
         vrEnabled.toggle()
         // Entering starts looking at the panorama centre;

@@ -74,6 +74,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// Audio track ids are stream indices; names for the menu.
 @property (nonatomic, readonly) NSArray<NSNumber *> *audioTrackIDs;
 @property (nonatomic, readonly) NSArray<NSString *> *audioTrackNames;
+/// Seconds of audio already scheduled ahead of the
+/// audio clock (the cushion against decode/network
+/// jitter; ~0.25s here was the VR音频卡顿 while the
+/// picture repeated its last frame and looked fine).
+@property (nonatomic, readonly) double audioAheadSeconds;
+/// Compressed video packets queued between demux
+/// and the video decode thread, in bytes.
+@property (nonatomic, readonly) long long videoPacketQueueBytes;
 
 - (void)loadURL:(NSURL *)url
         headers:(NSDictionary<NSString *, NSString *> *)headers
@@ -151,6 +159,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// PTS the pipeline compares against the clock must
 /// be normalised by this offset first.
 + (double)normalizedPTS:(double)pts offset:(double)offset;
+/// Compressed-packet-queue bound between the demux
+/// thread and the video decode thread: pace demux
+/// only when the queue is byte-heavy AND audio
+/// already has a >0.5s cushion. Pacing demux on the
+/// presentation frame queue (the old single-thread
+/// design) capped scheduled audio at ~0.25s, so any
+/// 8K decode burst or network jitter underran the
+/// audio node while video repeated its last frame.
++ (BOOL)shouldBackpressurePacketQueueBytes:(long long)bytes
+                               audioAhead:(double)audioAhead;
 /// Seek-landing verdict for the first packet after
 /// a startAt seek: 0 = landed near target, 1 =
 /// landed far behind, retry the seek once (range

@@ -6,10 +6,6 @@
 	<array>
 		<string>com.blmay.playboxplus.refresh</string>
 	</array>
-	<!-- SenPlayer 6.2.3 shape: unlock >60Hz
-	     CADisplayLink on ProMotion iPhones
-	     (120Hz); without this key iOS caps
-	     the display link at 60Hz on phone. -->
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>
@@ -43,50 +39,283 @@
 				<string>public.text</string>
 			</array>
 		</dict>
-		<!-- In-place document opening (folder mount,
-		     Files-app "open with"), rPlayer 8.1.0
-		     shape (2026-12-30对照）: ONE broad
-		     document type, public.data/item/movie/
-		     video (+folder/audio for mounts; rPlayer
-		     itself declares data/item/movie/video/
-		     image and no folder). The previous five
-		     entries plus imported declarations
-		     redeclaring other owners' UTIs
-		     (org.matroska.mkv etc.) are gone: broad
-		     public.data covers mkv/rmvb/flv/m2ts
-		     selection and open-with, and a poisoned
-		     imported declaration can break
-		     LaunchServices resolution for the
-		     in-place picker grant （打开关闭为取消）.
-		     Only our own torrent type stays in
-		     UTImportedTypeDeclarations below.
-		     CFBundleTypeRole is the one deliberate
-		     deviation from rPlayer (which omits it):
-		     Apple requires the role key, and the
-		     1.8.220 device log shows this entry as
-		     video:MISSING:... with the folder picker
-		     (types=public.folder, declared right
-		     here) still closing as cancelled, while
-		     copy-import (asCopy=true) picks fine.
-		     Viewer = read/present in place, which is
-		     what a mount does; adding it is the only
-		     declaration delta from 1.8.220 so the
-		     next device log isolates it. -->
 		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mkv</string>
+				<string>mka</string>
+				<string>mk3d</string>
+				<string>mks</string>
+			</array>
 			<key>CFBundleTypeName</key>
-			<string>video</string>
+			<string>Matroska video</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
-			<string>Alternate</string>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>rm</string>
+				<string>rmvb</string>
+				<string>ra</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Real Media file</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>asf</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Advanced Systems Format (ASF) media</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>flv</string>
+				<string>f4v</string>
+				<string>f4p</string>
+				<string>f4a</string>
+				<string>f4b</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Flash Video file</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>webm</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>WebM media</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>3gp</string>
+				<string>3g2</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>3GPP media</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>ogm</string>
+				<string>ogv</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>OGG video</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>ts</string>
+				<string>mts</string>
+				<string>m2ts</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>MPEG transport stream (TS) media</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>avi</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>AVI media</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>wmv</string>
+				<string>wma</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Windows Media Video/Audio (WMV/WMA) media</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>qt</string>
+				<string>mov</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>QuickTime media</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mpeg</string>
+				<string>mpg</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>MPEG video</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mp4</string>
+				<string>m4v</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>MPEG-4 video</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>dat</string>
+				<string>divx</string>
+				<string>vob</string>
+				<string>amv</string>
+				<string>mxf</string>
+				<string>mcf</string>
+				<string>swf</string>
+				<string>xvid</string>
+				<string>yuv</string>
+				<string>dv</string>
+				<string>wv</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Video file</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mp3</string>
+				<string>aac</string>
+				<string>ogg</string>
+				<string>oga</string>
+				<string>wav</string>
+				<string>m4a</string>
+				<string>flac</string>
+				<string>ac3</string>
+				<string>opus</string>
+				<string>ape</string>
+				<string>aif</string>
+				<string>aiff</string>
+				<string>caf</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Audio file</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSTypeIsPackage</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>video</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>public.data</string>
-				<string>public.item</string>
-				<string>public.movie</string>
 				<string>public.video</string>
-				<string>public.folder</string>
-				<string>public.audio</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>movie</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.movie</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>ISO file</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.iso-image</string>
 			</array>
 		</dict>
 	</array>
@@ -127,8 +356,6 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于发现局域网内的 P2P 节点、连接做种设备下载你添加的磁力/ed2k/torrent 链接。拒绝此权限会导致本地下载找不到 peer。</string>
-	<key>UIUserInterfaceStyle</key>
-	<string>Dark</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -160,6 +387,8 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
 		<dict>
@@ -180,6 +409,27 @@
 				<key>public.mime-type</key>
 				<array>
 					<string>application/x-bittorrent</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.plain-text</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Subtitle file</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.blmay.playboxplus.subtitle</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>srt</string>
+					<string>ass</string>
+					<string>ssa</string>
+					<string>vtt</string>
+					<string>lrc</string>
 				</array>
 			</dict>
 		</dict>

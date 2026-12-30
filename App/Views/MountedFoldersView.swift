@@ -542,37 +542,17 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     .font(.headline)
                     .accessibilityIdentifier("mounted-section")
                 Spacer()
+                // SenPlayer 6.2.3 primary channel:
+                // SwiftUI fileImporter [.folder]
+                // single-select (2026-12-30 video:
+                // UIKit picker 打开 closes cancelled
+                // on this re-signed build).
                 Button {
                     PBHaptics.tap()
-                    presentPicker(folderOnly: true) { result in
-                        switch result {
-                        case .cancelled:
-                            // Also fires when 打开 was
-                            // tapped but iOS refused the
-                            // in-place grant (see
-                            // FolderPickerPresenter).
-                            toast = .warn("没挂载上：点了「打开」仍关闭，是系统没给原地授权（重签名身份与 App 标识不一致时如此，App 内改不了）。可试下方「系统选择器挂载」「粘贴挂载」或在文件 App 长按用 PlayBox+ 打开（同为原地授权，可能同样被拒）；要稳妥就拷贝导入到 Downloads，在「已下载文件」播放（占空间，不是挂载）。")
-                        case .failed(let message):
-                            PBHaptics.warning()
-                            toast = .warn(message)
-                        case .picked(let url):
-                            // mounts.folders is @Published:
-                            // the row appears in the list
-                            // as soon as add() returns.
-                            if let error = mounts.add(url: url) {
-                                PBHaptics.warning()
-                                toast = .warn(error)
-                            } else {
-                                PBHaptics.success()
-                                // Count comes from the
-                                // background scan and
-                                // lands on the row;
-                                // never recurse here.
-                                toast = .ok(
-                                    "已挂载「\(url.lastPathComponent)」")
-                            }
-                        }
-                    }
+                    AppLog.log(
+                        "mount via fileImporter presenting",
+                        category: "files")
+                    showFileImporter = true
                 } label: {
                     Label("挂载文件夹", systemImage: "folder.badge.plus")
                         .font(.subheadline)
@@ -686,19 +666,16 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 // proves whether it vends a grant.
                 Button {
                     PBHaptics.tap()
-                    AppLog.log(
-                        "mount via fileImporter presenting",
-                        category: "files")
-                    showFileImporter = true
+                    presentPicker(folderOnly: true)
                 } label: {
-                    Label("系统选择器挂载",
+                    Label("备用选择器",
                           systemImage: "folder")
                         .font(.subheadline)
                 }
                 .buttonStyle(.pbPlain)
                 .accessibilityIdentifier(
                     "mount-via-file-importer")
-                Text("或从文件 App 把文件夹拖到这里")
+                Text("或拖文件夹到这里")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -738,7 +715,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 .buttonStyle(.pbPlain)
                 .accessibilityIdentifier(
                     "copy-import-videos")
-                Text("多选视频拷进 Downloads，下方「已下载文件」播放")
+                Text("拷进 Downloads 播放")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -747,7 +724,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
             .padding(.bottom, 6)
 
             if mounts.folders.isEmpty {
-                Text("挂载＝原地播放、不拷贝：点「挂载文件夹」进到目标文件夹，再点右上角「打开」完成授权；授权会记住，重启 App 还在。若点了「打开」选择器直接关闭，是系统没给原地授权（多见于重签名身份与 App 标识不一致），App 内无法修复。可改走：①粘贴挂载——在文件 App 长按文件夹点「拷贝」，回来点上方「粘贴挂载」；②文件 App 打开——长按视频或文件夹，选「用 PlayBox+ 打开」。①②同为原地授权，可能同样被系统拒绝。③拷贝导入（不是挂载）：在文件 App 把视频拷进 PlayBox+ 的 Downloads 文件夹（浏览→我的 iPad/iPhone→PlayBox+→Downloads），回本页下方「已下载文件」播放；会多占一份空间，但不依赖授权、一定能播。")
+                Text("点「挂载文件夹」进到目标文件夹，点右上角「打开」授权，原地播放不拷贝。挂不上时可用「拷贝导入视频」在下方播放（占空间）。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 20)
@@ -792,7 +769,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
                         + "success with no URL",
                         category: "files",
                         level: .warning)
-                    toast = .warn("没选到文件夹，请再点一次「系统选择器挂载」。")
+                    toast = .warn("没选到文件夹，请再点一次「挂载文件夹」。")
                     return
                 }
                 AppLog.log(
@@ -815,7 +792,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     "mount via fileImporter closed: "
                     + error.localizedDescription,
                     category: "files", level: .warning)
-                toast = .warn("没挂载上：系统选择器也没给原地授权。可试「粘贴挂载」或在文件 App 长按用 PlayBox+ 打开；要稳妥就拷贝导入到 Downloads，在「已下载文件」播放（占空间，不是挂载）。")
+                toast = .warn("没挂载上：系统没给原地授权。可试「备用选择器」「粘贴挂载」，或拷贝导入到 Downloads 播放（占空间，不是挂载）。")
             }
         }
     }

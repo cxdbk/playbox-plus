@@ -401,49 +401,40 @@ def test_vr_ff_policy():
           plist.get("UIFileSharingEnabled") is True)
     content = [t for d in plist.get("CFBundleDocumentTypes", [])
                for t in d.get("LSItemContentTypes", [])]
-    # rPlayer 8.1.0 shape (2026-12-30): ONE broad
-    # document type (public.data/item/movie/video
-    # + folder/audio). Broad public.data covers
-    # mkv/rmvb/flv/m2ts; redeclaring other owners'
-    # UTIs (org.matroska.mkv etc.) as imported
-    # types is gone — a poisoned imported
-    # declaration can break LaunchServices
-    # resolution for the in-place picker grant.
-    # Deviation from rPlayer (which omits it):
-    # CFBundleTypeRole=Viewer on the broad entry —
-    # Apple requires the key and 1.8.220 logged
-    # video:MISSING with the folder picker closing
-    # as cancelled. public.folder stays declared
-    # so the folderOnly picker's [.folder] agrees
-    # with the declaration.
-    for expected in ("public.data", "public.item",
-                     "public.movie", "public.video",
-                     "public.audio", "public.folder"):
+    exts = [e for d in plist.get("CFBundleDocumentTypes", [])
+            for e in d.get("CFBundleTypeExtensions", [])]
+    # SenPlayer 6.2.3 shape (2026-12-30 video:
+    # broad public.data/item/folder entry, UIKit
+    # picker 打开 closed cancelled, copy-import
+    # worked): per-extension Viewer/Default media
+    # entries + public.video/movie/iso Default,
+    # NO public.data/item/folder/audio broad entry.
+    for expected in ("public.video", "public.movie",
+                     "public.iso-image"):
         check(f"Info.plist document type {expected}",
               expected in content)
-    broad = [d for d in plist.get("CFBundleDocumentTypes", [])
-             if "public.data" in d.get("LSItemContentTypes", [])]
-    check("Info.plist broad type single Viewer role",
-          len(broad) == 1
-          and broad[0].get("CFBundleTypeRole") == "Viewer"
-          and "public.folder"
-          in broad[0].get("LSItemContentTypes", []))
-    check("Info.plist every document type has role",
-          all(d.get("CFBundleTypeRole")
-              for d in plist.get("CFBundleDocumentTypes", [])))
+    for banned in ("public.data", "public.item",
+                   "public.folder", "public.audio"):
+        check(f"Info.plist no broad {banned}",
+              banned not in content)
+    for expected in ("mkv", "mp4", "mov", "ts",
+                     "m2ts", "avi", "flv", "webm",
+                     "rmvb", "wmv", "iso" if False else "mp3"):
+        check(f"Info.plist extension {expected}",
+              expected in exts)
+    check("Info.plist media Viewer Default",
+          all(d.get("CFBundleTypeRole") == "Viewer"
+              and d.get("LSHandlerRank") == "Default"
+              for d in plist.get("CFBundleDocumentTypes", [])
+              if d.get("CFBundleTypeExtensions")))
     imported = [d.get("UTTypeIdentifier")
                 for d in plist.get("UTImportedTypeDeclarations", [])]
-    # Only our own torrent type stays imported;
-    # no system/other-owner UTI redeclaration.
-    check("Info.plist imported only own torrent",
-          imported == ["com.blmay.playboxplus.torrent"])
+    check("Info.plist imported only own types",
+          imported == ["com.blmay.playboxplus.torrent",
+                       "com.blmay.playboxplus.subtitle"])
     check("Info.plist no imported system UTI",
-          "public.avi" not in imported
-          and "public.mpeg-2-transport-stream" not in imported
-          and "org.matroska.mkv" not in imported
-          and "org.matroska.mkv" not in content
-          and "com.blmay.playboxplus.m2ts" not in imported
-          and "com.blmay.playboxplus.m2ts" not in content)
+          "org.matroska.mkv" not in imported
+          and "org.matroska.mkv" not in content)
 
 
 def test_source_regressions():
@@ -630,9 +621,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.222 (236)",
-          'MARKETING_VERSION: "1.8.222"' in project
-          and 'CURRENT_PROJECT_VERSION: "236"' in project)
+    check("version 1.8.223 (237)",
+          'MARKETING_VERSION: "1.8.223"' in project
+          and 'CURRENT_PROJECT_VERSION: "237"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

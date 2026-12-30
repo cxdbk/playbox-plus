@@ -191,9 +191,29 @@ NS_ASSUME_NONNULL_BEGIN
 /// and the switch times out with no frame. KSPlayer
 /// demuxes into expanding packet queues on its own
 /// thread; presentation never gates first frame.
+/// The exemption is ONLY for this PTS-vs-clock
+/// bound: scheduled-audio and packet-queue bounds
+/// apply pre-output too (see below), or a local
+/// file demuxes ~20s / 64MiB before the first 8K
+/// frame lands (2026-12-31 log: audioAhead=19.52s,
+/// pktQueue=63MB, t stuck at 0, decoded=0).
 + (BOOL)shouldBackpressureDemuxPTS:(double)demuxPTS
                              clock:(double)clock
                     hasVideoOutput:(BOOL)hasVideoOutput;
+/// Pre-output content-span bound: before the first
+/// frame, demux may not run more than 4 content
+/// seconds past the first packet of this load/seek
+/// once >8MiB of video packets are already queued
+/// for the decode thread. The byte condition keeps
+/// a sparse-audio head (no video packet yet, queue
+/// empty) demuxing until the first video packet
+/// exists; once packets are queued the decode
+/// thread owns first-frame latency and demux
+/// racing further only piles up PCM/packets.
++ (BOOL)shouldBackpressurePreOutputWithDemuxPTS:(double)demuxPTS
+                                     anchorPTS:(double)anchorPTS
+                                   packetBytes:(long long)packetBytes
+                                hasVideoOutput:(BOOL)hasVideoOutput;
 /// Container start_time offset: stream PTS are
 /// absolute (TS/HLS often start at 3600s+), while
 /// startAt/clock/UI positions are relative. Every
@@ -359,7 +379,17 @@ NS_ASSUME_NONNULL_BEGIN
 /// catches up. Enter ahead mode on a resync
 /// jump, or whenever the on-screen frame is
 /// >0.5s stale and only a future frame is
-/// queued; sanity cap 3s ahead.
+/// queued. A stale picture overrides the old 3s
+/// sanity cap: seek/race landings queued a frame
+/// ~10s ahead (2026-12-31 log syncLag=-10.69s,
+/// queued=1, decoded=0 for whole windows) and
+/// the cap + decode pacing then deadlocked
+/// presentation until the clock crawled to that
+/// PTS. Demux bounds (2.5s / audioAhead) stop
+/// the frontier running further, so vending the
+/// queued frame lets the clock catch up while
+/// the picture moves. A fresh picture still
+/// waits for a future frame's PTS.
 + (BOOL)shouldVendAheadWithQueuedPTS:(double)queuedPTS
                                clock:(double)clock
                           currentPTS:(double)currentPTS

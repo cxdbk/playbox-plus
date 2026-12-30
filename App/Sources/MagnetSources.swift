@@ -1696,6 +1696,13 @@ enum CodeMagnetClient {
         let status = (response as? HTTPURLResponse)?
             .statusCode ?? 0
         let episodes = parseBackendMagnets(data: data)
+        AppLog.log(
+            "backend magnet search code=\(code) "
+            + "status=\(status) "
+            + "count=\(episodes.count)",
+            category: "sources",
+            level: episodes.isEmpty
+                ? .warning : .info)
         guard status == 200, !episodes.isEmpty
         else {
             throw error(
@@ -2115,16 +2122,30 @@ enum JavDBClient {
         }
         // Every normal JavDB page carries a login
         // modal (password field + captcha); that
-        // alone is not a login wall. Content cards
-        // or magnets present = normal page served
-        // via backend proxy, no verification needed.
+        // alone is not a login wall. But when the
+        // caller checked for specific content
+        // (acceptPassed == false: no magnets on a
+        // detail page, no cards on a list), stray
+        // /v/ links must not override that verdict:
+        // a login-walled detail page still links
+        // other /v/ pages, and calling it normal
+        // returned a magnet-less page as success —
+        // no direct-rotation retry, no login
+        // guidance, just 取不到磁链 (2026-12-31
+        // device log: /v/kKB9Bz via backend proxy
+        // ok, repeatedly, zero magnets). Mirrors
+        // the backend's classify_javdb_page, which
+        // already requires actual magnets on /v/.
+        if acceptPassed == false {
+            return isLoginWall(html: body)
+                ? .loginWall : .noContent
+        }
         let lowerBody = body.lowercased()
         if lowerBody.contains("/v/")
             || lowerBody.contains("magnet:") {
             return status == 200 ? .normal : .upstream
         }
         if isLoginWall(html: body) { return .loginWall }
-        if acceptPassed == false { return .noContent }
         return status == 200 ? .normal : .upstream
     }
 
@@ -2449,7 +2470,28 @@ enum JavDBClient {
                     path: path, accept: accept)
             }
         } catch BackendPageError.loginWall {
-            throw loginWallError()
+            // Backend fetches anonymously, so its
+            // login wall only proves anonymous
+            // access is walled. When the user saved
+            // a login/verification cookie for a
+            // mirror, direct rotation with that
+            // cookie is the legitimate path and
+            // must still run; terminal only when
+            // no saved cookie exists anywhere.
+            if hosts.contains(where: {
+                SiteCookieStore.hasSaved(host: $0)
+            }) {
+                backendFailure = "login_wall"
+                AppLog.log(
+                    "javdb backend login_wall "
+                    + "path=\(path), saved cookie "
+                    + "exists, falling back to "
+                    + "direct rotation",
+                    category: "sources",
+                    level: .warning)
+            } else {
+                throw loginWallError()
+            }
         } catch let error as BackendPageError {
             backendFailure = error.pageClass.rawValue
             AppLog.log(
@@ -2811,35 +2853,44 @@ enum JavDBClient {
     /// 竞速，先拿到完整磁链的一路胜出，另一路
     /// 取消。JavDB 磁链区登录墙时不用等它整轮
     /// 域名轮换失败才兜底（2026-12-30 取不到
-    /// 磁链报告）。LTX/JaponX 复制磁链也走这里。
+    /// 磁链报告）。LTX ed2k 优先在 UI 层
+    /// (MagnetFetchPriority) 先行，这里是 LTX
+    /// 之后的其他路。
     static func magnetsByCode(
         _ code: String) async throws -> [Episode] {
         let outcome = await withTaskGroup(
-            of: ([Episode], String?).self
+            of: (String, [Episode], String?).self
         ) { group in
             group.addTask {
                 do {
-                    return (try await
+                    return ("javdb", try await
                         magnetsByCodeViaJavDB(code), nil)
                 } catch {
-                    return ([], "JavDB："
+                    return ("javdb", [], "JavDB："
                         + error.localizedDescription)
                 }
             }
             group.addTask {
                 do {
-                    return (try await CodeMagnetClient
-                        .magnets(byCode: code), nil)
+                    return ("code-fallback",
+                            try await CodeMagnetClient
+                                .magnets(byCode: code),
+                            nil)
                 } catch {
-                    return ([], error
-                        .localizedDescription)
+                    return ("code-fallback", [],
+                            error.localizedDescription)
                 }
             }
             var failures: [String] = []
-            while let (episodes, failure)
+            while let (route, episodes, failure)
                 = await group.next() {
                 if !episodes.isEmpty {
                     group.cancelAll()
+                    AppLog.log(
+                        "magnetsByCode code=\(code) "
+                        + "winner=\(route) "
+                        + "count=\(episodes.count)",
+                        category: "sources")
                     return (episodes, failures)
                 }
                 if let failure {
@@ -2849,6 +2900,10 @@ enum JavDBClient {
             return ([Episode](), failures)
         }
         if !outcome.0.isEmpty { return outcome.0 }
+        AppLog.log(
+            "magnetsByCode code=\(code) failed: "
+            + outcome.1.joined(separator: " | "),
+            category: "sources", level: .warning)
         throw NSError(
             domain: "JavDB", code: -5,
             userInfo: [NSLocalizedDescriptionKey:
@@ -2899,6 +2954,13 @@ enum JavDBClient {
             preferredHost: preferredHost,
             accept: { !parseMagnets(html: $0).isEmpty })
         let episodes = parseMagnets(html: html)
+        AppLog.log(
+            "javdb magnets path=\(path) "
+            + "count=\(episodes.count) "
+            + "bytes=\(html.utf8.count)",
+            category: "sources",
+            level: episodes.isEmpty
+                ? .warning : .info)
         if episodes.isEmpty {
             throw NSError(
                 domain: "JavDB", code: -1,

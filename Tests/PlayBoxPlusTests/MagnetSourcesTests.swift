@@ -297,6 +297,30 @@ final class MagnetSourcesTests: XCTestCase {
                 status: 500, body: "<title>err</title>",
                 acceptPassed: false),
             .upstream)
+        // Regression 2026-12-31: login-walled
+        // detail page (no magnets, accept failed)
+        // still links other /v/ pages and carries
+        // the login modal — must classify as
+        // loginWall, never normal, or the backend
+        // proxy returns a magnet-less page as
+        // success and no fallback ever runs.
+        XCTAssertEqual(
+            JavDBClient.classify(
+                status: 200,
+                body: "<title>详情</title>"
+                    + "<a href=\"/v/other1\">x</a>"
+                    + "<input type=\"password\">",
+                acceptPassed: false),
+            .loginWall)
+        // Same shape without login markers:
+        // noContent, still not normal.
+        XCTAssertEqual(
+            JavDBClient.classify(
+                status: 200,
+                body: "<title>详情</title>"
+                    + "<a href=\"/v/other1\">x</a>",
+                acceptPassed: false),
+            .noContent)
         // Region block wins over everything.
         XCTAssertEqual(
             JavDBClient.classify(

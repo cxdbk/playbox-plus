@@ -14,6 +14,19 @@ struct SourcesView: View {
     /// JavDB 列表番号旁取链进行中的条目 (v1.8.119).
     @State private var fetchingMagnetID: String?
     @State private var keyword = ""
+    /// 搜索记录 (user 2026-12-31): persisted keywords,
+    /// newest first, tap to re-search.
+    @AppStorage("pb-sources-search-history-v1")
+    private var searchHistoryJSON = ""
+    private var searchHistory: [String] {
+        (try? JSONDecoder().decode(
+            [String].self,
+            from: Data(searchHistoryJSON.utf8))) ?? []
+    }
+    /// Source key the current search results belong
+    /// to; reload() for the same source must not wipe
+    /// them when returning from a detail page.
+    @State private var searchedSourceKey = ""
     @State private var results: [SourceVideo] = []
     @State private var errors: [String] = []
     @State private var searching = false
@@ -62,6 +75,7 @@ struct SourcesView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     povListEntry
                     searchBar
+                    searchHistoryRow
                     if store.currentSource == nil {
                         emptyGuide
                     } else {
@@ -97,7 +111,14 @@ struct SourcesView: View {
                 .padding(.bottom, PBLayout.tabClearance)
                 .pbContentWidth(PBLayout.wide)
             }
-            .refreshable { await reload() }
+            .refreshable {
+                if searched {
+                    searched = false
+                    runSearch()
+                } else {
+                    await reload()
+                }
+            }
             .pbToast($toast)
             .pbGlassBackground()
             .overlay(alignment: .topLeading) {
@@ -551,21 +572,34 @@ struct SourcesView: View {
         PBHaptics.tap()
         Task {
             do {
-                let detail = try await VideoSourceStore
-                    .shared.detail(for: video)
-                if let magnet = detail.lines
-                    .flatMap({ $0.episodes })
-                    .first(where: {
-                        MagnetLinkEpisodes
-                            .isCompleteDownloadLink($0.url)
-                    }) {
+                // LTX ed2k first by 番号, then
+                // JavDB/backend routes; detail
+                // page only when no 番号 parses.
+                let episodes: [Episode]
+                if let code = CodeMagnetClient
+                    .normalizedCode(from: video.intro)
+                    ?? CodeMagnetClient
+                        .normalizedCode(
+                            from: video.title) {
+                    episodes = try await
+                        MagnetFetchPriority
+                            .episodes(code: code)
+                } else {
+                    episodes = try await
+                        VideoSourceStore.shared
+                            .detail(for: video)
+                            .lines
+                            .flatMap({ $0.episodes })
+                }
+                if let magnet = MagnetFetchPriority
+                    .bestLink(in: episodes) {
                     let link = MagnetLinkEpisodes
                         .rawLink(magnet.url)
                     UIPasteboard.general.string = link
                     taskStore.pendingParseText = link
                     PBHaptics.success()
-                    toast = .ok(
-                        "磁链已复制，已填到首页解析框")
+                    toast = .ok(POVMagnet
+                        .copiedMessage(for: link))
                 } else {
                     toast = .warn(
                         "还没取到磁链，可能需要到源管理"
@@ -576,6 +610,37 @@ struct SourcesView: View {
                 toast = .warn(error.localizedDescription)
             }
             fetchingMagnetID = nil
+        }
+    }
+
+    @ViewBuilder
+    private var searchHistoryRow: some View {
+        if !searchHistory.isEmpty {
+            ScrollView(.horizontal,
+                       showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Label("搜索记录",
+                          systemImage: "clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(searchHistory, id: \.self) {
+                        word in
+                        Button(word) {
+                            keyword = word
+                            runSearch()
+                        }
+                        .buttonStyle(.pbBordered())
+                        .accessibilityIdentifier(
+                            "sources-history-\(word)")
+                    }
+                    Button("清除") {
+                        searchHistoryJSON = ""
+                    }
+                    .font(.caption)
+                    .accessibilityIdentifier(
+                        "sources-history-clear")
+                }
+            }
         }
     }
 
@@ -632,6 +697,15 @@ struct SourcesView: View {
     }
 
     private func reload() async {
+        // 详情页返回保留搜索结果：同一源的 reload
+        // (.task 在 pop 后重跑) 不清搜索结果；
+        // 换源/下拉刷新走 category/loadList 路径。
+        if searched, !results.isEmpty,
+           searchedSourceKey == (store.currentSource.map {
+               "\($0.id)|\($0.apiBase)|\($0.kind)"
+           } ?? "") {
+            return
+        }
         guard let source = store.currentSource else {
             categories = []
             results = []
@@ -734,6 +808,17 @@ struct SourcesView: View {
     private func runSearch() {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty, !searching else { return }
+        var history = searchHistory
+            .filter { $0 != kw }
+        history.insert(kw, at: 0)
+        if let data = try? JSONEncoder().encode(
+            Array(history.prefix(12))) {
+            searchHistoryJSON =
+                String(decoding: data, as: UTF8.self)
+        }
+        searchedSourceKey = store.currentSource.map {
+            "\($0.id)|\($0.apiBase)|\($0.kind)"
+        } ?? ""
         searching = true
         searched = true
         Task {
@@ -745,6 +830,76 @@ struct SourcesView: View {
                 toast = .warn("没有搜到结果")
             }
         }
+    }
+}
+
+/// Magnet fetch priority (user 2026-12-31:
+/// 磁链优先 LTX): LTX's native ed2k first via
+/// the user's own verified LTX session
+/// (POVMagnet.fetchLink — in-page copy intercept,
+/// then LTX detail), other routes after
+/// (JavDB backend-proxy detail vs backend
+/// JavBus/Sukebei race in magnetsByCode). No
+/// verification/login/paywall bypass: a gated
+/// LTX page falls through to the other routes
+/// and the failure is logged, never faked.
+/// Single user-tapped title only.
+enum MagnetFetchPriority {
+    @MainActor
+    static func episodes(code: String)
+        async throws -> [Episode] {
+        do {
+            let link = try await POVMagnet
+                .fetchLink(code: code)
+            let isEd2k = POVMagnet.isEd2kLink(link)
+            AppLog.log(
+                "magnet priority code=\(code) "
+                + "winner=ltx kind="
+                + (isEd2k ? "ed2k" : "magnet"),
+                category: "sources")
+            return [MagnetLinkEpisodes.episode(
+                name: isEd2k ? "ed2k · LTX" : "磁链",
+                link: link)]
+        } catch {
+            // fetchLink already ran the other
+            // routes when LTX simply had no link;
+            // only the gated case (LTX withholds
+            // until in-page confirmation) still
+            // needs them here.
+            guard POVMagnet.isGatedError(error)
+            else {
+                AppLog.log(
+                    "magnet priority code=\(code) "
+                    + "failed: "
+                    + error.localizedDescription,
+                    category: "sources",
+                    level: .warning)
+                throw error
+            }
+            AppLog.log(
+                "magnet priority code=\(code) "
+                + "ltx gated, falling back to "
+                + "javdb/backend routes",
+                category: "sources", level: .warning)
+            return try await JavDBClient
+                .magnetsByCode(code)
+        }
+    }
+
+    /// First complete download link, ed2k before
+    /// magnet regardless of list order.
+    static func bestLink(
+        in episodes: [Episode]) -> Episode? {
+        let complete = episodes.filter {
+            MagnetLinkEpisodes
+                .isCompleteDownloadLink($0.url)
+                && MagnetLinkEpisodes
+                    .isDownloadLink($0.url)
+        }
+        return complete.first {
+            POVMagnet.isEd2kLink(
+                MagnetLinkEpisodes.rawLink($0.url))
+        } ?? complete.first
     }
 }
 
@@ -760,6 +915,8 @@ struct SourceDetailView: View {
     /// Magnet/ed2k episode awaiting 光鸭/115/本地 choice.
     @State private var cloudChoice: Episode?
     @State private var loginProvider: CloudProvider?
+    @SceneStorage("pb-sheet-cloud-login-v1")
+    private var storedLoginProvider = ""
     @State private var pendingCloud:
         (provider: CloudProvider, episode: Episode)?
     @State private var submittingCloud = false
@@ -839,12 +996,6 @@ struct SourceDetailView: View {
             || name.contains("ltx")
     }
 
-    private var isJavDBSource: Bool {
-        if video.sourceKind == "javdb" { return true }
-        return video.sourceName.lowercased()
-            .contains("javdb")
-    }
-
     /// JavDB/LTX 详情播放按钮：常驻可见，不依赖
     /// 取链成功才显示 (2026-12-30 真机报「JavDB
     /// 没有播放按钮」: the old button sat small
@@ -866,7 +1017,9 @@ struct SourceDetailView: View {
                     ProgressView().controlSize(.small)
                 }
                 Label(
-                    fetchingPlay ? "取链中…" : "播放",
+                    fetchingPlay
+                        ? "取链中…（LTX ed2k 优先）"
+                        : "播放（取链云播/本地）",
                     systemImage: "play.fill")
             }
             .frame(maxWidth: .infinity)
@@ -878,15 +1031,86 @@ struct SourceDetailView: View {
         .accessibilityLabel("播放")
     }
 
+    /// 番号 for LTX-first magnet fetch: JavDB
+    /// carries it in intro, LTX in vodID, JaponX
+    /// at the title head. JavDB vodIDs are opaque
+    /// hashes and must never be read as 番号.
+    private var magnetCode: String? {
+        if let code = CodeMagnetClient
+            .normalizedCode(from: video.intro) {
+            return code
+        }
+        if video.sourceKind == "ltx",
+           let code = CodeMagnetClient
+               .normalizedCode(from: video.vodID) {
+            return code
+        }
+        return CodeMagnetClient
+            .normalizedCode(from: video.title)
+            ?? JaponXClient.code(fromTitle: video.title)
+    }
+
+    /// Real stream the detail 播放 button plays
+    /// (1080p-capped quality priority), nil for
+    /// magnet-only sources.
+    private var bestStreamEpisode: Episode? {
+        PlaybackQuality.bestEpisode(lines: video.lines)
+    }
+
+    /// Stream-source detail 播放 button (user
+    /// 2026-12-31: 要真播放，不是只取磁链）:
+    /// full-width prominent, plays the best
+    /// ≤1080p stream the source provides
+    /// (JaponX free / Jable / 黄果 / 采集源2 …)
+    /// through the same resolve path as tapping
+    /// the episode in the grid. While detail
+    /// lines load it stays visible disabled
+    /// instead of appearing only after load.
+    private var streamPlayButton: some View {
+        Button {
+            if let episode = bestStreamEpisode {
+                play(episode)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                if loadingDetail
+                    && bestStreamEpisode == nil {
+                    ProgressView().controlSize(.small)
+                }
+                Label(streamPlayLabel,
+                      systemImage: "play.fill")
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.pbProminent())
+        .disabled(bestStreamEpisode == nil)
+        .accessibilityIdentifier("source-play-stream")
+        .accessibilityLabel("播放")
+    }
+
+    private var streamPlayLabel: String {
+        guard let episode = bestStreamEpisode
+        else { return "播放（加载线路中…）" }
+        if PlaybackQuality.height(
+            fromLabel: episode.name) != nil {
+            return "播放 · \(episode.name)"
+        }
+        return "播放"
+    }
+
     private func playMagnet() {
         guard !fetchingPlay else { return }
-        if let magnet = video.lines
-            .flatMap({ $0.episodes })
-            .first(where: {
-                MagnetLinkEpisodes
-                    .isCompleteDownloadLink($0.url)
-            }) {
-            cloudChoice = magnet
+        let existing = MagnetFetchPriority.bestLink(
+            in: video.lines.flatMap({ $0.episodes }))
+        // Already holding LTX ed2k: play it, no
+        // refetch (each LTX copy can count
+        // against the account's daily quota).
+        if let existing,
+           POVMagnet.isEd2kLink(
+               MagnetLinkEpisodes.rawLink(
+                   existing.url)) {
+            cloudChoice = existing
             return
         }
         fetchingPlay = true
@@ -895,33 +1119,25 @@ struct SourceDetailView: View {
             pendingPlayChoice = true
             return
         }
-        // JavDB: raced multi-route by 番号 first
-        // (JavDB search→detail vs 内置备用源
-        // JavBus/Sukebei, first complete magnet
-        // wins — magnetsByCode). The auto detail
-        // fetch on entry already tried the direct
-        // detail page, so re-running only that on
-        // 播放 repeated the same failure; it stays
-        // as the fallback if the race also fails.
-        // Single user-tapped title, never bulk.
-        // Success pops the same 云播/本地播 choice.
-        if isJavDBSource,
-           let code = CodeMagnetClient
-               .normalizedCode(from: video.intro)
-               ?? CodeMagnetClient
-                   .normalizedCode(from: video.title) {
+        // LTX ed2k first, then JavDB/backend
+        // routes (MagnetFetchPriority). An
+        // already-fetched magnet is only the
+        // fallback when LTX has no ed2k for this
+        // title — auto detail load on entry may
+        // have filled lines with a JavDB magnet
+        // before the user tapped 播放. The
+        // direct detail page stays the last
+        // fallback. Single user-tapped title.
+        if let code = magnetCode {
             Task {
                 do {
-                    let magnets = try await JavDBClient
-                        .magnetsByCode(code)
-                    if let magnet = magnets.first(
-                        where: {
-                            MagnetLinkEpisodes
-                                .isCompleteDownloadLink(
-                                    $0.url)
-                        }) {
+                    let magnets = try await
+                        MagnetFetchPriority
+                            .episodes(code: code)
+                    if let magnet = MagnetFetchPriority
+                        .bestLink(in: magnets) {
                         video.lines = [PlayLine(
-                            name: "磁链",
+                            name: "磁链（LTX优先）",
                             episodes: magnets)]
                         fetchingPlay = false
                         cloudChoice = magnet
@@ -929,14 +1145,29 @@ struct SourceDetailView: View {
                     }
                 } catch {
                     AppLog.log(
-                        "JavDB play magnetsByCode failed, "
-                        + "falling back to detail",
-                        category: "sources")
+                        "play magnet priority failed "
+                        + "code=\(code): "
+                        + error.localizedDescription,
+                        category: "sources",
+                        level: .warning)
+                    if let existing {
+                        fetchingPlay = false
+                        toast = .warn(
+                            "LTX 没取到 ed2k，"
+                            + "先用已取到的磁链")
+                        cloudChoice = existing
+                        return
+                    }
                 }
                 resolveMagnetDetail(openChoice: true) {
                     fetchingPlay = false
                 }
             }
+            return
+        }
+        if let existing {
+            fetchingPlay = false
+            cloudChoice = existing
             return
         }
         resolveMagnetDetail(openChoice: true) {
@@ -957,19 +1188,20 @@ struct SourceDetailView: View {
         PBHaptics.tap()
         Task {
             do {
-                let magnets = try await JavDBClient
-                    .magnetsByCode(code)
-                if let magnet = magnets.first(where: {
-                    MagnetLinkEpisodes
-                        .isCompleteDownloadLink($0.url)
-                }) {
+                // LTX ed2k first, then other
+                // routes (MagnetFetchPriority).
+                let magnets = try await
+                    MagnetFetchPriority
+                        .episodes(code: code)
+                if let magnet = MagnetFetchPriority
+                    .bestLink(in: magnets) {
                     let link = MagnetLinkEpisodes
                         .rawLink(magnet.url)
                     UIPasteboard.general.string = link
                     taskStore.pendingParseText = link
                     PBHaptics.success()
-                    toast = .ok(
-                        "磁链已复制，已填到首页解析框")
+                    toast = .ok(POVMagnet
+                        .copiedMessage(for: link))
                 } else {
                     toast = .warn(
                         "没取到 \(code) 的磁链")
@@ -1032,6 +1264,9 @@ struct SourceDetailView: View {
                 .pbCard()
                 if isMagnetPlaySource {
                     magnetPlayButton
+                } else if bestStreamEpisode != nil
+                    || loadingDetail {
+                    streamPlayButton
                 }
                 ForEach(video.lines) { line in
                     VStack(alignment: .leading, spacing: 8) {
@@ -1178,6 +1413,10 @@ struct SourceDetailView: View {
             Text("云播先走云端离线（光鸭/115 有缓存时秒好，"
                  + "提交后到任务页点开播），本地 P2P 兜底。")
         }
+        .pbRestorePresentedItem(
+            $loginProvider,
+            stored: $storedLoginProvider,
+            storageKey: PBNavRestore.cloudLoginKey)
         .sheet(item: $loginProvider) { provider in
             CloudLoginSheet(provider: provider) {
                 if let pending = pendingCloud {
@@ -1338,21 +1577,13 @@ struct SourceDetailView: View {
         if pendingPlayChoice {
             pendingPlayChoice = false
             fetchingPlay = false
-            if let magnet = video.lines
-                .flatMap({ $0.episodes })
-                .first(where: {
-                    MagnetLinkEpisodes
-                        .isCompleteDownloadLink($0.url)
-                }) {
-                cloudChoice = magnet
-            } else {
-                // Tapped 播放 while the auto fetch
-                // ran and it came back empty: run
-                // the play routes (JavDB multi-route
-                // race / detail) instead of making
-                // the user tap again.
-                playMagnet()
-            }
+            // Tapped 播放 while the auto fetch
+            // ran: run the play routes now (LTX
+            // ed2k first, existing magnet only as
+            // fallback) instead of making the
+            // user tap again or popping whatever
+            // magnet auto-load happened to get.
+            playMagnet()
         }
     }
 
@@ -1481,18 +1712,18 @@ struct SourceDetailView: View {
                     .detail(for: video)
                 favorites.refresh(
                     FavoriteItem.source(video))
-                if let magnet = video.lines
-                    .flatMap({ $0.episodes })
-                    .first(where: {
-                        MagnetLinkEpisodes
-                            .isCompleteDownloadLink($0.url)
-                    }) {
+                if let magnet = MagnetFetchPriority
+                    .bestLink(in: video.lines
+                        .flatMap({ $0.episodes })) {
                     if openChoice {
                         cloudChoice = magnet
                     } else {
                         copyToParseBox(magnet)
-                        toast = .ok(
-                            "磁链已复制，已填到首页解析框")
+                        toast = .ok(POVMagnet
+                            .copiedMessage(
+                                for: MagnetLinkEpisodes
+                                    .rawLink(
+                                        magnet.url)))
                     }
                 } else {
                     toast = .warn(

@@ -103,6 +103,7 @@ enum PBNavRestore {
     /// 主观视角片单 pushed from 视频源 top entry
     /// ("1" = open), same pairing as above.
     static let sourcesPOVKey = "pb-nav-sources-pov-v1"
+    static let cloudLoginKey = "pb-sheet-cloud-login-v1"
 
     // MARK: - Durable mirror (UserDefaults)
 
@@ -552,7 +553,90 @@ struct PBPresentedRestore: ViewModifier {
     }
 }
 
+/// Item variant of PBPresentedRestore for the cloud
+/// login sheet (item = CloudProvider): the popped
+/// login page stays resident across backgrounding /
+/// process reclaim — 切后台回来登录界面还在，不
+/// 自动返回 (user 2026-12-31). Stored value is the
+/// provider rawValue; explicit dismiss while active
+/// clears it, background teardown does not.
+struct PBPresentedItemRestore: ViewModifier {
+    @Binding var item: CloudProvider?
+    @Binding var stored: String
+    var storageKey: String
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var didRestore = false
+    @State private var wasPresentedWhenBackgrounded =
+        false
+
+    private func writeStored(_ value: CloudProvider?) {
+        guard !PBNavRestore.isUITest else { return }
+        stored = value?.rawValue ?? ""
+        PBNavRestore.setDurableValue(
+            stored, forKey: storageKey)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                guard !didRestore else { return }
+                didRestore = true
+                guard item == nil,
+                      !PBNavRestore.isUITest
+                else { return }
+                let raw = stored.isEmpty
+                    ? PBNavRestore.durableValue(
+                        forKey: storageKey)
+                    : stored
+                if let provider = CloudProvider(
+                    rawValue: raw) {
+                    DispatchQueue.main.async {
+                        if item == nil {
+                            item = provider
+                        }
+                    }
+                }
+            }
+            .onChange(of: item) { newItem in
+                if newItem == nil,
+                   scenePhase != .active {
+                    return
+                }
+                writeStored(newItem)
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase != .active {
+                    if item != nil {
+                        wasPresentedWhenBackgrounded =
+                            true
+                    }
+                } else if wasPresentedWhenBackgrounded {
+                    wasPresentedWhenBackgrounded = false
+                    if item == nil,
+                       let provider = CloudProvider(
+                           rawValue: stored) {
+                        DispatchQueue.main.async {
+                            if item == nil {
+                                item = provider
+                            }
+                        }
+                    }
+                }
+            }
+    }
+}
+
 extension View {
+    func pbRestorePresentedItem(
+        _ item: Binding<CloudProvider?>,
+        stored: Binding<String>,
+        storageKey: String
+    ) -> some View {
+        modifier(PBPresentedItemRestore(
+            item: item, stored: stored,
+            storageKey: storageKey))
+    }
+
     func pbRestorePresented(
         _ isPresented: Binding<Bool>,
         stored: Binding<Bool>,

@@ -849,6 +849,48 @@ final class VRFFmpegPolicyTests: XCTestCase {
                 7.5, clock: 5, hasVideoOutput: true))
     }
 
+    // 2026-12-31 local 8K: pre-output demux raced
+    // to audioAhead=19.52s / pktQueue=63MB before
+    // the first frame, then froze. Content-span
+    // bound applies pre-output once video packets
+    // are queued; sparse-audio head (empty packet
+    // queue) keeps demuxing to the first packet.
+    func testPreOutputDemuxSpanBound() {
+        typealias P = PBVRFFmpegPlayer
+        let heavy: Int64 = 9 * 1024 * 1024
+        XCTAssertTrue(
+            P.shouldBackpressurePreOutput(
+                withDemuxPTS: 19.5, anchorPTS: 0,
+                packetBytes: heavy,
+                hasVideoOutput: false))
+        // Within the 4s span: keep demuxing.
+        XCTAssertFalse(
+            P.shouldBackpressurePreOutput(
+                withDemuxPTS: 3.9, anchorPTS: 0,
+                packetBytes: heavy,
+                hasVideoOutput: false))
+        // No video packet queued yet (sparse head):
+        // never gate the search for first frame.
+        XCTAssertFalse(
+            P.shouldBackpressurePreOutput(
+                withDemuxPTS: 19.5, anchorPTS: 0,
+                packetBytes: 0,
+                hasVideoOutput: false))
+        // After first frame the normal clock bound
+        // owns pacing; span bound is inert.
+        XCTAssertFalse(
+            P.shouldBackpressurePreOutput(
+                withDemuxPTS: 19.5, anchorPTS: 0,
+                packetBytes: heavy,
+                hasVideoOutput: true))
+        // No packet seen yet.
+        XCTAssertFalse(
+            P.shouldBackpressurePreOutput(
+                withDemuxPTS: -1, anchorPTS: -1,
+                packetBytes: heavy,
+                hasVideoOutput: false))
+    }
+
     func testNormalizedPTSStartTimeOffset() {
         XCTAssertEqual(
             PBVRFFmpegPlayer.normalizedPTS(
@@ -1325,11 +1367,25 @@ final class VRFFmpegPolicyTests: XCTestCase {
             withQueuedPTS: 101.3, clock: 100,
             currentPTS: 99.8, hasCurrent: true,
             aheadMode: false))
-        // Absurdly future is never vended early.
-        XCTAssertFalse(P.shouldVendAhead(
+        // Far-future landing with a stale picture
+        // vends anyway (2026-12-31 log:
+        // syncLag=-10.69s, queued=1, decoded=0 —
+        // the old 3s cap deadlocked presentation
+        // until the clock crawled to that PTS).
+        XCTAssertTrue(P.shouldVendAhead(
+            withQueuedPTS: 110.7, clock: 100,
+            currentPTS: 89.3, hasCurrent: true,
+            aheadMode: false))
+        XCTAssertTrue(P.shouldVendAhead(
             withQueuedPTS: 103.5, clock: 100,
             currentPTS: 99, hasCurrent: true,
             aheadMode: true))
+        // Far-future with a FRESH picture still
+        // waits for its PTS (normal sync).
+        XCTAssertFalse(P.shouldVendAhead(
+            withQueuedPTS: 110.7, clock: 100,
+            currentPTS: 99.8, hasCurrent: true,
+            aheadMode: false))
         XCTAssertFalse(P.shouldVendAhead(
             withQueuedPTS: -1, clock: 100,
             currentPTS: 99, hasCurrent: true,

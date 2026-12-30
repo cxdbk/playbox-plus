@@ -21,6 +21,8 @@ struct TaskDetailView: View {
     /// itself never presented (login sheet / cloud player /
     /// toast all silently dropped, CI run #25).
     @State private var cloudLoginProvider: CloudProvider?
+    @SceneStorage("pb-sheet-cloud-login-v1")
+    private var storedLoginProvider = ""
     @State private var cloudPlayItem: CloudPlayItem?
     @State private var cloudToast: PBToast?
     @State private var cloudLoginDone: CloudProvider?
@@ -326,6 +328,9 @@ struct TaskDetailView: View {
         // (v1.7.1, see cloudLoginProvider note). fullScreenCover,
         // not sheet, for the player: it requests landscape on
         // appear, which fights sheet presentation geometry.
+        .pbRestorePresentedItem(
+            $cloudLoginProvider, stored: $storedLoginProvider,
+            storageKey: PBNavRestore.cloudLoginKey)
         .sheet(item: $cloudLoginProvider) { provider in
             CloudLoginSheet(provider: provider) {
                 cloudLoginDone = provider

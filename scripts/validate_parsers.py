@@ -508,9 +508,26 @@ def test_vr_ff_policy():
     check("VR audio config-change reanchor",
           "reanchoredClockBaseForClock:clockBefore" in vr_m
           and "audio clock reanchored" in vr_m)
-    check("VR audio pitch graph from setup+rate",
+    # Pitch unit always attached (bypass at 1x):
+    # inserting/removing it when clock correction
+    # crossed 1.0 disconnected the player node
+    # mid-playback and froze the master clock
+    # (2026-12-31 periodic freeze).
+    check("VR audio pitch graph built once, no surgery",
           vr_m.count("[self applyPitchGraph]") >= 3
-          and "time-pitch inserted" in vr_m)
+          and "audio graph built" in vr_m
+          and "disconnectNodeOutput" not in vr_m
+          and "_pitch.bypass = !wantPitch" in vr_m)
+    check("VR pre-output demux bounds",
+          "shouldBackpressurePreOutputWithDemuxPTS" in vr_m
+          and "(_hasAudioClock && audioAhead > 2.0)" in vr_m
+          and "(_hasVideoOutput && _hasAudioClock" not in vr_m)
+    check("VR stale picture vends far-future frame",
+          "clock - currentPTS > 0.5" in vr_m
+          and "queuedPTS - clock > 3.0" not in vr_m)
+    check("player exit teardown off-main",
+          "outgoing.forEach { $0.silenceForSwitch() }"
+          in (root / "App/Player/PlayerEngine.swift").read_text())
     engine_swift = (root / "App/Player/PlayerEngine.swift").read_text()
     check("kernel switch silences outgoing",
           "backend?.silenceForSwitch()" in engine_swift

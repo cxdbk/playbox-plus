@@ -638,6 +638,8 @@ struct TaskRow: View {
 /// start/continue, pause while downloading, checkmark when done.
 struct TaskTitleButtons: View {
     @EnvironmentObject private var store: TaskStore
+    @ObservedObject private var favorites =
+        FavoritesStore.shared
     let task: DownloadTask
     var onPlay: (CloudPlayItem) -> Void = { _ in }
     var onToast: (PBToast) -> Void = { _ in }
@@ -664,10 +666,48 @@ struct TaskTitleButtons: View {
 
     var body: some View {
         HStack(spacing: 2) {
+            favoriteButton
             playButton
             downloadButton
         }
         .padding(.top, 2)
+    }
+
+    /// 任务磁链收藏 (user 2026-12-31): magnet/ed2k/
+    /// http tasks favorite their original link into
+    /// 我的收藏, same snapshot as 解析预览.
+    @ViewBuilder
+    private var favoriteButton: some View {
+        let link = live.source.trimmingCharacters(
+            in: .whitespaces)
+        if link.hasPrefix("magnet:")
+            || link.hasPrefix("ed2k://")
+            || link.hasPrefix("http") {
+            let favorite = FavoriteItem.link(
+                link, title: live.title,
+                infoHash: live.infoHash,
+                totalSize: live.totalSize)
+            let favorited = favorites.contains(favorite)
+            Button {
+                let now = favorites.toggle(favorite)
+                if now { PBHaptics.success() }
+                onToast(.ok(now
+                    ? "已收藏到「我的收藏」"
+                    : "已取消收藏"))
+            } label: {
+                TaskTitleIcon(
+                    name: favorited
+                        ? "star.fill" : "star",
+                    enabled: true)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(
+                favorited ? "已收藏" : "收藏")
+            .accessibilityIdentifier(
+                "task-row-favorite-\(live.title)")
+            .accessibilityAddTraits(
+                favorited ? .isSelected : [])
+        }
     }
 
     private var playButton: some View {

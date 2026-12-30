@@ -71,6 +71,9 @@ struct GuangYaDriveView: View {
     @State private var busy = false
     @State private var toast: PBToast?
     @State private var showLogin = false
+    @SceneStorage("pb-sheet-cloud-login-v1")
+    private var storedShowLogin = false
+    @Environment(\.dismiss) private var dismissDrive
 
     @State private var renameTarget: GuangYaClient.CloudFile?
     @State private var renameText = ""
@@ -150,6 +153,19 @@ struct GuangYaDriveView: View {
         .sheet(isPresented: $showLogin) {
             CloudLoginSheet(provider: .guangya) {
                 Task { await reload() }
+            }
+        }
+        // 登录界面常驻：切后台/进程回收回来还在。
+        .pbRestorePresented(
+            $showLogin, stored: $storedShowLogin,
+            storageKey: PBNavRestore.cloudLoginKey)
+        // 点底栏「首页」退出云盘回首页：root 的
+        // onReceive 在 push 后可能不活跃，这里
+        // 在云盘页自己接住并 dismiss。
+        .onReceive(NotificationCenter.default
+            .publisher(for: .pbPopToRoot)) { note in
+            if note.object as? Int == 0 {
+                dismissDrive()
             }
         }
         .sheet(isPresented: $showMovePicker) {

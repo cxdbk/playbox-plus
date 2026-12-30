@@ -3305,15 +3305,35 @@ private struct PanoramaView: UIViewRepresentable {
         }
 
         func teardown() {
+            // dismantleUIView runs on main during the
+            // dismiss animation: dropping the cached
+            // 8K textures/surfaces synchronously here
+            // is part of the exit-page freeze shape.
+            // Nil the fields now (no new draw can use
+            // them; the view is paused and delegate
+            // detached by dismantle), release the
+            // captured surfaces off-main.
+            let surfaces: [Any?] = [
+                texture, textureUV, retainedCVTexture,
+                retainedUVTexture, retainedPixelBuffer,
+                Array(textureCacheByBuffer.values),
+            ]
             texture = nil
             textureUV = nil
             textureBufferID = nil
             retainedCVTexture = nil
             retainedUVTexture = nil
             retainedPixelBuffer = nil
+            textureCacheByBuffer = [:]
+            textureCacheOrder = []
+            textureCacheBytes = 0
             lastPresentedKey = nil
             backend = nil
             backendID = nil
+            DispatchQueue.global(
+                qos: .userInitiated).async {
+                withExtendedLifetime(surfaces) {}
+            }
         }
 
         private func report(_ state: VRFrameState) {

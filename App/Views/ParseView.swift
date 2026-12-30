@@ -18,6 +18,8 @@ struct ParseSectionView: View {
     @State private var preparingStream = false
     @State private var submittingProvider: CloudProvider?
     @State private var loginProvider: CloudProvider?
+    @SceneStorage("pb-sheet-cloud-login-v1")
+    private var storedLoginProvider = ""
     @State private var pendingProvider: CloudProvider?
     @State private var toast: PBToast?
 
@@ -115,6 +117,9 @@ struct ParseSectionView: View {
         .onChange(of: store.pendingImportMessage) { _ in
             consumeImportMessage()
         }
+        .pbRestorePresentedItem(
+            $loginProvider, stored: $storedLoginProvider,
+            storageKey: PBNavRestore.cloudLoginKey)
         .sheet(item: $loginProvider) { provider in
             CloudLoginSheet(provider: provider) {
                 // Login done: resume the pending cloud submit with

@@ -1148,14 +1148,32 @@ final class PlayerController: ObservableObject {
         }
         timer?.invalidate()
         timer = nil
-        incomingBackend?.teardown()
+        // Exit path (onDisappear, main thread, during
+        // the dismiss animation): silence now, tear
+        // down off-main. Synchronous teardown here
+        // froze the exit page — VR engine stop +
+        // resident-surface release, AVPlayer nil-ing
+        // and VLC/mpv detach work all ran inside the
+        // dismissal. Backends are retained by the
+        // async block until teardown completes;
+        // kernel-switch teardown (early release
+        // before the incoming load) stays synchronous
+        // at its own call sites.
+        let outgoing = [backend, incomingBackend]
+            .compactMap { $0 }
+        outgoing.forEach { $0.silenceForSwitch() }
+        backend = nil
         incomingBackend = nil
         incomingKernel = nil
         pendingKernel = nil
         isSwitchingKernel = false
-        backend?.teardown()
-        backend = nil
         videoInfo = nil
+        if !outgoing.isEmpty {
+            DispatchQueue.global(
+                qos: .userInitiated).async {
+                outgoing.forEach { $0.teardown() }
+            }
+        }
     }
 
     private func positionKey(for url: URL) -> String {

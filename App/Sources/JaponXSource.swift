@@ -718,10 +718,14 @@ enum JaponXClient {
                         ?? "线路\(qid)",
                     url: "japonx://\(id)?type=\(qid)")
             }
+        // 1080p cap (user 2026-12-31): quality
+        // variants sorted so the first/default is
+        // the best at or under 1080p; 4K variants
+        // stay in the grid, never the default.
         let episodes = qualities.isEmpty
             ? [Episode(name: "播放",
                        url: "japonx://\(id)?type=1")]
-            : qualities
+            : PlaybackQuality.sorted(qualities)
         var video = SourceVideo(
             sourceID: source.id,
             sourceName: source.name,

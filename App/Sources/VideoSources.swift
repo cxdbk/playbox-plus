@@ -186,6 +186,139 @@ struct SourceCategory: Identifiable, Equatable, Sendable {
     var name: String
 }
 
+/// Playback quality priority (user 2026-12-31:
+/// 真播放优先，1080p 就够）: the detail 播放
+/// button and quality-variant episode lists pick
+/// the highest quality at or under 1080p first
+/// (1080 > 720 > 480 …), unknown labels next, and
+/// over-cap variants (1440/4K/8K) last — they stay
+/// tappable in the grid, they are just never the
+/// default. Episode order inside a series line is
+/// preserved: sorting only applies where episodes
+/// are quality variants of one title (JaponX), and
+/// bestEpisode() only scans past the first episode
+/// of a line when its episodes look like quality
+/// variants, never for 第N集 series.
+enum PlaybackQuality {
+    static let capHeight = 1080
+
+    /// Pixel height named by a quality label, nil
+    /// when the label carries no quality signal.
+    /// Fixture-tested.
+    static func height(fromLabel label: String)
+        -> Int? {
+        let text = label.lowercased()
+        for (marker, height) in [
+            ("4320", 4320), ("8k", 4320),
+            ("2160", 2160), ("4k", 2160),
+            ("1440", 1440), ("2k", 1440),
+            ("1080", 1080), ("720", 720),
+            ("576", 576), ("480", 480),
+            ("360", 360), ("240", 240),
+        ] where text.contains(marker) {
+            return height
+        }
+        if text.contains("fhd")
+            || text.contains("full hd")
+            || text.contains("fullhd")
+            || text.contains("蓝光")
+            || text.contains("超清") {
+            return 1080
+        }
+        if text.contains("高清") || text == "hd"
+            || text.contains(" hd")
+            || text.hasPrefix("hd ") {
+            return 720
+        }
+        if text.contains("标清")
+            || text.contains("流畅") {
+            return 480
+        }
+        return nil
+    }
+
+    /// Sort rank, lower plays first: at/under cap
+    /// by height desc, then unknown, then over cap
+    /// by height asc. Fixture-tested.
+    static func rank(height: Int?) -> Int {
+        guard let height else { return 5_000 }
+        if height <= capHeight { return -height }
+        return 10_000 + height
+    }
+
+    static func rank(label: String) -> Int {
+        rank(height: height(fromLabel: label))
+    }
+
+    /// Stable quality sort for variant lists
+    /// (JaponX qualities). Fixture-tested.
+    static func sorted(_ episodes: [Episode])
+        -> [Episode] {
+        episodes.enumerated().sorted {
+            let a = rank(label: $0.element.name)
+            let b = rank(label: $1.element.name)
+            return a != b ? a < b
+                : $0.offset < $1.offset
+        }.map(\.element)
+    }
+
+    /// A real stream the player can open (direct
+    /// http or a placeholder play() resolves in
+    /// place), never a magnet/ed2k/cloudlink or a
+    /// magnet-fetch placeholder.
+    static func isPlayableStream(_ url: String)
+        -> Bool {
+        let lower = url.lowercased()
+        if MagnetLinkEpisodes.isDownloadLink(lower) {
+            return false
+        }
+        return lower.hasPrefix("http://")
+            || lower.hasPrefix("https://")
+            || lower.hasPrefix("japonx://")
+            || lower.hasPrefix("huangguo://")
+            || lower.hasPrefix("htmlpage://")
+            || lower.hasPrefix("tokendetail://")
+    }
+
+    /// The episode the detail 播放 button plays:
+    /// best line by quality rank (line name, then
+    /// its candidate episode), first episode of a
+    /// series line, best variant of a quality-
+    /// variant line. nil when the source provides
+    /// no playable stream (JavDB/LTX magnet-only).
+    /// Fixture-tested.
+    static func bestEpisode(
+        lines: [PlayLine]) -> Episode? {
+        var best: (rank: Int, line: Int,
+                   episode: Episode)?
+        for (index, line) in lines.enumerated() {
+            let playable = line.episodes.filter {
+                isPlayableStream($0.url)
+            }
+            guard let first = playable.first
+            else { continue }
+            let variants = playable.count > 1
+                && playable.filter {
+                    height(fromLabel: $0.name) != nil
+                }.count >= 2
+                && !playable.contains {
+                    $0.name.contains("集")
+                }
+            let candidate = variants
+                ? (sorted(playable).first ?? first)
+                : first
+            let lineRank = min(
+                rank(label: line.name),
+                rank(label: candidate.name))
+            if best == nil
+                || lineRank < best!.rank {
+                best = (lineRank, index, candidate)
+            }
+        }
+        return best?.episode
+    }
+}
+
 @MainActor
 final class VideoSourceStore: ObservableObject {
     static let shared = VideoSourceStore()

@@ -428,6 +428,73 @@ final class ReverseSourceTests: XCTestCase {
             SiteCookieStore.loginMarkerKey(
                 host: "JaponX.net"),
             "pb-site-login-saved-japonx.net")
+        // 1080p cap: quality variants sort best
+        // at/under 1080 first, 4K last.
+        let qualityItem: [String: Any] = [
+            "id": "q1", "number": "DSOD-151",
+            "title": "画质演示", "vip": false,
+            "qualities": [
+                ["id": 1, "label": "4K"],
+                ["id": 2, "label": "720p"],
+                ["id": 3, "label": "1080p"],
+                ["id": 4, "label": "480p"],
+            ],
+        ]
+        let qualityVideo = try XCTUnwrap(
+            JaponXClient.video(from: qualityItem,
+                               source: source))
+        XCTAssertEqual(
+            qualityVideo.lines[0].episodes
+                .map(\.name),
+            ["1080p", "720p", "480p", "4K"])
+        XCTAssertEqual(
+            PlaybackQuality.bestEpisode(
+                lines: qualityVideo.lines)?.name,
+            "1080p")
+    }
+
+    func testPlaybackQualityPriority() {
+        XCTAssertEqual(
+            PlaybackQuality.height(fromLabel: "1080p"),
+            1080)
+        XCTAssertEqual(
+            PlaybackQuality.height(fromLabel: "4K"),
+            2160)
+        XCTAssertEqual(
+            PlaybackQuality.height(fromLabel: "超清"),
+            1080)
+        XCTAssertNil(
+            PlaybackQuality.height(fromLabel: "第1集"))
+        // Series line: first episode wins, quality
+        // in a later episode name never reorders.
+        let series = [PlayLine(
+            name: "采集源2", episodes: [
+                Episode(name: "第1集",
+                        url: "https://cdn.example/1.m3u8"),
+                Episode(name: "第2集 1080p",
+                        url: "https://cdn.example/2.m3u8"),
+            ])]
+        XCTAssertEqual(
+            PlaybackQuality.bestEpisode(
+                lines: series)?.name, "第1集")
+        // Magnet-only lines have no playable
+        // stream (JavDB/LTX detail 播放 stays
+        // the取链云播 path, never a fake stream).
+        let magnetOnly = [PlayLine(
+            name: "磁链", episodes: [
+                Episode(
+                    name: "取磁链",
+                    url: "javdbdetail://abc123"),
+            ])]
+        XCTAssertNil(
+            PlaybackQuality.bestEpisode(
+                lines: magnetOnly))
+        XCTAssertFalse(PlaybackQuality
+            .isPlayableStream("magnet:?xt=urn:btih:x"))
+        XCTAssertTrue(PlaybackQuality
+            .isPlayableStream("japonx://1?type=1"))
+        XCTAssertTrue(PlaybackQuality
+            .isPlayableStream("htmlpage://https://jable.tv/x"))
     }
 }
 

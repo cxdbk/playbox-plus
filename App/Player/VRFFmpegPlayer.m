@@ -267,6 +267,9 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     double _wallStart;        // no-audio clock fallback
     double _lastMemoryWarningAt; // escalation cooldown/recovery
     double _lastDemuxPTS;     // content pos demux reached (-1 none)
+    double _demuxAnchorPTS;   // first packet PTS this load/seek (-1 none)
+    double _lastNodePlayAssertAt; // demux thread: node play re-assert
+    atomic_bool _tornDown;
     double _lastDecodedAt;    // wall time, stall watchdog
     double _lastStallLogAt;
     double _lastClockValue;   // frozen-audio-clock watchdog
@@ -352,6 +355,8 @@ static const NSUInteger kPBVRQueueCap = 2;
         _nextAudioPTS = -1;
         _swrInFormat = -1;
         _lastDemuxPTS = -1;
+        _demuxAnchorPTS = -1;
+        atomic_init(&_tornDown, false);
         _lastDecodedAt = [NSDate timeIntervalSinceReferenceDate];
         _lastClockAdvanceAt = _lastDecodedAt;
         // Default 60 until the Metal view reports the
@@ -626,14 +631,23 @@ static const NSUInteger kPBVRQueueCap = 2;
                           currentPTS:(double)currentPTS
                           hasCurrent:(BOOL)hasCurrent
                            aheadMode:(BOOL)aheadMode {
-    if (queuedPTS < 0 || queuedPTS - clock > 3.0)
-        return NO; // absurdly future: not a jump, wait
+    if (queuedPTS < 0 || queuedPTS <= clock)
+        return NO;
+    // Already vending ahead: keep vending on
+    // arrival until the clock catches up
+    // (shouldExitAheadModeWithLag:), however far
+    // ahead the landing was. Capping here froze
+    // the picture on the jumped-to frame while
+    // decode pacing (queued future frame) also
+    // stopped: decoded=0, present 2fps.
     if (aheadMode) return YES;
     // Frozen/stale picture and only a future
     // frame queued: jump to it instead of
-    // holding the stale frame until its PTS.
-    return hasCurrent && queuedPTS > clock &&
-        clock - currentPTS > 0.5;
+    // holding the stale frame until its PTS,
+    // even when the landing is >3s ahead
+    // (syncLag=-10.69s window, 2026-12-31 log).
+    // A fresh picture waits for the PTS.
+    return hasCurrent && clock - currentPTS > 0.5;
 }
 
 + (BOOL)shouldExitAheadModeWithLag:(double)lag {
@@ -694,6 +708,17 @@ static const NSUInteger kPBVRQueueCap = 2;
     if (!hasVideoOutput) return NO;
     return [self shouldBackpressureDemuxPTS:demuxPTS
                                       clock:clock];
+}
+
++ (BOOL)shouldBackpressurePreOutputWithDemuxPTS:(double)demuxPTS
+                                     anchorPTS:(double)anchorPTS
+                                   packetBytes:(long long)packetBytes
+                                hasVideoOutput:(BOOL)hasVideoOutput {
+    if (hasVideoOutput || anchorPTS < 0 ||
+        demuxPTS < 0)
+        return NO;
+    return demuxPTS - anchorPTS > 4.0 &&
+        packetBytes > 8LL * 1024 * 1024;
 }
 
 + (double)normalizedPTS:(double)pts offset:(double)offset {
@@ -1442,8 +1467,8 @@ static int PBVRInterrupt(void *opaque) {
     if (!_pitch || !_engine || !_node) return;
     // Serialised: setRate (main), setupAudio and
     // the 1Hz clock-correction update (demux
-    // thread) can all land here; graph attach/
-    // detach must not interleave.
+    // thread) can all land here; graph build must
+    // not interleave.
     @synchronized (self) {
     // Effective tempo = user rate x sync
     // correction (<=1, floor 0.94). The node
@@ -1456,28 +1481,35 @@ static int PBVRInterrupt(void *opaque) {
     _pitch.rate = effective;
     _pitch.pitch = 0; // cents: never shift pitch
     BOOL wantPitch = fabsf(effective - 1.0f) >= 0.002f;
-    BOOL attached = _pitch.engine == _engine;
-    if (wantPitch && !attached) {
-        [_engine attachNode:_pitch];
-        [_engine disconnectNodeOutput:_node];
-        [_engine connect:_node to:_pitch format:_audioFormat];
-        [_engine connect:_pitch to:_engine.mainMixerNode
+    if (!_nodeConnected) {
+        // Build the graph ONCE with the time-pitch
+        // unit always attached (bypassed at 1x).
+        // The old shape inserted/removed the unit
+        // whenever the clock correction crossed
+        // 1.0 (0.996 in the frozen windows of the
+        // 2026-12-31 log): disconnecting the player
+        // node's output mid-playback can stop it
+        // rendering, playerTime (the master clock)
+        // freezes, the queued future frame then
+        // paces decode to a halt and presentation
+        // falls to the 2fps heartbeat until the
+        // watchdog re-plays the node seconds later
+        // — the periodic freeze. Rate/bypass writes
+        // on an attached unit are the only updates
+        // after this build; no graph surgery while
+        // playing, ever.
+        if (_pitch.engine != _engine)
+            [_engine attachNode:_pitch];
+        [_engine connect:_node to:_pitch
                   format:_audioFormat];
-        NSLog(@"[PBVR] time-pitch inserted rate=%.3f", effective);
-    } else if (!wantPitch && attached) {
-        [_engine disconnectNodeOutput:_node];
-        [_engine disconnectNodeOutput:_pitch];
-        [_engine detachNode:_pitch];
-        [_engine connect:_node to:_engine.mainMixerNode
+        [_engine connect:_pitch
+                      to:_engine.mainMixerNode
                   format:_audioFormat];
-        NSLog(@"[PBVR] time-pitch removed (1x direct)");
-    } else if (!attached && !_nodeConnected) {
-        // First graph build at 1x: nothing connected
-        // yet (setupAudio no longer pre-connects).
-        [_engine connect:_node to:_engine.mainMixerNode
-                  format:_audioFormat];
+        _nodeConnected = YES;
+        NSLog(@"[PBVR] audio graph built "
+              @"node->pitch->mixer rate=%.3f",
+              effective);
     }
-    _nodeConnected = YES;
     _pitch.bypass = !wantPitch;
     } // @synchronized
 }
@@ -1552,17 +1584,12 @@ static int PBVRInterrupt(void *opaque) {
             initWithCommonFormat:AVAudioPCMFormatFloat32
                       sampleRate:48000 channels:2 interleaved:NO];
         [_engine attachNode:_node];
-        // Graph shape follows the CURRENT rate:
-        // setRate may have run before the engine
-        // existed (entering VR at non-1x stored the
-        // rate on a nil pitch unit), and the old
-        // setup connected node->mixer directly
-        // regardless — non-1x VR then played at
-        // 1x pitch/tempo against a rate-scaled
-        // clock. applyPitchGraph inserts the
-        // time-pitch unit when rate != 1, direct
-        // mixer at 1x (the unit in graph at 1x
-        // only added lookahead processing).
+        // Graph is built once, node->pitch->mixer,
+        // pitch bypassed at 1x (see applyPitchGraph:
+        // no disconnect/reconnect surgery while
+        // playing). setRate may have run before the
+        // engine existed; the stored rate is applied
+        // to the unit here.
         [self applyPitchGraph];
         [_engine prepare];
     } else if (!_engine.isRunning) {
@@ -1890,6 +1917,7 @@ static int PBVRInterrupt(void *opaque) {
     _wallStart = [NSDate timeIntervalSinceReferenceDate];
     _lastKeptPTS = -1;
     _lastDemuxPTS = -1;
+    _demuxAnchorPTS = -1;
     _lastDecodedAt = _wallStart;
     _lastClockAdvanceAt = _wallStart;
     atomic_store(&_eof, false);
@@ -1978,8 +2006,8 @@ static int PBVRInterrupt(void *opaque) {
                 // so it does not fire on resume.
                 _lastClockAdvanceAt = wallNow;
             } else if (_hasAudioClock &&
-                       wallNow - _lastClockAdvanceAt > 3 &&
-                       wallNow - _lastClockRestartAt > 5) {
+                       wallNow - _lastClockAdvanceAt > 1.5 &&
+                       wallNow - _lastClockRestartAt > 2) {
                 // Audio clock frozen while playing (engine
                 // interrupted / node stopped rendering):
                 // currentTime pins, the queue never drains,
@@ -1997,7 +2025,7 @@ static int PBVRInterrupt(void *opaque) {
                 if (_engine && _engine.isRunning
                     && !_audioHolding)
                     [_node play];
-                if (wallNow - _lastClockAdvanceAt > 6) {
+                if (wallNow - _lastClockAdvanceAt > 5) {
                     // Restart did not revive it: fall
                     // back to wall clock rebased at the
                     // frozen PTS. Silent-but-moving
@@ -2090,8 +2118,21 @@ static int PBVRInterrupt(void *opaque) {
                 }
                 atomic_store(&_buffering, true);
             } else {
-                if (!nodePlaying && _node) {
+                // Re-assert play at 1Hz, not only on
+                // the hold->release edge: nodePlaying
+                // is a local mirror and desyncs when
+                // pause()/silence or an audio-route
+                // change stops the node behind the
+                // demux thread's back — the gate then
+                // believed the node was playing while
+                // the master clock sat frozen and the
+                // queued future frame paced decode to
+                // decoded=0. play on a playing node
+                // is a no-op.
+                if (_node && (!nodePlaying ||
+                    wallNow - _lastNodePlayAssertAt > 1)) {
                     [_node play]; nodePlaying = YES;
+                    _lastNodePlayAssertAt = wallNow;
                 }
                 atomic_store(&_buffering, false);
             }
@@ -2114,18 +2155,33 @@ static int PBVRInterrupt(void *opaque) {
             // Hard bound first: demux/audio may not run
             // away from the clock. Without it,
             // scheduled audio PCM grew unbounded
-            // (footprint 3.2GB, 1.8.186 log). Never
-            // backpressure before the first frame:
-            // the clock cannot advance until demux
-            // schedules audio, and a seek that landed
-            // behind the clock needs demux to run
-            // faster than realtime to catch up.
+            // (footprint 3.2GB, 1.8.186 log). The
+            // PTS-vs-clock bound still waits for the
+            // first frame (a seek landed behind the
+            // clock needs demux to run faster than
+            // realtime to catch up), but the
+            // scheduled-audio bound and the pre-output
+            // content-span bound apply from the first
+            // packet: exempting everything pre-output
+            // let a local 8K file demux 19.52s of PCM
+            // + 63MB of packets before the first frame
+            // landed (2026-12-31 log), after which the
+            // frozen clock + queued future frame
+            // deadlocked decode/presentation. A 2s
+            // cushion cannot deadlock first frame:
+            // the hold gate releases at 0.75s and the
+            // clock then drains the cushion.
             if ([PBVRFFmpegPlayer
                     shouldBackpressureDemuxPTS:_lastDemuxPTS
                                          clock:clock
                                 hasVideoOutput:_hasVideoOutput] ||
-                (_hasVideoOutput && _hasAudioClock &&
-                 audioAhead > 2.0) ||
+                (_hasAudioClock && audioAhead > 2.0) ||
+                [PBVRFFmpegPlayer
+                    shouldBackpressurePreOutputWithDemuxPTS:
+                        _lastDemuxPTS
+                    anchorPTS:_demuxAnchorPTS
+                    packetBytes:[self videoPacketQueueBytes]
+                    hasVideoOutput:_hasVideoOutput] ||
                 [PBVRFFmpegPlayer
                     shouldBackpressurePacketQueueBytes:
                         [self videoPacketQueueBytes]
@@ -2203,6 +2259,8 @@ static int PBVRInterrupt(void *opaque) {
                     _fmt->streams[pkt->stream_index]
                         ->time_base)
                        offset:_startTimeOffset];
+            if (_demuxAnchorPTS < 0)
+                _demuxAnchorPTS = pktPTS;
             if (pktPTS > _lastDemuxPTS)
                 _lastDemuxPTS = pktPTS;
             if (!_seekVerified) {
@@ -2900,6 +2958,20 @@ static int PBVRDepthForOSType(OSType type) {
     }
     box.bytes = actualBytes;
     [_lock lock];
+    if (_decodingGeneration != atomic_load(&_generation)) {
+        // Seek landed while this frame was being
+        // prepared (entry check passed, then doSeek
+        // bumped the generation and cleared the
+        // queue): enqueueing it now would plant a
+        // stale-timeline frame — possibly ~10s
+        // ahead of the new clock — as the queued
+        // frame that paces decode to a halt while
+        // the presenter waits for its PTS. Box
+        // dealloc releases the buffer.
+        [_lock unlock];
+        atomic_fetch_add(&_framesDropped, 1);
+        return;
+    }
     [_frames addObject:box];
     // Resident cap: 2 queued + 1 current = 3 frames.
     // Byte cap (the pre-decode budget) is the safety
@@ -3483,15 +3555,38 @@ static int PBVRDepthForOSType(OSType type) {
 }
 
 - (void)teardown {
+    if (atomic_exchange(&_tornDown, true)) return;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     atomic_store(&_abort, true);
     atomic_store(&_playing, false);
-    [_node stop];
-    [_engine stop];
+    // Silence synchronously (pause is cheap), but
+    // never stop the engine or release the resident
+    // 8K surfaces on the caller's thread: exit runs
+    // this from onDisappear on the main thread, and
+    // engine stop + releasing 3x~96MiB IOSurfaces
+    // under _lock (video thread may be enqueueing,
+    // presenter vending) is the exit-page freeze
+    // shape. The demux/video threads already exit
+    // asynchronously on _abort and join off-main;
+    // engine stop and frame release join them.
+    [_node pause];
     [_lock lock];
+    NSArray<PBVRFrameBox *> *frames = [_frames copy];
+    PBVRFrameBox *current = _currentFrame;
     [_frames removeAllObjects];
     _currentFrame = nil;
     [_lock unlock];
+    AVAudioPlayerNode *node = _node;
+    AVAudioEngine *engine = _engine;
+    dispatch_async(
+        dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+        [node stop];
+        [engine stop];
+        // Release resident surfaces off-main.
+        (void)frames;
+        (void)current;
+    });
 }
 
 @end

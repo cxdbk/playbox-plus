@@ -192,14 +192,14 @@ final class FileImportCoordinator: ObservableObject {
             store.requestedTab = 0
             return
         }
-        // Folder opened in place from Files
-        // （长按文件夹 → 用 PlayBox+ 打开；public.folder
-        // document type + in-place declaration):
-        // mount it, never feed it to the file
-        // reader. This grant channel bypasses the
-        // document picker, whose asCopy=false grant
-        // iOS refuses on this re-signed build
-        // (picker closes as "cancelled" after 打开）.
+        // Folder URL delivered in place (share /
+        // open-with): mount it, never feed it to
+        // the file reader. No public.folder
+        // document type is declared (1.8.236,
+        // SenPlayer/rPlayer shape — the picker
+        // channel in FolderMountView is the mount
+        // entry); this branch only handles a
+        // folder URL that arrives anyway.
         // A folder the system copied into
         // Documents/Inbox is a sandbox copy, not a
         // mount — refuse it instead of dressing the

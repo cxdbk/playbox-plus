@@ -119,6 +119,8 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     }
     func play() { player.play() }
     func pause() { player.pause() }
+    /// PBVR pause silences the node synchronously.
+    func silenceForSwitch() { player.pause() }
     func seek(to seconds: Double) { player.seek(to: seconds) }
     func setRate(_ rate: Float) { player.setRate(rate) }
     /// Presentation tier from PanoramaView (60 for

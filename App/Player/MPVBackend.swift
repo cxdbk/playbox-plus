@@ -873,8 +873,15 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         return Double(max(value, 0))
     }
 
-    func play() { setFlag("pause", false) }
+    func play() {
+        setFlag("mute", false)
+        setFlag("pause", false)
+    }
     func pause() { setFlag("pause", true) }
+    func silenceForSwitch() {
+        setFlag("mute", true)
+        setFlag("pause", true)
+    }
     func seek(to seconds: Double) {
         command(["seek", String(seconds), "absolute"])
     }

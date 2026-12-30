@@ -1,0 +1,549 @@
+import Foundation
+
+/// 挂载文件夹 (1.8.236 rewrite, old mount deleted).
+///
+/// Canonical minimal shape shared by SenPlayer and
+/// rPlayer (both inspected locally) and Apple's
+/// document-picker guidance — no file entitlement,
+/// no public.folder document-type declaration:
+///   Info.plist: LSSupportsOpeningDocumentsInPlace
+///     + UIFileSharingEnabled, both true.
+///   Pick: ONE UIKit UIDocumentPickerViewController
+///     ([.folder], asCopy: false, single-select,
+///     no directoryURL) — see FolderMountPresenter.
+///   Grant: inside the picker delegate callback,
+///     synchronously startAccessing + mint a
+///     minimalBookmark (plain bookmark, then
+///     session-only, as fallbacks). No runloop hop
+///     between the delegate and the grant.
+///   Relaunch: resolve the bookmark, startAccessing,
+///     enumerate through NSFileCoordinator.
+/// The folder's security scope stays open while
+/// mounted (balanced on remove) so in-place
+/// playback never loses access mid-stream.
+///
+/// Re-signing identity mismatch (bundle id / team
+/// changing under the same install) can make iOS
+/// refuse the grant or old bookmarks; there is no
+/// code workaround for that, so every failure path
+/// names the checks that can actually change it
+/// (failureGuidance) instead of failing silently.
+struct MountedFolder: Identifiable, Codable, Equatable {
+    let id: UUID
+    var name: String
+    /// nil = session-only mount: the picker grant
+    /// was live and readable but bookmark minting
+    /// was refused. Works until relaunch, never
+    /// persisted. Optional also decodes mounts
+    /// persisted by older builds unchanged.
+    var bookmark: Data?
+}
+
+@MainActor
+final class MountedFolderStore: ObservableObject {
+    static let shared = MountedFolderStore()
+
+    @Published private(set) var folders: [MountedFolder] = []
+    /// Resolved + access-open folder URLs by mount
+    /// id. Missing = bookmark no longer resolves /
+    /// folder unreadable （授权失效 row).
+    @Published private(set) var resolved: [UUID: URL] = [:]
+    /// Last completed background scan per mount;
+    /// the UI only reads this cache, never recurses
+    /// on the main thread. Missing = scan pending.
+    @Published private(set) var cachedVideos: [UUID: [URL]] = [:]
+
+    /// Same key as before the rewrite: mounts the
+    /// user already authorized survive the upgrade.
+    private static let defaultsKey = "mountedFolders.v1"
+    /// Mounts whose scope startAccessing returned
+    /// true; remove() stops exactly those (stopping
+    /// a scope never started is unbalanced).
+    private var scopedIDs: Set<UUID> = []
+    private var scanTasks: [UUID: Task<[URL], Never>] = [:]
+    private var scanGenerations: [UUID: Int] = [:]
+
+    nonisolated static let mediaExtensions: Set<String> = [
+        "mp4", "m4v", "mov", "mkv", "avi", "webm", "ts",
+        "m2ts", "flv", "wmv", "rmvb", "rm", "mpg", "mpeg",
+        "3gp", "vob", "mp3", "m4a", "aac", "flac", "wav",
+    ]
+
+    /// Discriminating checks shown on every mount
+    /// refusal, so a device failure separates
+    /// folder/privacy causes from a signing-identity
+    /// refusal instead of reading as a dead button.
+    nonisolated static let failureGuidance =
+        "判别办法：①在文件 App 的 iCloud 云盘或"
+        + "「我的 iPhone/iPad」根目录新建一个文件夹，"
+        + "放一个视频再挂载它——能挂说明原文件夹位置"
+        + "或权限有问题；②设置→隐私与安全性→"
+        + "文件和文件夹，确认 PlayBox+ 开关打开；"
+        + "③若换了签名/包名重装，先移除旧挂载再重新"
+        + "挂载（旧授权绑旧签名身份，代码绕不过）；"
+        + "新建文件夹也挂不上，多半是当前签名身份被"
+        + "系统拒绝原地授权。实在不行可用「拷贝导入"
+        + "视频」播放（占空间，不是挂载）。"
+
+    private init() {
+        load()
+        resolveAll()
+    }
+
+    // MARK: - Add / remove
+
+    /// Mount a folder (or single media file opened
+    /// in place). MUST be called synchronously from
+    /// the picker delegate callback: the security
+    /// scope is opened and the bookmark minted here,
+    /// in the same call stack that received the
+    /// grant. Returns an error message, nil on
+    /// success (including duplicate = already
+    /// mounted).
+    func add(url: URL) -> String? {
+        if Self.isPickerInboxCopy(url) {
+            AppLog.log(
+                "mount refused: picker Inbox copy "
+                + url.lastPathComponent,
+                category: "files", level: .warning)
+            return "没挂载上：系统只给了拷贝（Inbox），"
+                + "没给原地授权，拷贝不算挂载。"
+                + Self.failureGuidance
+        }
+        // Synchronous grant handling, no hop.
+        let scoped = url.startAccessingSecurityScopedResource()
+        if resolved.values.contains(where: {
+            $0.standardizedFileURL.path
+                == url.standardizedFileURL.path
+        }) {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            AppLog.log(
+                "mount add duplicate ignored: "
+                + url.lastPathComponent,
+                category: "files")
+            return nil
+        }
+        guard Self.isReadableMount(url) else {
+            AppLog.log(
+                "mount refused: unreadable "
+                + "\(url.lastPathComponent) scoped=\(scoped)",
+                category: "files", level: .warning)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            return "挂载失败：选中的文件夹读不到"
+                + "（系统没给原地授权）。"
+                + Self.failureGuidance
+        }
+        // Bookmark is only for relaunch; it never
+        // vetoes a live readable grant. minimal
+        // first (the SenPlayer/rPlayer shape), plain
+        // next, session-only last.
+        var bookmark: Data?
+        var bookmarkKind = "minimal"
+        do {
+            bookmark = try url.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil)
+        } catch {
+            let minimalError = error.localizedDescription
+            bookmark = try? url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil)
+            bookmarkKind = bookmark == nil ? "none" : "plain"
+            AppLog.log(
+                "mount bookmark minimal failed ("
+                + minimalError + "), plain "
+                + (bookmark == nil ? "also failed" : "ok"),
+                category: "files", level: .warning)
+        }
+        let folder = MountedFolder(
+            id: UUID(),
+            name: url.lastPathComponent.isEmpty
+                ? "文件夹" : url.lastPathComponent,
+            bookmark: bookmark)
+        folders.append(folder)
+        resolved[folder.id] = url
+        if scoped { scopedIDs.insert(folder.id) }
+        persist()
+        AppLog.log(
+            "mount add ok: \(folder.name) scoped=\(scoped) "
+            + "bookmark=\(bookmarkKind) "
+            + "sessionOnly=\(bookmark == nil)",
+            category: "files")
+        kickScan(folder)
+        return nil
+    }
+
+    /// Remove a mount. Only the authorization record
+    /// goes; folder and files are untouched.
+    func remove(_ folder: MountedFolder) {
+        scanGenerations[folder.id] =
+            (scanGenerations[folder.id] ?? 0) + 1
+        scanTasks[folder.id]?.cancel()
+        scanTasks[folder.id] = nil
+        cachedVideos[folder.id] = nil
+        if scopedIDs.remove(folder.id) != nil,
+           let url = resolved[folder.id] {
+            url.stopAccessingSecurityScopedResource()
+        }
+        resolved[folder.id] = nil
+        folders.removeAll { $0.id == folder.id }
+        persist()
+        AppLog.log("mount removed: \(folder.name)",
+                   category: "files")
+    }
+
+    // MARK: - Listing
+
+    func videos(in folder: MountedFolder) -> [URL] {
+        cachedVideos[folder.id] ?? []
+    }
+
+    /// nil while the first scan is pending (row
+    /// shows 正在统计， not a wrong 0).
+    func cachedVideoCount(in folder: MountedFolder) -> Int? {
+        cachedVideos[folder.id]?.count
+    }
+
+    func kickScan(_ folder: MountedFolder) {
+        Task { _ = await self.refreshVideos(in: folder) }
+    }
+
+    @discardableResult
+    func refreshVideos(
+        in folder: MountedFolder,
+        force: Bool = false) async -> [URL] {
+        if let inFlight = scanTasks[folder.id] {
+            let result = await inFlight.value
+            if !force { return result }
+            guard folders.contains(
+                where: { $0.id == folder.id })
+            else { return [] }
+        }
+        guard let root = resolved[folder.id] else {
+            cachedVideos[folder.id] = nil
+            return []
+        }
+        let generation =
+            (scanGenerations[folder.id] ?? 0) + 1
+        scanGenerations[folder.id] = generation
+        let task = Task { () -> [URL] in
+            let result = await Task.detached(
+                priority: .userInitiated) {
+                Self.scanMediaFiles(root: root)
+            }.value
+            if self.scanGenerations[folder.id] == generation {
+                self.scanTasks[folder.id] = nil
+                if self.folders.contains(
+                    where: { $0.id == folder.id }),
+                   self.resolved[folder.id]?
+                    .standardizedFileURL.path
+                    == root.standardizedFileURL.path {
+                    self.cachedVideos[folder.id] = result
+                    return result
+                }
+            }
+            return self.cachedVideos[folder.id] ?? []
+        }
+        scanTasks[folder.id] = task
+        return await task.value
+    }
+
+    /// Recursive media enumeration under a
+    /// coordinated read (file-provider folders —
+    /// iCloud/SMB — vend placeholders that a plain
+    /// FileManager walk can miss or stall on).
+    /// Runs detached, never on the main thread.
+    nonisolated static func scanMediaFiles(
+        root: URL) -> [URL] {
+        var rootIsDirectory: ObjCBool = false
+        if FileManager.default.fileExists(
+            atPath: root.path,
+            isDirectory: &rootIsDirectory),
+           !rootIsDirectory.boolValue {
+            return mediaExtensions.contains(
+                root.pathExtension.lowercased())
+                ? [root] : []
+        }
+        var out: [URL] = []
+        var coordinationError: NSError?
+        NSFileCoordinator().coordinate(
+            readingItemAt: root,
+            options: [.withoutChanges],
+            error: &coordinationError
+        ) { coordinatedRoot in
+            guard let enumerator = FileManager.default
+                .enumerator(
+                    at: coordinatedRoot,
+                    includingPropertiesForKeys: [
+                        .fileSizeKey, .isDirectoryKey],
+                    options: [.skipsHiddenFiles])
+            else { return }
+            for case let url as URL in enumerator {
+                if mediaExtensions.contains(
+                    url.pathExtension.lowercased()) {
+                    out.append(url)
+                    if out.count >= 3000 { break }
+                }
+            }
+        }
+        if let coordinationError {
+            AppLog.log(
+                "mount scan coordination failed: "
+                + coordinationError.localizedDescription,
+                category: "files", level: .warning)
+        }
+        let rootPath = root.standardizedFileURL.path
+        return out.sorted {
+            relativePath(of: $0, rootPath: rootPath)
+                < relativePath(of: $1, rootPath: rootPath)
+        }
+    }
+
+    func relativePath(
+        of url: URL, in folder: MountedFolder) -> String {
+        guard let root = resolved[folder.id] else {
+            return url.lastPathComponent
+        }
+        return Self.relativePath(
+            of: url,
+            rootPath: root.standardizedFileURL.path)
+    }
+
+    private nonisolated static func relativePath(
+        of url: URL, rootPath: String) -> String {
+        let path = url.standardizedFileURL.path
+        if path.hasPrefix(rootPath + "/") {
+            return String(path.dropFirst(rootPath.count + 1))
+        }
+        return url.lastPathComponent
+    }
+
+    func isAvailable(_ folder: MountedFolder) -> Bool {
+        resolved[folder.id] != nil
+    }
+
+    // MARK: - Playback scope (history)
+
+    /// True when `url` is the mount root itself or
+    /// lives under it (sibling sharing a name prefix
+    /// is NOT inside).
+    nonisolated static func url(
+        _ url: URL, isInside root: URL) -> Bool {
+        let path = url.resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        let rootPath = root.resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        if path == rootPath { return true }
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        return path.hasPrefix(prefix)
+    }
+
+    /// Open the containing mount's scope before
+    /// playback from 播放记录 (a bare file URL whose
+    /// mount may not have resolved at launch).
+    /// No-op for sandbox/network URLs.
+    @discardableResult
+    func ensureAccess(for url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        for folder in folders {
+            guard let root = resolved[folder.id],
+                  Self.url(url, isInside: root)
+            else { continue }
+            if scopedIDs.contains(folder.id) { return true }
+            if root.startAccessingSecurityScopedResource() {
+                scopedIDs.insert(folder.id)
+                return true
+            }
+            if FileManager.default.fileExists(atPath: url.path) {
+                return true
+            }
+        }
+        for index in folders.indices
+        where resolved[folders[index].id] == nil {
+            if reresolve(at: index),
+               let root = resolved[folders[index].id],
+               Self.url(url, isInside: root) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - Copy detection
+
+    /// Inside this app's Documents/Inbox = a system
+    /// copy, not the user's original folder.
+    nonisolated static func isSandboxInboxCopy(
+        _ url: URL, documents: URL) -> Bool {
+        let inbox = documents
+            .appendingPathComponent("Inbox", isDirectory: true)
+            .standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        return path == inbox || path.hasPrefix(inbox + "/")
+    }
+
+    /// Picker/system Inbox copy container
+    /// (Documents/Inbox or tmp "<bundle-id>-Inbox").
+    /// A copy is never a mount.
+    nonisolated static func isPickerInboxCopy(
+        _ url: URL) -> Bool {
+        let components = url.standardizedFileURL.pathComponents
+        if components.contains(where: {
+            $0.hasSuffix("-Inbox") && $0.contains(".")
+        }) { return true }
+        for index in components.indices.dropLast()
+        where components[index] == "Documents"
+            && components[index + 1] == "Inbox" {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Persistence / resolution
+
+    private func load() {
+        guard let data = UserDefaults.standard.data(
+            forKey: Self.defaultsKey),
+              let decoded = try? JSONDecoder().decode(
+                [MountedFolder].self, from: data)
+        else { return }
+        folders = decoded
+    }
+
+    private func persist() {
+        // Session-only mounts have no relaunch
+        // authorization; persisting one would leave
+        // a dead 授权失效 row next launch.
+        let persisted = folders.filter { $0.bookmark != nil }
+        if let data = try? JSONEncoder().encode(persisted) {
+            UserDefaults.standard.set(
+                data, forKey: Self.defaultsKey)
+        }
+    }
+
+    nonisolated static func isReadableDirectory(
+        _ url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(
+            atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else { return false }
+        var readable = false
+        var coordinationError: NSError?
+        NSFileCoordinator().coordinate(
+            readingItemAt: url,
+            options: [.withoutChanges],
+            error: &coordinationError
+        ) { coordinatedURL in
+            readable = (try? FileManager.default
+                .contentsOfDirectory(
+                    at: coordinatedURL,
+                    includingPropertiesForKeys: nil)) != nil
+        }
+        return readable && coordinationError == nil
+    }
+
+    /// Folder mount must list; single-file mount
+    /// must exist and be a media file.
+    nonisolated static func isReadableMount(
+        _ url: URL) -> Bool {
+        if isReadableDirectory(url) { return true }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(
+            atPath: url.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue
+        else { return false }
+        return mediaExtensions.contains(
+            url.pathExtension.lowercased())
+    }
+
+    @discardableResult
+    private func reresolve(at index: Int) -> Bool {
+        var stale = false
+        guard let bookmark = folders[index].bookmark,
+              let url = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [.withoutUI],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale)
+        else { return false }
+        let scoped = url.startAccessingSecurityScopedResource()
+        guard Self.isReadableMount(url) else {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            return false
+        }
+        resolved[folders[index].id] = url
+        if scoped { scopedIDs.insert(folders[index].id) }
+        if stale,
+           let fresh = try? url.bookmarkData(
+               options: .minimalBookmark,
+               includingResourceValuesForKeys: nil,
+               relativeTo: nil) {
+            folders[index].bookmark = fresh
+            persist()
+        }
+        kickScan(folders[index])
+        return true
+    }
+
+    private func resolveAll() {
+        // Purge rows that can never resolve again:
+        // session-only rows somehow persisted, and
+        // picker-Inbox-copy mounts from old builds.
+        let beforeCount = folders.count
+        folders.removeAll { folder in
+            guard let bookmark = folder.bookmark
+            else { return true }
+            var stale = false
+            if let url = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [.withoutUI],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale) {
+                return Self.isPickerInboxCopy(url)
+            }
+            return folder.name.hasSuffix("-Inbox")
+                && folder.name.contains(".")
+        }
+        if folders.count != beforeCount {
+            AppLog.log(
+                "mount purge: removed "
+                + "\(beforeCount - folders.count) "
+                + "dead mount(s)",
+                category: "files", level: .warning)
+            persist()
+        }
+        for index in folders.indices {
+            _ = reresolve(at: index)
+        }
+        let unavailable = folders.filter {
+            resolved[$0.id] == nil
+        }.count
+        if !folders.isEmpty {
+            AppLog.log(
+                "mount resolveAll: \(folders.count) mount(s), "
+                + "\(unavailable) unavailable",
+                category: "files",
+                level: unavailable > 0 ? .warning : .info)
+        }
+    }
+
+    /// UI-test seed: mount a sandbox folder with one
+    /// video so list/remove flows assert without the
+    /// Files picker (XCUI cannot drive it reliably).
+    func seedMockMount(in downloads: URL) {
+        let dir = downloads.appendingPathComponent(
+            "uitest-mount", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        let video = dir.appendingPathComponent("uitest-mount.mp4")
+        if !FileManager.default.fileExists(atPath: video.path) {
+            try? Data(repeating: 0, count: 1024).write(to: video)
+        }
+        if !folders.contains(where: { $0.name == "uitest-mount" }) {
+            _ = add(url: dir)
+        }
+    }
+}

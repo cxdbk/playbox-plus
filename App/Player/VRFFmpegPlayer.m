@@ -188,6 +188,8 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     AVAudioPlayerNode *_node;
     AVAudioUnitTimePitch *_pitch;
     AVAudioFormat *_audioFormat;
+    double _lastPlayerSampleRate; // diag: pt.sampleRate
+    BOOL _nodeConnected; // graph built at least once
     long long _scheduledFrames; // guarded by _lock
     // Coalesced PCM awaiting scheduleBuffer (demux
     // thread only): AAC frames are ~21ms, and queueing
@@ -272,6 +274,8 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     int _seekRetries;
     BOOL _seekVerified;
 }
+- (void)configureAudioSession:(NSString *)why;
+- (void)applyPitchGraph;
 @end
 
 @implementation PBVRFFmpegPlayer {
@@ -420,7 +424,8 @@ static const NSUInteger kPBVRQueueCap = 2;
         @"audioClock=%d engine=%d queued=%lu "
         @"audioAhead=%.2fs pktQueue=%lldKB "
         @"audioSrc=%dHz/%dch/fmt%d hold=%d underruns=%lld "
-        @"pitchRate=%.2f bypass=%d sessionRate=%.0f",
+        @"pitchRate=%.2f bypass=%d pitchAttached=%d "
+        @"sessionRate=%.0f playerRate=%.0f",
         stage ?: @"?", _openAttempt, elapsed,
         atomic_load(&_bytesRead),
         atomic_load(&_packetsRead),
@@ -437,7 +442,9 @@ static const NSUInteger kPBVRQueueCap = 2;
         _audioHolding, atomic_load(&_audioUnderruns),
         _pitch ? _pitch.rate : _rate,
         _pitch ? _pitch.bypass : NO,
-        AVAudioSession.sharedInstance.sampleRate];
+        (_pitch && _engine && _pitch.engine == _engine),
+        AVAudioSession.sharedInstance.sampleRate,
+        _lastPlayerSampleRate];
 }
 - (long long)framesDecoded { return atomic_load(&_framesDecoded); }
 - (long long)framesDropped { return atomic_load(&_framesDropped); }
@@ -622,32 +629,124 @@ static const NSUInteger kPBVRQueueCap = 2;
 
 + (double)audioClockBaseForFramePTS:(double)pts
                     scheduledFrames:(long long)frames {
-    return pts - (double)frames / 48000.0;
+    return [self audioClockBaseForFramePTS:pts
+                           scheduledFrames:frames
+                                sampleRate:48000.0];
+}
++ (double)audioClockBaseForFramePTS:(double)pts
+                    scheduledFrames:(long long)frames
+                         sampleRate:(double)sampleRate {
+    double rate = sampleRate > 0 ? sampleRate : 48000.0;
+    return pts - (double)frames / rate;
+}
++ (double)secondsForSampleTime:(long long)sampleTime
+                    sampleRate:(double)sampleRate {
+    double rate = sampleRate > 0 ? sampleRate : 48000.0;
+    return (double)sampleTime / rate;
+}
++ (double)reanchoredClockBaseForClock:(double)clock
+                           sampleTime:(long long)sampleTime
+                           sampleRate:(double)sampleRate {
+    return clock - [self secondsForSampleTime:sampleTime
+                                   sampleRate:sampleRate];
 }
 
 - (long long)audioUnderruns {
     return atomic_load(&_audioUnderruns);
 }
 
+/// Configure + activate the audio session BEFORE
+/// the engine graph is built/connected or
+/// restarted (1.8.236). The old order connected
+/// the node first and activated the session
+/// after, so a hardware-rate switch on activation
+/// (44.1k route vs 48k PCM) landed mid-graph and
+/// the mixer could reinterpret the buffers
+/// (变调）. Preferred 48k is a request, not a
+/// guarantee; the real session/player rates are
+/// logged and the clock divides by the player
+/// time's own rate.
+- (void)configureAudioSession:(NSString *)why {
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    NSError *err = nil;
+    if (![session setCategory:AVAudioSessionCategoryPlayback
+                        error:&err]) {
+        NSLog(@"[PBVR] audio session category (%@) "
+              @"failed: %@", why, err);
+    }
+    [session setPreferredSampleRate:48000 error:nil];
+    // ~20ms IO buffer instead of the ~5-10ms
+    // default: under 8K decode + Metal load the
+    // render callback missed the smaller quantum
+    // and the node glitched. Only raise, never
+    // shrink another kernel's larger setting.
+    if (session.preferredIOBufferDuration < 0.02)
+        [session setPreferredIOBufferDuration:0.02
+                                        error:nil];
+    err = nil;
+    if (![session setActive:YES error:&err]) {
+        NSLog(@"[PBVR] audio session activate (%@) "
+              @"failed: %@", why, err);
+    }
+    NSLog(@"[PBVR] audio session configured (%@) "
+          @"sessionRate=%.0f ioBuffer=%.3fs",
+          why, session.sampleRate,
+          session.IOBufferDuration);
+}
+
 /// Engine stopped by a hardware configuration
-/// change, or session interruption ended: reactivate
-/// and restart, resuming the node only if playback
-/// wants it and the rebuffer gate is not holding it.
+/// change, or session interruption ended:
+/// reactivate the session first, restart the
+/// engine, then RE-ANCHOR the master clock
+/// (1.8.236): the node timeline may reset or
+/// jump across the stop/start, and restarting
+/// without re-anchoring left clock and content
+/// offset by that jump (audio at the wrong
+/// position/rate against the picture). Capture
+/// the clock before, set base = captured - node
+/// seconds after, resume only if playback wants
+/// it and the rebuffer gate is not holding.
 - (void)restartAudioEngineIfNeeded:(NSString *)why {
     if (!_engine || atomic_load(&_abort)) return;
     if (_engine.isRunning) return;
-    AVAudioSession *session = AVAudioSession.sharedInstance;
-    [session setCategory:AVAudioSessionCategoryPlayback
-                   error:nil];
-    [session setActive:YES error:nil];
+    double clockBefore = [self currentTime];
+    double baseBefore = _clockBasePTS;
+    [self configureAudioSession:why];
     NSError *err = nil;
     if (![_engine startAndReturnError:&err]) {
         NSLog(@"[PBVR] audio engine restart (%@) "
               @"failed: %@", why, err);
         return;
     }
+    if (_hasAudioClock && _node) {
+        AVAudioTime *t = _node.lastRenderTime;
+        AVAudioTime *pt = (t && t.isSampleTimeValid)
+            ? [_node playerTimeForNodeTime:t] : nil;
+        if (pt) {
+            _lastPlayerSampleRate = pt.sampleRate;
+            _clockBasePTS = [PBVRFFmpegPlayer
+                reanchoredClockBaseForClock:clockBefore
+                                 sampleTime:(long long)pt.sampleTime
+                                 sampleRate:pt.sampleRate];
+        } else {
+            // No valid node time yet: anchor on the
+            // captured clock so the first rendered
+            // sample continues from it instead of
+            // from a stale base.
+            _clockBasePTS = clockBefore;
+        }
+        _pausedClock = clockBefore;
+        _wallStart = [NSDate timeIntervalSinceReferenceDate];
+        NSLog(@"[PBVR] audio clock reanchored (%@) "
+              @"clock=%.2f base %.2f->%.2f "
+              @"playerRate=%.0f sessionRate=%.0f",
+              why, clockBefore, baseBefore,
+              _clockBasePTS, _lastPlayerSampleRate,
+              AVAudioSession.sharedInstance.sampleRate);
+    }
     NSLog(@"[PBVR] audio engine restarted (%@) "
-          @"sessionRate=%.0f", why, session.sampleRate);
+          @"sessionRate=%.0f", why,
+          AVAudioSession.sharedInstance.sampleRate);
     if (atomic_load(&_playing) && !_audioHolding)
         [_node play];
 }
@@ -699,7 +798,15 @@ static const NSUInteger kPBVRQueueCap = 2;
     if (!t || !t.isSampleTimeValid) return _clockBasePTS;
     AVAudioTime *pt = [_node playerTimeForNodeTime:t];
     if (!pt) return _clockBasePTS;
-    return _clockBasePTS + (double)pt.sampleTime / 48000.0;
+    // Divide by the player time's OWN sample rate
+    // (1.8.236): hardcoding 48000 skewed the clock
+    // 8.8% on a 44.1k route. scheduledFrames stay
+    // 48k PCM frames (resampler output) — that is
+    // a different count from node sampleTime.
+    _lastPlayerSampleRate = pt.sampleRate;
+    return _clockBasePTS + [PBVRFFmpegPlayer
+        secondsForSampleTime:(long long)pt.sampleTime
+                  sampleRate:pt.sampleRate];
 }
 
 /// Samples the node timeline has already rendered
@@ -1142,6 +1249,41 @@ static int PBVRInterrupt(void *opaque) {
     return ctx;
 }
 
+/// Make the graph match _rate: time-pitch unit
+/// inserted (rate != 1, pitch 0 cents) or node
+/// direct to mixer (1x). Called from setupAudio
+/// (entering VR, possibly already non-1x) and
+/// setRate (rate changed mid-VR).
+- (void)applyPitchGraph {
+    if (!_pitch || !_engine || !_node) return;
+    _pitch.rate = _rate;
+    _pitch.pitch = 0; // cents: never shift pitch
+    BOOL wantPitch = fabsf(_rate - 1.0f) >= 0.01f;
+    BOOL attached = _pitch.engine == _engine;
+    if (wantPitch && !attached) {
+        [_engine attachNode:_pitch];
+        [_engine disconnectNodeOutput:_node];
+        [_engine connect:_node to:_pitch format:_audioFormat];
+        [_engine connect:_pitch to:_engine.mainMixerNode
+                  format:_audioFormat];
+        NSLog(@"[PBVR] time-pitch inserted rate=%.2f", _rate);
+    } else if (!wantPitch && attached) {
+        [_engine disconnectNodeOutput:_node];
+        [_engine disconnectNodeOutput:_pitch];
+        [_engine detachNode:_pitch];
+        [_engine connect:_node to:_engine.mainMixerNode
+                  format:_audioFormat];
+        NSLog(@"[PBVR] time-pitch removed (1x direct)");
+    } else if (!attached && !_nodeConnected) {
+        // First graph build at 1x: nothing connected
+        // yet (setupAudio no longer pre-connects).
+        [_engine connect:_node to:_engine.mainMixerNode
+                  format:_audioFormat];
+    }
+    _nodeConnected = YES;
+    _pitch.bypass = !wantPitch;
+}
+
 - (BOOL)setupAudio:(AVStream *)stream {
     _actx = [self openDecoder:stream video:NO];
     if (!_actx) return NO;
@@ -1166,43 +1308,38 @@ static int PBVRInterrupt(void *opaque) {
           stream->codecpar->ch_layout.nb_channels,
           stream->codecpar->format);
     if (!_engine) {
+        // Session FIRST, graph second (1.8.236):
+        // category/preferred-rate/activate before
+        // any node is attached or connected, so a
+        // hardware-rate switch on activation cannot
+        // land mid-graph and reinterpret the PCM.
+        [self configureAudioSession:@"setup"];
         _engine = [AVAudioEngine new];
         _node = [AVAudioPlayerNode new];
         _pitch = [AVAudioUnitTimePitch new];
-        _pitch.rate = _rate;
-        _pitch.pitch = 0; // cents: never shift pitch
-        // At 1.0x the time-pitch unit only adds its
-        // lookahead latency and processing to every
-        // buffer; bypass it until the user actually
-        // changes rate (setRate un-bypasses).
-        _pitch.bypass = fabsf(_rate - 1.0f) < 0.01f;
         _audioFormat = [[AVAudioFormat alloc]
             initWithCommonFormat:AVAudioPCMFormatFloat32
                       sampleRate:48000 channels:2 interleaved:NO];
         [_engine attachNode:_node];
-        // 1.8.235: node connects DIRECTLY to mixer.
-        // TimePitch unit in graph (even bypassed)
-        // still resampled/lookahead-processed on
-        // device and audio stayed wrong-pitched/
-        // stuttery after FLTP fix. Rate != 1 now
-        // inserts pitch unit on demand in setRate.
-        [_engine connect:_node to:_engine.mainMixerNode
-                  format:_audioFormat];
-        AVAudioSession *session = AVAudioSession.sharedInstance;
-        [session setCategory:AVAudioSessionCategoryPlayback error:nil];
-        // Pin hardware rate to the PCM rate so the
-        // mixer does not reinterpret 48k buffers.
-        [session setPreferredSampleRate:48000 error:nil];
-        // ~20ms IO buffer instead of the ~5-10ms
-        // default: under 8K decode + Metal load the
-        // render callback missed the smaller quantum
-        // and the node glitched (音频卡) even with PCM
-        // scheduled. Only raise, never shrink another
-        // kernel's larger setting.
-        if (session.preferredIOBufferDuration < 0.02)
-            [session setPreferredIOBufferDuration:0.02
-                                            error:nil];
-        [session setActive:YES error:nil];
+        // Graph shape follows the CURRENT rate:
+        // setRate may have run before the engine
+        // existed (entering VR at non-1x stored the
+        // rate on a nil pitch unit), and the old
+        // setup connected node->mixer directly
+        // regardless — non-1x VR then played at
+        // 1x pitch/tempo against a rate-scaled
+        // clock. applyPitchGraph inserts the
+        // time-pitch unit when rate != 1, direct
+        // mixer at 1x (the unit in graph at 1x
+        // only added lookahead processing).
+        [self applyPitchGraph];
+        [_engine prepare];
+    } else if (!_engine.isRunning) {
+        // Audio-track switch / restart on an
+        // existing graph: session before start,
+        // graph shape re-asserted for the rate.
+        [self configureAudioSession:@"setup-restart"];
+        [self applyPitchGraph];
     }
     NSError *err = nil;
     if (!_engine.isRunning && ![_engine startAndReturnError:&err]) {
@@ -1216,10 +1353,12 @@ static int PBVRInterrupt(void *opaque) {
     // device log can separate route SRC from a
     // resampler fault.
     NSLog(@"[PBVR] audio engine running sessionRate=%.0f "
-          @"ioBuffer=%.3fs pitchRate=%.2f bypass=%d",
+          @"ioBuffer=%.3fs pitchRate=%.2f bypass=%d "
+          @"pitchAttached=%d rate=%.2f",
           AVAudioSession.sharedInstance.sampleRate,
           AVAudioSession.sharedInstance.IOBufferDuration,
-          _pitch.rate, _pitch.bypass);
+          _pitch.rate, _pitch.bypass,
+          (_pitch.engine == _engine), _rate);
     _hasAudioClock = YES;
     return YES;
 }
@@ -1603,11 +1742,13 @@ static int PBVRInterrupt(void *opaque) {
                 NSLog(@"[PBVR] audio clock frozen at %.2fs "
                       @"for %.1fs, restarting node/engine",
                       clock, wallNow - _lastClockAdvanceAt);
-                if (_engine && !_engine.isRunning) {
-                    NSError *err = nil;
-                    [_engine startAndReturnError:&err];
-                }
-                [_node play];
+                // Session-first restart + clock
+                // re-anchor, same as config change.
+                [self restartAudioEngineIfNeeded:
+                    @"clock-watchdog"];
+                if (_engine && _engine.isRunning
+                    && !_audioHolding)
+                    [_node play];
                 if (wallNow - _lastClockAdvanceAt > 6) {
                     // Restart did not revive it: fall
                     // back to wall clock rebased at the
@@ -2762,10 +2903,20 @@ static int PBVRDepthForOSType(OSType type) {
     _wallStart = [NSDate timeIntervalSinceReferenceDate];
     atomic_store(&_playing, true);
     atomic_store(&_eof, false);
+    // Resume the node now, not on the demux loop's
+    // next turn (which may be blocked in a read):
+    // a delayed resume/pause is how the outgoing
+    // kernel's cushion overlapped the incoming
+    // one （双声）. The rebuffer gate still wins.
+    if (_node && !_audioHolding) [_node play];
 }
 - (void)pause {
     _pausedClock = [self currentTime];
     atomic_store(&_playing, false);
+    // Silence synchronously: only flipping the
+    // flag left up to ~2s of scheduled PCM playing
+    // out while the next kernel started.
+    [_node pause];
 }
 - (void)setPresentationFPS:(int)fps {
     atomic_store(&_presentFPS, MAX(10, MIN(60, fps)));
@@ -2799,24 +2950,11 @@ static int PBVRDepthForOSType(OSType type) {
         _wallStart = [NSDate timeIntervalSinceReferenceDate];
     }
     _rate = rate;
-    if (_pitch && _engine && _node) {
-        _pitch.rate = rate;
-        _pitch.pitch = 0;
-        BOOL wantPitch = fabsf(rate - 1.0f) >= 0.01f;
-        BOOL attached = _pitch.engine == _engine;
-        if (wantPitch && !attached) {
-            [_engine attachNode:_pitch];
-            [_engine disconnectNodeOutput:_node];
-            [_engine connect:_node to:_pitch format:_audioFormat];
-            [_engine connect:_pitch to:_engine.mainMixerNode format:_audioFormat];
-        } else if (!wantPitch && attached) {
-            [_engine disconnectNodeOutput:_node];
-            [_engine disconnectNodeOutput:_pitch];
-            [_engine detachNode:_pitch];
-            [_engine connect:_node to:_engine.mainMixerNode format:_audioFormat];
-        }
-        _pitch.bypass = !wantPitch;
-    }
+    // Engine may not exist yet (rate chosen before
+    // entering VR): applyPitchGraph no-ops then,
+    // and setupAudio applies the stored rate when
+    // it builds the graph.
+    [self applyPitchGraph];
 }
 - (void)selectAudioTrack:(int)streamIndex {
     [_lock lock]; _audioSwitchRequest = streamIndex; [_lock unlock];

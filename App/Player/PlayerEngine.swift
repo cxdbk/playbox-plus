@@ -175,6 +175,11 @@ protocol PlayerBackend: AnyObject {
     func load(url: URL, headers: [String: String], startAt: Double)
     func play()
     func pause()
+    /// Silence immediately for a kernel switch:
+    /// pause AND mute, so buffered audio draining
+    /// out of the outgoing kernel cannot overlap
+    /// the incoming one （双声）. play() unmutes.
+    func silenceForSwitch()
     func seek(to seconds: Double)
     func setRate(_ rate: Float)
     func setAspect(_ aspect: PlayerAspect)
@@ -202,6 +207,7 @@ protocol PlayerBackend: AnyObject {
 
 extension PlayerBackend {
     var videoInfo: VideoStreamInfo? { nil }
+    func silenceForSwitch() { pause() }
 }
 
 /// Read-only decoded-frame access for the VR 360 panorama
@@ -584,7 +590,17 @@ final class PlayerController: ObservableObject {
             || (backend?.isPlaying ?? false)
             || panoramaMode
         let startAt = currentTime
-        backend?.pause()
+        // Silence (pause+mute), not just pause: the
+        // incoming kernel autoplays on load while
+        // the outgoing one's buffered audio can
+        // still be draining — the double-audio
+        // overlap on VR entry. Rollback play()
+        // unmutes; a successful switch tears the
+        // silenced backend down.
+        backend?.silenceForSwitch()
+        AppLog.log(
+            "kernel switch silenced outgoing backend",
+            category: "player")
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isSwitchingKernel else { return }
             let created = self.makeBackend(resolved)
@@ -1247,8 +1263,15 @@ final class AVBackend: NSObject, PlayerBackend,
         completionHandler(true)
     }
 
-    func play() { player?.play() }
+    func play() {
+        player?.isMuted = false
+        player?.play()
+    }
     func pause() { player?.pause() }
+    func silenceForSwitch() {
+        player?.isMuted = true
+        player?.pause()
+    }
     func seek(to seconds: Double) {
         player?.seek(to: CMTime(seconds: seconds,
                                 preferredTimescale: 600),
@@ -1785,6 +1808,7 @@ final class VLCBackend: NSObject, PlayerBackend,
     }
 
     func play() {
+        player.audio?.isMuted = false
         // Same readiness guard as load(): never start libVLC
         // against a drawable with no window or no size yet.
         if drawableReady {
@@ -1796,6 +1820,11 @@ final class VLCBackend: NSObject, PlayerBackend,
     }
     func pause() {
         pendingPlay = false
+        player.pause()
+    }
+    func silenceForSwitch() {
+        pendingPlay = false
+        player.audio?.isMuted = true
         player.pause()
     }
     func seek(to seconds: Double) {

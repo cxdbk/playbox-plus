@@ -429,6 +429,29 @@ def test_vr_ff_policy():
           "AV_SAMPLE_FMT_FLTP, 48000" in vr_m
           and "AV_SAMPLE_FMT_FLT," not in vr_m
           and "AV_SAMPLE_FMT_FLT)" not in vr_m)
+    # 1.8.236 VR audio root causes: session
+    # configured before graph build, clock divides
+    # by playerTime.sampleRate (not hardcoded
+    # 48000), config-change restart re-anchors,
+    # non-1x entry inserts time-pitch in setup,
+    # kernel switch silences the outgoing backend.
+    check("VR audio session before graph",
+          vr_m.index('configureAudioSession:@"setup"')
+          < vr_m.index("_engine = [AVAudioEngine new]"))
+    check("VR audio clock player sampleRate",
+          "secondsForSampleTime:(long long)pt.sampleTime" in vr_m
+          and "sampleRate:pt.sampleRate" in vr_m
+          and "(double)pt.sampleTime / 48000.0" not in vr_m)
+    check("VR audio config-change reanchor",
+          "reanchoredClockBaseForClock:clockBefore" in vr_m
+          and "audio clock reanchored" in vr_m)
+    check("VR audio pitch graph from setup+rate",
+          vr_m.count("[self applyPitchGraph]") >= 3
+          and "time-pitch inserted" in vr_m)
+    engine_swift = (root / "App/Player/PlayerEngine.swift").read_text()
+    check("kernel switch silences outgoing",
+          "backend?.silenceForSwitch()" in engine_swift
+          and "func silenceForSwitch()" in engine_swift)
     check("VR audio resampler from decoded frame",
           "ensureResamplerForFrame" in vr_m
           and "_actx->sample_rate = srcRate" not in vr_m)
@@ -441,24 +464,22 @@ def test_vr_ff_policy():
                for t in d.get("LSItemContentTypes", [])]
     exts = [e for d in plist.get("CFBundleDocumentTypes", [])
             for e in d.get("CFBundleTypeExtensions", [])]
-    # SenPlayer 6.2.3 shape (2026-12-30 videos:
-    # picker 打开 closed without a pick, copy-
-    # import worked): per-extension Viewer/Default
+    # SenPlayer/rPlayer shape (1.8.236 mount
+    # rewrite): per-extension Viewer/Default
     # media entries + public.video/movie/iso
     # Default, NO public.data/item/audio broad
-    # entry. Deviation: public.folder Viewer/
-    # Default declared, matching the [.folder]
-    # picker type and making Files-app open-with
-    # for a folder routable; every entry roled.
+    # entry and NO public.folder declaration
+    # (neither reference app declares it; the
+    # [.folder] picker grant does not need it).
     for expected in ("public.video", "public.movie",
-                     "public.iso-image", "public.folder"):
+                     "public.iso-image"):
         check(f"Info.plist document type {expected}",
               expected in content)
     check("Info.plist every doc type roled",
           all(d.get("CFBundleTypeRole")
               for d in plist.get("CFBundleDocumentTypes", [])))
     for banned in ("public.data", "public.item",
-                   "public.audio"):
+                   "public.audio", "public.folder"):
         check(f"Info.plist no broad {banned}",
               banned not in content)
     for expected in ("mkv", "mp4", "mov", "ts",
@@ -528,7 +549,8 @@ def test_source_regressions():
     check("admin merge honors tombstones",
           "deletedKeys" in admin
           and "isTombstoned" in admin)
-    mount = (root / "App/Views/MountedFoldersView.swift").read_text()
+    mount = (root / "App/Views/FolderMountView.swift").read_text()
+    mount_store = (root / "App/Store/FolderMount.swift").read_text()
     # 2026-12-30 18:14 video: fileImporter 打开
     # closed with no row and no toast (Apple: no
     # onCompletion on cancel; refused grant closes
@@ -541,7 +563,14 @@ def test_source_regressions():
           and "FolderMountPresenter" in mount
           and "forOpeningContentTypes: [.folder]" in mount
           and "asCopy: false" in mount
-          and ".fileImporter(" not in mount)
+          and ".fileImporter(" not in mount
+          and ".directory" not in mount
+          and "directoryURL" not in mount
+          and "mount-folder-add-fallback" not in mount
+          and "DispatchQueue.main.async" not in mount
+          and "NSFileCoordinator" in mount_store
+          and ".minimalBookmark" in mount_store
+          and "failureGuidance" in mount_store)
     # 2026-12-30 batch: JavDB magnet fallback paths,
     # detail play button, JaponX free-only.
     magnet = (root / "App/Sources/MagnetSources.swift").read_text()
@@ -676,9 +705,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.234 (248)",
-          'MARKETING_VERSION: "1.8.234"' in project
-          and 'CURRENT_PROJECT_VERSION: "248"' in project)
+    check("version 1.8.236 (250)",
+          'MARKETING_VERSION: "1.8.236"' in project
+          and 'CURRENT_PROJECT_VERSION: "250"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0
@@ -697,13 +726,13 @@ def test_senplayer_safe_items():
     check("mpv hwdec stays videotoolbox-copy",
           '"hwdec", "videotoolbox-copy"' in mpv)
     # Async mount scan + cache, no main-thread recurse
-    mount = (root / "App/Store/MountedFolders.swift").read_text()
+    mount = (root / "App/Store/FolderMount.swift").read_text()
     check("mount scan detached + cached",
           "nonisolated static func scanMediaFiles" in mount
           and "Task.detached" in mount
           and "cachedVideos" in mount
           and "func refreshVideos" in mount)
-    mount_view = (root / "App/Views/MountedFoldersView.swift").read_text()
+    mount_view = (root / "App/Views/FolderMountView.swift").read_text()
     check("mount row count from cache",
           "cachedVideoCount(in: folder)" in mount_view
           and "mounts.videos(in: $0).count" not in mount_view

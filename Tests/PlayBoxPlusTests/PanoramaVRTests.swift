@@ -982,6 +982,52 @@ final class VRFFmpegPolicyTests: XCTestCase {
             21.0)
     }
 
+    func testAudioClockUsesPlayerSampleRate() {
+        // 44.1k route: 44100 node samples = 1s, not
+        // 44100/48000 = 0.91875s (the 8.8% skew).
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.seconds(
+                forSampleTime: 44100, sampleRate: 44100),
+            1.0, accuracy: 0.0001)
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.seconds(
+                forSampleTime: 48000, sampleRate: 48000),
+            1.0, accuracy: 0.0001)
+        // Unknown rate falls back to 48k PCM rate.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.seconds(
+                forSampleTime: 24000, sampleRate: 0),
+            0.5, accuracy: 0.0001)
+        // Explicit-rate anchor: 22050 frames at
+        // 44.1k = 0.5s ahead of the frame PTS.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.audioClockBase(
+                forFramePTS: 21.5, scheduledFrames: 22050,
+                sampleRate: 44100),
+            21.0, accuracy: 0.0001)
+    }
+
+    func testAudioClockReanchorAfterConfigChange() {
+        // Clock captured at 100s; node timeline
+        // reset to 0 across the restart: base must
+        // become 100 so playback continues at 100.
+        XCTAssertEqual(
+            PBVRFFmpegPlayer.reanchoredClockBase(
+                forClock: 100, sampleTime: 0,
+                sampleRate: 44100),
+            100, accuracy: 0.0001)
+        // Node kept 2s of timeline at 44.1k: base
+        // 98, base + node seconds = captured clock.
+        let base = PBVRFFmpegPlayer.reanchoredClockBase(
+            forClock: 100, sampleTime: 88200,
+            sampleRate: 44100)
+        XCTAssertEqual(base, 98, accuracy: 0.0001)
+        XCTAssertEqual(
+            base + PBVRFFmpegPlayer.seconds(
+                forSampleTime: 88200, sampleRate: 44100),
+            100, accuracy: 0.0001)
+    }
+
     func testReleaseOldBackendEarlyMatrix() {
         typealias C = PlayerController
         // mpv -> VR and VR -> VR: two 8K decoders

@@ -234,6 +234,27 @@ NS_ASSUME_NONNULL_BEGIN
 /// clock and content were offset by the landing gap.
 + (double)audioClockBaseForFramePTS:(double)pts
                     scheduledFrames:(long long)frames;
+/// Same anchor with an explicit PCM frame rate
+/// (scheduledFrames are resampler-output frames).
++ (double)audioClockBaseForFramePTS:(double)pts
+                    scheduledFrames:(long long)frames
+                         sampleRate:(double)sampleRate;
+/// Node-timeline seconds: sampleTime divided by
+/// the AVAudioTime's own sampleRate, never a
+/// hardcoded 48000 — on a 44.1k route (Bluetooth)
+/// the hardcoded divisor skewed the master clock
+/// by 48/44.1 (8.8%). Non-positive rate falls
+/// back to the 48k PCM rate.
++ (double)secondsForSampleTime:(long long)sampleTime
+                    sampleRate:(double)sampleRate;
+/// Clock base after an engine config-change
+/// restart: re-anchor so base + node seconds
+/// still equals the clock captured before the
+/// restart, whatever the node timeline did
+/// across the stop/start (reset or jump).
++ (double)reanchoredClockBaseForClock:(double)clock
+                           sampleTime:(long long)sampleTime
+                           sampleRate:(double)sampleRate;
 /// Latest frame due at the audio clock (NV12, IOSurface when
 /// hardware decoded). Main thread, non-blocking.
 - (nullable CVPixelBufferRef)nextPanoramaFrame CF_RETURNS_RETAINED;

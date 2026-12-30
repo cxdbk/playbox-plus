@@ -23,19 +23,11 @@ final class MountedFolderTests: XCTestCase {
                 as? Bool, true)
     }
 
-    /// rPlayer 8.1.0 shape (2026-12-30对照）: one
-    /// broad document type (public.data/item/
-    /// movie/video + folder/audio) and no imported
-    /// declarations redeclaring other owners' UTIs
-    /// — broad public.data covers mkv/rmvb/flv/
-    /// m2ts. Only our torrent type stays imported.
-    /// Deviation from rPlayer: CFBundleTypeRole=
-    /// Viewer on the broad entry (Apple requires
-    /// the key; 1.8.220 logged video:MISSING with
-    /// the folder picker closing as cancelled).
-    /// public.folder must stay declared so the
-    /// folderOnly picker's [.folder] agrees with
-    /// the declaration.
+    /// SenPlayer 6.2.3 shape (2026-12-30对照）:
+    /// per-extension Viewer/Default media entries
+    /// plus video/movie/ISO entries, and NO broad
+    /// public.data/item/folder/audio declaration.
+    /// Imported types: only our torrent + subtitle.
     func testDocumentTypesDeclareVideoAudio() {
         let types = Bundle.main.infoDictionary?[
             "CFBundleDocumentTypes"]
@@ -43,32 +35,30 @@ final class MountedFolderTests: XCTestCase {
         let contentTypes = types.flatMap {
             $0["LSItemContentTypes"] as? [String] ?? []
         }
-        for expected in ["public.data", "public.item",
-                         "public.folder",
-                         "public.movie", "public.video",
-                         "public.audio"] {
+        for expected in ["public.movie", "public.video",
+                         "public.iso-image"] {
             XCTAssertTrue(
                 contentTypes.contains(expected),
                 "missing document type \(expected)")
         }
-        // Every entry carries a role; the broad
-        // entry that declares public.folder (the
-        // folder picker's only type) is Viewer.
-        for entry in types {
-            XCTAssertNotNil(
+        for absent in ["public.data", "public.item",
+                       "public.folder", "public.audio"] {
+            XCTAssertFalse(
+                contentTypes.contains(absent),
+                "broad type \(absent) must stay absent")
+        }
+        // Per-extension entries carry Viewer role.
+        let extEntries = types.filter {
+            $0["CFBundleTypeExtensions"] != nil
+        }
+        XCTAssertFalse(extEntries.isEmpty)
+        for entry in extEntries {
+            XCTAssertEqual(
                 entry["CFBundleTypeRole"] as? String,
-                "document type "
-                    + "\(entry["CFBundleTypeName"] ?? "?")"
-                    + " missing CFBundleTypeRole")
+                "Viewer",
+                "extension entry "
+                    + "\(entry["CFBundleTypeName"] ?? "?")")
         }
-        let broad = types.filter {
-            ($0["LSItemContentTypes"] as? [String] ?? [])
-                .contains("public.folder")
-        }
-        XCTAssertEqual(broad.count, 1)
-        XCTAssertEqual(
-            broad.first?["CFBundleTypeRole"] as? String,
-            "Viewer")
         let imported = Bundle.main.infoDictionary?[
             "UTImportedTypeDeclarations"]
             as? [[String: Any]] ?? []
@@ -77,7 +67,8 @@ final class MountedFolderTests: XCTestCase {
         }
         XCTAssertEqual(
             importedIDs,
-            ["com.blmay.playboxplus.torrent"])
+            ["com.blmay.playboxplus.torrent",
+             "com.blmay.playboxplus.subtitle"])
     }
 
     @MainActor

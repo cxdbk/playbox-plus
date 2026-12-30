@@ -740,8 +740,8 @@ def test_senplayer_safe_items():
           is True)
     project = (root / "project.yml").read_text()
     check("version 1.8.239 (253)",
-          'MARKETING_VERSION: "1.8.238"' in project
-          and 'CURRENT_PROJECT_VERSION: "252"' in project)
+          'MARKETING_VERSION: "1.8.239"' in project
+          and 'CURRENT_PROJECT_VERSION: "253"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

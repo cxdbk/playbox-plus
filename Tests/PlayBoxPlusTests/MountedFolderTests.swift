@@ -120,7 +120,7 @@ final class MountedFolderTests: XCTestCase {
         XCTAssertEqual(
             store.videos(in: folder)
                 .map(\.lastPathComponent),
-            ["a.mp4", "c.mp4", "sub/b.mkv"])
+            ["a.mp4", "c.mp4", "b.mkv"])
 
         // Duplicate mount is a no-op.
         XCTAssertNil(store.add(url: root))

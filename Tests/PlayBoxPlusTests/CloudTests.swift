@@ -508,3 +508,28 @@ final class DownloadLandingTests: XCTestCase {
         })
     }
 }
+
+/// 1.8.241: new downloads are FOREGROUND (.default)
+/// sessions. The 1.8.72 background session's daemon
+/// tmp (nsurlsessiond, outside the sandbox) was
+/// unreadable on device — tmpReadable=false,
+/// tmpSize=-1, move/copy all NSCocoa 513 EPERM at
+/// 100%. A background identifier here is that
+/// regression returning; pin it nil.
+final class ForegroundDownloadTests: XCTestCase {
+    func testNewDownloadConfigurationIsForeground() {
+        let config = CloudFileDownloader
+            .makeForegroundConfiguration()
+        XCTAssertNil(config.identifier)
+    }
+
+    /// Grace assertion begin/end must be safe to call
+    /// around every attempt (and idempotent on end:
+    /// expiry handler + defer both call it).
+    func testBackgroundGraceBeginEndIdempotent() async {
+        let grace = await DownloadBackgroundGrace.begin(
+            name: "PlayBoxDownloadTest")
+        grace.end()
+        grace.end()
+    }
+}

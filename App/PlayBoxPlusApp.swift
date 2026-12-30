@@ -89,8 +89,10 @@ final class PlayBoxAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions:
             [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        // Downloads that outlived the app (background
-        // URLSession): reconnect so finished files land.
+        // Legacy (<=1.8.240) background downloads that
+        // outlived the app: reconnect so finished files
+        // land / stale records prune. New downloads are
+        // foreground (.default) — see CloudFileDownloader.
         CloudFileDownloader.reconnectPending()
         AppLog.log("app launched", category: "app")
         return true

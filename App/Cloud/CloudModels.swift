@@ -173,12 +173,40 @@ final class DownloadControl: @unchecked Sendable {
 /// done (a 276 MB cloud file looked frozen). Throws on
 /// non-2xx; partial file removed on failure/cancel.
 ///
-/// v1.8.72: background URLSession so downloads continue
-/// when the app is backgrounded (and finish even if the
-/// system kills the app: the destination is persisted and
-/// the session reconnected on relaunch), plus pause via
-/// resume data driven by DownloadControl.
+/// 1.8.241: FOREGROUND (.default) URLSession again, as in
+/// the pre-1.8.72 builds that downloaded fine. The 1.8.72
+/// background session hands the finished file over from
+/// nsurlsessiond: tmp lives OUTSIDE the sandbox
+/// (/var/mobile/Library/Caches/com.apple.nsurlsessiond/
+/// Downloads/*/CFNetworkDownload_*.tmp) and on device this
+/// process could not even stat/read it (tmpReadable=false,
+/// tmpSize=-1, every move/copy/stream NSCocoa 513 EPERM),
+/// so downloads died at 100% no matter how landing was
+/// hardened (staging first-move, dir repair, fallbacks).
+/// A .default session downloads in-process: tmp is inside
+/// the app container and moveItem into staging/Downloads
+/// is an ordinary same-sandbox rename. Progress, cancel
+/// and pause/resume (cancel(byProducingResumeData:) +
+/// downloadTask(withResumeData:)) are unchanged. Trade-off:
+/// no daemon continuation if the app is killed; a
+/// beginBackgroundTask grace assertion covers short
+/// backgrounding, and suspension simply pauses the
+/// transfer until foreground. Background-session code
+/// below is LEGACY-ONLY: reconnecting downloads started
+/// by <=1.8.240 so their files can still land / their
+/// pending records get pruned. New downloads never create
+/// a background session or a pending record.
 enum CloudFileDownloader {
+    /// Configuration for every NEW download. Internal
+    /// (not private) so tests can pin that it is a
+    /// foreground configuration: identifier must stay
+    /// nil — a background identifier is exactly the
+    /// 513 regression.
+    static func makeForegroundConfiguration()
+        -> URLSessionConfiguration {
+        .default
+    }
+
     private static let pendingKey = "pb-bg-downloads"
     private static var backgroundCompletion:
         [String: () -> Void] = [:]
@@ -288,32 +316,39 @@ enum CloudFileDownloader {
         return try await runner.run()
     }
 
-    // MARK: Background relaunch
+    // MARK: Legacy background relaunch (<=1.8.240 only)
 
     /// App was relaunched by the system to deliver
-    /// background download events: reconnect the session
-    /// so its delegate moves finished files into place,
-    /// and keep the completion handler for
-    /// urlSessionDidFinishEvents.
+    /// background download events for a download started
+    /// by an old build: reconnect the session so its
+    /// delegate moves finished files into place, and keep
+    /// the completion handler for
+    /// urlSessionDidFinishEvents. New downloads are
+    /// foreground and never reach here.
     static func handleBackgroundEvents(
         identifier: String,
         completion: @escaping () -> Void) {
         lock.lock()
         backgroundCompletion[identifier] = completion
         lock.unlock()
-        reconnect(identifier: identifier)
+        reconnect(identifier: identifier,
+                  pruneIfEmpty: false)
     }
 
-    /// On normal launch, reconnect any persisted sessions
-    /// (app killed while downloading) so finished files
-    /// still land at their destination.
+    /// On normal launch, reconnect any persisted legacy
+    /// sessions so finished files still land at their
+    /// destination; records whose session has no tasks
+    /// left (cancelled / already delivered) are pruned
+    /// instead of reconnecting forever.
     static func reconnectPending() {
         for identifier in pending().keys {
-            reconnect(identifier: identifier)
+            reconnect(identifier: identifier,
+                      pruneIfEmpty: true)
         }
     }
 
-    private static func reconnect(identifier: String) {
+    private static func reconnect(identifier: String,
+                                  pruneIfEmpty: Bool) {
         // reconnectPending() at launch and
         // handleBackgroundEvents() right after it both land
         // here; only the first may create the session.
@@ -329,10 +364,14 @@ enum CloudFileDownloader {
         let delegate = DownloadDelegate(
             identifier: identifier, destination: destination,
             expectedSize: Int64(record["expected"] ?? "") ?? 0,
+            isLegacyBackground: true,
             progress: { _ in })
         // Background relaunch: staging must exist
         // before any didFinishDownloadingTo fires.
         DownloadLanding.prepareStagingDirectory()
+        // LEGACY ONLY: the one remaining background
+        // configuration, to reconnect a session an old
+        // build created. Never use for new downloads.
         let config = URLSessionConfiguration
             .background(withIdentifier: identifier)
         config.sessionSendsLaunchEvents = true
@@ -342,29 +381,22 @@ enum CloudFileDownloader {
                                  delegateQueue: nil)
         delegate.session = session
         // Existing tasks deliver their events to the new
-        // delegate; nothing to start here.
-        session.getAllTasks { _ in }
-    }
-
-    /// Persist the destination relative to Documents when it
-    /// lives there (every current caller: Documents/Downloads,
-    /// the app sandbox — NOT a mounted folder). The absolute
-    /// container path embeds the sandbox UUID, which changes
-    /// on reinstall / sideload update; a background download
-    /// reconnected after that tried to move its finished file
-    /// into the OLD container and died with "no permission"
-    /// at 100%, losing the file. Relative paths re-resolve
-    /// against the current container on relaunch.
-    static func registerPending(identifier: String,
-                                destination: URL,
-                                expectedSize: Int64) {
-        lock.lock(); defer { lock.unlock() }
-        var all = pendingLocked()
-        all[identifier] = [
-            "destination": storedDestination(destination),
-            "expected": String(expectedSize),
-        ]
-        UserDefaults.standard.set(all, forKey: pendingKey)
+        // delegate; nothing to start here. On a plain
+        // launch reconnect, a session with no tasks left
+        // will never deliver anything: prune its pending
+        // record and release the identifier.
+        session.getAllTasks { tasks in
+            guard pruneIfEmpty, tasks.isEmpty else {
+                return
+            }
+            AppLog.log(
+                "legacy background download pruned "
+                + "(no tasks): \(identifier)",
+                category: "download", level: .warning)
+            clearPending(identifier: identifier)
+            releaseSession(identifier: identifier)
+            session.finishTasksAndInvalidate()
+        }
     }
 
     private static var documentsDirectory: URL? {
@@ -372,20 +404,10 @@ enum CloudFileDownloader {
             for: .documentDirectory, in: .userDomainMask).first
     }
 
-    private static func storedDestination(_ destination: URL) -> String {
-        let path = destination.standardizedFileURL.path
-        if let documents = documentsDirectory {
-            let root = documents.standardizedFileURL.path
-            if path.hasPrefix(root + "/") {
-                return "relative:"
-                    + String(path.dropFirst(root.count + 1))
-            }
-        }
-        return path
-    }
-
-    /// Inverse of storedDestination. Also repairs legacy
-    /// records that stored the absolute path: anything after
+    /// Resolve a legacy pending record's destination:
+    /// "relative:" records re-root in the current
+    /// container, and records that stored the absolute
+    /// path are repaired — anything after
     /// "/Documents/" is re-rooted in the current container,
     /// so a stale-UUID path still lands in Downloads.
     private static func resolvedDestination(_ stored: String) -> URL {
@@ -432,8 +454,11 @@ enum CloudFileDownloader {
 
 /// One download's life: start (or resume from data),
 /// pause into resume data, resume, cancel, finish.
-/// Each attempt is its own background session so pause
-/// can tear the session down cleanly.
+/// Each attempt is its own FOREGROUND (.default)
+/// session so pause can tear the session down cleanly
+/// and the finished tmp file stays inside the sandbox
+/// (see CloudFileDownloader: background-session tmp
+/// was unreadable on device, 513 EPERM at 100%).
 private final class DownloadRunner: @unchecked Sendable {
     let request: URLRequest
     let destination: URL
@@ -444,6 +469,19 @@ private final class DownloadRunner: @unchecked Sendable {
     private var task: URLSessionDownloadTask?
     private var session: URLSession?
     private var resumeData: Data?
+    /// True between pauseTask's cancel and its
+    /// resume-data callback. run() must not start the
+    /// next attempt before the callback lands, or a
+    /// fast resume tap restarts from byte 0.
+    private var expectingResumeData = false
+    private var resumeDataWaiter:
+        CheckedContinuation<Void, Never>?
+    private var resumeDataWaitGeneration = 0
+    /// Task pauseTask already cancelled: a second
+    /// pause for the same task (register replay +
+    /// attempt check) must not produce a second
+    /// resume-data callback racing the next attempt.
+    private var pauseRequestedFor: URLSessionDownloadTask?
     private var stateWaiter:
         CheckedContinuation<Void, Never>?
 
@@ -470,7 +508,10 @@ private final class DownloadRunner: @unchecked Sendable {
                 throw CancellationError()
             }
             if control?.state == .paused {
-                await waitForStateChange()
+                await waitForResumeData()
+                if control?.state == .paused {
+                    await waitForStateChange()
+                }
                 continue
             }
             do {
@@ -490,41 +531,20 @@ private final class DownloadRunner: @unchecked Sendable {
     }
 
     private func attempt() async throws -> URL {
+        // Foreground session: no background identifier,
+        // no pending record, no claim — tmp lands in
+        // the app container where moveItem works.
+        // Identifier is only a log/delegate tag now.
         let identifier = "pb-dl-" + UUID().uuidString
-        // A second session with the same background
-        // identifier makes BOTH delegates receive
-        // didFinishDownloadingTo for one daemon tmp
-        // (twin-delegate 513). Claim failure fails
-        // the attempt directly instead of creating
-        // that second session.
-        guard CloudFileDownloader.claimSession(
-            identifier: identifier) else {
-            AppLog.log(
-                "download session claim failed, "
-                + "attempt aborted: \(identifier)",
-                category: "download", level: .warning)
-            throw NSError(
-                domain: "CloudFileDownloader", code: -3,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "下载会话冲突，请重试"])
-        }
-        defer {
-            CloudFileDownloader.releaseSession(
-                identifier: identifier)
-        }
-        CloudFileDownloader.registerPending(
-            identifier: identifier, destination: destination,
-            expectedSize: expectedSize)
         let delegate = DownloadDelegate(
             identifier: identifier, destination: destination,
-            expectedSize: expectedSize, progress: progress)
-        let config = URLSessionConfiguration
-            .background(withIdentifier: identifier)
-        config.sessionSendsLaunchEvents = true
-        config.isDiscretionary = false
-        let session = URLSession(configuration: config,
-                                 delegate: delegate,
-                                 delegateQueue: nil)
+            expectedSize: expectedSize,
+            isLegacyBackground: false,
+            progress: progress)
+        let session = URLSession(
+            configuration: CloudFileDownloader
+                .makeForegroundConfiguration(),
+            delegate: delegate, delegateQueue: nil)
         delegate.session = session
         let task: URLSessionDownloadTask
         lock.lock()
@@ -540,15 +560,29 @@ private final class DownloadRunner: @unchecked Sendable {
         self.session = session
         self.task = task
         lock.unlock()
+        // Short backgrounding (switch app / lock screen
+        // near the end) gets a grace assertion instead
+        // of instant suspension; expiry does not cancel
+        // the task — suspension pauses it and foreground
+        // resumes it. App kill still loses the transfer
+        // (the background-session trade-off, see above).
+        let grace = await DownloadBackgroundGrace.begin(
+            name: "PlayBoxDownload")
+        AppLog.log(
+            "download foreground session start: "
+            + "dest=\(destination.path) "
+            + "expected=\(expectedSize) "
+            + "resumed=\(data != nil)",
+            category: "download")
         defer {
+            grace.end()
             session.finishTasksAndInvalidate()
             lock.lock()
             if self.task === task { self.task = nil }
             if self.session === session { self.session = nil }
             lock.unlock()
         }
-        do {
-            return try await withTaskCancellationHandler {
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation {
                 (cont: CheckedContinuation<URL, Error>) in
                 delegate.continuation = cont
@@ -558,31 +592,71 @@ private final class DownloadRunner: @unchecked Sendable {
                 if control?.state == .paused { pauseTask() }
                 if control?.state == .cancelled { task.cancel() }
             }
-            } onCancel: {
-                task.cancel()
-            }
-        } catch {
-            // Paused/cancelled attempts leave no live
-            // background session behind to reconnect.
-            if control?.state != .running {
-                CloudFileDownloader.clearPending(
-                    identifier: identifier)
-            }
-            throw error
+        } onCancel: {
+            task.cancel()
         }
     }
 
     private func pauseTask() {
         lock.lock()
         let current = task
+        if let current, pauseRequestedFor !== current {
+            pauseRequestedFor = current
+            expectingResumeData = true
+        } else {
+            lock.unlock()
+            return
+        }
         lock.unlock()
         guard let current else { return }
         current.cancel(byProducingResumeData: { [weak self] data in
             guard let self else { return }
             self.lock.lock()
             if let data { self.resumeData = data }
+            self.expectingResumeData = false
+            let waiter = self.resumeDataWaiter
+            self.resumeDataWaiter = nil
             self.lock.unlock()
+            waiter?.resume()
         })
+    }
+
+    /// Wait until the pause callback has delivered
+    /// (or failed to deliver) resume data, so the next
+    /// attempt resumes from the paused offset instead
+    /// of restarting. Cancel wakes this via wake().
+    private func waitForResumeData() async {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            if !expectingResumeData {
+                lock.unlock()
+                cont.resume()
+                return
+            }
+            resumeDataWaiter = cont
+            resumeDataWaitGeneration += 1
+            let generation = resumeDataWaitGeneration
+            lock.unlock()
+            // The callback normally lands in
+            // milliseconds; never hang the queue if a
+            // finished task swallows it.
+            DispatchQueue.global().asyncAfter(
+                deadline: .now() + 5) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                guard self.resumeDataWaitGeneration
+                        == generation,
+                      let waiter = self.resumeDataWaiter
+                else {
+                    self.lock.unlock()
+                    return
+                }
+                self.resumeDataWaiter = nil
+                self.expectingResumeData = false
+                self.lock.unlock()
+                waiter.resume()
+            }
+        }
     }
 
     private func waitForStateChange() async {
@@ -602,8 +676,68 @@ private final class DownloadRunner: @unchecked Sendable {
         lock.lock()
         let waiter = stateWaiter
         stateWaiter = nil
+        // Cancel while waiting for resume data must
+        // not hang the loop; resume alone must not
+        // skip the wait (data not landed yet), so only
+        // the cancelled state releases that waiter.
+        var dataWaiter: CheckedContinuation<Void, Never>?
+        if control?.state == .cancelled {
+            dataWaiter = resumeDataWaiter
+            resumeDataWaiter = nil
+        }
         lock.unlock()
         waiter?.resume()
+        dataWaiter?.resume()
+    }
+}
+
+/// beginBackgroundTask grace for a foreground
+/// download: switching apps / locking the screen
+/// near the end gets the system's short assertion
+/// window to finish + land instead of instant
+/// suspension. Expiry only ends the assertion (the
+/// task is NOT cancelled; suspension pauses it and
+/// foreground resumes it). No-op without UIKit.
+final class DownloadBackgroundGrace: @unchecked Sendable {
+    private let lock = NSLock()
+    #if canImport(UIKit)
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+    #endif
+
+    static func begin(name: String) async
+        -> DownloadBackgroundGrace {
+        let grace = DownloadBackgroundGrace()
+        #if canImport(UIKit)
+        await MainActor.run {
+            grace.lock.lock()
+            grace.taskID = UIApplication.shared
+                .beginBackgroundTask(withName: name) {
+                    grace.end()
+                }
+            grace.lock.unlock()
+        }
+        #endif
+        return grace
+    }
+
+    func end() {
+        #if canImport(UIKit)
+        lock.lock()
+        let id = taskID
+        taskID = .invalid
+        lock.unlock()
+        guard id != .invalid else { return }
+        // The expiration handler runs on the main
+        // queue and must end the task before it
+        // returns; only hop queues off-main.
+        if Thread.isMainThread {
+            UIApplication.shared.endBackgroundTask(id)
+        } else {
+            DispatchQueue.main.async {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
+        #endif
     }
 }
 
@@ -615,7 +749,8 @@ private final class DownloadRunner: @unchecked Sendable {
 /// moveItem fail raw (English error, tmp deleted by the
 /// system when the delegate returns). Failure modes seen /
 /// possible: stale absolute container path after reinstall
-/// (fixed in registerPending), a same-named folder sitting
+/// (legacy records re-rooted
+/// in resolvedDestination), a same-named folder sitting
 /// at the destination, a plain file blocking the Downloads
 /// directory, destination parent not writable, device
 /// locked / file-protection. This helper re-activates any
@@ -1439,6 +1574,11 @@ private final class DownloadDelegate: NSObject,
     let identifier: String
     let destination: URL
     let expectedSize: Int64
+    /// True only for a reconnected <=1.8.240
+    /// background session: those own a pending record
+    /// to clear and a background-events completion
+    /// handler. Foreground downloads have neither.
+    let isLegacyBackground: Bool
     let progress: @Sendable (DownloadProgressInfo) -> Void
     var continuation: CheckedContinuation<URL, Error>?
     weak var session: URLSession?
@@ -1447,11 +1587,19 @@ private final class DownloadDelegate: NSObject,
 
     init(identifier: String, destination: URL,
          expectedSize: Int64,
+         isLegacyBackground: Bool,
          progress: @escaping @Sendable (DownloadProgressInfo) -> Void) {
         self.identifier = identifier
         self.destination = destination
         self.expectedSize = expectedSize
+        self.isLegacyBackground = isLegacyBackground
         self.progress = progress
+    }
+
+    private func clearLegacyPending() {
+        guard isLegacyBackground else { return }
+        CloudFileDownloader.clearPending(
+            identifier: identifier)
     }
 
     func urlSession(_ session: URLSession,
@@ -1492,8 +1640,7 @@ private final class DownloadDelegate: NSObject,
                 "download HTTP \(http.statusCode): "
                 + "dest=\(destination.path)",
                 category: "download", level: .warning)
-            CloudFileDownloader.clearPending(
-                identifier: identifier)
+            clearLegacyPending()
             finish(.failure(NSError(
                 domain: "CloudFileDownloader",
                 code: http.statusCode,
@@ -1510,6 +1657,7 @@ private final class DownloadDelegate: NSObject,
                     as? NSNumber
                 AppLog.log(
                     "download staged first-move ok: "
+                    + "tmp=\(location.path) staged="
                     + staged.path
                     + " size=\(stagedSize?.int64Value ?? -1)"
                     + " expected=\(expectedSize)",
@@ -1577,8 +1725,7 @@ private final class DownloadDelegate: NSObject,
                     + landed.lastPathComponent,
                     category: "download", level: .warning)
             }
-            CloudFileDownloader.clearPending(
-                identifier: identifier)
+            clearLegacyPending()
             progress(DownloadProgressInfo(
                 downloadedBytes: max(expectedSize, 0),
                 totalBytes: max(expectedSize, 0)))
@@ -1600,8 +1747,7 @@ private final class DownloadDelegate: NSObject,
                 + "error="
                 + DownloadLanding.errorDescription(error),
                 category: "download", level: .warning)
-            CloudFileDownloader.clearPending(
-                identifier: identifier)
+            clearLegacyPending()
             finish(.failure(error))
         }
     }
@@ -1610,10 +1756,10 @@ private final class DownloadDelegate: NSObject,
                     task: URLSessionTask,
                     didCompleteWithError error: Error?) {
         guard let error else { return }
-        // Pause/cancel keep the pending record only while
-        // paused (resume data lives in the runner); a real
-        // failure clears it so relaunch does not reconnect
-        // a dead session forever.
+        // A real failure clears a legacy pending record
+        // so relaunch does not reconnect a dead session
+        // forever; foreground downloads have no record
+        // (pause resume data lives in the runner).
         let nsError = error as NSError
         if nsError.code != NSURLErrorCancelled {
             AppLog.log(
@@ -1621,14 +1767,16 @@ private final class DownloadDelegate: NSObject,
                 + "error=\(nsError.domain)#\(nsError.code) "
                 + nsError.localizedDescription,
                 category: "download", level: .warning)
-            CloudFileDownloader.clearPending(
-                identifier: identifier)
+            clearLegacyPending()
         }
         finish(.failure(Self.chineseError(error)))
     }
 
     func urlSessionDidFinishEvents(
         forBackgroundURLSession session: URLSession) {
+        // Legacy background sessions only; a foreground
+        // session never calls this.
+        guard isLegacyBackground else { return }
         CloudFileDownloader.finishBackgroundEvents(
             identifier: identifier)
         CloudFileDownloader.releaseSession(

@@ -732,9 +732,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.240 (254)",
-          'MARKETING_VERSION: "1.8.240"' in project
-          and 'CURRENT_PROJECT_VERSION: "254"' in project)
+    check("version 1.8.241 (255)",
+          'MARKETING_VERSION: "1.8.241"' in project
+          and 'CURRENT_PROJECT_VERSION: "255"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0
@@ -884,9 +884,19 @@ def test_mpv_tap_and_download_landing():
           and cloud.count("prepareStagingDirectory()") >= 2
           and "completeUntilFirstUserAuthentication"
               in cloud)
-    check("claim false fails, reconnect discretionary off",
-          "guard CloudFileDownloader.claimSession(" in cloud
-          and cloud.count("config.isDiscretionary = false") >= 2)
+    # 1.8.241: new downloads foreground (.default) —
+    # background-session daemon tmp was unreadable on
+    # device (513 EPERM at 100%). Exactly one
+    # background configuration may remain: the legacy
+    # reconnect for <=1.8.240 downloads.
+    check("foreground download, legacy bg reconnect only",
+          "makeForegroundConfiguration" in cloud
+          and cloud.count(".background(withIdentifier:") == 1
+          and "isLegacyBackground: true" in cloud
+          and "isLegacyBackground: false" in cloud
+          and "registerPending" not in cloud
+          and "DownloadBackgroundGrace" in cloud
+          and "waitForResumeData" in cloud)
     store = (root / "App/Store/TaskStore.swift").read_text()
     check("launch ensure uses prepare",
           "DownloadLanding.prepareDestinationDirectory("

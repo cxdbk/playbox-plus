@@ -576,6 +576,67 @@ enum LTXClient {
     }
 
 
+    /// Final rotation error naming every wall hit
+    /// (backend down / region block / parked
+    /// mirrors have different fixes; blaming
+    /// region alone sent the user node-hopping
+    /// while the tunnel was down, 2026-12-30).
+    /// Separate function: inline string building
+    /// in fetchPageUncached tripped the compiler
+    /// type-check timeout twice (CI 258/259).
+    static func combinedFailureError(
+        backendFailure: String?,
+        regionTried: [String],
+        parkedTried: [String],
+        hasOtherFailure: Bool) -> NSError? {
+        if !regionTried.isEmpty {
+            var parts: [String] = []
+            if let backendFailure {
+                parts.append(
+                    "后台代理不可用（" + backendFailure
+                    + "，如隧道 530）")
+            }
+            parts.append(
+                "直连 "
+                + regionTried.joined(separator: "、")
+                + " 被版权地区封锁")
+            if !parkedTried.isEmpty {
+                parts.append(
+                    "备用域名 "
+                    + parkedTried.joined(separator: "、")
+                    + " 已失效（域名出售停放页）")
+            }
+            let message = "JavDB 刷不出来："
+                + parts.joined(separator: "；")
+                + "。后台恢复后下拉刷新即可；或换"
+                + "一个地区的代理节点直连；也可在"
+                + "源管理给 JavDB 填能打开的自定义"
+                + "域名。反复过验证解决不了地区封锁"
+                + "和后台故障。"
+            return NSError(
+                domain: "JavDB", code: -2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    message])
+        }
+        if !parkedTried.isEmpty, !hasOtherFailure {
+            var message = "JavDB 备用域名已失效（"
+            message += parkedTried.joined(
+                separator: "、")
+            message += " 是域名出售停放页）"
+            if let backendFailure {
+                message += "，后台代理也不可用（"
+                message += backendFailure + "）"
+            }
+            message += "。后台恢复后下拉刷新，或在源管理"
+            message += "填能打开的自定义域名。"
+            return NSError(
+                domain: "JavDB", code: -7,
+                userInfo: [NSLocalizedDescriptionKey:
+                    message])
+        }
+        return nil
+    }
+
     private static let parkedHostsKey =
         "pb-javdb-parked-hosts"
 
@@ -2566,54 +2627,14 @@ enum JavDBClient {
                 lastError = error
             }
         }
-        if !regionTried.isEmpty {
-            // Name every wall hit: backend down +
-            // region block + parked mirrors have
-            // different fixes, and blaming region
-            // alone sent the user node-hopping while
-            // the tunnel was down (2026-12-30).
-            var parts: [String] = []
-            if let backendFailure {
-                parts.append(
-                    "后台代理不可用（\(backendFailure)，"
-                    + "如隧道 530）")
-            }
-            parts.append(
-                "直连 \(regionTried.joined(separator: "、"))"
-                + " 被版权地区封锁")
-            if !parkedTried.isEmpty {
-                parts.append(
-                    "备用域名 \(parkedTried.joined(separator: "、"))"
-                    + " 已失效（域名出售停放页）")
-            }
-            let message: String = "JavDB 刷不出来："
-                + parts.joined(separator: "；")
-                + "。后台恢复后下拉刷新即可；或换"
-                + "一个地区的代理节点直连；也可在"
-                + "源管理给 JavDB 填能打开的自定义"
-                + "域名。反复过验证解决不了地区封锁"
-                + "和后台故障。"
-            throw NSError(
-                domain: "JavDB", code: -2,
-                userInfo: [NSLocalizedDescriptionKey:
-                    message])
-        }
-        if !parkedTried.isEmpty, lastError == nil,
-           loginTried.isEmpty, challengeStatus == nil {
-            var message: String = "JavDB 备用域名已失效（"
-            message += parkedTried.joined(
-                separator: "、")
-            message += " 是域名出售停放页）"
-            if let backendFailure {
-                message += "，后台代理也不可用（"
-                message += backendFailure + "）"
-            }
-            message += "。后台恢复后下拉刷新，或在源管理"
-            message += "填能打开的自定义域名。"
-            throw NSError(
-                domain: "JavDB", code: -7,
-                userInfo: [NSLocalizedDescriptionKey:
-                    message])
+        if let combined = combinedFailureError(
+            backendFailure: backendFailure,
+            regionTried: regionTried,
+            parkedTried: parkedTried,
+            hasOtherFailure: lastError != nil
+                || !loginTried.isEmpty
+                || challengeStatus != nil) {
+            throw combined
         }
         if !loginTried.isEmpty {
             throw loginWallError()
@@ -2630,6 +2651,67 @@ enum JavDBClient {
                     + "当前优先域名，cookie 按域名保存。"])
         }
         throw lastError ?? invalidBase()
+    }
+
+    /// Final rotation error naming every wall hit
+    /// (backend down / region block / parked
+    /// mirrors have different fixes; blaming
+    /// region alone sent the user node-hopping
+    /// while the tunnel was down, 2026-12-30).
+    /// Separate function: inline string building
+    /// in fetchPageUncached tripped the compiler
+    /// type-check timeout twice (CI 258/259).
+    static func combinedFailureError(
+        backendFailure: String?,
+        regionTried: [String],
+        parkedTried: [String],
+        hasOtherFailure: Bool) -> NSError? {
+        if !regionTried.isEmpty {
+            var parts: [String] = []
+            if let backendFailure {
+                parts.append(
+                    "后台代理不可用（" + backendFailure
+                    + "，如隧道 530）")
+            }
+            parts.append(
+                "直连 "
+                + regionTried.joined(separator: "、")
+                + " 被版权地区封锁")
+            if !parkedTried.isEmpty {
+                parts.append(
+                    "备用域名 "
+                    + parkedTried.joined(separator: "、")
+                    + " 已失效（域名出售停放页）")
+            }
+            let message = "JavDB 刷不出来："
+                + parts.joined(separator: "；")
+                + "。后台恢复后下拉刷新即可；或换"
+                + "一个地区的代理节点直连；也可在"
+                + "源管理给 JavDB 填能打开的自定义"
+                + "域名。反复过验证解决不了地区封锁"
+                + "和后台故障。"
+            return NSError(
+                domain: "JavDB", code: -2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    message])
+        }
+        if !parkedTried.isEmpty, !hasOtherFailure {
+            var message = "JavDB 备用域名已失效（"
+            message += parkedTried.joined(
+                separator: "、")
+            message += " 是域名出售停放页）"
+            if let backendFailure {
+                message += "，后台代理也不可用（"
+                message += backendFailure + "）"
+            }
+            message += "。后台恢复后下拉刷新，或在源管理"
+            message += "填能打开的自定义域名。"
+            return NSError(
+                domain: "JavDB", code: -7,
+                userInfo: [NSLocalizedDescriptionKey:
+                    message])
+        }
+        return nil
     }
 
     private static let parkedHostsKey =

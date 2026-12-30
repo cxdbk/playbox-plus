@@ -1,9 +1,25 @@
-// SenPlayer 6.2.3 mount replica: SwiftUI
-// .fileImporter(allowedContentTypes: [.folder])
-// single-select -> startAccessing -> minimal
-// bookmark in MountedFolderStore -> resolve on
-// relaunch. No UIKit picker / paste / drop /
-// video-pick channels (deleted 2026-12-30).
+// Mount replica, SenPlayer 6.2.3 shape underneath:
+// single-select folder pick -> startAccessing ->
+// minimal bookmark in MountedFolderStore ->
+// resolve on relaunch. Presentation is the UIKit
+// UIDocumentPickerViewController ([.folder],
+// asCopy=false) from the top view controller —
+// the same presenter shape as the copy-import
+// picker that works on device — NOT SwiftUI
+// .fileImporter: 2026-12-30 18:14 device video
+// shows 打开 tapped in Downloads, picker closes,
+// no mount row and no toast. Apple documents
+// that fileImporter does not call onCompletion
+// at all on cancel, and a refused in-place grant
+// closes exactly like a cancel, so that channel
+// fails silently and indistinguishably in this
+// keep-alive tab / LazyVStack / confirmation-
+// dialog hierarchy (the swallow FileImport.swift
+// already documented for torrent import). The
+// UIKit delegate always fires (picked /
+// cancelled / swipe-dismissed), so a refused
+// grant now logs openSeconds and toasts the
+// checks instead of vanishing.
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -13,7 +29,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
     @EnvironmentObject private var store: TaskStore
     @State private var removeTarget: MountedFolder?
     @State private var showRemoveConfirm = false
-    @State private var showFileImporter = false
     @Binding var toast: PBToast?
     let mountedRoute: (MountedFolder) -> Route
     /// Copy-import landed files in Downloads:
@@ -37,17 +52,9 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     .font(.headline)
                     .accessibilityIdentifier("mounted-section")
                 Spacer()
-                // SenPlayer 6.2.3 primary channel:
-                // SwiftUI fileImporter [.folder]
-                // single-select (2026-12-30 video:
-                // UIKit picker 打开 closes cancelled
-                // on this re-signed build).
                 Button {
                     PBHaptics.tap()
-                    AppLog.log(
-                        "mount via fileImporter presenting",
-                        category: "files")
-                    showFileImporter = true
+                    mountFolder()
                 } label: {
                     Label("挂载文件夹", systemImage: "folder.badge.plus")
                         .font(.subheadline)
@@ -114,26 +121,27 @@ struct MountedFoldersSection<Route: Hashable>: View {
         } message: {
             Text("将移除「\(removeTarget?.name ?? "")」的挂载授权，文件夹和里面的文件不会被删除，之后可重新挂载。")
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
+    }
+
+    /// In-place folder mount via the UIKit
+    /// document picker ([.folder], asCopy=false,
+    /// single-select, no directoryURL hint — the
+    /// canonical Apple directory-access shape).
+    /// Every outcome is visible: picked mounts or
+    /// toasts the store's refusal; a close after
+    /// navigating (openSeconds >= 2) is a refused
+    /// grant, not a user cancel, and toasts the
+    /// two checks that can actually change it —
+    /// the Files-and-Folders privacy toggle for
+    /// this app, and Files-app open-with (the
+    /// public.folder Viewer declaration restored
+    /// in Info.plist makes that channel reachable
+    /// again; FileImportCoordinator already
+    /// mounts a folder opened that way).
+    private func mountFolder() {
+        FolderMountPresenter.shared.present { result in
             switch result {
-            case .success(let urls):
-                guard let url = urls.first else {
-                    AppLog.log(
-                        "mount via fileImporter: "
-                        + "success with no URL",
-                        category: "files",
-                        level: .warning)
-                    toast = .warn("没选到文件夹，请再点一次「挂载文件夹」。")
-                    return
-                }
-                AppLog.log(
-                    "mount via fileImporter picked: "
-                    + url.lastPathComponent,
-                    category: "files")
+            case .picked(let url):
                 if let error = mounts.add(url: url) {
                     PBHaptics.warning()
                     toast = .warn(error)
@@ -142,15 +150,18 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     toast = .ok(
                         "已挂载「\(url.lastPathComponent)」")
                 }
-            case .failure(let error):
-                // Also delivered on user cancel;
-                // the log line distinguishes this
-                // channel from the UIKit picker.
-                AppLog.log(
-                    "mount via fileImporter closed: "
-                    + error.localizedDescription,
-                    category: "files", level: .warning)
-                toast = .warn("没挂载上：系统没给原地授权。可用「拷贝导入视频」在下方播放（占空间，不是挂载）。")
+            case .cancelled(let openSeconds):
+                guard openSeconds >= 2 else { return }
+                PBHaptics.warning()
+                toast = .warn(
+                    "没挂载上：点了「打开」仍关闭，系统没给原地授权。"
+                    + "先看设置→隐私与安全性→文件和文件夹，"
+                    + "确认 PlayBox+ 是打开的；"
+                    + "也可到文件 App 长按文件夹选「用 PlayBox+ 打开」。"
+                    + "还不行就用「拷贝导入视频」播放（占空间，不是挂载）。")
+            case .failed(let message):
+                PBHaptics.warning()
+                toast = .warn(message)
             }
         }
     }
@@ -309,14 +320,167 @@ struct MountedFoldersSection<Route: Hashable>: View {
     }
 }
 
-/// Shared drag/paste in-place mount loader, used by
-/// the mounted section's paste button and by
-/// LocalFilesView's whole-page drop target.
-/// In place only: the bookmark is minted
-/// synchronously inside the load handler, while the
-/// provider's security scope is still valid.
-/// isInPlace=false means the system vended a sandbox
-/// copy — refused outright, a copy is not a mount.
+/// UIKit folder picker for in-place mount,
+/// mirroring DocumentPickerPresenter (the
+/// copy-import picker proven on device in the
+/// same 2026-12-30 video): strongly retained
+/// picker + delegate, presented from the top
+/// view controller on the next runloop turn.
+/// The only deliberate differences are the ones
+/// that make it a mount: types [.folder] only,
+/// asCopy=false (system mints a security-scoped
+/// grant for the original folder, nothing is
+/// copied), single selection (navigate in, tap
+/// 打开), and no directoryURL / extension /
+/// modal extras. Delegate fires on pick, on
+/// cancel, and on swipe-dismiss, so no outcome
+/// is silent.
+final class FolderMountPresenter: NSObject,
+    UIDocumentPickerDelegate,
+    UIAdaptivePresentationControllerDelegate {
+    static let shared = FolderMountPresenter()
+
+    enum Result {
+        case picked(URL)
+        case cancelled(openSeconds: Int)
+        case failed(String)
+    }
+
+    private var completion: ((Result) -> Void)?
+    private var presentedPicker:
+        UIDocumentPickerViewController?
+    private var presentedAt = Date()
+
+    func present(
+        completion: @escaping (Result) -> Void) {
+        if self.completion != nil,
+           presentedPicker == nil {
+            self.completion = nil
+        }
+        guard self.completion == nil else {
+            completion(.failed(
+                "文件夹选择器已打开，请先完成选择。"))
+            return
+        }
+        self.completion = completion
+        presentedAt = Date()
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.folder],
+            asCopy: false)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        picker.modalPresentationStyle = .automatic
+        picker.isModalInPresentation = false
+        picker.presentationController?.delegate = self
+        AppLog.log(
+            "mount picker presenting types=public.folder"
+            + " asCopy=false multi=false",
+            category: "files")
+        guard let top = Self.topViewController(),
+              !(top is UIDocumentPickerViewController)
+        else {
+            self.completion = nil
+            completion(.failed(
+                "文件夹选择器没能打开，请回到本页再点一次「挂载文件夹」。"))
+            return
+        }
+        presentedPicker = picker
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.presentedPicker === picker,
+                  picker.presentingViewController == nil
+            else { return }
+            top.present(picker, animated: true) {
+                AppLog.log(
+                    "mount picker presented",
+                    category: "files")
+            }
+        }
+    }
+
+    private var openSeconds: Int {
+        Int(Date().timeIntervalSince(presentedAt))
+    }
+
+    private func finish(_ result: Result) {
+        let done = completion
+        completion = nil
+        presentedPicker = nil
+        done?(result)
+    }
+
+    func documentPicker(
+        _ controller: UIDocumentPickerViewController,
+        didPickDocumentsAt urls: [URL]) {
+        AppLog.log(
+            "mount picker picked: "
+            + (urls.first?.lastPathComponent ?? "none")
+            + " openSeconds=\(openSeconds)",
+            category: "files")
+        // Next runloop turn: mounting mutates
+        // @Published state; doing it inside the
+        // delegate while UIKit dismisses the
+        // picker is the old 点打开闪退 path. The
+        // grant URL stays valid across the hop.
+        if let url = urls.first {
+            DispatchQueue.main.async { [weak self] in
+                self?.finish(.picked(url))
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.finish(.failed(
+                    "没选到文件夹，请再点一次「挂载文件夹」。"))
+            }
+        }
+    }
+
+    func documentPickerWasCancelled(
+        _ controller: UIDocumentPickerViewController) {
+        // Also delivered when 打开 was tapped but
+        // iOS refused the security-scoped grant;
+        // openSeconds separates an instant Cancel
+        // tap from a close after navigating in.
+        AppLog.log(
+            "mount picker closed without pick"
+            + " (delegate cancelled) openSeconds="
+            + "\(openSeconds)",
+            category: "files", level: .warning)
+        let seconds = openSeconds
+        DispatchQueue.main.async { [weak self] in
+            self?.finish(
+                .cancelled(openSeconds: seconds))
+        }
+    }
+
+    func presentationControllerDidDismiss(
+        _ presentationController:
+            UIPresentationController) {
+        guard completion != nil else { return }
+        AppLog.log(
+            "mount picker swipe-dismissed"
+            + " openSeconds=\(openSeconds)",
+            category: "files")
+        finish(.cancelled(openSeconds: openSeconds))
+    }
+
+    private static func topViewController()
+        -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap(\.windows)
+            .first { $0.isKeyWindow }
+            ?? scenes.flatMap(\.windows).first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+}
+
+/// Videos inside one mounted folder (recursive),
+/// played in place under the mount's open
+/// security scope.
 struct MountedFolderDetailView: View {
     let folder: MountedFolder
     @ObservedObject private var mounts = MountedFolderStore.shared

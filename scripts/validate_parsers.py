@@ -403,18 +403,24 @@ def test_vr_ff_policy():
                for t in d.get("LSItemContentTypes", [])]
     exts = [e for d in plist.get("CFBundleDocumentTypes", [])
             for e in d.get("CFBundleTypeExtensions", [])]
-    # SenPlayer 6.2.3 shape (2026-12-30 video:
-    # broad public.data/item/folder entry, UIKit
-    # picker 打开 closed cancelled, copy-import
-    # worked): per-extension Viewer/Default media
-    # entries + public.video/movie/iso Default,
-    # NO public.data/item/folder/audio broad entry.
+    # SenPlayer 6.2.3 shape (2026-12-30 videos:
+    # picker 打开 closed without a pick, copy-
+    # import worked): per-extension Viewer/Default
+    # media entries + public.video/movie/iso
+    # Default, NO public.data/item/audio broad
+    # entry. Deviation: public.folder Viewer/
+    # Default declared, matching the [.folder]
+    # picker type and making Files-app open-with
+    # for a folder routable; every entry roled.
     for expected in ("public.video", "public.movie",
-                     "public.iso-image"):
+                     "public.iso-image", "public.folder"):
         check(f"Info.plist document type {expected}",
               expected in content)
+    check("Info.plist every doc type roled",
+          all(d.get("CFBundleTypeRole")
+              for d in plist.get("CFBundleDocumentTypes", [])))
     for banned in ("public.data", "public.item",
-                   "public.folder", "public.audio"):
+                   "public.audio"):
         check(f"Info.plist no broad {banned}",
               banned not in content)
     for expected in ("mkv", "mp4", "mov", "ts",
@@ -485,9 +491,19 @@ def test_source_regressions():
           "deletedKeys" in admin
           and "isTombstoned" in admin)
     mount = (root / "App/Views/MountedFoldersView.swift").read_text()
-    check("mount fileImporter channel",
+    # 2026-12-30 18:14 video: fileImporter 打开
+    # closed with no row and no toast (Apple: no
+    # onCompletion on cancel; refused grant closes
+    # like a cancel). Mount presentation is the
+    # UIKit picker from the top VC, like the
+    # device-proven copy-import picker; delegate
+    # always fires, openSeconds logged.
+    check("mount UIKit folder picker channel",
           "mount-folder-add" in mount
-          and ".fileImporter(" in mount)
+          and "FolderMountPresenter" in mount
+          and "forOpeningContentTypes: [.folder]" in mount
+          and "asCopy: false" in mount
+          and ".fileImporter(" not in mount)
     # 2026-12-30 batch: JavDB magnet fallback paths,
     # detail play button, JaponX free-only.
     magnet = (root / "App/Sources/MagnetSources.swift").read_text()
@@ -622,9 +638,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.232 (246)",
-          'MARKETING_VERSION: "1.8.232"' in project
-          and 'CURRENT_PROJECT_VERSION: "246"' in project)
+    check("version 1.8.233 (247)",
+          'MARKETING_VERSION: "1.8.233"' in project
+          and 'CURRENT_PROJECT_VERSION: "247"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

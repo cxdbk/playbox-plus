@@ -231,8 +231,7 @@ final class FileImportCoordinator: ObservableObject {
                     category: "import", level: .warning)
                 store.pendingImportMessage =
                     "收到的是系统拷贝进沙盒的文件夹，不是原地挂载，已拒绝（不冒充挂载）。"
-                    + "原地打开请在文件 App 长按视频/文件夹用 PlayBox+ 打开，"
-                    + "或拷贝后回已下载/挂载区点「粘贴挂载」"
+                    + "原地打开请在文件 App 长按视频/文件夹用 PlayBox+ 打开"
                     + "（同为原地授权，可能同样被系统拒绝）；"
                     + "要稳妥就拷贝导入：把视频拷进 PlayBox+ 的 Downloads 文件夹，"
                     + "在「已下载文件」播放（占空间，不是挂载）。"

@@ -26,7 +26,16 @@ final class MountedFolderTests: XCTestCase {
     /// SenPlayer 6.2.3 shape (2026-12-30对照）:
     /// per-extension Viewer/Default media entries
     /// plus video/movie/ISO entries, and NO broad
-    /// public.data/item/folder/audio declaration.
+    /// public.data/item/audio declaration. One
+    /// deliberate deviation (2026-12-30 18:14
+    /// device video, mount still refused): a
+    /// public.folder Viewer/Default entry, so the
+    /// declaration matches the [.folder] picker
+    /// type and Files-app 长按文件夹「用 PlayBox+
+    /// 打开」 can route here at all — without it
+    /// FileImportCoordinator's folder branch is
+    /// unreachable. Every entry carries a role;
+    /// role-less entries logged MISSING on device.
     /// Imported types: only our torrent + subtitle.
     func testDocumentTypesDeclareVideoAudio() {
         let types = Bundle.main.infoDictionary?[
@@ -36,16 +45,25 @@ final class MountedFolderTests: XCTestCase {
             $0["LSItemContentTypes"] as? [String] ?? []
         }
         for expected in ["public.movie", "public.video",
-                         "public.iso-image"] {
+                         "public.iso-image",
+                         "public.folder"] {
             XCTAssertTrue(
                 contentTypes.contains(expected),
                 "missing document type \(expected)")
         }
         for absent in ["public.data", "public.item",
-                       "public.folder", "public.audio"] {
+                       "public.audio"] {
             XCTAssertFalse(
                 contentTypes.contains(absent),
                 "broad type \(absent) must stay absent")
+        }
+        // Every entry carries a role.
+        for entry in types {
+            XCTAssertNotNil(
+                entry["CFBundleTypeRole"] as? String,
+                "document type "
+                    + "\(entry["CFBundleTypeName"] ?? "?")"
+                    + " missing CFBundleTypeRole")
         }
         // Per-extension entries carry Viewer role.
         let extEntries = types.filter {

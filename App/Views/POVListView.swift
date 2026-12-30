@@ -1615,7 +1615,7 @@ final class LTXVerifiedPage: NSObject,
         'button,a,[role=button]');
       for (var i = 0; i < els.length; i++) {
         var label = String(els[i].textContent || '');
-        if (/复制\s*ed2k/i.test(label)) {
+        if (/复制\\s*ed2k/i.test(label)) {
           els[i].click();
           return 'clicked:' + label.slice(0, 40);
         }
@@ -1647,7 +1647,7 @@ final class LTXVerifiedPage: NSObject,
           'button,a,[role=button]');
         for (var i = 0; i < els.length; i++) {
           var label = String(els[i].textContent || '');
-          if (/复制\s*ed2k/i.test(label)) {
+          if (/复制\\s*ed2k/i.test(label)) {
             if (!seenAt) { seenAt = Date.now(); return; }
             if (Date.now() - seenAt < 2500) return;
             var body = String(document.body ? document.body.innerText : '');

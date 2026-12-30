@@ -1180,9 +1180,13 @@ static int PBVRInterrupt(void *opaque) {
             initWithCommonFormat:AVAudioPCMFormatFloat32
                       sampleRate:48000 channels:2 interleaved:NO];
         [_engine attachNode:_node];
-        [_engine attachNode:_pitch];
-        [_engine connect:_node to:_pitch format:_audioFormat];
-        [_engine connect:_pitch to:_engine.mainMixerNode
+        // 1.8.235: node connects DIRECTLY to mixer.
+        // TimePitch unit in graph (even bypassed)
+        // still resampled/lookahead-processed on
+        // device and audio stayed wrong-pitched/
+        // stuttery after FLTP fix. Rate != 1 now
+        // inserts pitch unit on demand in setRate.
+        [_engine connect:_node to:_engine.mainMixerNode
                   format:_audioFormat];
         AVAudioSession *session = AVAudioSession.sharedInstance;
         [session setCategory:AVAudioSessionCategoryPlayback error:nil];
@@ -2795,10 +2799,23 @@ static int PBVRDepthForOSType(OSType type) {
         _wallStart = [NSDate timeIntervalSinceReferenceDate];
     }
     _rate = rate;
-    if (_pitch) {
+    if (_pitch && _engine && _node) {
         _pitch.rate = rate;
         _pitch.pitch = 0;
-        _pitch.bypass = fabsf(rate - 1.0f) < 0.01f;
+        BOOL wantPitch = fabsf(rate - 1.0f) >= 0.01f;
+        BOOL attached = _pitch.engine == _engine;
+        if (wantPitch && !attached) {
+            [_engine attachNode:_pitch];
+            [_engine disconnectNodeOutput:_node];
+            [_engine connect:_node to:_pitch format:_audioFormat];
+            [_engine connect:_pitch to:_engine.mainMixerNode format:_audioFormat];
+        } else if (!wantPitch && attached) {
+            [_engine disconnectNodeOutput:_node];
+            [_engine disconnectNodeOutput:_pitch];
+            [_engine detachNode:_pitch];
+            [_engine connect:_node to:_engine.mainMixerNode format:_audioFormat];
+        }
+        _pitch.bypass = !wantPitch;
     }
 }
 - (void)selectAudioTrack:(int)streamIndex {

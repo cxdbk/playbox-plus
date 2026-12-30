@@ -11,7 +11,17 @@ import Foundation
 struct MountedFolder: Identifiable, Codable, Equatable {
     let id: UUID
     var name: String
-    var bookmark: Data
+    /// nil = session-only mount: the picker
+    /// grant was live and readable but minting
+    /// a bookmark failed (re-signed installs
+    /// can refuse minimalBookmark). The mount
+    /// works until relaunch and is never
+    /// persisted (persist() filters it out),
+    /// instead of the bookmark failure vetoing
+    /// a folder the user just authorized.
+    /// Optional decodes old persisted Data
+    /// unchanged.
+    var bookmark: Data?
 }
 
 @MainActor
@@ -111,77 +121,163 @@ final class MountedFolderStore: ObservableObject {
         // appeared to do nothing (device report).
         // The bookmark is only for relaunch; it must
         // never veto a live, readable picker grant.
-        guard Self.isReadableMount(url) else {
+        // Readability veto, narrowed: only an
+        // unscoped AND unreadable URL is refused
+        // (missing folder / no grant at all).
+        // scoped=true means iOS just minted a
+        // live grant for this exact folder; a
+        // first listing failing anyway (iCloud
+        // folder not materialized, provider
+        // hiccup) must not throw that grant
+        // away — mount it, the background scan
+        // and pull-to-refresh re-list under the
+        // open scope.
+        if !Self.isReadableMount(url) {
             AppLog.log(
                 "mount add: picker folder unreadable "
                 + "\(url.lastPathComponent) scoped=\(scoped)",
                 category: "files", level: .warning)
-            if scoped { url.stopAccessingSecurityScopedResource() }
-            return "挂载失败：选中的文件夹或文件读不到，"
-                + "请换一个文件夹或视频文件再试。"
+            if !scoped || !FileManager.default
+                .fileExists(atPath: url.path) {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+                return "挂载失败：选中的文件夹或文件读不到，"
+                    + "请换一个文件夹或视频文件再试。"
+            }
         }
+        // Bookmark is ONLY for relaunch; it must
+        // never veto a live grant. The old
+        // do/catch returned failure when
+        // bookmarkData threw, so on installs
+        // where minimalBookmark minting is
+        // refused (re-signed / no-team signing
+        // is the standing suspect) tapping 打开
+        // closed the picker and mounted
+        // nothing. Try minimal, then a plain
+        // bookmark; if both fail, mount
+        // session-only (bookmark=nil, not
+        // persisted) and retry minting shortly
+        // after, while the scope is open.
+        var bookmark: Data?
+        var bookmarkError: String?
         do {
-            let bookmark = try url.bookmarkData(
+            bookmark = try url.bookmarkData(
                 options: .minimalBookmark,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil)
-            let folder = MountedFolder(
-                id: UUID(),
-                name: url.lastPathComponent.isEmpty
-                    ? "文件夹" : url.lastPathComponent,
-                bookmark: bookmark)
-            folders.append(folder)
-            // Prefer the bookmark-resolved URL (its
-            // scope is the one that survives relaunch
-            // semantics); fall back to the picker URL
-            // with its scope kept open when resolution
-            // does not read back — listing/playback
-            // this session must work either way, and
-            // resolveAll retries the bookmark at next
-            // launch.
-            var liveURL = url
-            var liveScoped = scoped
-            var stale = false
-            if let resolvedURL = try? URL(
-                resolvingBookmarkData: bookmark,
-                options: [.withoutUI],
-                relativeTo: nil,
-                bookmarkDataIsStale: &stale) {
-                let resolvedScoped = resolvedURL
-                    .startAccessingSecurityScopedResource()
-                if Self.isReadableMount(resolvedURL) {
-                    liveURL = resolvedURL
-                    liveScoped = resolvedScoped
-                    if scoped {
-                        url.stopAccessingSecurityScopedResource()
-                    }
-                } else {
-                    if resolvedScoped {
-                        resolvedURL
-                            .stopAccessingSecurityScopedResource()
-                    }
-                    AppLog.log(
-                        "mount add: bookmark round-trip "
-                        + "unreadable, keeping picker URL",
-                        category: "files")
-                }
-            }
-            if liveScoped { scopedIDs.insert(folder.id) }
-            resolved[folder.id] = liveURL
-            persist()
-            AppLog.log(
-                "mount add ok: \(folder.name) "
-                + "scoped=\(scoped)",
-                category: "files")
-            kickScan(folder)
-            return nil
         } catch {
+            bookmarkError = error.localizedDescription
+            bookmark = try? url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil)
             AppLog.log(
-                "mount add failed: "
-                + error.localizedDescription,
+                "mount add: minimalBookmark failed ("
+                + "\(bookmarkError ?? "?")), plain "
+                + "bookmark "
+                + (bookmark == nil ? "also failed"
+                                   : "ok"),
+                category: "files", level: .warning)
+        }
+        let folder = MountedFolder(
+            id: UUID(),
+            name: url.lastPathComponent.isEmpty
+                ? "文件夹" : url.lastPathComponent,
+            bookmark: bookmark)
+        folders.append(folder)
+        // Prefer the bookmark-resolved URL (its
+        // scope is the one that survives relaunch
+        // semantics); fall back to the picker URL
+        // with its scope kept open when resolution
+        // does not read back — listing/playback
+        // this session must work either way, and
+        // resolveAll retries the bookmark at next
+        // launch.
+        var liveURL = url
+        var liveScoped = scoped
+        var stale = false
+        if let bookmark,
+           let resolvedURL = try? URL(
+            resolvingBookmarkData: bookmark,
+            options: [.withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale) {
+            let resolvedScoped = resolvedURL
+                .startAccessingSecurityScopedResource()
+            if Self.isReadableMount(resolvedURL) {
+                liveURL = resolvedURL
+                liveScoped = resolvedScoped
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            } else {
+                if resolvedScoped {
+                    resolvedURL
+                        .stopAccessingSecurityScopedResource()
+                }
+                AppLog.log(
+                    "mount add: bookmark round-trip "
+                    + "unreadable, keeping picker URL",
+                    category: "files")
+            }
+        }
+        if liveScoped { scopedIDs.insert(folder.id) }
+        resolved[folder.id] = liveURL
+        persist()
+        AppLog.log(
+            "mount add ok: \(folder.name) "
+            + "scoped=\(scoped) "
+            + "sessionOnly=\(bookmark == nil)",
+            category: "files")
+        kickScan(folder)
+        if bookmark == nil {
+            retryBookmarkMint(for: folder.id)
+        }
+        return nil
+    }
+
+    /// Session-only mount: one delayed retry
+    /// to mint the relaunch bookmark while
+    /// the grant scope is still open (the
+    /// refusal can be transient while the
+    /// picker dismissal settles). Success
+    /// upgrades the row to a persisted mount
+    /// in place; failure just stays
+    /// session-only, already mounted.
+    private func retryBookmarkMint(for id: UUID) {
+        Task { [weak self] in
+            try? await Task.sleep(
+                nanoseconds: 2_000_000_000)
+            guard let self,
+                  let index = self.folders.firstIndex(
+                      where: { $0.id == id }),
+                  self.folders[index].bookmark == nil,
+                  let url = self.resolved[id]
+            else { return }
+            let minted = (try? url.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil))
+                ?? (try? url.bookmarkData(
+                    options: [],
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil))
+            guard let minted else {
+                AppLog.log(
+                    "mount bookmark retry still "
+                    + "refused, staying session-only: "
+                    + self.folders[index].name,
+                    category: "files", level: .warning)
+                return
+            }
+            self.folders[index].bookmark = minted
+            self.persist()
+            AppLog.log(
+                "mount bookmark retry ok, now "
+                + "persisted: "
+                + self.folders[index].name,
                 category: "files")
-            if scoped { url.stopAccessingSecurityScopedResource() }
-            return "挂载失败：\(error.localizedDescription)"
         }
     }
 
@@ -284,12 +380,24 @@ final class MountedFolderStore: ObservableObject {
     /// that crashes / dead-ends when opened.
     nonisolated static func isPickerInboxCopy(
         _ url: URL) -> Bool {
-        url.standardizedFileURL.pathComponents
-            .contains { component in
-                component == "Inbox"
-                    || (component.hasSuffix("-Inbox")
-                        && component.contains("."))
-            }
+        let components = url.standardizedFileURL
+            .pathComponents
+        // tmp "<bundle-id>-Inbox" copy container.
+        if components.contains(where: {
+            $0.hasSuffix("-Inbox") && $0.contains(".")
+        }) { return true }
+        // Documents/Inbox copy drop. A bare
+        // "Inbox" component anywhere used to
+        // veto legit user folders named Inbox
+        // (or nested under one) that the picker
+        // had genuinely granted; only the
+        // Documents/Inbox shape is a copy box.
+        for index in components.indices.dropLast()
+        where components[index] == "Documents"
+            && components[index + 1] == "Inbox" {
+            return true
+        }
+        return false
     }
 
     /// Remove a mount. Only the authorization record goes;
@@ -563,8 +671,9 @@ final class MountedFolderStore: ObservableObject {
     @discardableResult
     private func reresolve(at index: Int) -> Bool {
         var stale = false
-        guard let url = try? URL(
-            resolvingBookmarkData: folders[index].bookmark,
+        guard let bookmark = folders[index].bookmark,
+              let url = try? URL(
+            resolvingBookmarkData: bookmark,
             options: [.withoutUI],
             relativeTo: nil,
             bookmarkDataIsStale: &stale)
@@ -605,7 +714,15 @@ final class MountedFolderStore: ObservableObject {
     }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(folders) {
+        // Session-only mounts (bookmark=nil)
+        // have no relaunch authorization to
+        // restore; persisting them would leave
+        // a dead 授权失效 row next launch.
+        let persisted = folders.filter {
+            $0.bookmark != nil
+        }
+        if let data = try? JSONEncoder()
+            .encode(persisted) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)
         }
     }
@@ -655,9 +772,14 @@ final class MountedFolderStore: ObservableObject {
         // crash. Files themselves are untouched.
         let beforeCount = folders.count
         folders.removeAll { folder in
+            // Session-only row that somehow got
+            // persisted: its grant died with the
+            // last process, nothing to restore.
+            guard let bookmark = folder.bookmark
+            else { return true }
             var stale = false
             if let url = try? URL(
-                resolvingBookmarkData: folder.bookmark,
+                resolvingBookmarkData: bookmark,
                 options: [.withoutUI],
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale) {
@@ -676,8 +798,9 @@ final class MountedFolderStore: ObservableObject {
         }
         for index in folders.indices {
             var stale = false
-            guard let url = try? URL(
-                resolvingBookmarkData: folders[index].bookmark,
+            guard let bookmark = folders[index].bookmark,
+                  let url = try? URL(
+                resolvingBookmarkData: bookmark,
                 options: [.withoutUI],
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale)

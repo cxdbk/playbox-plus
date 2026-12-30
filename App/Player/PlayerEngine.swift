@@ -525,8 +525,12 @@ final class PlayerController: ObservableObject {
         // completion), like every other
         // MountedFolderStore.shared call site.
         if url.isFileURL {
-            _ = MountedFolderStore.shared
-                .ensureAccess(for: url)
+            // start() is main-thread only (above);
+            // store is @MainActor.
+            MainActor.assumeIsolated {
+                _ = MountedFolderStore.shared
+                    .ensureAccess(for: url)
+            }
         }
         PlayHistory.record(url: url, title: title,
                            position: savedPosition(for: url))

@@ -48,7 +48,6 @@ struct LocalFilesView<Route: Hashable>: View {
     @State private var swipeStart: [URL: CGFloat] = [:]
     /// Whole-page drop highlight while a folder/video
     /// drag hovers (split-view drag from Files).
-    @State private var dropTargeted = false
 
     /// UI-test mock: seed three media files so delete flows can
     /// be asserted without a real download.
@@ -111,35 +110,6 @@ struct LocalFilesView<Route: Hashable>: View {
             }
             .padding(.top, 6)
             .padding(.bottom, 6 + PBLayout.tabClearance)
-        }
-        // Whole page is the mount drop target: the
-        // old target was only the mounted section at
-        // the top, so a folder dragged onto the
-        // downloaded/history area (most of the page,
-        // and all of it once scrolled) was refused
-        // by the system before the app ever saw it.
-        // Overlay is hit-test-free and only paints a
-        // border, so layout/rows are untouched.
-        .overlay {
-            if dropTargeted {
-                RoundedRectangle(cornerRadius: 16)
-                    .strokeBorder(
-                        PBTheme.accent, lineWidth: 3)
-                    .padding(8)
-                    .allowsHitTesting(false)
-            }
-        }
-        .onDrop(
-            of: MountInPlaceLoader.acceptedTypes,
-            isTargeted: $dropTargeted) { providers in
-            guard let provider = MountInPlaceLoader
-                .candidate(from: providers)
-            else { return false }
-            MountInPlaceLoader.mount(
-                provider: provider, source: "drop") {
-                toast = $0
-            }
-            return true
         }
         .navigationTitle("已下载文件")
         .pbGlassBar(.navigationBar)

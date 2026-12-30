@@ -486,7 +486,7 @@ def test_source_regressions():
           and "isTombstoned" in admin)
     mount = (root / "App/Views/MountedFoldersView.swift").read_text()
     check("mount fileImporter channel",
-          "mount-via-file-importer" in mount
+          "mount-folder-add" in mount
           and ".fileImporter(" in mount)
     # 2026-12-30 batch: JavDB magnet fallback paths,
     # detail play button, JaponX free-only.
@@ -508,11 +508,12 @@ def test_source_regressions():
           and "section:vip" not in japonx)
     # 2026-12-30 1.8.217 batch: mount diag/copy
     # import, JavDB parked+backoff, JaponX default.
-    check("mount inPlace raw diag + copy import",
-          "inPlaceRaw" in mount
-          and "copy-import-videos" in mount
+    check("mount SenPlayer only + copy import",
+          "copy-import-videos" in mount
           and "拷贝导入视频（不是挂载）" in mount
-          and "mount-inplace-missing" in mount)
+          and "FolderPickerPresenter" not in mount
+          and "MountInPlaceLoader" not in mount
+          and "pasteMount" not in mount)
     check("javdb parked domain + backoff coalesce",
           "parked_domain" in magnet
           and "isParkedDomain" in magnet
@@ -621,9 +622,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.225 (239)",
-          'MARKETING_VERSION: "1.8.225"' in project
-          and 'CURRENT_PROJECT_VERSION: "239"' in project)
+    check("version 1.8.226 (240)",
+          'MARKETING_VERSION: "1.8.226"' in project
+          and 'CURRENT_PROJECT_VERSION: "240"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

@@ -20,6 +20,8 @@ struct HomeView: View {
     @SceneStorage("pb-nav-guangya-v1")
     private var storedGuangyaPath = ""
     @State private var previousNavPath: [HomeRoute] = []
+    @State private var continueItems: [PlayHistoryEntry] = []
+    @State private var continuePlayItem: CloudPlayItem?
 
     var body: some View {
         NavigationStack(path: $navPath) {
@@ -32,6 +34,7 @@ struct HomeView: View {
                     // above it was removed — iPad screenshot
                     // 2026-12-27 showed both groups at once).
                     ParseSectionView()
+                    continueSection
                     recentSection
                     localSection
                 }
@@ -46,6 +49,15 @@ struct HomeView: View {
         .pbGlassBar(.navigationBar)
             .navigationDestination(for: HomeRoute.self) { route in
                 destination(route)
+            }
+            .onAppear {
+                continueItems = PlayHistory.continueWatching()
+            }
+            .fullScreenCover(item: $continuePlayItem,
+                             onDismiss: {
+                continueItems = PlayHistory.continueWatching()
+            }) { item in
+                PlayerView(cloudItem: item)
             }
             .onReceive(NotificationCenter.default
                 .publisher(for: .pbPopToRoot)) { note in
@@ -114,6 +126,94 @@ struct HomeView: View {
                 .foregroundStyle(.secondary)
         }
         .pbCard()
+    }
+
+    /// 继续观看: unfinished history with a progress
+    /// bar; tap resumes (the player seeks to the saved
+    /// position itself). Hidden when nothing qualifies.
+    @ViewBuilder
+    private var continueSection: some View {
+        if !continueItems.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("继续观看").font(.headline)
+                    .accessibilityIdentifier("home-continue-title")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(continueItems) { entry in
+                            continueCard(entry)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private func continueCard(
+        _ entry: PlayHistoryEntry
+    ) -> some View {
+        Button {
+            guard let url = entry.url else { return }
+            PBHaptics.tap()
+            continuePlayItem = CloudPlayItem(
+                url: url, title: entry.title)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: entry.isLocal
+                          ? "film" : "cloud")
+                        .foregroundStyle(PBTheme.accent)
+                    Spacer()
+                    Image(systemName: "play.circle.fill")
+                        .foregroundStyle(PBTheme.accent)
+                }
+                Text(entry.title)
+                    .font(.subheadline.bold())
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity,
+                           minHeight: 36,
+                           alignment: .topLeading)
+                if let fraction = entry.progressFraction {
+                    ProgressView(value: fraction)
+                        .tint(PBTheme.accent)
+                }
+                Text(continueSubtitle(entry))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .pbCard()
+            .frame(width: 232, alignment: .leading)
+        }
+        .buttonStyle(.pbPlain)
+        .accessibilityIdentifier(
+            "home-continue-\(entry.title)")
+        .contextMenu {
+            Button(role: .destructive) {
+                PlayHistory.remove(
+                    urlString: entry.urlString)
+                continueItems =
+                    PlayHistory.continueWatching()
+            } label: {
+                Label("移除记录", systemImage: "trash")
+            }
+        }
+    }
+
+    private func continueSubtitle(
+        _ entry: PlayHistoryEntry
+    ) -> String {
+        func clock(_ seconds: Double) -> String {
+            let total = Int(seconds)
+            return "\(total / 60):"
+                + String(format: "%02d", total % 60)
+        }
+        if let remaining = entry.remainingSeconds {
+            return "看到 \(clock(entry.position))"
+                + " · 还剩 \(clock(remaining))"
+        }
+        return "看到 \(clock(entry.position))"
     }
 
     private var recentSection: some View {

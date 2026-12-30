@@ -387,10 +387,65 @@ final class TaskStore: ObservableObject {
         tasks.removeAll { $0.id == task.id }
         diagnostics[task.id] = nil
         liveStats[task.id] = nil
+        pendingProgress[task.id] = nil
+        progressThrottles[task.id] = nil
         save()
     }
 
+    /// Progress publish coalescing (see
+    /// ProgressPublishThrottle): a tick mutates two
+    /// @Published collections (liveStats + tasks), so
+    /// every tick re-renders every observer. Ticks
+    /// inside the window are kept pending and flushed
+    /// trailing-edge; completion, status changes and
+    /// file-list changes publish immediately.
+    private var progressThrottles: [UUID: ProgressPublishThrottle] = [:]
+    private var pendingProgress: [UUID: EngineProgress] = [:]
+    private var progressFlushScheduled: Set<UUID> = []
+
     func applyProgress(_ progress: EngineProgress) {
+        let task = tasks.first { $0.id == progress.taskID }
+        let important = progress.fractionComplete >= 1
+            || (task != nil && task!.status != .paused
+                && task!.status != progress.state)
+            || (!progress.files.isEmpty
+                && progress.files.count != task?.files.count)
+            || (task?.totalSize == nil
+                && (progress.totalSize ?? 0) > 0)
+        var throttle = progressThrottles[progress.taskID]
+            ?? ProgressPublishThrottle(interval: 0.4)
+        guard throttle.shouldPublish(
+            now: Date(), isImportant: important) else {
+            progressThrottles[progress.taskID] = throttle
+            pendingProgress[progress.taskID] = progress
+            scheduleProgressFlush(
+                progress.taskID,
+                delay: throttle.flushDelay(now: Date()))
+            return
+        }
+        progressThrottles[progress.taskID] = throttle
+        pendingProgress[progress.taskID] = nil
+        applyProgressNow(progress)
+    }
+
+    private func scheduleProgressFlush(
+        _ id: UUID, delay: TimeInterval) {
+        guard !progressFlushScheduled.contains(id)
+        else { return }
+        progressFlushScheduled.insert(id)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(
+                max(delay, 0.01) * 1_000_000_000))
+            guard let self else { return }
+            self.progressFlushScheduled.remove(id)
+            guard let pending = self.pendingProgress[id]
+            else { return }
+            self.pendingProgress[id] = nil
+            self.applyProgress(pending)
+        }
+    }
+
+    private func applyProgressNow(_ progress: EngineProgress) {
         liveStats[progress.taskID] = progress
         // Progress ticks arrive ~1/s per task; persisting JSON
         // atomically on the main actor every tick is needless
@@ -551,12 +606,26 @@ final class TaskStore: ObservableObject {
 
     /// Total bytes under Documents/Downloads (downloaded files + .torrent copies).
     func downloadsSize() -> Int64 {
-        guard let enumerator = fileManager.enumerator(
-            at: downloadsDirectory, includingPropertiesForKeys: [.fileSizeKey],
-            options: [.skipsHiddenFiles]) else { return 0 }
+        Self.directorySize(at: downloadsDirectory)
+    }
+
+    /// Recursive size walk, nonisolated so callers can
+    /// run it off the main actor: with many/large
+    /// downloads the enumeration + per-file stat used
+    /// to hitch the 我的 tab on every appearance.
+    nonisolated static func directorySize(
+        at directory: URL
+    ) -> Int64 {
+        guard let enumerator = FileManager.default
+            .enumerator(
+                at: directory,
+                includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles])
+        else { return 0 }
         var total: Int64 = 0
         for case let url as URL in enumerator {
-            total += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            total += Int64((try? url.resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize ?? 0)
         }
         return total
     }

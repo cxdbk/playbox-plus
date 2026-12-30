@@ -1188,7 +1188,12 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         setFlag("pause", true)
     }
     func seek(to seconds: Double) {
-        command(["seek", String(seconds), "absolute"])
+        // Keyframe seek, not exact: exact seeks
+        // on long-GOP HLS decode forward from the
+        // previous keyframe and slow drags sit
+        // black (same fix as AV's 2s tolerance).
+        command(["seek", String(seconds),
+                 "absolute+keyframes"])
     }
     func setRate(_ rate: Float) {
         pendingRate = rate

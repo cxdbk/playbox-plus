@@ -294,7 +294,7 @@ struct ParseSectionView: View {
                     valueIdentifier: "preview-name")
             infoRow("哈希", magnet.primaryInfoHash ?? "-")
             infoRow("大小", magnet.exactLength.map {
-                ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                PBFormat.bytes($0)
             } ?? "未知（元数据到达后显示）")
             infoRow("Tracker", "\(magnet.trackers.count) 个")
             if !magnet.webSeeds.isEmpty {
@@ -311,7 +311,7 @@ struct ParseSectionView: View {
                 .foregroundStyle(PBTheme.accent)
             infoRow("名称", ed2k.fileName ?? "-", valueIdentifier: "preview-name")
             infoRow("大小", ed2k.fileSize.map {
-                ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                PBFormat.bytes($0)
             } ?? "-")
             infoRow("文件哈希", ed2k.fileHash ?? "-")
             if let chunks = ed2k.chunkCount {
@@ -345,8 +345,7 @@ struct ParseSectionView: View {
                 .font(.headline)
                 .foregroundStyle(PBTheme.accent)
             infoRow("名称", meta.name, valueIdentifier: "preview-name")
-            infoRow("大小", ByteCountFormatter.string(
-                fromByteCount: meta.totalLength, countStyle: .file))
+            infoRow("大小", PBFormat.bytes(meta.totalLength))
             infoRow("哈希", meta.infoHashV1)
             infoRow("Tracker", "\(meta.trackers.count) 个")
             HStack {
@@ -597,7 +596,7 @@ struct ParseSectionView: View {
                     .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(path).lineLimit(2).multilineTextAlignment(.leading)
-                    Text(ByteCountFormatter.string(fromByteCount: length, countStyle: .file))
+                    Text(PBFormat.bytes(length))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

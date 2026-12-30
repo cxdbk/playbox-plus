@@ -551,17 +551,12 @@ struct TaskRow: View {
         if let stats = store.liveStats[live.id],
            live.status == .downloading {
             if let total = live.totalSize, total > 0 {
-                let done = ByteCountFormatter.string(
-                    fromByteCount: stats.downloadedBytes,
-                    countStyle: .file)
-                let all = ByteCountFormatter.string(
-                    fromByteCount: total, countStyle: .file)
+                let done = PBFormat.bytes(stats.downloadedBytes)
+                let all = PBFormat.bytes(total)
                 parts.append("\(done) / \(all)")
             }
             if stats.downloadRate > 0 {
-                parts.append(ByteCountFormatter.string(
-                    fromByteCount: stats.downloadRate,
-                    countStyle: .file) + "/s")
+                parts.append(PBFormat.bytes(stats.downloadRate) + "/s")
                 if let total = live.totalSize,
                    total > stats.downloadedBytes {
                     let eta = Double(total - stats.downloadedBytes)
@@ -595,7 +590,7 @@ struct TaskRow: View {
                     .lineLimit(1)
                 if let stats = store.liveStats[live.id],
                    live.status == .downloading, stats.downloadRate > 0 {
-                    Text("\(ByteCountFormatter.string(fromByteCount: stats.downloadRate, countStyle: .file))/s")
+                    Text("\(PBFormat.bytes(stats.downloadRate))/s")
                         .foregroundStyle(PBTheme.accent)
                 }
                 Spacer()

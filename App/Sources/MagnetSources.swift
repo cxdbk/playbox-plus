@@ -2848,68 +2848,245 @@ enum JavDBClient {
             preferredHost: url.host)
     }
 
+    /// Same-code merge + success cache for
+    /// magnetsByCode: detail auto-load, 播放 and
+    /// 复制磁链 used to each re-run the whole
+    /// JavDB/backend race for one 番号. Concurrent
+    /// callers share one task; a success is reused
+    /// for the session (links do not rotate).
+    /// Failures are not cached, so a retry really
+    /// retries. Cancelling the shared task (the
+    /// latest-wins caller superseded it) removes
+    /// the in-flight entry via finish().
+    private actor MagnetsByCodeCoordinator {
+        static let shared = MagnetsByCodeCoordinator()
+        private var cache: [String: [Episode]] = [:]
+        private var inFlight:
+            [String: (UUID, Task<[Episode], Error>)] = [:]
+
+        func task(
+            for key: String,
+            operation: @escaping @Sendable ()
+                async throws -> [Episode]
+        ) -> (UUID, Task<[Episode], Error>) {
+            if let cached = cache[key] {
+                return (UUID(), Task { cached })
+            }
+            if let existing = inFlight[key] {
+                return existing
+            }
+            let entry = (UUID(), Task {
+                try await operation()
+            })
+            inFlight[key] = entry
+            return entry
+        }
+
+        func finish(key: String, token: UUID,
+                    episodes: [Episode]?) {
+            if inFlight[key]?.0 == token {
+                inFlight[key] = nil
+            }
+            if let episodes, !episodes.isEmpty {
+                cache[key] = episodes
+            }
+        }
+    }
+
     /// Magnets by 番号：JavDB 搜索→详情 与内置
     /// 备用源（后台 JavBus/Sukebei→直连）并行
-    /// 竞速，先拿到完整磁链的一路胜出，另一路
-    /// 取消。JavDB 磁链区登录墙时不用等它整轮
-    /// 域名轮换失败才兜底（2026-12-30 取不到
-    /// 磁链报告）。LTX ed2k 优先在 UI 层
-    /// (MagnetFetchPriority) 先行，这里是 LTX
-    /// 之后的其他路。
+    /// 竞速，先拿到完整磁链的一路胜出。The race
+    /// resumes on the winner and cancels the loser
+    /// WITHOUT awaiting it: the old withTaskGroup
+    /// version called cancelAll() but the group
+    /// scope still waited for the loser to unwind
+    /// (domain rotation ignoring cancellation for
+    /// tens of seconds), so the winner was dragged
+    /// to the loser's pace. JavDB 磁链区登录墙时
+    /// 不用等它整轮域名轮换失败才兜底
+    /// (2026-12-30 取不到磁链报告）。LTX ed2k
+    /// 优先在 UI 层 (POVMagnet.fetchLink) 与本
+    /// 函数并行，这里是其他路。
     static func magnetsByCode(
         _ code: String) async throws -> [Episode] {
-        let outcome = await withTaskGroup(
-            of: (String, [Episode], String?).self
-        ) { group in
-            group.addTask {
-                do {
-                    return ("javdb", try await
-                        magnetsByCodeViaJavDB(code), nil)
-                } catch {
-                    return ("javdb", [], "JavDB："
-                        + error.localizedDescription)
-                }
-            }
-            group.addTask {
-                do {
-                    return ("code-fallback",
-                            try await CodeMagnetClient
-                                .magnets(byCode: code),
-                            nil)
-                } catch {
-                    return ("code-fallback", [],
-                            error.localizedDescription)
-                }
-            }
-            var failures: [String] = []
-            while let (route, episodes, failure)
-                = await group.next() {
-                if !episodes.isEmpty {
-                    group.cancelAll()
-                    AppLog.log(
-                        "magnetsByCode code=\(code) "
-                        + "winner=\(route) "
-                        + "count=\(episodes.count)",
-                        category: "sources")
-                    return (episodes, failures)
-                }
-                if let failure {
-                    failures.append(failure)
-                }
-            }
-            return ([Episode](), failures)
+        let key = code.uppercased().filter {
+            $0.isLetter || $0.isNumber
         }
-        if !outcome.0.isEmpty { return outcome.0 }
-        AppLog.log(
-            "magnetsByCode code=\(code) failed: "
-            + outcome.1.joined(separator: " | "),
-            category: "sources", level: .warning)
-        throw NSError(
-            domain: "JavDB", code: -5,
-            userInfo: [NSLocalizedDescriptionKey:
-                "没取到 \(code) 的磁链（"
-                + outcome.1.joined(separator: "；")
-                + "）"])
+        let coordinator = MagnetsByCodeCoordinator.shared
+        let (token, task) = await coordinator.task(
+            for: key.isEmpty ? code : key
+        ) {
+            try await raceMagnetsByCode(code)
+        }
+        do {
+            // Cancellation of this caller cancels
+            // the shared race (latest-wins: a newer
+            // 番号 superseded this one). Merged
+            // same-code callers share the outcome.
+            let episodes = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            await coordinator.finish(
+                key: key.isEmpty ? code : key,
+                token: token, episodes: episodes)
+            return episodes
+        } catch {
+            await coordinator.finish(
+                key: key.isEmpty ? code : key,
+                token: token, episodes: nil)
+            throw error
+        }
+    }
+
+    /// First-success race state: resumes exactly
+    /// once, on the first non-empty route, on both
+    /// routes failing, or on caller cancellation —
+    /// never waits for a cancelled loser.
+    private final class MagnetsRaceState:
+        @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation:
+            CheckedContinuation<[Episode], Error>?
+        private var tasks: [String: Task<Void, Never>] = [:]
+        private var failures: [String] = []
+        private var remaining = 2
+        private var resumed = false
+
+        func install(
+            _ continuation:
+                CheckedContinuation<[Episode], Error>) {
+            lock.lock()
+            self.continuation = continuation
+            let alreadyResumed = resumed
+            lock.unlock()
+            if alreadyResumed {
+                continuation.resume(
+                    throwing: CancellationError())
+            }
+        }
+
+        func register(_ route: String,
+                      _ task: Task<Void, Never>) {
+            lock.lock()
+            tasks[route] = task
+            let cancel = resumed
+            lock.unlock()
+            if cancel { task.cancel() }
+        }
+
+        func complete(route: String,
+                      episodes: [Episode],
+                      failure: String?,
+                      code: String) {
+            lock.lock()
+            guard !resumed else {
+                lock.unlock()
+                return
+            }
+            if !episodes.isEmpty {
+                resumed = true
+                let cont = continuation
+                continuation = nil
+                let losers = tasks.values
+                lock.unlock()
+                losers.forEach { $0.cancel() }
+                AppLog.log(
+                    "magnetsByCode code=\(code) "
+                    + "winner=\(route) "
+                    + "count=\(episodes.count)",
+                    category: "sources")
+                cont?.resume(returning: episodes)
+                return
+            }
+            if let failure {
+                failures.append(failure)
+            }
+            remaining -= 1
+            guard remaining <= 0 else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            let cont = continuation
+            continuation = nil
+            let allFailures = failures
+            lock.unlock()
+            AppLog.log(
+                "magnetsByCode code=\(code) failed: "
+                + allFailures.joined(separator: " | "),
+                category: "sources", level: .warning)
+            cont?.resume(throwing: NSError(
+                domain: "JavDB", code: -5,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "没取到 \(code) 的磁链（"
+                    + allFailures.joined(separator: "；")
+                    + "）"]))
+        }
+
+        func cancel() {
+            lock.lock()
+            guard !resumed else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            let cont = continuation
+            continuation = nil
+            let all = tasks.values
+            lock.unlock()
+            all.forEach { $0.cancel() }
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    private static func raceMagnetsByCode(
+        _ code: String) async throws -> [Episode] {
+        let state = MagnetsRaceState()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation:
+                    CheckedContinuation<[Episode], Error>) in
+                state.install(continuation)
+                state.register("javdb", Task {
+                    do {
+                        let episodes = try await
+                            magnetsByCodeViaJavDB(code)
+                        state.complete(
+                            route: "javdb",
+                            episodes: episodes,
+                            failure: nil, code: code)
+                    } catch {
+                        state.complete(
+                            route: "javdb", episodes: [],
+                            failure: "JavDB："
+                                + error.localizedDescription,
+                            code: code)
+                    }
+                })
+                state.register("code-fallback", Task {
+                    do {
+                        let episodes = try await
+                            CodeMagnetClient
+                                .magnets(byCode: code)
+                        state.complete(
+                            route: "code-fallback",
+                            episodes: episodes,
+                            failure: nil, code: code)
+                    } catch {
+                        state.complete(
+                            route: "code-fallback",
+                            episodes: [],
+                            failure: error
+                                .localizedDescription,
+                            code: code)
+                    }
+                })
+            }
+        } onCancel: {
+            state.cancel()
+        }
     }
 
     private static func magnetsByCodeViaJavDB(

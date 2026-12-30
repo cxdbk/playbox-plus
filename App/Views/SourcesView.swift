@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 /// resource stations.
 struct SourcesView: View {
     @ObservedObject private var store = VideoSourceStore.shared
+    @ObservedObject private var favorites = FavoritesStore.shared
     @EnvironmentObject private var taskStore: TaskStore
     /// JavDB 列表番号旁取链进行中的条目 (v1.8.119).
     @State private var fetchingMagnetID: String?
@@ -81,14 +82,9 @@ struct SourcesView: View {
                     } else {
                         categoryRow
                         if loadingList && results.isEmpty {
-                            HStack(spacing: 10) {
-                                ProgressView()
-                                Text("加载中…")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .pbCard()
-                            .accessibilityIdentifier(
-                                "sources-loading")
+                            skeletonGrid
+                                .accessibilityIdentifier(
+                                    "sources-loading")
                         }
                         ForEach(errors, id: \.self) { error in
                             Label(error, systemImage:
@@ -105,6 +101,7 @@ struct SourcesView: View {
                                 .pbCard()
                         }
                         posterGrid
+                            .overlay { listLoadingMask }
                     }
                 }
                 .padding(16)
@@ -471,6 +468,9 @@ struct SourcesView: View {
                     .buttonStyle(.pbPlain)
                     .accessibilityIdentifier(
                         "source-result-\(video.vodID)")
+                    .contextMenu {
+                        posterContextMenu(video)
+                    }
                     if video.sourceKind == "javdb" {
                         javdbCodeRow(video)
                     }
@@ -483,6 +483,60 @@ struct SourcesView: View {
             }
         }
         .accessibilityIdentifier("sources-grid")
+    }
+
+    /// First-load placeholder shaped like the poster
+    /// grid, so the layout does not jump when covers
+    /// land (a lone 加载中 card used to collapse the
+    /// whole list height).
+    private var skeletonGrid: some View {
+        LazyVGrid(
+            columns: Array(repeating: GridItem(
+                .flexible(), spacing: 12), count: 3),
+            spacing: 14
+        ) {
+            ForEach(0..<9, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 6) {
+                    Color.white.opacity(0.07)
+                        .aspectRatio(1, contentMode: .fit)
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 12))
+                    Color.white.opacity(0.07)
+                        .frame(height: 14)
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 4))
+                    Color.white.opacity(0.05)
+                        .frame(width: 60, height: 10)
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 4))
+                }
+            }
+        }
+        .redacted(reason: .placeholder)
+        .accessibilityLabel("加载中")
+    }
+
+    /// Category switch / search keeps the old grid on
+    /// screen (no blank flash) but visibly busy and
+    /// non-interactive, so a tap cannot open a stale
+    /// item from the previous category.
+    @ViewBuilder
+    private var listLoadingMask: some View {
+        if (loadingList || searching) && !results.isEmpty {
+            ZStack(alignment: .top) {
+                Color.black.opacity(0.28)
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("加载中…")
+                        .font(.subheadline.bold())
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.top, 18)
+            }
+            .accessibilityIdentifier("sources-loading-mask")
+        }
     }
 
     private func posterCell(_ video: SourceVideo) -> some View {
@@ -532,6 +586,50 @@ struct SourcesView: View {
         }
         .frame(maxWidth: .infinity)
         .clipped()
+    }
+
+    /// Long-press a poster: favorite / copy without
+    /// opening the detail page first.
+    @ViewBuilder
+    private func posterContextMenu(
+        _ video: SourceVideo
+    ) -> some View {
+        let item = FavoriteItem.source(video)
+        let favorited = favorites.contains(item)
+        Button {
+            let now = favorites.toggle(item)
+            if now { PBHaptics.success() }
+            toast = .ok(now ? "已收藏到「我的收藏」"
+                            : "已取消收藏")
+        } label: {
+            Label(favorited ? "取消收藏" : "收藏",
+                  systemImage: favorited
+                      ? "star.slash" : "star")
+        }
+        if let code = CodeMagnetClient.normalizedCode(
+            from: video.intro)
+            ?? CodeMagnetClient.normalizedCode(
+                from: video.title) {
+            Button {
+                UIPasteboard.general.string = code
+                PBHaptics.success()
+                toast = .ok("已复制番号 \(code)")
+            } label: {
+                Label("复制番号", systemImage: "doc.on.doc")
+            }
+        }
+        Button {
+            UIPasteboard.general.string = video.title
+            PBHaptics.success()
+            toast = .ok("已复制标题")
+        } label: {
+            Label("复制标题", systemImage: "textformat")
+        }
+        Button {
+            navPath.append(video)
+        } label: {
+            Label("打开详情", systemImage: "info.circle")
+        }
     }
 
     /// JavDB 番号 + 取链 (v1.8.119): one tap fetches
@@ -605,6 +703,8 @@ struct SourcesView: View {
                         "还没取到磁链，可能需要到源管理"
                         + "过验证/登录后再试")
                 }
+            } catch is CancellationError {
+                // Superseded by a newer 取链 tap.
             } catch {
                 PBHaptics.warning()
                 toast = .warn(error.localizedDescription)
@@ -834,15 +934,19 @@ struct SourcesView: View {
 }
 
 /// Magnet fetch priority (user 2026-12-31:
-/// 磁链优先 LTX): LTX's native ed2k first via
-/// the user's own verified LTX session
-/// (POVMagnet.fetchLink — in-page copy intercept,
-/// then LTX detail), other routes after
-/// (JavDB backend-proxy detail vs backend
-/// JavBus/Sukebei race in magnetsByCode). No
-/// verification/login/paywall bypass: a gated
-/// LTX page falls through to the other routes
-/// and the failure is logged, never faked.
+/// 磁链优先 LTX): POVMagnet.fetchLink races the
+/// LTX native ed2k (user's own verified session)
+/// against magnetsByCode (JavDB backend-proxy
+/// detail vs backend JavBus/Sukebei) in parallel
+/// with a ~10s LTX-priority grace window, merges
+/// same-番号 calls, caches successes, and lets
+/// the latest tap cancel the previous fetch.
+/// This wrapper only shapes the winning link as
+/// an episode — it must not re-run magnetsByCode
+/// on failure (the old gated fallback repeated
+/// the whole race serially). No verification /
+/// login / paywall bypass: a gated LTX page with
+/// no magnet anywhere still surfaces as gated.
 /// Single user-tapped title only.
 enum MagnetFetchPriority {
     @MainActor
@@ -854,35 +958,22 @@ enum MagnetFetchPriority {
             let isEd2k = POVMagnet.isEd2kLink(link)
             AppLog.log(
                 "magnet priority code=\(code) "
-                + "winner=ltx kind="
+                + "kind="
                 + (isEd2k ? "ed2k" : "magnet"),
                 category: "sources")
             return [MagnetLinkEpisodes.episode(
                 name: isEd2k ? "ed2k · LTX" : "磁链",
                 link: link)]
         } catch {
-            // fetchLink already ran the other
-            // routes when LTX simply had no link;
-            // only the gated case (LTX withholds
-            // until in-page confirmation) still
-            // needs them here.
-            guard POVMagnet.isGatedError(error)
-            else {
+            if !(error is CancellationError) {
                 AppLog.log(
                     "magnet priority code=\(code) "
                     + "failed: "
                     + error.localizedDescription,
                     category: "sources",
                     level: .warning)
-                throw error
             }
-            AppLog.log(
-                "magnet priority code=\(code) "
-                + "ltx gated, falling back to "
-                + "javdb/backend routes",
-                category: "sources", level: .warning)
-            return try await JavDBClient
-                .magnetsByCode(code)
+            throw error
         }
     }
 
@@ -1070,6 +1161,21 @@ struct SourceDetailView: View {
         Button {
             if let episode = bestStreamEpisode {
                 play(episode)
+            } else if !loadingDetail {
+                // Resident button, no lines yet
+                // (detail load failed / favorite
+                // snapshot without episodes): tap
+                // retries the detail load instead
+                // of the button vanishing.
+                Task {
+                    await loadTokenDetail()
+                    if bestStreamEpisode == nil,
+                       !loadingDetail {
+                        toast = .warn(
+                            "暂无可播放线路，"
+                            + "请稍后重试")
+                    }
+                }
             }
         } label: {
             HStack(spacing: 8) {
@@ -1084,14 +1190,22 @@ struct SourceDetailView: View {
             .padding(.vertical, 4)
         }
         .buttonStyle(.pbProminent())
-        .disabled(bestStreamEpisode == nil)
+        // Disabled only while lines are actually
+        // loading; with no episode and no load in
+        // flight it stays tappable as a retry.
+        .disabled(loadingDetail
+                  && bestStreamEpisode == nil)
         .accessibilityIdentifier("source-play-stream")
         .accessibilityLabel("播放")
     }
 
     private var streamPlayLabel: String {
         guard let episode = bestStreamEpisode
-        else { return "播放（加载线路中…）" }
+        else {
+            return loadingDetail
+                ? "播放（加载线路中…）"
+                : "播放（暂无线路，点按重试）"
+        }
         if PlaybackQuality.height(
             fromLabel: episode.name) != nil {
             return "播放 · \(episode.name)"
@@ -1119,15 +1233,18 @@ struct SourceDetailView: View {
             pendingPlayChoice = true
             return
         }
-        // LTX ed2k first, then JavDB/backend
-        // routes (MagnetFetchPriority). An
+        // LTX ed2k vs JavDB/backend routes in
+        // parallel (MagnetFetchPriority). An
         // already-fetched magnet is only the
-        // fallback when LTX has no ed2k for this
-        // title — auto detail load on entry may
-        // have filled lines with a JavDB magnet
-        // before the user tapped 播放. The
-        // direct detail page stays the last
-        // fallback. Single user-tapped title.
+        // fallback when the race finds nothing —
+        // auto detail load on entry may have
+        // filled lines with a JavDB magnet before
+        // the user tapped 播放. On failure do NOT
+        // re-run resolveMagnetDetail: the race
+        // already ran those routes (merged with
+        // any in-flight detail load), and the old
+        // serial re-run was a duplicate full fetch.
+        // Single user-tapped title.
         if let code = magnetCode {
             Task {
                 do {
@@ -1143,6 +1260,11 @@ struct SourceDetailView: View {
                         cloudChoice = magnet
                         return
                     }
+                    throw POVMagnet.notFoundError(
+                        code: code)
+                } catch is CancellationError {
+                    // Superseded by a newer 取链 tap.
+                    fetchingPlay = false
                 } catch {
                     AppLog.log(
                         "play magnet priority failed "
@@ -1150,17 +1272,16 @@ struct SourceDetailView: View {
                         + error.localizedDescription,
                         category: "sources",
                         level: .warning)
+                    fetchingPlay = false
                     if let existing {
-                        fetchingPlay = false
                         toast = .warn(
                             "LTX 没取到 ed2k，"
                             + "先用已取到的磁链")
                         cloudChoice = existing
-                        return
+                    } else {
+                        toast = .warn(
+                            error.localizedDescription)
                     }
-                }
-                resolveMagnetDetail(openChoice: true) {
-                    fetchingPlay = false
                 }
             }
             return
@@ -1206,6 +1327,8 @@ struct SourceDetailView: View {
                     toast = .warn(
                         "没取到 \(code) 的磁链")
                 }
+            } catch is CancellationError {
+                // Superseded by a newer 取链 tap.
             } catch {
                 PBHaptics.warning()
                 toast = .warn(
@@ -1262,10 +1385,16 @@ struct SourceDetailView: View {
                     Spacer(minLength: 0)
                 }
                 .pbCard()
+                // Play button is resident on every
+                // detail page: magnet sources get
+                // the 取链 button, everything else
+                // the stream button — including
+                // while lines load and after a
+                // failed/empty detail load (tap
+                // retries), never absent.
                 if isMagnetPlaySource {
                     magnetPlayButton
-                } else if bestStreamEpisode != nil
-                    || loadingDetail {
+                } else {
                     streamPlayButton
                 }
                 ForEach(video.lines) { line in
@@ -2894,6 +3023,10 @@ struct PosterImage: View {
     private static let cache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 400
+        // 420px thumbnails: bound decoded memory, not
+        // just count (a grid of large covers otherwise
+        // holds hundreds of MB until memory pressure).
+        cache.totalCostLimit = 48 * 1024 * 1024
         return cache
     }()
 
@@ -2901,7 +3034,7 @@ struct PosterImage: View {
     /// the cell asked for (cache key + log identity);
     /// a proxy attempt fetches `url` (the backend
     /// /api/javdb/cover endpoint) instead.
-    private struct Candidate {
+    private struct Candidate: Sendable {
         let url: URL
         let referer: String?
         let viaProxy: Bool
@@ -3060,14 +3193,53 @@ struct PosterImage: View {
                         viaProxy: false, original: url))
                 }
             }
+            // Fast path + shared gate: identical covers
+            // in flight merge into one load, at most 6
+            // cover loads run at once across grids, and
+            // a cover that just failed is not retried
+            // (full candidate chain incl. the proxy) on
+            // every scroll pass — see CoverLoadGate.
+            for url in Self.imageURLs(
+                video: video,
+                previewFirst: previewFirst) {
+                if let cached = Self.cache.object(
+                    forKey: url.absoluteString as NSString) {
+                    image = cached
+                    return
+                }
+            }
+            let gateKey = "poster|" + video.poster + "|"
+                + video.posterFallback
+                + (previewFirst ? "|preview" : "|cover")
+            let loaded = await CoverLoadGate.shared.load(
+                key: gateKey
+            ) {
+                await Self.loadFirst(
+                    candidates: candidates, video: video)
+            }
+            if let loaded {
+                image = loaded
+            }
+        }
+    }
+
+    /// One full candidate-chain attempt. Returns the
+    /// decoded cover (and caches it under the original
+    /// URL), or nil when every candidate failed — the
+    /// gate negative-caches that nil briefly.
+    private static func loadFirst(
+        candidates: [Candidate],
+        video: SourceVideo
+    ) async -> UIImage? {
+            let proxyEligible = video.sourceKind == "ltx"
+                || video.sourceKind == "javdb"
             var directFailures: [String: [String]] = [:]
             for candidate in candidates {
                 let key = candidate.original
                     .absoluteString as NSString
                 if let cached = Self.cache
                     .object(forKey: key) {
-                    image = cached
-                    return
+                    return cached
                 }
                 let original = candidate.original
                     .absoluteString
@@ -3095,9 +3267,9 @@ struct PosterImage: View {
                             level: .info)
                     }
                     Self.cache.setObject(
-                        loaded, forKey: key)
-                    image = loaded
-                    return
+                        loaded, forKey: key,
+                        cost: CoverLoadGate.cost(of: loaded))
+                    return loaded
                 }
                 let failure = result.failure ?? "unknown"
                 if candidate.viaProxy {
@@ -3114,7 +3286,7 @@ struct PosterImage: View {
                         .append(failure)
                 }
             }
-        }
+            return nil
     }
 
     /// Returns the decoded thumbnail, or a short

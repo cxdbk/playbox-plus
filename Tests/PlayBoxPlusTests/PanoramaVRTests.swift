@@ -1173,6 +1173,17 @@ final class VRFFmpegPolicyTests: XCTestCase {
             incomingIsVRPipeline: false,
             oldIsVRPipeline: false, oldIsMPV: false,
             incomingIsMPV: true, sourceWidth: 3840))
+        // Unknown width but footprint already past
+        // 700MB: outgoing kernel holds 8K surfaces,
+        // release before the pipeline allocates.
+        XCTAssertTrue(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: true,
+            oldIsVRPipeline: false, oldIsMPV: false,
+            incomingIsMPV: false, footprintMB: 825))
+        XCTAssertFalse(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: true,
+            oldIsVRPipeline: false, oldIsMPV: false,
+            incomingIsMPV: false, footprintMB: 700))
     }
 
     /// 8K normal routing: >=6144 uses the pipeline
@@ -1265,6 +1276,106 @@ final class VRFFmpegPolicyTests: XCTestCase {
         XCTAssertFalse(monitor.record(
             decodedFPS: 14, sourceFPS: 59.94,
             tier: 30, syncLag: 2.0))
+    }
+
+    /// Local-file width probe hints: dimension
+    /// strings and 8K/6K tokens route >=6144
+    /// straight to VRBackend;番号/date digits
+    /// and 4K names do not.
+    func testFilenameWidthHint() {
+        typealias C = PlayerController
+        XCTAssertEqual(C.filenameWidthHint(
+            ["movie_8192x4096.mp4"]), 8192)
+        XCTAssertEqual(C.filenameWidthHint(
+            ["7680×3840.mkv"]), 7680)
+        XCTAssertEqual(C.filenameWidthHint(
+            ["VR 8K.mp4"]), 7680)
+        XCTAssertEqual(C.filenameWidthHint(
+            ["clip-6k.mov"]), 6144)
+        XCTAssertEqual(C.filenameWidthHint(
+            ["3840x2160.mp4"]), 3840)
+        XCTAssertEqual(C.filenameWidthHint(
+            ["ABC-8192.mp4"]), 8192)
+        XCTAssertEqual(C.filenameWidthHint(
+            ["20261231_1080p.mp4"]), 0)
+        XCTAssertEqual(C.filenameWidthHint(
+            ["plain.mp4"]), 0)
+    }
+
+    /// Decoded collapse strikes without lag
+    /// (clock frozen with picture reads lag~0);
+    /// first window past 850MB caps at once,
+    /// later windows do not re-trigger on
+    /// footprint alone.
+    func testDecodeMonitorCollapseAndFootprint() {
+        var collapse = VRDecodeWindowMonitor()
+        XCTAssertFalse(collapse.record(
+            decodedFPS: 8, sourceFPS: 59.94,
+            tier: 30, syncLag: 0))
+        XCTAssertTrue(collapse.record(
+            decodedFPS: 5, sourceFPS: 59.94,
+            tier: 30, syncLag: 0))
+        var heavy = VRDecodeWindowMonitor()
+        XCTAssertTrue(heavy.record(
+            decodedFPS: 28, sourceFPS: 59.94,
+            tier: 30, syncLag: 0.6,
+            footprintMB: 1008))
+        XCTAssertFalse(heavy.record(
+            decodedFPS: 28, sourceFPS: 59.94,
+            tier: 30, syncLag: 0.6,
+            footprintMB: 1008))
+        var light = VRDecodeWindowMonitor()
+        XCTAssertFalse(light.record(
+            decodedFPS: 28, sourceFPS: 59.94,
+            tier: 30, syncLag: 0.6,
+            footprintMB: 850))
+    }
+
+    /// Clock-freeze breaker: restart at 1.5s,
+    /// wall-clock at 3s; holding breaks only
+    /// when content is demuxed past the clock.
+    func testClockFreezeBreaker() {
+        typealias P = PBVRFFmpegPlayer
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 1.0, holding: false,
+            demuxAhead: 0, hasAudioClock: true,
+            playing: true), 0)
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 1.5, holding: false,
+            demuxAhead: 0, hasAudioClock: true,
+            playing: true), 1)
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 3.0, holding: false,
+            demuxAhead: 0, hasAudioClock: true,
+            playing: true), 2)
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 10, holding: true,
+            demuxAhead: 0.5, hasAudioClock: true,
+            playing: true), 0)
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 4.0, holding: true,
+            demuxAhead: 2.0, hasAudioClock: true,
+            playing: true), 2)
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 10, holding: false,
+            demuxAhead: 2.0, hasAudioClock: false,
+            playing: true), 0)
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 10, holding: false,
+            demuxAhead: 2.0, hasAudioClock: true,
+            playing: false), 0)
+    }
+
+    func testPreSeekFrameDiscard() {
+        typealias P = PBVRFFmpegPlayer
+        XCTAssertTrue(P.shouldDiscardPreSeekFrame(
+            withPTS: 55, target: 60))
+        XCTAssertFalse(P.shouldDiscardPreSeekFrame(
+            withPTS: 59.95, target: 60))
+        XCTAssertFalse(P.shouldDiscardPreSeekFrame(
+            withPTS: 60.5, target: 60))
+        XCTAssertFalse(P.shouldDiscardPreSeekFrame(
+            withPTS: 5, target: -1))
     }
 
     /// 周期卡 regression (2026-12-31 log): stable

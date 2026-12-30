@@ -99,8 +99,7 @@ struct FavoriteItem: Codable, Identifiable, Equatable, Hashable {
             : (lower.hasPrefix("ed2k://") ? "ed2k 链接" : "HTTP 链接")
         var subtitle = kindLabel
         if let size {
-            subtitle += " · " + ByteCountFormatter.string(
-                fromByteCount: size, countStyle: .file)
+            subtitle += " · " + PBFormat.bytes(size)
         }
         let fallbackTitle = hash.map { "未命名（\($0.prefix(8))…）" }
             ?? URL(string: link)?.lastPathComponent

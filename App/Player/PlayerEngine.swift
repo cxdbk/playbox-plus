@@ -89,6 +89,39 @@ enum PlayerAspect: String, CaseIterable, Identifiable {
     }
 }
 
+/// Playback-rate memory: the rate picked in the player
+/// survives leaving the player and relaunching, like
+/// PlayerAspect. Only the panel's offered rates are
+/// valid stored values — anything else (corrupt defaults,
+/// a transient long-press boost) falls back to the
+/// nearest offered rate instead of a surprise speed.
+enum PlayerRateMemory {
+    static let offeredRates: [Float] =
+        [0.5, 0.75, 1, 1.25, 1.5, 2, 3]
+    private static let key = "playbox.playerRate"
+
+    static func sanitized(_ rate: Float) -> Float {
+        guard rate.isFinite, rate > 0 else { return 1 }
+        return offeredRates.min {
+            abs($0 - rate) < abs($1 - rate)
+        } ?? 1
+    }
+
+    static func stored(
+        defaults: UserDefaults = .standard
+    ) -> Float {
+        let raw = defaults.float(forKey: key)
+        return raw == 0 ? 1 : sanitized(raw)
+    }
+
+    static func store(
+        _ rate: Float,
+        defaults: UserDefaults = .standard
+    ) {
+        defaults.set(sanitized(rate), forKey: key)
+    }
+}
+
 struct PlayerTrack: Identifiable, Equatable {
     var id: Int
     var name: String
@@ -272,7 +305,7 @@ final class PlayerController: ObservableObject {
     @Published private(set) var currentTime: Double = 0
     @Published private(set) var duration: Double = 0
     @Published private(set) var errorText: String?
-    @Published var rate: Float = 1
+    @Published var rate: Float = PlayerRateMemory.stored()
     @Published private(set) var bufferedFraction: Double = 0
     @Published var aspect: PlayerAspect = PlayerAspect.stored
     /// Set once when playback stalls >8s after the first frame,
@@ -350,6 +383,94 @@ final class PlayerController: ObservableObject {
             && (panoramaMode
                 || sourceWidth >= flatPipelineMinWidth)
     }
+
+    /// Width hint from a file name / title alone:
+    /// "8192x4096", "7680×3840", standalone 8192/
+    /// 7680, or an 8K/6K token. 0 = no hint. Pure,
+    /// unit-tested. Only ever a routing hint for
+    /// local files (see probeLocalWidth): a wrong
+    /// >=6144 hint sends the file to the VRBackend
+    /// flat renderer, which plays <=4K sources too,
+    /// while a missed hint keeps the old path.
+    static func filenameWidthHint(
+        _ names: [String]) -> Int {
+        var best = 0
+        for name in names {
+            let lower = name.lowercased()
+            if let regex = try? NSRegularExpression(
+                pattern: "(\\d{4,5})\\s*[x×]\\s*(\\d{3,5})") {
+                let range = NSRange(
+                    lower.startIndex..., in: lower)
+                for match in regex.matches(
+                    in: lower, range: range) {
+                    if let r = Range(
+                        match.range(at: 1), in: lower),
+                       let width = Int(lower[r]) {
+                        best = max(best, width)
+                    }
+                }
+            }
+            // Token hints, word-boundaried so a
+            //番号/date containing the digits does
+            // not route a 4K file to the pipeline.
+            for (token, width) in [
+                ("8192", 8192), ("7680", 7680),
+                ("8k", 7680), ("6k", 6144),
+            ] where lower.range(
+                of: "(?<![0-9a-z])\(token)(?![0-9a-z])",
+                options: .regularExpression) != nil {
+                best = max(best, width)
+            }
+        }
+        return best
+    }
+
+    /// Cheap width probe for a LOCAL file, run in
+    /// start() BEFORE any backend opens it. The
+    /// old flow let mpv decode the local 8K file
+    /// first (825MB footprint), learned the width
+    /// from poll(), then switched to VRBackend —
+    /// two VT decoders + two audio paths resident
+    /// at once, footprint 1008MB, clock frozen at
+    /// t=0, jetsam. Filename hint first (free);
+    /// otherwise AVURLAsset track naturalSize
+    /// (local container header only, no decode;
+    /// MKV usually yields no track, hence the
+    /// filename path). 0 = unknown, old flow.
+    static func probeLocalWidth(
+        url: URL, title: String) -> Int {
+        guard url.isFileURL else { return 0 }
+        let hint = filenameWidthHint(
+            [url.lastPathComponent, title])
+        if hint >= flatPipelineMinWidth { return hint }
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(
+            withMediaType: .video).first else {
+            return hint
+        }
+        let display = track.naturalSize.applying(
+            track.preferredTransform)
+        let width = Int(abs(display.width).rounded())
+        return max(hint, width)
+    }
+
+    /// Seek state machine: target of the latest
+    /// seek not yet landed by the backend, plus
+    /// the direction it came from and a deadline.
+    /// While set, poll() must not overwrite
+    /// currentTime with the backend's pre-seek
+    /// clock — slow HLS seeks (Jable) report the
+    /// old position for seconds, and the progress
+    /// bar snapping back (then forward again)
+    /// read as a frozen/black player on device.
+    /// Cleared when the backend clock reaches the
+    /// target (direction-aware, 2.5s slack for the
+    /// AV 2s seek tolerance) or the deadline
+    /// passes, so a failed seek cannot pin the
+    /// displayed time forever.
+    private var pendingSeekTarget: Double?
+    private var pendingSeekFrom: Double = 0
+    private var pendingSeekDeadline = Date.distantPast
     private var noPictureSince: Date?
     private var pictureRecoveries = 0
     private var bufferingSince: Date?
@@ -461,13 +582,21 @@ final class PlayerController: ObservableObject {
         oldIsVRPipeline: Bool,
         oldIsMPV: Bool,
         incomingIsMPV: Bool,
-        sourceWidth: Int = 0) -> Bool {
+        sourceWidth: Int = 0,
+        footprintMB: Int = 0) -> Bool {
         if incomingIsVRPipeline {
             // Flat 8K entry: outgoing kernel may hold
             // copy-back frames at footprint 2.6GB;
             // free it before the pipeline allocates.
+            // Footprint arm: width may still be
+            // unknown (network VR entry) while the
+            // outgoing kernel already holds 8K
+            // surfaces — past ~700MB there is no
+            // headroom for a second VT decoder
+            // (1008MB frozen-clock jetsam shape).
             return oldIsVRPipeline || oldIsMPV
                 || sourceWidth >= flatPipelineMinWidth
+                || footprintMB > 700
         }
         // Leaving VR into mpv is the same peak in
         // reverse: VR surfaces resident while mpv
@@ -595,6 +724,26 @@ final class PlayerController: ObservableObject {
                     .ensureAccess(for: url)
             }
         }
+        // Local width probe BEFORE activate: a
+        // >=6144 local file goes straight to
+        // VRBackend (makeBackend reads
+        // knownSourceWidth) instead of mpv/VLC
+        // decoding 8K first and switching into a
+        // second VT decoder at ~1GB footprint.
+        if url.isFileURL {
+            let probed = Self.probeLocalWidth(
+                url: url, title: title)
+            if probed > 0 {
+                knownSourceWidth = probed
+                AppLog.log(
+                    "local width probe: \(probed) "
+                    + "directVRPipeline="
+                    + "\(probed >= Self.flatPipelineMinWidth) "
+                    + "footprint="
+                    + "\(VRBackend.footprintMB())MB",
+                    category: "player")
+            }
+        }
         PlayHistory.record(url: url, title: title,
                            position: savedPosition(for: url))
         activate(resolved, startAt: savedPosition(for: url))
@@ -682,13 +831,16 @@ final class PlayerController: ObservableObject {
             let created = self.makeBackend(resolved)
             created.setAspect(self.aspect)
             created.setRate(self.rate)
+            var releasedEarly = false
             if Self.shouldReleaseOldBackendEarly(
                 incomingIsVRPipeline: created is VRBackend,
                 oldIsVRPipeline: self.backend is VRBackend,
                 oldIsMPV: self.backend is MPVBackend,
                 incomingIsMPV: resolved == .mpv,
-                sourceWidth: knownSourceWidth),
+                sourceWidth: knownSourceWidth,
+                footprintMB: VRBackend.footprintMB()),
                let old = self.backend {
+                releasedEarly = true
                 // Free the outgoing 8K decoder before
                 // the incoming pipeline allocates its
                 // own (see shouldReleaseOldBackendEarly).
@@ -711,9 +863,28 @@ final class PlayerController: ObservableObject {
             // Load after the incoming view is in the hierarchy
             // (VLC/mpv defer to didMoveToWindow otherwise and
             // would never start while hidden underneath).
-            DispatchQueue.main.async { [weak self] in
+            // Release barrier: teardown is async in
+            // mpv/VT (surfaces free on their own
+            // threads), so loading the incoming 8K
+            // pipeline in the same runloop turn
+            // still overlaps two decoders at peak
+            // footprint. Wait 0.35s after an early
+            // release before load; the switching
+            // card covers the gap.
+            let loadDelay: TimeInterval =
+                releasedEarly ? 0.35 : 0
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + loadDelay) {
+                [weak self] in
                 guard let self, self.incomingBackend === created
                 else { return }
+                if releasedEarly {
+                    AppLog.log(
+                        "kernel switch load after "
+                        + "release barrier footprint="
+                        + "\(VRBackend.footprintMB())MB",
+                        category: "player")
+                }
                 created.load(url: url, headers: self.headers,
                              startAt: startAt)
             }
@@ -883,14 +1054,28 @@ final class PlayerController: ObservableObject {
         stallHintShown = false
         stallHint = nil
         let created: PlayerBackend
+        var releasedOld = false
+        // A prepared backend is reusable only if it
+        // is the kind makeBackend would build NOW:
+        // prepare() ran before the local width
+        // probe, so a prepared mpv/VLC must not be
+        // reused for a probed >=6144 file (that
+        // reinstates decode-8K-then-switch).
+        let wantVRPipeline = Self.shouldUseVRPipeline(
+            panoramaMode: panoramaMode,
+            sourceWidth: knownSourceWidth,
+            vrPipelineFailed: vrPipelineFailed)
         if let backend, preparedKernel == kernel,
-           preparedPanoramaMode == panoramaMode {
+           preparedPanoramaMode == panoramaMode,
+           (backend is VRBackend) == wantVRPipeline {
             // Reuse the backend created by prepare() during the
             // signed-URL fetch instead of paying init again.
             // A prepared backend for the other panorama mode
             // cannot be reused: its VO/tap choice is fixed.
             created = backend
         } else {
+            releasedOld = backend != nil
+            backend?.silenceForSwitch()
             backend?.teardown()
             created = makeBackend(kernel)
         }
@@ -900,7 +1085,39 @@ final class PlayerController: ObservableObject {
         created.setAspect(aspect)
         created.setRate(rate)
         if let url {
-            created.load(url: url, headers: headers, startAt: startAt)
+            // Same release barrier as switchKernel:
+            // an outgoing 8K decoder's surfaces free
+            // asynchronously; loading the VR
+            // pipeline in the same turn overlaps
+            // both at peak footprint.
+            if releasedOld, created is VRBackend,
+               knownSourceWidth >= Self.flatPipelineMinWidth
+                || VRBackend.footprintMB() > 700 {
+                let loadHeaders = headers
+                AppLog.log(
+                    "activate load delayed for release "
+                    + "barrier footprint="
+                    + "\(VRBackend.footprintMB())MB",
+                    category: "player")
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    [weak self] in
+                    guard let self,
+                          self.backend === created
+                    else { return }
+                    AppLog.log(
+                        "activate load after release "
+                        + "barrier footprint="
+                        + "\(VRBackend.footprintMB())MB",
+                        category: "player")
+                    created.load(url: url,
+                                 headers: loadHeaders,
+                                 startAt: startAt)
+                }
+            } else {
+                created.load(url: url, headers: headers,
+                             startAt: startAt)
+            }
         }
         objectWillChange.send()
     }
@@ -916,7 +1133,22 @@ final class PlayerController: ObservableObject {
         // simulator keeps the main thread busy enough that taps
         // and XCUI snapshots time out (user: 点视频延迟数秒卡).
         let newTime = backend.currentTime
-        if abs(newTime - currentTime) >= 0.25 { currentTime = newTime }
+        if let target = pendingSeekTarget {
+            let landed = pendingSeekFrom <= target
+                ? newTime >= target - 2.5
+                : newTime <= target + 2.5
+            if landed || Date() >= pendingSeekDeadline {
+                pendingSeekTarget = nil
+                if abs(newTime - currentTime) >= 0.25 {
+                    currentTime = newTime
+                }
+            }
+            // Not landed: keep showing the seek
+            // target; the backend clock is still
+            // the pre-seek position.
+        } else if abs(newTime - currentTime) >= 0.25 {
+            currentTime = newTime
+        }
         let newDuration = backend.duration
         if abs(newDuration - duration) >= 0.25 { duration = newDuration }
         if backend.isPlaying != isPlaying { isPlaying = backend.isPlaying }
@@ -1073,6 +1305,9 @@ final class PlayerController: ObservableObject {
                 UserDefaults.standard.removeObject(
                     forKey: positionKey(for: url))
             }
+            PlayHistory.record(url: url, title: title,
+                               position: currentTime,
+                               duration: duration)
         }
     }
 
@@ -1108,22 +1343,41 @@ final class PlayerController: ObservableObject {
             // #25 sample had ended at 00:06/00:06). Restart.
             if duration > 0, currentTime >= duration - 0.5 {
                 backend.seek(to: 0)
-                currentTime = 0
+                noteSeek(to: 0)
             }
             backend.play()
         }
         poll()
     }
 
+    /// Record a seek in the state machine (see
+    /// pendingSeekTarget): displayed time moves
+    /// to the target now and poll() holds it
+    /// there until the backend lands or 8s pass.
+    /// Repeated seeks just retarget — seek(by:)
+    /// stacks off the pending target, not the
+    /// backend's stale clock.
+    private func noteSeek(to seconds: Double) {
+        pendingSeekFrom = currentTime
+        pendingSeekTarget = max(0, seconds)
+        pendingSeekDeadline =
+            Date().addingTimeInterval(8)
+        currentTime = max(0, seconds)
+    }
+
     func seek(to seconds: Double) {
         backend?.seek(to: max(0, seconds))
-        currentTime = max(0, seconds)
+        noteSeek(to: seconds)
     }
 
     func seek(by delta: Double) { seek(to: currentTime + delta) }
 
-    func setRate(_ newRate: Float) {
+    /// persist=false for the transient long-press 2x
+    /// boost: releasing restores the remembered rate,
+    /// and a kill mid-boost must not leave 2x stored.
+    func setRate(_ newRate: Float, persist: Bool = true) {
         rate = newRate
+        if persist { PlayerRateMemory.store(newRate) }
         backend?.setRate(newRate)
         incomingBackend?.setRate(newRate)
     }
@@ -1139,7 +1393,8 @@ final class PlayerController: ObservableObject {
     func stop() {
         if let url {
             PlayHistory.record(url: url, title: title,
-                               position: currentTime)
+                               position: currentTime,
+                               duration: duration)
         }
         if let url, duration > 0, currentTime > 5,
            currentTime < duration - 10 {
@@ -1166,6 +1421,7 @@ final class PlayerController: ObservableObject {
         incomingBackend = nil
         incomingKernel = nil
         pendingKernel = nil
+        pendingSeekTarget = nil
         isSwitchingKernel = false
         videoInfo = nil
         if !outgoing.isEmpty {
@@ -1342,6 +1598,20 @@ final class AVBackend: NSObject, PlayerBackend,
         // slow part); once playing, switch to minimise-stalling
         // so rebuffers are rarer. See observeValue.
         item.preferredForwardBufferDuration = 8
+        // HLS variant cap 1080p: Jable-class CDNs
+        // serve a 4K variant AVPlayer happily picks
+        // on a fast first segment, then every seek
+        // rebuffers megabytes and slow drags sit
+        // black. 1080p is the app-wide playback cap
+        // (PlaybackQuality). Scoped to .m3u8 so a
+        // local/cloud VR file through this backend
+        // (panorama tap) keeps its full resolution.
+        if url.pathExtension.lowercased() == "m3u8"
+            || url.absoluteString
+                .lowercased().contains(".m3u8") {
+            item.preferredMaximumResolution =
+                CGSize(width: 1920, height: 1080)
+        }
         self.item = item
         videoOutput = nil
         cachedTrackInfo = nil
@@ -1419,9 +1689,22 @@ final class AVBackend: NSObject, PlayerBackend,
         player?.pause()
     }
     func seek(to seconds: Double) {
+        // 2s tolerance, never zero: exact seeks on
+        // long-GOP HLS (Jable) force decode from
+        // the previous keyframe and the picture
+        // stays black through a slow drag's
+        // landing. Landing within ±2s of the
+        // target is indistinguishable in use.
+        // cancelPendingSeeks first so a rapid
+        // re-drag supersedes the in-flight seek
+        // instead of queueing behind it.
+        item?.cancelPendingSeeks()
+        let tolerance = CMTime(seconds: 2,
+                               preferredTimescale: 600)
         player?.seek(to: CMTime(seconds: seconds,
                                 preferredTimescale: 600),
-                     toleranceBefore: .zero, toleranceAfter: .zero)
+                     toleranceBefore: tolerance,
+                     toleranceAfter: tolerance)
     }
     func setRate(_ rate: Float) {
         if isPlaying || rate != 1 { player?.rate = rate }
@@ -1904,6 +2187,15 @@ final class VLCBackend: NSObject, PlayerBackend,
         }
         if let ua = headers["User-Agent"] {
             options["http-user-agent"] = ua
+        }
+        // Referer was dropped on the VLC path
+        // (only UA forwarded): Jable/html-source
+        // CDNs 403 segment requests without it,
+        // so switching to VLC black-screened a
+        // stream the system kernel played.
+        if let referer = headers["Referer"]
+            ?? headers["referer"] {
+            options["http-referrer"] = referer
         }
         media.addOptions(options)
         player.media = media

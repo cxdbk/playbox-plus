@@ -903,10 +903,10 @@ struct PlayerView: View {
                     || pinchAnchorScale != nil) { return }
                 if began {
                     boostRate = controller.rate
-                    controller.setRate(2)
+                    controller.setRate(2, persist: false)
                     PBHaptics.tap()
                 } else if let previous = boostRate {
-                    controller.setRate(previous)
+                    controller.setRate(previous, persist: false)
                     boostRate = nil
                     // Confirm the restore: the boost capsule
                     // vanishes on release, so without this the
@@ -1883,8 +1883,7 @@ struct PlayerView: View {
         return min(440, CGFloat(rows) * 44 + 24)
     }
 
-    static let rates: [Float] =
-        [0.5, 0.75, 1, 1.25, 1.5, 2, 3]
+    static let rates: [Float] = PlayerRateMemory.offeredRates
 
     /// Press-and-slide selection (v1.8.67, iOS glass
     /// style): touch down on the list, slide, the glass

@@ -624,8 +624,7 @@ struct MountedFolderDetailView: View {
     private func subtitle(_ url: URL) -> String {
         let size = Int64((try? url.resourceValues(
             forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-        let sizeText = ByteCountFormatter.string(
-            fromByteCount: size, countStyle: .file)
+        let sizeText = PBFormat.bytes(size)
         let relative = mounts.relativePath(of: url, in: folder)
         let dir = (relative as NSString)
             .deletingLastPathComponent

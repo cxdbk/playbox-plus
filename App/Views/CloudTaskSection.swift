@@ -143,7 +143,7 @@ struct CloudTaskSection: View {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(file.name).lineLimit(2)
-                    Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
+                    Text(PBFormat.bytes(file.size))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

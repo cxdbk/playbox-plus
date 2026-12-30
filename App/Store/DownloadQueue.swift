@@ -48,19 +48,15 @@ final class DownloadQueue: ObservableObject {
                 / speedBytesPerSecond
         }
         var sizeText: String {
-            let done = ByteCountFormatter.string(
-                fromByteCount: downloadedBytes, countStyle: .file)
+            let done = PBFormat.bytes(downloadedBytes)
             guard totalBytes > 0 else { return "已下载 \(done)" }
-            let total = ByteCountFormatter.string(
-                fromByteCount: totalBytes, countStyle: .file)
+            let total = PBFormat.bytes(totalBytes)
             return "\(done) / \(total)"
         }
         var speedText: String {
             guard status == .downloading else { return status.label }
             guard speedBytesPerSecond > 0 else { return "0 KB/s" }
-            return ByteCountFormatter.string(
-                fromByteCount: Int64(speedBytesPerSecond),
-                countStyle: .file) + "/s"
+            return PBFormat.bytes(Int64(speedBytesPerSecond)) + "/s"
         }
         var etaText: String {
             guard let eta = etaSeconds else {
@@ -77,6 +73,17 @@ final class DownloadQueue: ObservableObject {
     }
 
     @Published private(set) var items: [Item] = []
+    /// Progress publish coalescing: URLSession chunk
+    /// callbacks fire far faster than the eye (or the
+    /// list) needs; each report mutating @Published
+    /// items re-renders the whole 任务 tab. Reports
+    /// inside the throttle window are kept as pending
+    /// and flushed trailing-edge, so the row never
+    /// ends stale (pause/complete flush immediately
+    /// through their own status updates).
+    private var publishThrottles: [UUID: ProgressPublishThrottle] = [:]
+    private var pendingReports: [UUID: DownloadProgressInfo] = [:]
+    private var flushScheduled: Set<UUID> = []
     private var runningID: UUID?
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var controls: [UUID: DownloadControl] = [:]
@@ -112,6 +119,10 @@ final class DownloadQueue: ObservableObject {
         guard let item = items.first(where: { $0.id == id }),
               item.status == .waiting
                 || item.status == .downloading else { return }
+        if let pending = pendingReports[id] {
+            pendingReports[id] = nil
+            applyReport(id, info: pending)
+        }
         update(id) {
             $0.status = .paused
             $0.speedBytesPerSecond = 0
@@ -140,6 +151,8 @@ final class DownloadQueue: ObservableObject {
     func delete(_ id: UUID) {
         guard items.contains(where: { $0.id == id }) else { return }
         deletedIDs.insert(id)
+        pendingReports[id] = nil
+        publishThrottles[id] = nil
         items.removeAll { $0.id == id }
         controls[id]?.cancel()
         wakeWaiters()
@@ -202,6 +215,11 @@ final class DownloadQueue: ObservableObject {
     }
 
     func clearFinished() {
+        for item in items where item.status == .completed
+            || item.status == .failed {
+            pendingReports[item.id] = nil
+            publishThrottles[item.id] = nil
+        }
         items.removeAll {
             $0.status == .completed || $0.status == .failed
         }
@@ -210,6 +228,42 @@ final class DownloadQueue: ObservableObject {
     private func report(_ id: UUID, info: DownloadProgressInfo) {
         guard items.first(where: { $0.id == id })?.status
             == .downloading else { return }
+        var throttle = publishThrottles[id]
+            ?? ProgressPublishThrottle()
+        let isFinal = info.totalBytes > 0
+            && info.downloadedBytes >= info.totalBytes
+        guard throttle.shouldPublish(
+            now: Date(), isFinal: isFinal) else {
+            publishThrottles[id] = throttle
+            pendingReports[id] = info
+            scheduleFlush(id, delay: throttle.flushDelay(now: Date()))
+            return
+        }
+        publishThrottles[id] = throttle
+        pendingReports[id] = nil
+        applyReport(id, info: info)
+    }
+
+    private func scheduleFlush(_ id: UUID, delay: TimeInterval) {
+        guard !flushScheduled.contains(id) else { return }
+        flushScheduled.insert(id)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(max(delay, 0.01) * 1_000_000_000))
+            guard let self else { return }
+            self.flushScheduled.remove(id)
+            guard let pending = self.pendingReports[id]
+            else { return }
+            self.pendingReports[id] = nil
+            // Re-enter report(): the throttle window has
+            // lapsed, so this publishes (or re-queues if
+            // a fresher report just published).
+            self.report(id, info: pending)
+        }
+    }
+
+    private func applyReport(_ id: UUID,
+                             info: DownloadProgressInfo) {
         update(id) { item in
             if info.totalBytes > 0 {
                 item.totalBytes = info.totalBytes

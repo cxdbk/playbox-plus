@@ -101,6 +101,8 @@ struct POVListView: View {
                 PendingMagnet(code: $0, link: "") } },
             set: { manualLTXCode = $0?.code })) { item in
             LTXManualPageView(code: item.code) { link in
+                POVMagnet.remember(code: item.code,
+                                   link: link)
                 UIPasteboard.general.string = link
                 taskStore.pendingParseText = link
                 toast = .ok(
@@ -179,6 +181,11 @@ struct POVListView: View {
                         code: code, link: link)
                     done("")
                 }
+            } catch is CancellationError {
+                // Superseded by a newer 取链 tap
+                // (latest-wins): the newer request
+                // owns the toast/clipboard now.
+                done("")
             } catch {
                 PBHaptics.warning()
                 if POVMagnet.isGatedError(error) {
@@ -661,52 +668,294 @@ enum POVMagnet {
             enabled: true, preset: true, kind: "ltx")
     }
 
+    /// Grace window for LTX priority: magnets run
+    /// in parallel from the start, but a magnet
+    /// that arrives inside this window is held
+    /// until it expires so a slightly slower LTX
+    /// ed2k still wins. After the window a ready
+    /// magnet is delivered immediately and the
+    /// LTX page is cancelled instead of making
+    /// the user wait out its deadline.
+    static let magnetGraceSeconds: TimeInterval = 10
+
+    /// Same-code merge + success cache +
+    /// latest-wins, keyed by normalized 番号.
+    /// Repeated taps / 播放 + 复制磁链 for one
+    /// title share one fetch and reuse its link;
+    /// a tap for a different title cancels the
+    /// previous fetch outright (it used to queue
+    /// behind a 50s LTX secure-session wait and
+    /// then run its own, so the second tap took
+    /// ~100s). Superseded callers get
+    /// CancellationError and stay silent.
+    @MainActor private static var linkCache:
+        [String: String] = [:]
+    @MainActor private static var linkInFlight:
+        [String: (UUID, Task<String, Error>)] = [:]
+
     @MainActor
     static func fetchLink(code: String) async throws
         -> String {
-        let source = ltxSource()
-        let stub = SourceVideo(
-            sourceID: source.id, sourceName: source.name,
-            vodID: code, title: code, poster: "",
-            remarks: "", year: "", area: "",
-            typeName: "LTX", intro: "", lines: [],
-            sourceKind: "ltx")
-        // User-verified session first: LTX's gated
-        // session does not replay outside the web
-        // view (saved-cookie requests still read
-        // gated=true), so a user who already passed
-        // verification in-app still got the JavDB
-        // magnet fallback (v1.8.139 device report).
-        // Load the detail page in a hidden web view
-        // sharing the verification view's data store
-        // and read the complete ed2k the page itself
-        // displays. No verification is bypassed and
-        // no cookie is harvested: the page runs in
-        // the user's own verified session.
-        switch await LTXVerifiedPage.fetchEd2k(
-            base: source.apiBase, code: code) {
-        case .found(let ed2k):
-            return ed2k
-        case .gated:
-            // Do not substitute a JavDB magnet or
-            // blame verification: the caller opens
-            // the in-app LTX page for the in-page
-            // confirmation + manual copy.
-            throw gatedError(code: code)
-        case .noLink, .network:
-            break
+        let key = normalized(code)
+        let cacheKey = key.isEmpty
+            ? code.uppercased() : key
+        if let cached = linkCache[cacheKey] {
+            return cached
         }
-        let detail = try await LTXClient.detail(
-            source: source, video: stub)
-        guard let link = magnetLink(
-            from: detail, requestedCode: code)
-        else { throw notFoundError(code: code) }
-        // LTX's native ed2k is what the button
-        // copies — never swap it for a JavDB magnet.
-        // (LTXClient.detail itself only falls back
-        // to JavDB magnets when LTX withholds the
-        // native link entirely.)
-        return link
+        if let existing = linkInFlight[cacheKey] {
+            return try await existing.1.value
+        }
+        for otherKey in Array(linkInFlight.keys)
+        where otherKey != cacheKey {
+            linkInFlight[otherKey]?.1.cancel()
+            linkInFlight[otherKey] = nil
+        }
+        let token = UUID()
+        let task = Task { @MainActor in
+            try await performFetchLink(code: code)
+        }
+        linkInFlight[cacheKey] = (token, task)
+        do {
+            let link = try await task.value
+            linkCache[cacheKey] = link
+            if linkInFlight[cacheKey]?.0 == token {
+                linkInFlight[cacheKey] = nil
+            }
+            return link
+        } catch {
+            if linkInFlight[cacheKey]?.0 == token {
+                linkInFlight[cacheKey] = nil
+            }
+            throw error
+        }
+    }
+
+    /// Record a link fetched outside fetchLink
+    /// (manual LTX page copy) so the success
+    /// cache upgrades a held magnet to the ed2k
+    /// the user just copied.
+    @MainActor
+    static func remember(code: String, link: String) {
+        let key = normalized(code)
+        linkCache[key.isEmpty
+            ? code.uppercased() : key] = link
+    }
+
+    /// Best complete link from a magnetsByCode
+    /// result: ed2k before magnet, placeholders
+    /// never pass.
+    static func bestMagnetLink(
+        in episodes: [Episode]) -> String? {
+        let complete = episodes
+            .map { MagnetLinkEpisodes.rawLink($0.url) }
+            .filter {
+                MagnetLinkEpisodes
+                    .isCompleteDownloadLink($0)
+            }
+        return complete.first(where: isEd2kLink)
+            ?? complete.first
+    }
+
+    /// Parallel LTX ed2k vs magnetsByCode.
+    /// Previously LTX ran alone first (secure
+    /// session could burn the full 50s) and only
+    /// then did the magnet routes start, so a
+    /// gated LTX title took 50s + magnet time
+    /// even when a magnet was ready in seconds.
+    /// Now both start together: LTX ed2k wins
+    /// whenever it lands before delivery; a
+    /// magnet ready inside the grace window waits
+    /// for LTX until the window ends, then is
+    /// delivered and LTX is cancelled; LTX
+    /// gated/no-link/network with a magnet ready
+    /// delivers the magnet at once. Only when
+    /// both sides fail does the caller see an
+    /// error (gated keeps its manual-page route).
+    /// No verification is bypassed: LTX runs in
+    /// the user's own verified session and a
+    /// gated page still withholds its link.
+    @MainActor
+    private static func performFetchLink(
+        code: String) async throws -> String {
+        let source = ltxSource()
+        let race = FetchLinkRace(code: code)
+        return try await race.run(base: source.apiBase)
+    }
+
+    @MainActor
+    private final class FetchLinkRace {
+        private let code: String
+        private let startedAt = Date()
+        private var continuation:
+            CheckedContinuation<String, Error>?
+        private var finished = false
+        private var ltxOutcome:
+            LTXVerifiedPage.Outcome?
+        private var magnetLink: String?
+        private var magnetError: Error?
+        private var graceExpired = false
+        private var ltxTask: Task<Void, Never>?
+        private var magnetTask: Task<Void, Never>?
+        private var graceTask: Task<Void, Never>?
+
+        init(code: String) { self.code = code }
+
+        func run(base: String) async throws -> String {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation {
+                    (cont: CheckedContinuation<
+                        String, Error>) in
+                    continuation = cont
+                    if finished {
+                        cont.resume(throwing:
+                            CancellationError())
+                        return
+                    }
+                    ltxTask = Task { @MainActor in
+                        let outcome = await LTXVerifiedPage
+                            .fetchEd2k(base: base,
+                                       code: code)
+                        ltxDone(outcome)
+                    }
+                    magnetTask = Task { @MainActor in
+                        do {
+                            let episodes = try await
+                                JavDBClient
+                                    .magnetsByCode(code)
+                            magnetDone(
+                                POVMagnet.bestMagnetLink(
+                                    in: episodes))
+                        } catch {
+                            magnetFailed(error)
+                        }
+                    }
+                    graceTask = Task { @MainActor in
+                        try? await Task.sleep(
+                            nanoseconds: UInt64(
+                                POVMagnet
+                                    .magnetGraceSeconds
+                                    * 1_000_000_000))
+                        if !Task.isCancelled {
+                            graceFired()
+                        }
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor in self.cancel() }
+            }
+        }
+
+        private func ltxDone(
+            _ outcome: LTXVerifiedPage.Outcome) {
+            guard !finished else { return }
+            switch outcome {
+            case .found(let ed2k):
+                finish(.success(ed2k),
+                       winner: "ltx-ed2k",
+                       cancelMagnet: false)
+            case .cancelled:
+                finish(.failure(CancellationError()),
+                       winner: "cancelled")
+            case .gated, .noLink, .network:
+                ltxOutcome = outcome
+                if let magnetLink {
+                    finish(.success(magnetLink),
+                           winner: "magnet-after-ltx")
+                } else if magnetError != nil {
+                    finishFailure()
+                }
+            }
+        }
+
+        private func magnetDone(_ link: String?) {
+            guard !finished else { return }
+            guard let link else {
+                magnetFailed(POVMagnet
+                    .notFoundError(code: code))
+                return
+            }
+            magnetLink = link
+            if ltxOutcome != nil {
+                finish(.success(link),
+                       winner: "magnet-after-ltx")
+            } else if graceExpired {
+                finish(.success(link),
+                       winner: "magnet-grace")
+            }
+            // Inside the grace window: hold the
+            // magnet so a late LTX ed2k still wins.
+        }
+
+        private func magnetFailed(_ error: Error) {
+            guard !finished else { return }
+            if error is CancellationError {
+                finish(.failure(error),
+                       winner: "cancelled")
+                return
+            }
+            magnetError = error
+            if ltxOutcome != nil {
+                finishFailure()
+            }
+            // LTX still running: it may yet deliver
+            // the ed2k before its 15s deadline.
+        }
+
+        private func graceFired() {
+            guard !finished else { return }
+            graceExpired = true
+            if let magnetLink {
+                finish(.success(magnetLink),
+                       winner: "magnet-grace")
+            }
+        }
+
+        private func cancel() {
+            finish(.failure(CancellationError()),
+                   winner: "cancelled")
+        }
+
+        private func finishFailure() {
+            if case .gated? = ltxOutcome {
+                finish(.failure(POVMagnet
+                        .gatedError(code: code)),
+                       winner: "gated")
+            } else if let magnetError {
+                finish(.failure(magnetError),
+                       winner: "failed")
+            } else {
+                finish(.failure(POVMagnet
+                        .notFoundError(code: code)),
+                       winner: "failed")
+            }
+        }
+
+        private func finish(
+            _ result: Result<String, Error>,
+            winner: String,
+            cancelMagnet: Bool = true) {
+            guard !finished else { return }
+            finished = true
+            ltxTask?.cancel()
+            graceTask?.cancel()
+            if cancelMagnet {
+                magnetTask?.cancel()
+            }
+            // LTX won: the magnet branch is left to
+            // finish in the background and populate
+            // the magnetsByCode cache instead of
+            // cancelling a race another same-code
+            // caller may have merged into.
+            let waited = Int(Date()
+                .timeIntervalSince(startedAt) * 1000)
+            AppLog.log(
+                "pov fetch code=\(code) "
+                + "winner=\(winner) waited=\(waited)ms",
+                category: "sources")
+            let cont = continuation
+            continuation = nil
+            cont?.resume(with: result)
+        }
     }
 
     /// Injected at document end. Buttons reuse the
@@ -1206,8 +1455,20 @@ final class LTXVerifiedPage: NSObject,
     /// tap after the session establishes takes
     /// the proven ~3s intercept path. Single
     /// user-requested title only, capped taps.
-    nonisolated static let reclickInterval: TimeInterval = 6
-    nonisolated static let maxCopyClicks = 8
+    /// Bounds (fix B): the old 50s window / 8 taps
+    /// made a gated title burn ~51s before the
+    /// magnet routes even started. Successes land
+    /// by ~3s, so the page now gets 15s total and
+    /// 3 taps (~3s early, ~7s, ~11s); a secure
+    /// hint still showing at 12s is judged gated
+    /// and handed to the manual page / magnet
+    /// instead of polling to the deadline.
+    nonisolated static let reclickInterval: TimeInterval = 4
+    nonisolated static let maxCopyClicks = 3
+    nonisolated static let deadlineSeconds: TimeInterval = 15
+    nonisolated static let secureGatedSeconds: TimeInterval = 12
+    private var lastSecureHint = false
+    private var lastGated = false
     private var scanLoopStarted = false
     private var lastScanLogKey = ""
     private var scrolledForLazyRender = false
@@ -1293,6 +1554,9 @@ final class LTXVerifiedPage: NSObject,
         case gated
         case noLink
         case network
+        /// Superseded by a newer 取链 (latest-wins
+        /// queue) or delivered via magnet grace.
+        case cancelled
     }
 
     /// Whole-link scan: innerHTML (SSR blob),
@@ -1697,15 +1961,23 @@ final class LTXVerifiedPage: NSObject,
         return nil
     }
 
-    /// Fetches are serialized: the 2026-12-29 log
-    /// shows a second 取链 starting while the first
-    /// was still tapping/reloading (MIDA-161 loaded
-    /// twice, clicks interleaved) — two hidden pages
-    /// share one LTX 安全会话 and each reload/tap
-    /// invalidates the other's handshake. Queue
-    /// behind the previous fetch instead; each is
-    /// bounded by its own 60s timeout.
-    private static var fetchTail: Task<Outcome, Never>?
+    /// Latest-wins queue: two hidden pages share
+    /// one LTX 安全会话 and interleaved taps
+    /// invalidate each other's handshake, so only
+    /// one page runs at a time — but the old
+    /// serial queue made a second tap wait out
+    /// the first title's full window before even
+    /// starting. Now a fetch for a different
+    /// 番号 cancels the previous page outright
+    /// (teardown is enqueued on the main actor
+    /// before the new page loads, so sessions
+    /// never interleave), a fetch for the same
+    /// 番号 merges into the in-flight one, and a
+    /// found ed2k is cached for the session.
+    private static var activeFetch:
+        (key: String, token: UUID,
+         task: Task<Outcome, Never>)?
+    private static var foundCache: [String: String] = [:]
 
     static func fetchEd2k(base: String, code: String)
         async -> Outcome {
@@ -1714,87 +1986,133 @@ final class LTXVerifiedPage: NSObject,
         guard let url = URL(
             string: trimmed + "/movie/" + code)
         else { return .network }
-        let previous = fetchTail
+        let key = trimmed + "|"
+            + POVMagnet.normalized(code)
+        if let cached = foundCache[key] {
+            return .found(cached)
+        }
+        if let active = activeFetch, active.key == key {
+            return await awaitFetch(active.task)
+        }
+        if let active = activeFetch {
+            active.task.cancel()
+            activeFetch = nil
+        }
+        let token = UUID()
         let task = Task { @MainActor in
-            if let previous {
-                _ = await previous.value
+            if Task.isCancelled {
+                return Outcome.cancelled
             }
             let page = LTXVerifiedPage()
             return await page.load(url: url)
         }
-        fetchTail = task
-        return await task.value
+        activeFetch = (key, token, task)
+        let outcome = await awaitFetch(task)
+        if activeFetch?.token == token {
+            activeFetch = nil
+        }
+        if case .found(let ed2k) = outcome {
+            foundCache[key] = ed2k
+        }
+        return outcome
+    }
+
+    /// Awaiting an unstructured task ignores the
+    /// caller's cancellation; forward it so a
+    /// superseded/grace-delivered fetch tears its
+    /// page down now instead of at the deadline.
+    private static func awaitFetch(
+        _ task: Task<Outcome, Never>) async -> Outcome {
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func load(url: URL) async -> Outcome {
-        await withCheckedContinuation { cont in
-            continuation = cont
-            startedAt = Date()
-            host = url.host ?? ""
-            let config = WKWebViewConfiguration()
-            config.websiteDataStore = .default()
-            config.processPool = Self.processPool
-            config.userContentController.add(
-                self, name: "pbLTXCopy")
-            config.userContentController.addUserScript(
-                WKUserScript(
-                    source: Self.copyHookScript,
-                    injectionTime: .atDocumentStart,
-                    forMainFrameOnly: false))
-            config.userContentController.addUserScript(
-                WKUserScript(
-                    source: Self.earlyClickScript,
-                    injectionTime: .atDocumentStart,
-                    forMainFrameOnly: true))
-            let view = WKWebView(
-                frame: CGRect(x: 0, y: 0,
-                              width: 390, height: 844),
-                configuration: config)
-            view.customUserAgent =
-                SiteCookieStore.browserUA
-            view.navigationDelegate = self
-            webView = view
-            // Attach to the key window (invisible,
-            // non-interactive): a WKWebView outside
-            // any window throttles JS and LTX's
-            // in-page check never runs, so the link
-            // stayed withheld even after the user
-            // verified in 源管理 (2026-12-28).
-            view.alpha = 0.01
-            view.isUserInteractionEnabled = false
-            if let window = UIApplication.shared
-                .connectedScenes
-                .compactMap({ $0 as? UIWindowScene })
-                .flatMap(\.windows)
-                .first(where: \.isKeyWindow) {
-                window.insertSubview(view, at: 0)
-            }
-            timeout = Task { [weak self] in
-                try? await Task.sleep(
-                    nanoseconds: 60_000_000_000)
-                self?.finish(.network,
-                             reason: "timeout")
-            }
-            AppLog.log(
-                "LTX verified page loading "
-                + "\(url.host ?? "?")\(url.path)",
-                category: "sources")
-            // Same session everywhere: seed the
-            // Keychain-saved verification/login
-            // cookies into the shared store first.
-            Task { @MainActor [weak self] in
-                if let host = url.host {
-                    await SiteCookieStore
-                        .seedWebViewStore(host: host)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                continuation = cont
+                startedAt = Date()
+                host = url.host ?? ""
+                let config = WKWebViewConfiguration()
+                config.websiteDataStore = .default()
+                config.processPool = Self.processPool
+                config.userContentController.add(
+                    self, name: "pbLTXCopy")
+                config.userContentController.addUserScript(
+                    WKUserScript(
+                        source: Self.copyHookScript,
+                        injectionTime: .atDocumentStart,
+                        forMainFrameOnly: false))
+                config.userContentController.addUserScript(
+                    WKUserScript(
+                        source: Self.earlyClickScript,
+                        injectionTime: .atDocumentStart,
+                        forMainFrameOnly: true))
+                let view = WKWebView(
+                    frame: CGRect(x: 0, y: 0,
+                                  width: 390, height: 844),
+                    configuration: config)
+                view.customUserAgent =
+                    SiteCookieStore.browserUA
+                view.navigationDelegate = self
+                webView = view
+                // Attach to the key window (invisible,
+                // non-interactive): a WKWebView outside
+                // any window throttles JS and LTX's
+                // in-page check never runs, so the link
+                // stayed withheld even after the user
+                // verified in 源管理 (2026-12-28).
+                view.alpha = 0.01
+                view.isUserInteractionEnabled = false
+                if let window = UIApplication.shared
+                    .connectedScenes
+                    .compactMap({ $0 as? UIWindowScene })
+                    .flatMap(\.windows)
+                    .first(where: \.isKeyWindow) {
+                    window.insertSubview(view, at: 0)
                 }
-                guard let self,
-                      self.continuation != nil
-                else { return }
+                timeout = Task { [weak self] in
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(
+                            Self.deadlineSeconds
+                            * 1_000_000_000))
+                    guard let self,
+                          !Task.isCancelled else { return }
+                    self.finish(
+                        self.lastSecureHint || self.lastGated
+                            ? .gated : .network,
+                        reason: self.lastSecureHint
+                            ? "secure-session" : "timeout")
+                }
                 AppLog.log(
-                    "LTX seed done t="
-                    + "\(Int(Date().timeIntervalSince(self.startedAt) * 1000))ms",
+                    "LTX verified page loading "
+                    + "\(url.host ?? "?")\(url.path)",
                     category: "sources")
-                view.load(URLRequest(url: url))
+                // Same session everywhere: seed the
+                // Keychain-saved verification/login
+                // cookies into the shared store first.
+                Task { @MainActor [weak self] in
+                    if let host = url.host {
+                        await SiteCookieStore
+                            .seedWebViewStore(host: host)
+                    }
+                    guard let self,
+                          self.continuation != nil
+                    else { return }
+                    AppLog.log(
+                        "LTX seed done t="
+                        + "\(Int(Date().timeIntervalSince(self.startedAt) * 1000))ms",
+                        category: "sources")
+                    view.load(URLRequest(url: url))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.finish(.cancelled,
+                            reason: "superseded")
             }
         }
     }
@@ -1916,20 +2234,21 @@ final class LTXVerifiedPage: NSObject,
             let gated = dict["gated"] as? Bool ?? false
             let secureHint =
                 dict["secureHint"] as? Bool ?? false
+            self.lastGated = gated
+            self.lastSecureHint = secureHint
             let hasCopyButton =
                 dict["hasCopyButton"] as? Bool ?? false
             // Link is requested on copy tap, not in
             // DOM: tap LTX's own button and let the
             // hook forward the result. secureHint
             // NEVER reloads and never blocks a tap
-            // (see reclickInterval): it is logged
-            // for diagnosis only. The in-page
+            // (see reclickInterval). The in-page
             // watcher normally taps first (~3s,
             // the 1.8.214 success path) and sets
             // clickedCopy via its diag message;
             // native then re-taps every
             // reclickInterval until the intercept
-            // lands or the tap cap / 50s bound hits.
+            // lands or the tap cap / bounds hit.
             let elapsed = Date()
                 .timeIntervalSince(self.startedAt)
             let sinceClick = Date()
@@ -1966,16 +2285,27 @@ final class LTXVerifiedPage: NSObject,
                 self.finish(.gated, reason: "gated")
                 return
             }
+            // Secure-session hint still showing at
+            // 12s: the handshake is not landing for
+            // this title. Judge gated now (manual
+            // page / parallel magnet takes over)
+            // instead of polling to the deadline —
+            // the old code waited the full 50s here.
+            if secureHint,
+               elapsed >= Self.secureGatedSeconds {
+                self.finish(.gated,
+                            reason: "secure-session")
+                return
+            }
             // No copy button rendered at all (device
             // 2026-12-30 WAAA-669: ed2kCount=0, data
-            // arrived in 1.6s, then 50s of polling a
-            // page with nothing to tap): this title
+            // arrived in 1.6s, then polling a page
+            // with nothing to tap): this title
             // carries no ed2k resource on LTX. Fail
-            // at 15s so the caller falls through to
-            // the magnet/detail path instead of
-            // burning 50s. Scroll once at ~3s first
-            // in case the resource block lazy-renders
-            // on intersection in the hidden webview.
+            // at the deadline so the parallel magnet
+            // path delivers instead. Scroll once at
+            // ~3s first in case the resource block
+            // lazy-renders on intersection.
             if !hasCopyButton, !gated,
                self.copyClickCount == 0 {
                 if elapsed >= 3,
@@ -1986,7 +2316,7 @@ final class LTXVerifiedPage: NSObject,
                         + "document.body ? "
                         + "document.body.scrollHeight : 0)")
                 }
-                if elapsed >= 15 {
+                if elapsed >= Self.deadlineSeconds {
                     self.finish(.noLink,
                                 reason: "no-copy-button")
                     return
@@ -1994,9 +2324,10 @@ final class LTXVerifiedPage: NSObject,
             }
             // Full window for the intercept: taps
             // continue behind a persistent hint
-            // until 50s, then hand over to the
-            // manual page (.gated) as before.
-            if elapsed >= 50 {
+            // until the 15s deadline, then hand
+            // over to the manual page (.gated) /
+            // parallel magnet as before.
+            if elapsed >= Self.deadlineSeconds {
                 self.finish(
                     gated || secureHint
                         ? .gated : .noLink,
@@ -2017,7 +2348,7 @@ final class LTXVerifiedPage: NSObject,
                 try? await Task.sleep(
                     nanoseconds: clicked
                         ? 1_200_000_000
-                        : (elapsed < 15
+                        : (elapsed < Self.deadlineSeconds
                             ? 400_000_000
                             : 1_000_000_000))
                 guard let self,

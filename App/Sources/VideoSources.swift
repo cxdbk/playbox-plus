@@ -2270,17 +2270,67 @@ enum JableClient {
         streamCache[page] = (url, now)
     }
 
+    /// Drop any cached stream for a page. Called
+    /// when a resolve fails so a stale/expired
+    /// entry can never be served again — the
+    /// next tap re-resolves from the network.
+    static func invalidateStream(page: String) {
+        streamCacheLock.lock()
+        defer { streamCacheLock.unlock() }
+        streamCache.removeValue(forKey: page)
+    }
+
+    /// In-flight resolves by page, so the detail
+    /// prefetch and a play tap (or double taps)
+    /// share ONE race instead of firing parallel
+    /// duplicate fetches at a bot-walled host —
+    /// duplicates both slowed the winner and
+    /// raised the 403 rate. Guarded by
+    /// streamCacheLock; the creator removes its
+    /// entry (token-matched), joiners only await.
+    private static var inFlightStreams:
+        [String: (id: UUID, task: Task<URL, Error>)] = [:]
+
     /// Detail page -> HLS stream, racing apex/www
     /// variants of the page host in parallel
     /// (single attempt, 8s) and caching the winner.
-    /// Falls back to the generic HTML resolver
-    /// (player-iframe patterns) when the race finds
-    /// no hlsUrl.
+    /// Concurrent callers for the same page join
+    /// the one in-flight resolve (prefetch + play
+    /// tap); a failure invalidates any cached
+    /// entry so the next tap re-resolves fresh.
     static func resolveStream(
         page: String) async throws -> URL {
         if let cached = cachedStream(page: page) {
             return cached
         }
+        streamCacheLock.lock()
+        if let inFlight = inFlightStreams[page] {
+            streamCacheLock.unlock()
+            return try await inFlight.task.value
+        }
+        let id = UUID()
+        let task = Task<URL, Error> {
+            try await resolveStreamUncached(page: page)
+        }
+        inFlightStreams[page] = (id, task)
+        streamCacheLock.unlock()
+        defer {
+            streamCacheLock.lock()
+            if inFlightStreams[page]?.id == id {
+                inFlightStreams.removeValue(forKey: page)
+            }
+            streamCacheLock.unlock()
+        }
+        do {
+            return try await task.value
+        } catch {
+            invalidateStream(page: page)
+            throw error
+        }
+    }
+
+    private static func resolveStreamUncached(
+        page: String) async throws -> URL {
         guard let pageURL = URL(string: page),
               let host = pageURL.host
         else {
@@ -2302,9 +2352,15 @@ enum JableClient {
         let bases = hosts.compactMap {
             URL(string: "https://\($0)")
         }
-        let raced: (URL, String)? =
-            await withTaskGroup(
-            of: (URL, String)?.self
+        // Race result also carries the first page
+        // HTML that arrived without a stream, so
+        // the iframe fallback below reuses it
+        // instead of refetching.
+        typealias RaceHit = (stream: URL?,
+                             html: String?,
+                             base: URL)
+        let raced: RaceHit? = await withTaskGroup(
+            of: RaceHit?.self
         ) { group in
             for base in bases {
                 group.addTask {
@@ -2318,31 +2374,76 @@ enum JableClient {
                                       .absoluteString
                                       + "/",
                                   attempts: 1,
-                                  timeout: 8),
-                          let stream = HTMLSourceClient
-                              .extractStream(
-                                  html: html, base: url)
+                                  timeout: 8)
                     else { return nil }
-                    return (stream, base.host ?? host)
+                    return (HTMLSourceClient
+                                .extractStream(
+                                    html: html,
+                                    base: url),
+                            html, base)
                 }
             }
+            var pageOnly: RaceHit?
             while let result = await group.next() {
-                if let result {
+                guard let result else { continue }
+                if result.stream != nil {
                     group.cancelAll()
                     return result
                 }
+                if pageOnly == nil { pageOnly = result }
             }
-            return nil
+            return pageOnly
         }
-        if let raced {
-            workingHost = raced.1
-            storeStream(raced.0, page: page)
-            return raced.0
+        if let stream = raced?.stream {
+            workingHost = raced?.base.host ?? host
+            storeStream(stream, page: page)
+            return stream
         }
-        let stream = try await HTMLSourceClient
-            .resolveStream(page: page)
-        storeStream(stream, page: page)
-        return stream
+        // Race found no hlsUrl. Bounded iframe
+        // fallback on the HTML already fetched
+        // (single attempt, 8s) — NOT the generic
+        // HTMLSourceClient.resolveStream, whose
+        // fetchText defaults (4 attempts x 15s,
+        // twice with the iframe) turned a dead
+        // race into a ~2min spinner. Worst case
+        // here is now ~8s race + ~8s iframe.
+        if let html = raced?.html,
+           let base = raced?.base,
+           let iframe = HTMLSourceClient.firstMatch(
+               "<iframe[^>]*src=[\"']([^\"']+)[\"']",
+               in: html) {
+            let normalized = iframe.hasPrefix("//")
+                ? "https:" + iframe : iframe
+            if let iframeURL = URL(
+                string: normalized, relativeTo: base)?
+                .absoluteURL,
+               let playerHTML = try? await
+                   SourceClients.fetchText(
+                       iframeURL,
+                       referer: page,
+                       attempts: 1, timeout: 8),
+               let stream = HTMLSourceClient
+                   .extractStream(html: playerHTML,
+                                  base: iframeURL) {
+                workingHost = base.host ?? host
+                storeStream(stream, page: page)
+                return stream
+            }
+        }
+        if raced?.html != nil {
+            throw NSError(
+                domain: "Jable", code: -2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "Jable 详情页没找到播放地址"
+                    + "（可能需登录/过验证）"])
+        }
+        throw NSError(
+            domain: "Jable", code: 403,
+            userInfo: [NSLocalizedDescriptionKey:
+                "Jable 被拦截（双域名并行仍失败）："
+                + "请到源管理对 Jable 点「过验证」"
+                + "保存 cookie 后重试，或换一个节点"
+                + "再试。"])
     }
 
     /// Warm the stream cache from the detail page

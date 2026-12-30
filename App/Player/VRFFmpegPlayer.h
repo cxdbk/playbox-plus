@@ -110,6 +110,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) long long resyncCount;
 @property (nonatomic, readonly, nullable)
     NSString *lastResyncEvent;
+/// Clock-freeze circuit-breaker events (node
+/// restart / wall-clock fallback). VRBackend
+/// drains these into AppLog like resync events;
+/// [PBVR] NSLog alone never reaches the export.
+@property (nonatomic, readonly) long long clockFreezeCount;
+@property (nonatomic, readonly, nullable)
+    NSString *lastClockFreezeEvent;
 /// Audio-clock rate correction (1.0 = none, floor
 /// 0.94): when stable frame-dropping decode still
 /// trails the audio clock by >~0.3s, the audio
@@ -405,6 +412,36 @@ NS_ASSUME_NONNULL_BEGIN
 /// keyframe and re-froze the picture). The
 /// 2-frame queue cap still bounds memory.
 + (double)decodeAheadToleranceWithAheadMode:(BOOL)aheadMode;
+/// Clock-freeze circuit breaker verdict:
+/// 0 = none, 1 = restart node/engine,
+/// 2 = wall-clock fallback (rebased at the
+/// frozen PTS). Not holding: frozen >=1.5s
+/// restarts, >=3s falls back (the old >5s
+/// fallback left a t=0-frozen clock pacing
+/// decode to a halt at ~1GB footprint until
+/// jetsam). Holding (prebuffer gate): the
+/// freeze is intentional while the cushion
+/// builds, so only break when demux is
+/// already >1.5s past the clock — content is
+/// available yet no cushion formed, i.e. the
+/// audio path is dead, not the network —
+/// sustained >=4s. Network starvation
+/// (demux not ahead) never breaks.
++ (int)clockFreezeActionWithFrozenSeconds:(double)frozen
+                                  holding:(BOOL)holding
+                               demuxAhead:(double)demuxAhead
+                            hasAudioClock:(BOOL)hasAudioClock
+                                  playing:(BOOL)playing;
+/// Forward-seek frame discard: after a forward
+/// seek the demux lands on an earlier keyframe;
+/// decoded frames before the target are decode-
+/// and-discard (reference chain intact) instead
+/// of being shown as fast-forward old content
+/// while audio already sits at the target.
+/// 80ms tolerance keeps the frame straddling
+/// the target. target <= 0 = no discard armed.
++ (BOOL)shouldDiscardPreSeekFrameWithPTS:(double)pts
+                                  target:(double)target;
 /// Latest frame due at the audio clock (NV12, IOSurface when
 /// hardware decoded). Main thread, non-blocking.
 - (nullable CVPixelBufferRef)nextPanoramaFrame CF_RETURNS_RETAINED;

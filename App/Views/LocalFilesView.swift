@@ -190,7 +190,7 @@ struct LocalFilesView<Route: Hashable>: View {
             .accessibilityIdentifier("local-delete-confirm")
             Button("取消", role: .cancel) { deleteTargets = [] }
         } message: {
-            Text("将删除：\(deleteTargets.map(\.lastPathComponent).joined(separator: "、"))，释放 \(ByteCountFormatter.string(fromByteCount: totalSize(deleteTargets), countStyle: .file))。云盘里的文件不受影响。")
+            Text("将删除：\(deleteTargets.map(\.lastPathComponent).joined(separator: "、"))，释放 \(PBFormat.bytes(totalSize(deleteTargets)))。云盘里的文件不受影响。")
         }
         }
     }
@@ -471,7 +471,7 @@ struct LocalFilesView<Route: Hashable>: View {
         if selecting, selected.isEmpty { selecting = false }
         reload()
         PBHaptics.success()
-        toast = .ok("已删除 \(targets.count) 个文件，释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))")
+        toast = .ok("已删除 \(targets.count) 个文件，释放 \(PBFormat.bytes(freed))")
     }
 
     private func reload() {
@@ -488,8 +488,7 @@ struct LocalFilesView<Route: Hashable>: View {
     }
 
     private func fileSizeText(_ url: URL) -> String {
-        ByteCountFormatter.string(fromByteCount: totalSize([url]),
-                                  countStyle: .file)
+        PBFormat.bytes(totalSize([url]))
     }
 
     private func seedMockFiles() {

@@ -611,14 +611,14 @@ def test_source_regressions():
     auto = pov.split("struct LTXManualPageView")[0]
     check("LTX no secureHint reload, reclick policy",
           "webView.reload()" not in auto
-          and "reclickInterval: TimeInterval = 6" in pov
-          and "maxCopyClicks = 8" in pov)
+          and "reclickInterval: TimeInterval = 4" in pov
+          and "maxCopyClicks = 3" in pov)
     src_view = (root / "App/Views/SourcesView.swift").read_text()
     check("JavDB detail play button always visible",
           "source-play-magnet" in src_view
           and "isMagnetPlaySource" in src_view
           and "pbProminent" in src_view
-          and "magnetsByCode(code)" in src_view)
+          and "MagnetFetchPriority" in src_view)
     sources = (root / "App/Sources/VideoSources.swift").read_text()
     check("deleted-source tombstones",
           "pb-deleted-sources-v1" in sources
@@ -838,9 +838,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.242 (256)",
-          'MARKETING_VERSION: "1.8.242"' in project
-          and 'CURRENT_PROJECT_VERSION: "256"' in project)
+    check("version 1.8.245 (258)",
+          'MARKETING_VERSION: "1.8.245"' in project
+          and 'CURRENT_PROJECT_VERSION: "259"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

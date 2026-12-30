@@ -695,8 +695,7 @@ struct GuangYaDriveView: View {
 
     private func subtitle(_ file: GuangYaClient.CloudFile) -> String {
         if file.isDir { return "文件夹" }
-        var parts = [ByteCountFormatter.string(
-            fromByteCount: file.size, countStyle: .file)]
+        var parts = [PBFormat.bytes(file.size)]
         if let duration = file.durationSeconds, duration > 0 {
             parts.append(String(format: "%d:%02d",
                                 duration / 60, duration % 60))
@@ -1247,9 +1246,19 @@ struct CoverImage<Placeholder: View>: View {
                 image = cached
                 return
             }
-            let loaded = await Self.load(url)
+            // Shared gate: merge identical in-flight
+            // covers, cap concurrency across grids, and
+            // don't retry a just-failed cover on every
+            // scroll pass (CoverLoadGate).
+            let loaded = await CoverLoadGate.shared.load(
+                key: "gy|" + url.absoluteString
+            ) {
+                await Self.load(url)
+            }
             if let loaded {
-                Self.cache.setObject(loaded, forKey: url as NSURL)
+                Self.cache.setObject(
+                    loaded, forKey: url as NSURL,
+                    cost: CoverLoadGate.cost(of: loaded))
                 image = loaded
             }
         }
@@ -1280,6 +1289,8 @@ enum CoverImageCache {
     static let shared: NSCache<NSURL, UIImage> = {
         let cache = NSCache<NSURL, UIImage>()
         cache.countLimit = 300
+        // 360px thumbnails: bound decoded memory too.
+        cache.totalCostLimit = 32 * 1024 * 1024
         return cache
     }()
 }

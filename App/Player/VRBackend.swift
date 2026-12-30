@@ -13,8 +13,12 @@ import UIKit
 ///
 /// Sustained-decode monitor: two consecutive 5s
 /// windows decoding below 60% of the expected rate
-/// (min(source, tier)) WITH sync lag > 1.6s auto-
-/// downgrade one width tier (cap 4096, then 3072).
+/// (min(source, tier)) WITH sync lag > 1.6s — or
+/// below 35% regardless of lag (decoded collapse;
+/// lag reads small when the clock froze with the
+/// picture) — auto-downgrade one width tier (cap
+/// 4096, then 3072). A first window already past
+/// 850MB footprint caps 4096 immediately.
 /// Decoded ~28/s at tier30 on a 59.94 source with
 /// 0.5-0.8s lag is stable降帧 success (skip_nonref
 /// + clock correction), not a downgrade trigger:
@@ -27,16 +31,36 @@ import UIKit
 /// bound. Pure, unit-tested.
 struct VRDecodeWindowMonitor {
     private(set) var strikes = 0
+    private(set) var windowsSeen = 0
     mutating func record(decodedFPS: Double,
                          sourceFPS: Double,
                          tier: Int,
-                         syncLag: Double) -> Bool {
+                         syncLag: Double,
+                         footprintMB: Int = 0) -> Bool {
         let expected = min(
             sourceFPS > 0 ? sourceFPS : Double(tier),
             tier > 0 ? Double(tier) : sourceFPS)
         guard expected > 0 else { return false }
-        if decodedFPS < expected * 0.60,
-           syncLag > 1.6 {
+        let firstWindow = windowsSeen == 0
+        windowsSeen += 1
+        // First window already past 850MB: the
+        // pipeline started beside a resident 8K
+        // decoder (1008MB frozen-clock jetsam).
+        // Cap 4096 immediately instead of waiting
+        // two collapse windows at peak footprint;
+        // applyAutoDowngrade's first step is 4096.
+        if firstWindow, footprintMB > 850 {
+            return true
+        }
+        // Decoded collapse strikes regardless of
+        // syncLag: below 35% of tier the picture
+        // is effectively frozen, and lag can read
+        // small precisely because the audio clock
+        // froze with it (t=0 shape) — requiring
+        // lag > 1.6 there never downgrades.
+        if decodedFPS < expected * 0.35
+            || (decodedFPS < expected * 0.60
+                && syncLag > 1.6) {
             strikes += 1
         } else {
             strikes = 0
@@ -67,6 +91,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     private var didLoad = false
     private var decodeMonitor = VRDecodeWindowMonitor()
     private var seenResyncCount: Int64 = 0
+    private var seenClockFreezeCount: Int64 = 0
 
     private var memoryObserver: NSObjectProtocol?
     init() {
@@ -217,6 +242,21 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 + "footprint=\(Self.footprintMB())MB",
                 category: "player", level: .warning)
         }
+        // Clock-freeze circuit breaker events
+        // (restart / wall-clock fallback) likewise
+        // only exist as [PBVR] NSLog inside the
+        // pipeline; drain them so the exported
+        // log shows the freeze and the breaker.
+        let freezes = player.clockFreezeCount
+        if freezes != seenClockFreezeCount {
+            seenClockFreezeCount = freezes
+            AppLog.log(
+                (player.lastClockFreezeEvent
+                    ?? "VR clock freeze event")
+                + " freezes=\(freezes) "
+                + "footprint=\(Self.footprintMB())MB",
+                category: "player", level: .warning)
+        }
         let frame = player.nextPanoramaFrame()
         if let frame, !loggedFirstFrame {
             loggedFirstFrame = true
@@ -300,17 +340,21 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 category: "player")
             lastFrameLogAt = now
             lastDecoded = decoded
+            let footprint = Self.footprintMB()
             if decodeMonitor.record(
                 decodedFPS: decodedFPS,
                 sourceFPS: player.frameRate,
                 tier: Int(player.presentFPS),
-                syncLag: syncLag) {
+                syncLag: syncLag,
+                footprintMB: footprint) {
                 let cap = player.applyAutoDowngrade()
                 AppLog.log(
-                    "VR auto downgrade: two windows "
-                    + "decoded below tier with lag, "
+                    "VR auto downgrade: decoded="
+                    + "\(Int(decodedFPS))/s "
+                    + "syncLag="
+                    + "\(String(format: "%.2f", syncLag))s "
                     + "cap=\(cap) "
-                    + "footprint=\(Self.footprintMB())MB",
+                    + "footprint=\(footprint)MB",
                     category: "player", level: .warning)
             }
         }

@@ -507,15 +507,14 @@ struct TaskDetailView: View {
 
     private static func rateText(_ bytesPerSecond: Int64) -> String {
         if bytesPerSecond <= 0 { return "0 KB/s" }
-        let value = ByteCountFormatter.string(fromByteCount: bytesPerSecond, countStyle: .file)
+        let value = PBFormat.bytes(bytesPerSecond)
         return "\(value)/s"
     }
 
     private func fileProgressText(_ file: TaskFile) -> String {
-        let total = ByteCountFormatter.string(fromByteCount: file.length, countStyle: .file)
+        let total = PBFormat.bytes(file.length)
         guard file.downloadedBytes > 0, file.length > 0 else { return total }
-        let done = ByteCountFormatter.string(
-            fromByteCount: file.downloadedBytes, countStyle: .file)
+        let done = PBFormat.bytes(file.downloadedBytes)
         let percent = Int(Double(file.downloadedBytes) / Double(file.length) * 100)
         return "\(done) / \(total)（\(percent)%）"
     }

@@ -9,7 +9,9 @@ struct MeView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @ObservedObject private var guangya = GuangYaClient.shared
     @ObservedObject private var pan115 = Pan115Client.shared
-    @State private var downloadsBytes: Int64 = 0
+    /// nil while the background size walk runs.
+    @State private var downloadsBytes: Int64?
+    @State private var downloadsSizeGeneration = 0
     @State private var confirmingClearFiles = false
     @State private var confirmingClearCompleted = false
     @State private var vpnMode: VPNCompatMode = VPNCompatMode.stored
@@ -210,8 +212,8 @@ struct MeView: View {
 
                 meSection(id: "storage", title: "存储与清理",
                           rowCount: 5) {
-                    LabeledContent("下载占用", value: ByteCountFormatter.string(
-                        fromByteCount: downloadsBytes, countStyle: .file))
+                    LabeledContent("下载占用", value: downloadsBytes
+                        .map(PBFormat.bytes) ?? "计算中…")
                     LabeledContent("任务数", value: "\(store.tasks.count)")
                     NavigationLink(value: MeRoute.localFiles) {
                         Text("本地文件")
@@ -357,7 +359,7 @@ struct MeView: View {
                     Self.didResetExpandedForUITest = true
                     expandedSectionsRaw = ""
                 }
-                downloadsBytes = store.downloadsSize()
+                refreshDownloadsBytes()
                 vpnMode = VPNCompatMode.stored
                 uploadLimit = UploadLimitMode.stored
                 networkEnv = NetworkEnvironment.current()
@@ -378,12 +380,31 @@ struct MeView: View {
                                 titleVisibility: .visible) {
                 Button("清空", role: .destructive) {
                     let freed = store.clearDownloadedFiles()
-                    downloadsBytes = store.downloadsSize()
+                    refreshDownloadsBytes()
                     toast = freed > 0
-                        ? .ok("已清空下载文件，释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))")
+                        ? .ok("已清空下载文件，释放 \(PBFormat.bytes(freed))")
                         : .warn("没有已下载文件可清空")
                 }
                 Button("取消", role: .cancel) {}
+            }
+        }
+    }
+
+    /// 下载占用 off the main actor: the recursive
+    /// walk over Downloads must not hitch tab entry.
+    /// Generation guard drops stale results when the
+    /// page re-appears / files are cleared mid-walk.
+    private func refreshDownloadsBytes() {
+        downloadsSizeGeneration += 1
+        let generation = downloadsSizeGeneration
+        let directory = store.downloadsDirectory
+        Task.detached(priority: .utility) {
+            let bytes = TaskStore.directorySize(
+                at: directory)
+            await MainActor.run {
+                if generation == downloadsSizeGeneration {
+                    downloadsBytes = bytes
+                }
             }
         }
     }

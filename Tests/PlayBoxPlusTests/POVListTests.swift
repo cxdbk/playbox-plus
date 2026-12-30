@@ -290,7 +290,7 @@ final class POVMagnetTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             LTXVerifiedPage.reclickInterval, 8)
         XCTAssertGreaterThanOrEqual(
-            LTXVerifiedPage.maxCopyClicks, 6)
+            LTXVerifiedPage.maxCopyClicks, 3)
         XCTAssertTrue(script.contains("hasCopyButton"))
     }
 

@@ -179,6 +179,13 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     NSLock *_lock;
     NSMutableArray<PBVRFrameBox *> *_frames; // guarded by _lock
     PBVRFrameBox *_currentFrame;             // guarded by _lock
+    // Seek keeps the old frame on screen (no black
+    // flash) but marks it stale: presenter/decoders
+    // must not treat it as the seek landing frame.
+    BOOL _currentFrameStale;                 // guarded by _lock
+    double _seekDiscardUntilPTS; // fwd-seek target, -1 off
+    BOOL _seekAudioPadPending;   // 0.2s silence pre-pad
+    double _audioHoldingSince;   // wall time hold began
     double _duration;
     double _clockBasePTS;     // PTS at audio sample 0
     double _pausedClock;      // frozen clock while paused
@@ -246,6 +253,8 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     int _autoCapWidth;        // sustained-lag auto downgrade
     atomic_llong _resyncCount;
     NSString *_lastResyncEvent; // guarded by _lock
+    atomic_llong _clockFreezeCount;
+    NSString *_lastClockFreezeEvent; // guarded by _lock
     int _userCapWidth;        // -1 none, 0 full, >0 cap
     int _scaleCapWidth;       // effective cap
     long long _queueByteCap;  // queue safety net (bytes)
@@ -295,6 +304,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
 - (void)applyPitchGraph;
 - (void)refreshScaleCapLocked:(NSString *)reason;
 - (void)noteResyncEvent:(NSString *)event;
+- (void)noteClockFreezeEvent:(NSString *)event;
 @end
 
 @implementation PBVRFFmpegPlayer {
@@ -349,6 +359,10 @@ static const NSUInteger kPBVRQueueCap = 2;
         atomic_init(&_framesDropped, 0);
         atomic_init(&_audioUnderruns, 0);
         atomic_init(&_resyncCount, 0);
+        atomic_init(&_clockFreezeCount, 0);
+        _seekDiscardUntilPTS = -1;
+        _audioHoldingSince =
+            [NSDate timeIntervalSinceReferenceDate];
         atomic_init(&_clockCorrectionPermille, 1000);
         _audioHolding = YES; // prebuffer before 1st play
         _audioAnchorPending = YES;
@@ -799,7 +813,9 @@ static const NSUInteger kPBVRQueueCap = 2;
 }
 - (double)currentFramePTS {
     [_lock lock];
-    double pts = _currentFrame ? _currentFrame.pts : -1;
+    // Stale pre-seek frame: no sync meaning.
+    double pts = (_currentFrame && !_currentFrameStale)
+        ? _currentFrame.pts : -1;
     [_lock unlock];
     return pts;
 }
@@ -825,6 +841,45 @@ static const NSUInteger kPBVRQueueCap = 2;
     _lastResyncEvent = event;
     [_lock unlock];
     NSLog(@"[PBVR] %@", event);
+}
+- (long long)clockFreezeCount {
+    return atomic_load(&_clockFreezeCount);
+}
+- (NSString *)lastClockFreezeEvent {
+    [_lock lock];
+    NSString *event = _lastClockFreezeEvent;
+    [_lock unlock];
+    return event;
+}
+- (void)noteClockFreezeEvent:(NSString *)event {
+    atomic_fetch_add(&_clockFreezeCount, 1);
+    [_lock lock];
+    _lastClockFreezeEvent = event;
+    [_lock unlock];
+    NSLog(@"[PBVR] %@", event);
+}
++ (int)clockFreezeActionWithFrozenSeconds:(double)frozen
+                                  holding:(BOOL)holding
+                               demuxAhead:(double)demuxAhead
+                            hasAudioClock:(BOOL)hasAudioClock
+                                  playing:(BOOL)playing {
+    if (!playing || !hasAudioClock) return 0;
+    if (holding) {
+        // Intentional freeze while the cushion
+        // builds; break only when content is
+        // already demuxed past the clock yet no
+        // cushion formed (dead audio path).
+        return (frozen >= 4.0 && demuxAhead > 1.5)
+            ? 2 : 0;
+    }
+    if (frozen >= 3.0) return 2;
+    if (frozen >= 1.5) return 1;
+    return 0;
+}
++ (BOOL)shouldDiscardPreSeekFrameWithPTS:(double)pts
+                                  target:(double)target {
+    if (target <= 0) return NO;
+    return pts < target - 0.08;
 }
 - (int)applyAutoDowngrade {
     [_lock lock];
@@ -1530,7 +1585,8 @@ static int PBVRInterrupt(void *opaque) {
         !atomic_load(&_playing) || _audioHolding)
         return;
     [_lock lock];
-    double currentPTS = _currentFrame
+    double currentPTS = (_currentFrame
+        && !_currentFrameStale)
         ? _currentFrame.pts : -1;
     [_lock unlock];
     if (currentPTS < 0) return;
@@ -1871,6 +1927,17 @@ static int PBVRInterrupt(void *opaque) {
     // recover. Return value was ignored, so a
     // failed range seek was indistinguishable
     // from a slow network in the log.
+    // Forward seek: arm decode-and-discard of
+    // pre-target frames/audio (landing keyframe
+    // can sit seconds early) and a 0.2s silence
+    // pad before the first post-seek audio, so
+    // VT gets a head start and the node does not
+    // clip the first samples. Backward/initial
+    // seeks show the landing frame as poster.
+    double clockBeforeSeek = [self currentTime];
+    _seekDiscardUntilPTS =
+        seconds > clockBeforeSeek + 1.0 ? seconds : -1;
+    _seekAudioPadPending = YES;
     int64_t ts = (int64_t)((seconds + _startTimeOffset)
                            * AV_TIME_BASE);
     int seekRet = av_seek_frame(_fmt, -1, ts,
@@ -1907,7 +1974,12 @@ static int PBVRInterrupt(void *opaque) {
     _resamplerFailed = NO; // one retry per seek
     [_lock lock];
     [_frames removeAllObjects];
-    _currentFrame = nil;
+    // Keep the old frame on screen until the
+    // first post-seek frame vends (clearing it
+    // flashed black for the whole seek decode);
+    // stale marks it not-the-landing-frame for
+    // the presenter and the paused poster gate.
+    _currentFrameStale = _currentFrame != nil;
     _scheduledFrames = 0;
     _aheadVendMode = NO;
     [_lock unlock];
@@ -1929,6 +2001,8 @@ static int PBVRInterrupt(void *opaque) {
     // is scheduled; node stop above reset its
     // sample time, so the anchor stays exact.
     _audioHolding = YES;
+    _audioHoldingSince =
+        [NSDate timeIntervalSinceReferenceDate];
     atomic_store(&_buffering,
                  atomic_load(&_playing));
     // Fresh position, fresh sync estimate: do
@@ -1999,45 +2073,65 @@ static int PBVRInterrupt(void *opaque) {
             if (fabs(clock - _lastClockValue) > 0.001) {
                 _lastClockValue = clock;
                 _lastClockAdvanceAt = wallNow;
-            } else if (_audioHolding) {
-                // Clock frozen on purpose by the
-                // prebuffer/rebuffer gate: not a dead
-                // engine. Keep the watchdog timer fresh
-                // so it does not fire on resume.
-                _lastClockAdvanceAt = wallNow;
-            } else if (_hasAudioClock &&
-                       wallNow - _lastClockAdvanceAt > 1.5 &&
-                       wallNow - _lastClockRestartAt > 2) {
-                // Audio clock frozen while playing (engine
-                // interrupted / node stopped rendering):
-                // currentTime pins, the queue never drains,
-                // decode backpressures forever and present
-                // falls to the 0.5s heartbeat (2fps in the
-                // 1.8.186 log). Try to revive the node.
-                _lastClockRestartAt = wallNow;
-                NSLog(@"[PBVR] audio clock frozen at %.2fs "
-                      @"for %.1fs, restarting node/engine",
-                      clock, wallNow - _lastClockAdvanceAt);
-                // Session-first restart + clock
-                // re-anchor, same as config change.
-                [self restartAudioEngineIfNeeded:
-                    @"clock-watchdog"];
-                if (_engine && _engine.isRunning
-                    && !_audioHolding)
-                    [_node play];
-                if (wallNow - _lastClockAdvanceAt > 5) {
-                    // Restart did not revive it: fall
-                    // back to wall clock rebased at the
-                    // frozen PTS. Silent-but-moving
-                    // beats a frozen picture forever.
+            } else {
+                // Clock-freeze circuit breaker (see
+                // clockFreezeAction...): restart the
+                // node at 1.5s frozen, wall-clock
+                // fallback at 3s; a holding gate with
+                // content already demuxed past the
+                // clock breaks at 4s instead of
+                // deadlocking at t=0. Events drain
+                // into AppLog via VRBackend.
+                double frozen = _audioHolding
+                    ? wallNow - _audioHoldingSince
+                    : wallNow - _lastClockAdvanceAt;
+                double demuxAhead = _lastDemuxPTS >= 0
+                    ? _lastDemuxPTS - clock : 0;
+                int action = [PBVRFFmpegPlayer
+                    clockFreezeActionWithFrozenSeconds:frozen
+                                               holding:_audioHolding
+                                            demuxAhead:demuxAhead
+                                         hasAudioClock:_hasAudioClock
+                                               playing:YES];
+                if (action == 1 &&
+                    wallNow - _lastClockRestartAt > 2) {
+                    _lastClockRestartAt = wallNow;
+                    [self noteClockFreezeEvent:
+                        [NSString stringWithFormat:
+                            @"VR clock frozen at %.2fs "
+                            @"for %.1fs, restarting "
+                            @"node/engine",
+                            clock, frozen]];
+                    // Session-first restart + clock
+                    // re-anchor, same as config change.
+                    [self restartAudioEngineIfNeeded:
+                        @"clock-watchdog"];
+                    if (_engine && _engine.isRunning
+                        && !_audioHolding)
+                        [_node play];
+                } else if (action == 2) {
+                    // Restart did not revive it (or
+                    // the hold gate deadlocked): fall
+                    // back to wall clock rebased at
+                    // the frozen PTS. Silent-but-
+                    // moving beats a frozen picture
+                    // pacing decode to a halt at peak
+                    // footprint until jetsam.
+                    [self noteClockFreezeEvent:
+                        [NSString stringWithFormat:
+                            @"VR clock freeze breaker: "
+                            @"wall-clock fallback at "
+                            @"%.2fs frozen=%.1fs "
+                            @"holding=%d demuxAhead=%.2fs",
+                            clock, frozen,
+                            _audioHolding, demuxAhead]];
                     _hasAudioClock = NO;
+                    _audioHolding = NO;
                     _clockBasePTS = clock;
                     _pausedClock = clock;
                     _wallStart = wallNow;
                     _lastClockAdvanceAt = wallNow;
-                    NSLog(@"[PBVR] audio clock dead, "
-                          @"wall-clock fallback at %.2fs",
-                          clock);
+                    _lastClockValue = clock;
                 }
             }
             if (wallNow - _lastDecodedAt > 3 &&
@@ -2111,6 +2205,15 @@ static int PBVRInterrupt(void *opaque) {
                       audioAhead, demuxAhead,
                       atomic_load(&_audioUnderruns));
                 _audioHolding = hold;
+                if (hold) {
+                    _audioHoldingSince = wallNow;
+                } else {
+                    // Clock resumes from here; do
+                    // not count the intentional hold
+                    // as freeze time.
+                    _lastClockAdvanceAt = wallNow;
+                    _lastClockValue = clock;
+                }
             }
             if (hold) {
                 if (nodePlaying) {
@@ -2293,6 +2396,10 @@ static int PBVRInterrupt(void *opaque) {
                     [_lock lock];
                     long long scheduled = _scheduledFrames;
                     [_lock unlock];
+                    // Playing from the landing PTS:
+                    // pre-target discard no longer
+                    // applies.
+                    _seekDiscardUntilPTS = -1;
                     _clockBasePTS = pktPTS
                         - (double)scheduled / 48000.0;
                     _pausedClock = pktPTS;
@@ -2358,7 +2465,10 @@ static int PBVRInterrupt(void *opaque) {
         double clock = [self currentTime];
         [_lock lock];
         NSUInteger queued = _frames.count;
-        BOOL hasCurrent = _currentFrame != nil;
+        // Stale (pre-seek) current does not count:
+        // paused seek must still decode its poster.
+        BOOL hasCurrent = _currentFrame != nil
+            && !_currentFrameStale;
         BOOL aheadMode = _aheadVendMode;
         double lastPTS = queued
             ? _frames.lastObject.pts : clock;
@@ -2377,7 +2487,7 @@ static int PBVRInterrupt(void *opaque) {
             (queued >= 1 || hasCurrent)) {
             // Paused with a poster frame up: do not
             // decode ahead (resident surfaces). A seek
-            // clears frames/current, reopening this.
+            // stales current, reopening this.
             [NSThread sleepForTimeInterval:0.01];
             continue;
         }
@@ -2800,6 +2910,23 @@ static int PBVRDepthForOSType(OSType type) {
     if (_decodingGeneration != atomic_load(&_generation))
         return;
     double pts = [self ptsOf:frame stream:_videoStream];
+    // Forward-seek decode-and-discard: frames
+    // before the target were decoded only to
+    // keep the reference chain; showing them
+    // plays old content fast-forward under
+    // audio already at the target. The kept
+    // stale frame covers the screen meanwhile.
+    if ([PBVRFFmpegPlayer
+            shouldDiscardPreSeekFrameWithPTS:pts
+                                      target:
+                                        _seekDiscardUntilPTS]) {
+        atomic_fetch_add(&_framesDropped, 1);
+        _lastDecodedAt =
+            [NSDate timeIntervalSinceReferenceDate];
+        return;
+    }
+    if (_seekDiscardUntilPTS > 0)
+        _seekDiscardUntilPTS = -1; // reached target
     CVPixelBufferRef buffer = NULL;
     atomic_fetch_add(&_framesDecoded, 1);
     _lastDecodedAt = [NSDate timeIntervalSinceReferenceDate];
@@ -2896,9 +3023,11 @@ static int PBVRDepthForOSType(OSType type) {
     if (playing && _hasVideoOutput && lag > 0.35) {
         [_lock lock];
         long long queuedLate = (long long)_frames.count;
-        double currentPTS = _currentFrame
+        double currentPTS = (_currentFrame
+            && !_currentFrameStale)
             ? _currentFrame.pts : -1;
-        BOOL hasCurrent = _currentFrame != nil;
+        BOOL hasCurrent = _currentFrame != nil
+            && !_currentFrameStale;
         [_lock unlock];
         if ([PBVRFFmpegPlayer
                 shouldDropLateFrameWithLag:lag
@@ -3268,6 +3397,25 @@ static int PBVRDepthForOSType(OSType type) {
                   _fmt->streams[_audioStream]->time_base)
                      offset:_startTimeOffset]
         : -1;
+    // Forward-seek: audio before the target is
+    // discarded with the video (anchor then sits
+    // on the first at/after-target sample).
+    if (hasPTS && _seekDiscardUntilPTS > 0 &&
+        framePTS < _seekDiscardUntilPTS - 0.05) {
+        _nextAudioPTS = framePTS
+            + (double)frame->nb_samples / srcRate;
+        return;
+    }
+    if (hasPTS && _seekAudioPadPending) {
+        // 0.2s silence pad ahead of the first
+        // post-seek audio: the anchor math counts
+        // scheduled frames, so the clock starts
+        // 0.2s before this sample — VT decode
+        // head start, no clipped first samples,
+        // A/V sync unchanged.
+        _seekAudioPadPending = NO;
+        [self scheduleSilenceFrames:9600]; // 0.2s @48k
+    }
     if (hasPTS && _audioAnchorPending) {
         [_lock lock];
         long long scheduled = _scheduledFrames;
@@ -3413,12 +3561,29 @@ static int PBVRDepthForOSType(OSType type) {
            _frames.firstObject.pts <= clock + tolerance) {
         dueCount++;
         _currentFrame = _frames.firstObject;
+        _currentFrameStale = NO;
         _currentFrameSeq = _currentFrame.seq;
         [_frames removeObjectAtIndex:0];
     }
     if (dueCount > 1)
         atomic_fetch_add(&_framesDropped, dueCount - 1);
     if (dueCount == 0 && _frames.count &&
+        _currentFrameStale) {
+        // Seek landing frame queued but not due:
+        // replace the kept pre-seek frame now
+        // instead of holding old content until
+        // its PTS (ahead mode until clock catches
+        // up, same as a resync jump).
+        if (_frames.count > 1)
+            atomic_fetch_add(&_framesDropped,
+                             _frames.count - 1);
+        _currentFrame = _frames.lastObject;
+        _currentFrameStale = NO;
+        _currentFrameSeq = _currentFrame.seq;
+        [_frames removeAllObjects];
+        if (_currentFrame.pts - clock > 0.25)
+            _aheadVendMode = YES;
+    } else if (dueCount == 0 && _frames.count &&
         [PBVRFFmpegPlayer
             shouldVendAheadWithQueuedPTS:
                 _frames.lastObject.pts
@@ -3437,6 +3602,7 @@ static int PBVRDepthForOSType(OSType type) {
             atomic_fetch_add(&_framesDropped,
                              _frames.count - 1);
         _currentFrame = _frames.lastObject;
+        _currentFrameStale = NO;
         _currentFrameSeq = _currentFrame.seq;
         [_frames removeAllObjects];
     }
@@ -3446,6 +3612,7 @@ static int PBVRDepthForOSType(OSType type) {
         // frame ahead of the clock enters ahead
         // mode so decode/presentation keep flowing.
         _currentFrame = _frames.firstObject;
+        _currentFrameStale = NO;
         _currentFrameSeq = _currentFrame.seq;
         [_frames removeObjectAtIndex:0];
         if (_currentFrame.pts - clock > 0.25)

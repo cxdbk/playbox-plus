@@ -100,7 +100,7 @@ struct DownloadTask: Identifiable, Codable, Equatable {
 
     var formattedSize: String {
         guard let totalSize else { return "大小未知" }
-        return ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file)
+        return PBFormat.bytes(totalSize)
     }
 }
 

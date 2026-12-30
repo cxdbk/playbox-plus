@@ -35,3 +35,31 @@ final class VLCVideoOutputTests: XCTestCase {
             vmemHasFrame: false))
     }
 }
+
+/// VLC caching by scheme (1.8.222): local
+/// files get no network buffer (first frame
+/// / seek not delayed 1.5s), network streams
+/// keep 1500ms.
+final class VLCNetworkCachingTests: XCTestCase {
+    func testLocalFileCachingIsZero() {
+        XCTAssertEqual(
+            VLCBackend.networkCaching(
+                for: URL(fileURLWithPath: "/tmp/a.mkv")),
+            0)
+        XCTAssertEqual(
+            VLCBackend.networkCaching(
+                for: URL(string: "file:///tmp/a.mkv")!),
+            0)
+    }
+
+    func testNetworkCachingStays1500() {
+        for raw in ["https://example.com/a.mkv",
+                    "http://127.0.0.1:8080/stream",
+                    "rtsp://example.com/live"] {
+            XCTAssertEqual(
+                VLCBackend.networkCaching(
+                    for: URL(string: raw)!),
+                1500, raw)
+        }
+    }
+}

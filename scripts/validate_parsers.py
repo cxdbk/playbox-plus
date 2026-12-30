@@ -581,6 +581,122 @@ def test_source_regressions():
               "/") == "normal")
 
 
+# ---------------------------------------------------------------- SenPlayer safe items
+# 1.8.222 mirrors: 120Hz plist key, VLC caching
+# by scheme, async mount scan + cache, sidecar
+# subtitle match, history playback scope.
+
+def vlc_network_caching(scheme):
+    return 0 if (scheme or "").lower() == "file" else 1500
+
+def url_is_inside(path, root):
+    if path == root:
+        return True
+    prefix = "/" if root == "/" else root + "/"
+    return path.startswith(prefix)
+
+def sidecar_rank(video_stem, candidate_name):
+    import os
+    stem, dot, ext = candidate_name.rpartition(".")
+    if not dot or ext.lower() not in ("srt", "ass", "vtt", "ssa"):
+        return None
+    stem, video = stem.lower(), video_stem.lower()
+    if not video:
+        return None
+    if stem == video:
+        return 0
+    if not stem.startswith(video):
+        return None
+    suffix = stem[len(video):]
+    if not suffix or suffix[0] not in "._- []()":
+        return None
+    if any(m in suffix for m in
+           ("zh", "chs", "cht", "cn", "简", "繁",
+            "中文", "中字", "双语")):
+        return 1
+    tokens = [tok for tok in
+              __import__("re").split(r"[^0-9a-z\u4e00-\u9fff]+", suffix)
+              if tok]
+    if any(tok in ("en", "eng", "ja", "jp", "ko", "kr",
+                   "english", "japanese", "korean")
+           for tok in tokens):
+        return 2
+    return None
+
+def test_senplayer_safe_items():
+    root = Path(__file__).resolve().parent.parent
+    plist = plistlib.loads((root / "App/Info.plist").read_bytes())
+    check("Info.plist 120Hz display link",
+          plist.get("CADisableMinimumFrameDurationOnPhone")
+          is True)
+    project = (root / "project.yml").read_text()
+    check("version 1.8.222 (236)",
+          'MARKETING_VERSION: "1.8.222"' in project
+          and 'CURRENT_PROJECT_VERSION: "236"' in project)
+    # VLC caching split + mpv hwdec untouched
+    check("VLC caching file=0",
+          vlc_network_caching("file") == 0
+          and vlc_network_caching("FILE") == 0)
+    check("VLC caching network=1500",
+          vlc_network_caching("https") == 1500
+          and vlc_network_caching("rtsp") == 1500
+          and vlc_network_caching(None) == 1500)
+    engine = (root / "App/Player/PlayerEngine.swift").read_text()
+    check("VLC caching by scheme in load",
+          "static func networkCaching(for url: URL)" in engine
+          and '"network-caching": Self.networkCaching(for: url)'
+              in engine
+          and '"network-caching": 1500' not in engine)
+    mpv = (root / "App/Player/MPVBackend.swift").read_text()
+    check("mpv hwdec stays videotoolbox-copy",
+          '"hwdec", "videotoolbox-copy"' in mpv)
+    # Async mount scan + cache, no main-thread recurse
+    mount = (root / "App/Store/MountedFolders.swift").read_text()
+    check("mount scan detached + cached",
+          "nonisolated static func scanMediaFiles" in mount
+          and "Task.detached" in mount
+          and "cachedVideos" in mount
+          and "func refreshVideos" in mount)
+    mount_view = (root / "App/Views/MountedFoldersView.swift").read_text()
+    check("mount row count from cache",
+          "cachedVideoCount(in: folder)" in mount_view
+          and "mounts.videos(in: $0).count" not in mount_view
+          and "正在统计视频" in mount_view)
+    # Containment boundary mirror
+    check("mount containment boundary",
+          url_is_inside("/tmp/Movies", "/tmp/Movies")
+          and url_is_inside("/tmp/Movies/sub/a.mkv",
+                            "/tmp/Movies")
+          and not url_is_inside("/tmp/Movies2/a.mkv",
+                                "/tmp/Movies"))
+    # History scope: ensureAccess + controller hook
+    check("history playback ensureAccess",
+          "func ensureAccess(for url: URL)" in mount
+          and "reresolve(at:" in mount
+          and ".ensureAccess(for: url)" in engine)
+    # Sidecar subtitle mirror + wiring
+    check("sidecar rank exact/tagged/reject",
+          sidecar_rank("movie", "movie.srt") == 0
+          and sidecar_rank("movie", "movie.zh.ass") == 1
+          and sidecar_rank("movie", "movie.简体.vtt") == 1
+          and sidecar_rank("movie", "movie.en.srt") == 2
+          and sidecar_rank("movie", "movie2.srt") is None
+          and sidecar_rank("movie", "movie.2024.srt") is None
+          and sidecar_rank("movie", "movie.extended.srt")
+              is None
+          and sidecar_rank("movie", "other.srt") is None)
+    subs = (root / "App/Player/Subtitles.swift").read_text()
+    check("sidecar auto-mount wired",
+          "static func sidecarSubtitle" in subs
+          and "static func pickSidecar" in subs
+          and "videoURL: URL? = nil" in subs)
+    player_view = (root / "App/Player/PlayerView.swift").read_text()
+    check("player passes video URL to subtitle mount",
+          "videoURL: target" in player_view
+          and "autoMountSubtitle(videoURL: url)"
+              in player_view)
+
+
 def main():
     test_md4()
     test_magnet()
@@ -589,6 +705,7 @@ def main():
     test_project_files()
     test_vr_ff_policy()
     test_source_regressions()
+    test_senplayer_safe_items()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED: {FAILURES}")
         return 1

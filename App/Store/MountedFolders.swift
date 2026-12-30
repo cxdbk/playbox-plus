@@ -33,7 +33,26 @@ final class MountedFolderStore: ObservableObject {
     /// unbalanced and undefined behaviour.
     private var scopedIDs: Set<UUID> = []
 
-    static let mediaExtensions: Set<String> = [
+    /// Last completed background scan per mount
+    /// (1.8.222, SenPlayer audit): listing used
+    /// to recurse the whole mount synchronously
+    /// on the main thread on every row render
+    /// (count) and every detail appear. Now
+    /// scans run detached, results land here,
+    /// and the UI only ever reads the cache —
+    /// a missing entry means "scan pending",
+    /// never "zero videos".
+    @Published private(set) var cachedVideos: [UUID: [URL]] = [:]
+    /// In-flight scan per mount, so row + detail
+    /// + add() coalesce onto one enumeration.
+    private var scanTasks: [UUID: Task<[URL], Never>] = [:]
+    /// Bumped on remove / superseding scan; a
+    /// scan that finishes with a stale
+    /// generation must not resurrect cache for
+    /// a removed mount.
+    private var scanGenerations: [UUID: Int] = [:]
+
+    nonisolated static let mediaExtensions: Set<String> = [
         "mp4", "m4v", "mov", "mkv", "avi", "webm", "ts",
         "m2ts", "flv", "wmv", "rmvb", "rm", "mpg", "mpeg",
         "3gp", "vob", "mp3", "m4a", "aac", "flac", "wav",
@@ -152,9 +171,9 @@ final class MountedFolderStore: ObservableObject {
             persist()
             AppLog.log(
                 "mount add ok: \(folder.name) "
-                + "scoped=\(scoped) videos="
-                + "\(videos(in: folder).count)",
+                + "scoped=\(scoped)",
                 category: "files")
+            kickScan(folder)
             return nil
         } catch {
             AppLog.log(
@@ -231,9 +250,9 @@ final class MountedFolderStore: ObservableObject {
         persist()
         AppLog.log(
             "mount add by bookmark ok: \(folder.name) "
-            + "scoped=\(scoped) videos="
-            + "\(videos(in: folder).count)",
+            + "scoped=\(scoped)",
             category: "files")
+        kickScan(folder)
         return nil
     }
 
@@ -276,6 +295,14 @@ final class MountedFolderStore: ObservableObject {
     /// Remove a mount. Only the authorization record goes;
     /// the folder and its files are untouched.
     func remove(_ folder: MountedFolder) {
+        // Invalidate any in-flight scan first:
+        // its result must not resurrect a cache
+        // entry (or a count) for a removed mount.
+        scanGenerations[folder.id] =
+            (scanGenerations[folder.id] ?? 0) + 1
+        scanTasks[folder.id]?.cancel()
+        scanTasks[folder.id] = nil
+        cachedVideos[folder.id] = nil
         // Only stop a scope we actually opened;
         // scoped=false mounts (in-sandbox) never
         // started one.
@@ -290,26 +317,119 @@ final class MountedFolderStore: ObservableObject {
 
     // MARK: - Listing
 
-    /// All media files under a mount, recursive, sorted by
-    /// relative path. Empty when the mount is unavailable.
+    /// Cached media list for a mount, from the
+    /// last completed background scan. NEVER
+    /// enumerates: safe to call from a view
+    /// body (row count, detail list). Empty
+    /// when no scan has landed yet or the
+    /// mount is unavailable — use
+    /// cachedVideoCount to tell "pending"
+    /// (nil) from "scanned, none" (0).
     func videos(in folder: MountedFolder) -> [URL] {
-        guard let root = resolved[folder.id] else { return [] }
-        // Single-file mount: the mount itself is the video.
+        cachedVideos[folder.id] ?? []
+    }
+
+    /// Cached count, nil while the first scan
+    /// is still pending (row shows 正在统计
+    /// instead of a wrong 0).
+    func cachedVideoCount(
+        in folder: MountedFolder) -> Int? {
+        cachedVideos[folder.id]?.count
+    }
+
+    /// Fire-and-forget background scan (add /
+    /// launch / re-resolve). Coalesces with
+    /// any scan already in flight.
+    func kickScan(_ folder: MountedFolder) {
+        Task { _ = await self.refreshVideos(in: folder) }
+    }
+
+    /// Scan a mount off the main thread and
+    /// publish the result into the cache.
+    /// Concurrent callers coalesce onto the
+    /// in-flight scan; force=true (pull to
+    /// refresh) waits for it, then rescans so
+    /// the result is never older than the
+    /// gesture. The mount's security scope
+    /// stays open in the store while mounted,
+    /// so the detached enumeration runs under
+    /// the same grant; if the mount is removed
+    /// mid-scan the generation guard drops
+    /// the result instead of resurrecting it.
+    @discardableResult
+    func refreshVideos(
+        in folder: MountedFolder,
+        force: Bool = false) async -> [URL] {
+        if let inFlight = scanTasks[folder.id] {
+            let result = await inFlight.value
+            if !force { return result }
+            guard folders.contains(
+                where: { $0.id == folder.id })
+            else { return [] }
+        }
+        guard let root = resolved[folder.id] else {
+            cachedVideos[folder.id] = nil
+            return []
+        }
+        let generation =
+            (scanGenerations[folder.id] ?? 0) + 1
+        scanGenerations[folder.id] = generation
+        let task = Task { () -> [URL] in
+            let result = await Task.detached(
+                priority: .userInitiated) {
+                Self.scanMediaFiles(root: root)
+            }.value
+            // Back on the main actor (inherited):
+            // cache lands before any awaiter
+            // resumes, so coalesced callers never
+            // read a stale empty cache.
+            if self.scanGenerations[folder.id]
+                == generation {
+                self.scanTasks[folder.id] = nil
+                if self.folders.contains(
+                    where: { $0.id == folder.id }),
+                   self.resolved[folder.id]?
+                    .standardizedFileURL.path
+                    == root.standardizedFileURL.path {
+                    self.cachedVideos[folder.id] = result
+                    return result
+                }
+            }
+            return self.cachedVideos[folder.id] ?? []
+        }
+        scanTasks[folder.id] = task
+        return await task.value
+    }
+
+    /// The recursive enumeration itself, pure
+    /// file-system work with no store state:
+    /// runs detached, never on the main
+    /// thread. All media under the root,
+    /// sorted by relative path, capped at
+    /// 3000 like the old synchronous listing.
+    nonisolated static func scanMediaFiles(
+        root: URL) -> [URL] {
+        // Single-file mount: the mount itself
+        // is the video.
         var rootIsDirectory: ObjCBool = false
         if FileManager.default.fileExists(
-            atPath: root.path, isDirectory: &rootIsDirectory),
+            atPath: root.path,
+            isDirectory: &rootIsDirectory),
            !rootIsDirectory.boolValue {
-            return Self.mediaExtensions.contains(
-                root.pathExtension.lowercased()) ? [root] : []
+            return mediaExtensions.contains(
+                root.pathExtension.lowercased())
+                ? [root] : []
         }
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
+        guard let enumerator = FileManager.default
+            .enumerator(
+                at: root,
+                includingPropertiesForKeys: [
+                    .fileSizeKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles])
+        else { return [] }
         var out: [URL] = []
         for case let url as URL in enumerator {
-            if Self.mediaExtensions.contains(
+            if mediaExtensions.contains(
                 url.pathExtension.lowercased()) {
                 out.append(url)
                 if out.count >= 3000 { break }
@@ -322,24 +442,155 @@ final class MountedFolderStore: ObservableObject {
         }
     }
 
-    func relativePath(of url: URL, in folder: MountedFolder) -> String {
+    func relativePath(
+        of url: URL, in folder: MountedFolder) -> String {
         guard let root = resolved[folder.id] else {
             return url.lastPathComponent
         }
-        return relativePath(
-            of: url, rootPath: root.standardizedFileURL.path)
+        return Self.relativePath(
+            of: url,
+            rootPath: root.standardizedFileURL.path)
     }
 
-    private func relativePath(of url: URL, rootPath: String) -> String {
+    private nonisolated static func relativePath(
+        of url: URL, rootPath: String) -> String {
         let path = url.standardizedFileURL.path
         if path.hasPrefix(rootPath + "/") {
-            return String(path.dropFirst(rootPath.count + 1))
+            return String(
+                path.dropFirst(rootPath.count + 1))
         }
         return url.lastPathComponent
     }
 
     func isAvailable(_ folder: MountedFolder) -> Bool {
         resolved[folder.id] != nil
+    }
+
+    // MARK: - Playback scope (history)
+
+    /// True when `url` is the mount root
+    /// itself (single-file mount) or lives
+    /// under it. Pure path check, so the
+    /// boundary rule (sibling folder whose
+    /// name merely shares a prefix is NOT
+    /// inside) is unit-testable.
+    nonisolated static func url(
+        _ url: URL, isInside root: URL) -> Bool {
+        // Symlink-resolved both sides: a history
+        // URL may carry /var/... while the
+        // bookmark-resolved root is
+        // /private/var/... for the same folder.
+        let path = url.resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        let rootPath = root.resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        if path == rootPath { return true }
+        let prefix = rootPath == "/"
+            ? "/" : rootPath + "/"
+        return path.hasPrefix(prefix)
+    }
+
+    /// Make sure the security scope covering
+    /// `url` is open before playback
+    /// (1.8.222): history rows replay a bare
+    /// file URL, and if the containing
+    /// mount's bookmark failed to resolve at
+    /// launch — or its scope call returned
+    /// false then — the file is unreadable
+    /// even though the mount list plays it
+    /// fine. Resolved mounts get their scope
+    /// (re)opened; unresolved mounts get one
+    /// fresh bookmark resolution attempt.
+    /// Returns true when a mount covers the
+    /// URL and it is readable under an open
+    /// scope (or needs none, in-sandbox).
+    /// False for network / sandbox-download
+    /// URLs no mount covers — playback
+    /// proceeds exactly as before.
+    @discardableResult
+    func ensureAccess(for url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        for folder in folders {
+            guard let root = resolved[folder.id],
+                  Self.url(url, isInside: root)
+            else { continue }
+            if scopedIDs.contains(folder.id) {
+                return true
+            }
+            if root.startAccessingSecurityScopedResource() {
+                scopedIDs.insert(folder.id)
+                AppLog.log(
+                    "mount ensureAccess: scope opened "
+                    + "for " + folder.name,
+                    category: "files")
+                return true
+            }
+            // In-sandbox mount: no scope exists
+            // to open; readable means covered.
+            // Not readable: keep looking, a
+            // nested mount may still cover it.
+            if FileManager.default.fileExists(
+                atPath: url.path) {
+                return true
+            }
+        }
+        // No resolved mount covers it: a mount
+        // that failed resolution at launch may
+        // resolve now (folder back, grant
+        // restored). Retry those bookmarks
+        // once per playback attempt.
+        for index in folders.indices
+        where resolved[folders[index].id] == nil {
+            if reresolve(at: index),
+               let root = resolved[folders[index].id],
+               Self.url(url, isInside: root) {
+                AppLog.log(
+                    "mount ensureAccess: re-resolved "
+                    + folders[index].name
+                    + " for history playback",
+                    category: "files")
+                return true
+            }
+        }
+        return false
+    }
+
+    /// One fresh bookmark resolution for a
+    /// mount that is currently unavailable
+    /// (same readability bar as resolveAll).
+    /// On success the mount becomes available
+    /// again and its scan is kicked.
+    @discardableResult
+    private func reresolve(at index: Int) -> Bool {
+        var stale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: folders[index].bookmark,
+            options: [.withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale)
+        else { return false }
+        let scoped = url
+            .startAccessingSecurityScopedResource()
+        guard Self.isReadableMount(url) else {
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+            return false
+        }
+        resolved[folders[index].id] = url
+        if scoped {
+            scopedIDs.insert(folders[index].id)
+        }
+        if stale,
+           let fresh = try? url.bookmarkData(
+               options: .minimalBookmark,
+               includingResourceValuesForKeys: nil,
+               relativeTo: nil) {
+            folders[index].bookmark = fresh
+            persist()
+        }
+        kickScan(folders[index])
+        return true
     }
 
     // MARK: - Persistence / resolution
@@ -457,6 +708,14 @@ final class MountedFolderStore: ObservableObject {
             }
         }
         if refreshed { persist() }
+        // Warm the listing cache in the
+        // background so row counts are ready
+        // without ever recursing on the main
+        // thread (1.8.222).
+        for folder in folders
+        where resolved[folder.id] != nil {
+            kickScan(folder)
+        }
     }
 
     /// UI-test seed: mount a sandbox folder with one video

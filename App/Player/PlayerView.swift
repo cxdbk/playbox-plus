@@ -1603,6 +1603,14 @@ struct PlayerView: View {
                                  headers: result.headers,
                                  title: displayTitle,
                                  preference: preference)
+                // Resolved to a local file: retry
+                // auto-mount with the URL so its
+                // same-directory sidecar can match
+                // (the onAppear attempt had no URL).
+                if result.url.isFileURL {
+                    autoMountSubtitle(
+                        videoURL: result.url)
+                }
             } catch is CancellationError {
                 resolving = false
                 resolveTask = nil
@@ -2218,14 +2226,31 @@ struct PlayerView: View {
 
     /// v1.8.59: auto-mount the matching subtitle (local
     /// file by filename, else online by title) for the
-    /// video that just started.
+    /// video that just started. 1.8.222: the
+    /// video URL rides along so a mounted/local
+    /// file first matches its same-directory
+    /// sidecar subtitle (same stem
+    /// .srt/.ass/.vtt); episode/resolve callers
+    /// pass their URL explicitly.
     private func autoMountSubtitle() {
+        autoMountSubtitle(videoURL: url)
+    }
+
+    private func autoMountSubtitle(videoURL: URL?) {
         subtitleTask?.cancel()
         let title = displayTitle
-        guard title.count >= 2 else { return }
+        // Explicit URL (possibly nil while an
+        // episode resolves): never fall back to
+        // the player's initial URL, whose
+        // sidecar belongs to another video.
+        let target = videoURL
+        guard title.count >= 2
+                || target?.isFileURL == true
+        else { return }
         subtitleTask = Task {
             if let name = await AutoSubtitle.mount(
-                videoTitle: title), !Task.isCancelled {
+                videoTitle: title,
+                videoURL: target), !Task.isCancelled {
                 flashHUD("已自动挂载字幕：\(name)")
             }
         }
@@ -2259,7 +2284,9 @@ struct PlayerView: View {
         resetZoom(animated: false)
         episodeIndex = index
         episodeTitle = episode.name
-        autoMountSubtitle()
+        autoMountSubtitle(
+            videoURL: resolveEpisode == nil
+                ? URL(string: episode.url) : nil)
         DanmakuStore.shared.clear()
         autoMountDanmaku(
             titleOverride: "\(DanmakuStore.splitTitle(title).0) \(episode.name)")
@@ -2273,6 +2300,9 @@ struct PlayerView: View {
                         url: url, headers: headers,
                         title: episode.name,
                         preference: preference)
+                    if url.isFileURL {
+                        autoMountSubtitle(videoURL: url)
+                    }
                 } catch {
                     flashHUD("解析失败：\(error.localizedDescription)")
                 }

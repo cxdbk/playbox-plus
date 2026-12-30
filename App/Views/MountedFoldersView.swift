@@ -564,12 +564,12 @@ struct MountedFoldersSection<Route: Hashable>: View {
                                 toast = .warn(error)
                             } else {
                                 PBHaptics.success()
-                                let count = mounts.folders
-                                    .last.map {
-                                        mounts.videos(in: $0).count
-                                    } ?? 0
+                                // Count comes from the
+                                // background scan and
+                                // lands on the row;
+                                // never recurse here.
                                 toast = .ok(
-                                    "已挂载「\(url.lastPathComponent)」，\(count) 个视频")
+                                    "已挂载「\(url.lastPathComponent)」")
                             }
                         }
                     }
@@ -804,11 +804,8 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     toast = .warn(error)
                 } else {
                     PBHaptics.success()
-                    let count = mounts.folders.last.map {
-                        mounts.videos(in: $0).count
-                    } ?? 0
                     toast = .ok(
-                        "已挂载「\(url.lastPathComponent)」，\(count) 个视频")
+                        "已挂载「\(url.lastPathComponent)」")
                 }
             case .failure(let error):
                 // Also delivered on user cancel;
@@ -984,11 +981,8 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     toast = .warn(error)
                 } else {
                     PBHaptics.success()
-                    let count = mounts.folders.last.map {
-                        mounts.videos(in: $0).count
-                    } ?? 0
                     toast = .ok(
-                        "已挂载「\(url.lastPathComponent)」，\(count) 个视频")
+                        "已挂载「\(url.lastPathComponent)」")
                 }
             }
         }
@@ -1031,7 +1025,11 @@ struct MountedFoldersSection<Route: Hashable>: View {
 
     private func mountRow(_ folder: MountedFolder) -> some View {
         let available = mounts.isAvailable(folder)
-        let count = available ? mounts.videos(in: folder).count : 0
+        // Cache only: rendering a row must never
+        // recurse the mount (1.8.222). nil count
+        // = first background scan still pending.
+        let count = available
+            ? mounts.cachedVideoCount(in: folder) : nil
         return HStack(spacing: 12) {
             NavigationLink(value: mountedRoute(folder)) {
                 HStack(spacing: 12) {
@@ -1042,7 +1040,8 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(folder.name).lineLimit(1)
                         Text(available
-                             ? "\(count) 个视频"
+                             ? (count.map { "\($0) 个视频" }
+                                ?? "正在统计视频…")
                              : "授权失效，移除后重新挂载")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1074,6 +1073,17 @@ struct MountedFoldersSection<Route: Hashable>: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 11)
+        .task(id: folder.id) {
+            // Safety net: add()/launch already
+            // kick the scan; if this row renders
+            // with no cache (scan dropped), start
+            // one. Cached rows never rescan here.
+            if available,
+               mounts.cachedVideoCount(in: folder)
+                   == nil {
+                await mounts.refreshVideos(in: folder)
+            }
+        }
     }
 }
 
@@ -1238,7 +1248,11 @@ struct MountedFolderDetailView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if videos.isEmpty {
-                    Text("这个文件夹里没有可播放的视频。")
+                    Text(mounts.isAvailable(folder)
+                         && mounts.cachedVideoCount(
+                             in: folder) == nil
+                         ? "正在扫描文件夹…"
+                         : "这个文件夹里没有可播放的视频。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 20)
@@ -1259,7 +1273,7 @@ struct MountedFolderDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "搜索视频")
         .pbGlassBackground()
-        .refreshable { reload() }
+        .refreshable { await reload(force: true) }
         .onAppear { reload() }
         .fullScreenCover(item: playItemBinding) { item in
             PlayerView(url: item.url,
@@ -1368,12 +1382,24 @@ struct MountedFolderDetailView: View {
         return dir.isEmpty ? sizeText : "\(dir) · \(sizeText)"
     }
 
+    /// Show the cache instantly, then refresh
+    /// off the main thread (1.8.222): opening
+    /// a big mount no longer recurses it
+    /// synchronously before first paint.
+    /// Pull-to-refresh forces a fresh scan
+    /// and waits for it.
     private func reload() {
+        Task { await reload(force: false) }
+    }
+
+    private func reload(force: Bool) async {
         // Re-resolve by id: the store's copy may carry a
         // refreshed bookmark.
         let current = mounts.folders.first { $0.id == folder.id }
             ?? folder
         videos = mounts.videos(in: current)
+        videos = await mounts.refreshVideos(
+            in: current, force: force)
     }
 }
 

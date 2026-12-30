@@ -461,6 +461,124 @@ final class AutoSubtitleTests: XCTestCase {
                        "庆余年")
     }
 
+    /// Same-directory sidecar (1.8.222):
+    /// exact stem wins, language tags next,
+    /// prefix-sharing names never match.
+    func testSidecarRankAndPick() {
+        XCTAssertEqual(
+            AutoSubtitle.sidecarRank(
+                videoStem: "movie",
+                candidateName: "movie.srt"), 0)
+        XCTAssertEqual(
+            AutoSubtitle.sidecarRank(
+                videoStem: "Movie",
+                candidateName: "movie.ASS"), 0)
+        XCTAssertEqual(
+            AutoSubtitle.sidecarRank(
+                videoStem: "movie",
+                candidateName: "movie.zh.srt"), 1)
+        XCTAssertEqual(
+            AutoSubtitle.sidecarRank(
+                videoStem: "movie",
+                candidateName: "movie.简体.vtt"), 1)
+        XCTAssertEqual(
+            AutoSubtitle.sidecarRank(
+                videoStem: "movie",
+                candidateName: "movie.en.srt"), 2)
+        XCTAssertNil(AutoSubtitle.sidecarRank(
+            videoStem: "movie",
+            candidateName: "movie2.srt"))
+        XCTAssertNil(AutoSubtitle.sidecarRank(
+            videoStem: "movie",
+            candidateName: "movie.2024.srt"))
+        XCTAssertNil(AutoSubtitle.sidecarRank(
+            videoStem: "movie",
+            candidateName: "movie.extended.srt"))
+        XCTAssertNil(AutoSubtitle.sidecarRank(
+            videoStem: "movie",
+            candidateName: "other.srt"))
+        XCTAssertNil(AutoSubtitle.sidecarRank(
+            videoStem: "movie",
+            candidateName: "movie.txt"))
+
+        let video = URL(
+            fileURLWithPath: "/tmp/films/movie.mkv")
+        let candidates = [
+            "movie.en.srt", "movie.zh.ass",
+            "movie2.srt", "movie.2024.srt",
+        ].map {
+            URL(fileURLWithPath: "/tmp/films/\($0)")
+        }
+        XCTAssertEqual(
+            AutoSubtitle.pickSidecar(
+                videoURL: video,
+                candidates: candidates)?
+                .lastPathComponent,
+            "movie.zh.ass",
+            "Chinese tag beats English")
+        XCTAssertEqual(
+            AutoSubtitle.pickSidecar(
+                videoURL: video,
+                candidates: candidates + [
+                    URL(fileURLWithPath:
+                        "/tmp/films/movie.vtt"),
+                    URL(fileURLWithPath:
+                        "/tmp/films/movie.srt"),
+                ])?.lastPathComponent,
+            "movie.srt",
+            "exact stem wins, srt before vtt")
+        XCTAssertNil(AutoSubtitle.pickSidecar(
+            videoURL: video,
+            candidates: [
+                URL(fileURLWithPath:
+                    "/tmp/films/other.srt"),
+            ]))
+    }
+
+    /// End to end: a mounted/local video with
+    /// a same-name .srt beside it auto-mounts
+    /// that file; no sidecar is just nil from
+    /// the finder (mount then falls through).
+    @MainActor
+    func testSidecarAutoMountBesideVideo() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-sidecar-\(UUID().uuidString)",
+                isDirectory: true)
+        try fm.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let video = dir.appendingPathComponent(
+            "sidecar-movie.mkv")
+        try Data(repeating: 0, count: 16).write(to: video)
+        XCTAssertNil(
+            AutoSubtitle.sidecarSubtitle(for: video))
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n你好\n"
+        try Data(srt.utf8).write(
+            to: dir.appendingPathComponent(
+                "sidecar-movie.srt"))
+        XCTAssertEqual(
+            AutoSubtitle.sidecarSubtitle(for: video)?
+                .lastPathComponent,
+            "sidecar-movie.srt")
+        // Network URLs never sidecar-match.
+        XCTAssertNil(AutoSubtitle.sidecarSubtitle(
+            for: URL(string:
+                "https://example.com/sidecar-movie.mkv")!))
+
+        let store = SubtitleStore.shared
+        store.clear()
+        defer { store.clear() }
+        let mounted = await AutoSubtitle.mount(
+            videoTitle: "sidecar-movie.mkv",
+            videoURL: video)
+        XCTAssertEqual(mounted, "sidecar-movie.srt")
+        XCTAssertEqual(store.loadedName, "sidecar-movie.srt")
+        XCTAssertEqual(store.ownerTitle, "sidecar-movie.mkv")
+        XCTAssertFalse(store.cues.isEmpty)
+    }
+
     @MainActor
     func testSubtitleAutoDeletesWithVideo() {
         let store = SubtitleStore.shared

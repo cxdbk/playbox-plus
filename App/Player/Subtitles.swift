@@ -759,6 +759,127 @@ enum AutoSubtitle {
         return nil
     }
 
+    /// Sidecar extensions auto-matched beside a
+    /// local/mounted video (1.8.222, SenPlayer
+    /// audit): same directory, same stem —
+    /// movie.mkv + movie.srt. The old
+    /// auto-mount only searched the sandbox
+    /// Documents tree, so a subtitle sitting
+    /// right next to a mounted video was
+    /// never found.
+    static let sidecarExtensions = [
+        "srt", "ass", "vtt", "ssa",
+    ]
+
+    /// Rank of a same-directory candidate for
+    /// a video stem, nil = not a sidecar for
+    /// this video. Exact stem wins; a
+    /// language-tagged stem (movie.zh.srt,
+    /// movie.chs.ass, movie.简体.srt) is next,
+    /// Chinese tags before other languages.
+    /// A merely prefix-sharing name
+    /// (movie2.srt, movie.2024.srt) is NOT a
+    /// match — wrong subtitle is worse than
+    /// none. Pure, unit-testable.
+    static func sidecarRank(
+        videoStem: String,
+        candidateName: String) -> Int? {
+        let ext = (candidateName as NSString)
+            .pathExtension.lowercased()
+        guard sidecarExtensions.contains(ext)
+        else { return nil }
+        let stem = (candidateName as NSString)
+            .deletingPathExtension.lowercased()
+        let video = videoStem.lowercased()
+        guard !video.isEmpty else { return nil }
+        if stem == video { return 0 }
+        guard stem.hasPrefix(video) else { return nil }
+        let suffix = String(stem.dropFirst(video.count))
+        guard let first = suffix.first,
+              "._- []()".contains(first)
+        else { return nil }
+        let chinese = ["zh", "chs", "cht", "cn",
+                       "简", "繁", "中文", "中字",
+                       "双语"]
+        if chinese.contains(where: {
+            suffix.contains($0) }) {
+            return 1
+        }
+        let other = ["en", "eng", "ja", "jp",
+                     "ko", "kr", "english",
+                     "japanese", "korean"]
+        // Token match, so movie.extended.srt
+        // does not count as English ("en").
+        let tokens = suffix.split(
+            whereSeparator: {
+                !$0.isLetter && !$0.isNumber
+            }).map(String.init)
+        if tokens.contains(where: {
+            other.contains($0) }) {
+            return 2
+        }
+        return nil
+    }
+
+    /// Best sidecar among same-directory
+    /// candidates: rank, then srt > ass >
+    /// vtt > ssa, then name. Pure.
+    static func pickSidecar(
+        videoURL: URL, candidates: [URL]) -> URL? {
+        let stem = videoURL
+            .deletingPathExtension().lastPathComponent
+        func extOrder(_ url: URL) -> Int {
+            sidecarExtensions.firstIndex(
+                of: url.pathExtension.lowercased())
+                ?? sidecarExtensions.count
+        }
+        return candidates
+            .compactMap { url -> (URL, Int)? in
+                guard let rank = sidecarRank(
+                    videoStem: stem,
+                    candidateName: url.lastPathComponent)
+                else { return nil }
+                return (url, rank)
+            }
+            .sorted {
+                if $0.1 != $1.1 { return $0.1 < $1.1 }
+                let a = extOrder($0.0), b = extOrder($1.0)
+                if a != b { return a < b }
+                return $0.0.lastPathComponent
+                    .lowercased()
+                    < $1.0.lastPathComponent.lowercased()
+            }
+            .first?.0
+    }
+
+    /// Sidecar subtitle file beside a local /
+    /// mounted video, if one exists. Same
+    /// directory only, never recursive, and
+    /// any failure (no grant, unreadable
+    /// folder, none present) is just nil —
+    /// auto-mount falls through to the
+    /// existing local/online search.
+    static func sidecarSubtitle(
+        for videoURL: URL) -> URL? {
+        guard videoURL.isFileURL else { return nil }
+        let directory = videoURL
+            .deletingLastPathComponent()
+        guard let entries = try? FileManager.default
+            .contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [
+                    .isDirectoryKey],
+                options: [.skipsHiddenFiles])
+        else { return nil }
+        let files = entries.filter {
+            (try? $0.resourceValues(
+                forKeys: [.isDirectoryKey]))?
+                .isDirectory != true
+        }
+        return pickSidecar(
+            videoURL: videoURL, candidates: files)
+    }
+
     /// Local subtitle files beside downloads / in Documents.
     static func localCandidates() -> [URL] {
         let fm = FileManager.default
@@ -821,14 +942,57 @@ enum AutoSubtitle {
     /// Auto-mount for a starting video. Returns the loaded
     /// subtitle name, nil when nothing matched. Skips when
     /// the user already mounted one for this same video.
+    /// A local/mounted file URL first tries its
+    /// same-directory sidecar (same stem
+    /// .srt/.ass/.vtt), then the sandbox local
+    /// search, then online — a sidecar miss is
+    /// silent, never an error.
     @MainActor
-    static func mount(videoTitle: String) async -> String? {
+    static func mount(
+        videoTitle: String,
+        videoURL: URL? = nil) async -> String? {
         let store = SubtitleStore.shared
-        let title = videoTitle.trimmingCharacters(
+        let trimmed = videoTitle.trimmingCharacters(
             in: .whitespaces)
-        guard title.count >= 2 else { return nil }
+        let title = trimmed.isEmpty
+            ? (videoURL?.lastPathComponent ?? "")
+            : trimmed
+        guard title.count >= 2
+                || videoURL?.isFileURL == true
+        else { return nil }
         if store.ownerTitle == title,
            store.loadedName != nil { return store.loadedName }
+        // 0) same-directory sidecar beside a
+        // mounted/local file. Scope first
+        // (history playback may not have opened
+        // the mount yet), listing+read detached
+        // so a slow Files/SMB folder cannot
+        // stall the player.
+        if let videoURL, videoURL.isFileURL {
+            _ = MountedFolderStore.shared
+                .ensureAccess(for: videoURL)
+            let sidecar = await Task.detached(
+                priority: .userInitiated) {
+                () -> (name: String, data: Data)? in
+                guard let file = AutoSubtitle
+                        .sidecarSubtitle(
+                        for: videoURL),
+                      let data = try? Data(
+                          contentsOf: file)
+                else { return nil }
+                return (file.lastPathComponent, data)
+            }.value
+            // Episode switched / player left
+            // while reading: do not mount the
+            // previous video's subtitle.
+            if Task.isCancelled { return nil }
+            if let sidecar,
+               store.load(data: sidecar.data,
+                          filename: sidecar.name,
+                          owner: title, auto: true) {
+                return sidecar.name
+            }
+        }
         // 1) local files beside the video/downloads
         if let file = bestLocal(video: title,
                                 files: localCandidates()),

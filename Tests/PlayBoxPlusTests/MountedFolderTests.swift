@@ -14,6 +14,13 @@ final class MountedFolderTests: XCTestCase {
         XCTAssertEqual(
             Bundle.main.infoDictionary?[
                 "UIFileSharingEnabled"] as? Bool, true)
+        // SenPlayer shape (1.8.222): unlock
+        // 120Hz CADisplayLink on ProMotion
+        // iPhones.
+        XCTAssertEqual(
+            Bundle.main.infoDictionary?[
+                "CADisableMinimumFrameDurationOnPhone"]
+                as? Bool, true)
     }
 
     /// rPlayer 8.1.0 shape (2026-12-30对照）: one
@@ -74,7 +81,7 @@ final class MountedFolderTests: XCTestCase {
     }
 
     @MainActor
-    func testMountListAndRemove() throws {
+    func testMountListAndRemove() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(
             "pb-mount-test-\(UUID().uuidString)", isDirectory: true)
@@ -96,6 +103,10 @@ final class MountedFolderTests: XCTestCase {
         defer { store.remove(folder) }
 
         XCTAssertTrue(store.isAvailable(folder))
+        // Listing is a background scan into a
+        // cache now (1.8.222): videos(in:) alone
+        // never recurses.
+        _ = await store.refreshVideos(in: folder)
         let names = store.videos(in: folder).map(\.lastPathComponent)
         XCTAssertEqual(names, ["a.mp4", "b.mkv"],
                        "recursive media only, sorted")
@@ -104,6 +115,21 @@ final class MountedFolderTests: XCTestCase {
                 of: sub.appendingPathComponent("b.mkv"),
                 in: folder),
             "sub/b.mkv")
+
+        // Cache: a file added after the scan
+        // does not appear until a refresh, and
+        // the count reads the cache.
+        try Data(repeating: 0, count: 16).write(
+            to: root.appendingPathComponent("c.mp4"))
+        XCTAssertEqual(store.cachedVideoCount(in: folder), 2)
+        XCTAssertEqual(store.videos(in: folder).count, 2)
+        _ = await store.refreshVideos(
+            in: folder, force: true)
+        XCTAssertEqual(store.cachedVideoCount(in: folder), 3)
+        XCTAssertEqual(
+            store.videos(in: folder)
+                .map(\.lastPathComponent),
+            ["a.mp4", "c.mp4", "sub/b.mkv"])
 
         // Duplicate mount is a no-op.
         XCTAssertNil(store.add(url: root))
@@ -115,6 +141,8 @@ final class MountedFolderTests: XCTestCase {
         store.remove(folder)
         XCTAssertFalse(store.folders.contains(folder))
         XCTAssertFalse(store.isAvailable(folder))
+        XCTAssertNil(store.cachedVideoCount(in: folder))
+        XCTAssertTrue(store.videos(in: folder).isEmpty)
         // Files untouched by remove.
         XCTAssertTrue(fm.fileExists(
             atPath: root.appendingPathComponent("a.mp4").path))
@@ -140,7 +168,7 @@ final class MountedFolderTests: XCTestCase {
     /// Drag/paste mount: bookmark minted while the
     /// in-place grant was live, store resolves it.
     @MainActor
-    func testMountByBookmarkData() throws {
+    func testMountByBookmarkData() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(
             "pb-mount-bookmark-\(UUID().uuidString)",
@@ -165,6 +193,7 @@ final class MountedFolderTests: XCTestCase {
             })
         defer { store.remove(folder) }
         XCTAssertTrue(store.isAvailable(folder))
+        _ = await store.refreshVideos(in: folder)
         XCTAssertEqual(
             store.videos(in: folder)
                 .map(\.lastPathComponent),
@@ -264,7 +293,7 @@ final class MountedFolderTests: XCTestCase {
     /// Single video file mount (picker allows files
     /// as well as folders, v1.8.140).
     @MainActor
-    func testMountSingleVideoFile() throws {
+    func testMountSingleVideoFile() async throws {
         let fm = FileManager.default
         let file = fm.temporaryDirectory
             .appendingPathComponent(
@@ -280,10 +309,67 @@ final class MountedFolderTests: XCTestCase {
                 $0.name == file.lastPathComponent
             })
         defer { store.remove(folder) }
+        _ = await store.refreshVideos(in: folder)
         XCTAssertEqual(
             store.videos(in: folder)
                 .map(\.lastPathComponent),
             [file.lastPathComponent])
     }
-}
 
+    /// History playback scope (1.8.222): the
+    /// containment boundary and ensureAccess
+    /// covering a mounted file, rejecting
+    /// siblings / network / unmounted files.
+    func testURLInsideMountBoundary() {
+        let root = URL(
+            fileURLWithPath: "/tmp/Movies",
+            isDirectory: true)
+        XCTAssertTrue(MountedFolderStore.url(
+            root, isInside: root))
+        XCTAssertTrue(MountedFolderStore.url(
+            root.appendingPathComponent("sub/a.mkv"),
+            isInside: root))
+        // Sibling sharing a name prefix is out.
+        XCTAssertFalse(MountedFolderStore.url(
+            URL(fileURLWithPath: "/tmp/Movies2/a.mkv"),
+            isInside: root))
+        XCTAssertFalse(MountedFolderStore.url(
+            URL(fileURLWithPath: "/tmp/other/a.mkv"),
+            isInside: root))
+    }
+
+    @MainActor
+    func testEnsureAccessForMountedFile() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-mount-scope-\(UUID().uuidString)",
+                isDirectory: true)
+        try fm.createDirectory(
+            at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let file = root.appendingPathComponent("a.mp4")
+        try Data(repeating: 0, count: 16).write(to: file)
+
+        let store = MountedFolderStore.shared
+        XCTAssertNil(store.add(url: root))
+        let folder = try XCTUnwrap(
+            store.folders.first {
+                $0.name == root.lastPathComponent
+            })
+        defer { store.remove(folder) }
+
+        // Inside the mount: covered (scope open
+        // or in-sandbox readable).
+        XCTAssertTrue(store.ensureAccess(for: file))
+        XCTAssertTrue(store.ensureAccess(for: root))
+        // Network and unmounted local files are
+        // not covered; playback proceeds as-is.
+        XCTAssertFalse(store.ensureAccess(
+            for: URL(string: "https://example.com/a.mp4")!))
+        XCTAssertFalse(store.ensureAccess(
+            for: fm.temporaryDirectory
+                .appendingPathComponent(
+                    "pb-not-mounted-\(UUID().uuidString).mp4")))
+    }
+}

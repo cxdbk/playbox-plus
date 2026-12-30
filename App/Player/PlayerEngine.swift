@@ -508,6 +508,26 @@ final class PlayerController: ObservableObject {
         triedKernels = []
         let resolved = autoMode
             ? PlayerKernel.resolved(url: url, title: title) : preference
+        // History rows store a bare file URL: the
+        // mount's security scope may never have
+        // been opened this launch (bookmark
+        // resolution failed at init, or the scope
+        // call returned false then). Re-resolve /
+        // open the containing mount's scope
+        // BEFORE the backend opens the file, or
+        // playback of a mounted file from
+        // 播放记录 dies on a permission error
+        // while the same file plays fine from
+        // the mount list. No-op for sandbox and
+        // network URLs. start() is only ever
+        // called on the main thread (SwiftUI
+        // onAppear / episode switch / resolve
+        // completion), like every other
+        // MountedFolderStore.shared call site.
+        if url.isFileURL {
+            _ = MountedFolderStore.shared
+                .ensureAccess(for: url)
+        }
         PlayHistory.record(url: url, title: title,
                            position: savedPosition(for: url))
         activate(resolved, startAt: savedPosition(for: url))
@@ -1668,13 +1688,26 @@ final class VLCBackend: NSObject, PlayerBackend,
         return info
     }
 
+    /// libVLC input caching by URL scheme
+    /// (SenPlayer audit, 1.8.222): a local file
+    /// needs no network buffer — 1500ms of
+    /// network-caching only delays first frame
+    /// and seeks on mounted/downloaded files.
+    /// Network streams keep 1500ms. Pure, so
+    /// the scheme split is unit-testable
+    /// without a live VLCKit player.
+    static func networkCaching(for url: URL) -> Int {
+        url.scheme?.lowercased() == "file" ? 0 : 1500
+    }
+
     func load(url: URL, headers: [String: String], startAt: Double) {
         pendingStart = startAt
         guard let media = VLCMedia(url: url) else {
             errorText = "VLC 内核无法打开该地址"
             return
         }
-        var options: [String: Any] = ["network-caching": 1500]
+        var options: [String: Any] = [
+            "network-caching": Self.networkCaching(for: url)]
         if vmem != nil {
             // Hardware decode stays ON in VR tap mode:
             // v1.8.138/139 forced software decode and

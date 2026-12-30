@@ -6,6 +6,12 @@
 	<array>
 		<string>com.blmay.playboxplus.refresh</string>
 	</array>
+	<!-- SenPlayer 6.2.3 shape: unlock >60Hz
+	     CADisplayLink on ProMotion iPhones
+	     (120Hz); without this key iOS caps
+	     the display link at 60Hz on phone. -->
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>

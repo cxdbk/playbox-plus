@@ -2169,7 +2169,8 @@ enum JableClient {
         let bases = hosts.compactMap {
             URL(string: "https://\($0)")
         }
-        let raced = await withTaskGroup(
+        let raced: (URL, String)? =
+            await withTaskGroup(
             of: (URL, String)?.self
         ) { group in
             for base in bases {

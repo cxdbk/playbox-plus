@@ -721,9 +721,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.237 (251)",
-          'MARKETING_VERSION: "1.8.237"' in project
-          and 'CURRENT_PROJECT_VERSION: "251"' in project)
+    check("version 1.8.238 (252)",
+          'MARKETING_VERSION: "1.8.238"' in project
+          and 'CURRENT_PROJECT_VERSION: "252"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0
@@ -788,6 +788,58 @@ def test_senplayer_safe_items():
               in player_view)
 
 
+# ---------------------------------------------------------------- mpv tap pacing + download landing
+# mpv VR judder: tap was hard-capped 20fps under a
+# 30fps draw; pace at draw rate, shed only on heat,
+# stretch by render-cost duty cycle. Download 513:
+# probe/repair Downloads pre-flight + on landing.
+
+def tap_interval(render_cost, thermal):
+    fps_cap = {"critical": 12, "serious": 20}.get(thermal, 30)
+    frame = 1.0 / fps_cap
+    if render_cost <= 0:
+        return frame
+    return max(frame, min(render_cost * 1.5, 0.1))
+
+def test_mpv_tap_and_download_landing():
+    root = Path(__file__).resolve().parent.parent
+    check("tap interval 30fps nominal",
+          abs(tap_interval(0, "nominal") - 1 / 30) < 1e-9
+          and abs(tap_interval(0.008, "fair") - 1 / 30) < 1e-9)
+    check("tap interval thermal shed",
+          abs(tap_interval(0.008, "serious") - 1 / 20) < 1e-9
+          and abs(tap_interval(0.008, "critical") - 1 / 12) < 1e-9)
+    check("tap interval duty bound",
+          abs(tap_interval(0.040, "nominal") - 0.060) < 1e-9
+          and abs(tap_interval(0.200, "nominal") - 0.100) < 1e-9)
+    tap = (root / "App/Player/PanoramaFrameTap.swift").read_text()
+    check("tap interval wired in PanoramaFrameTap",
+          "func panoramaTapInterval(" in tap)
+    mpv = (root / "App/Player/MPVBackend.swift").read_text()
+    check("mpv tap uses interval, no 20fps hard cap",
+          "panoramaTapInterval(" in mpv
+          and "? 12.0 : 20.0" not in mpv
+          and "scheduleTapRender(newFrame: false)" in mpv)
+    check("mpv tap framedrop+readahead tap-only",
+          '"framedrop", "decoder+vo"' in mpv
+          and '"demuxer-readahead-secs"' in mpv)
+    cloud = (root / "App/Cloud/CloudModels.swift").read_text()
+    check("download preflight probe+repair",
+          "prepareDestinationDirectory" in cloud
+          and "probeWritable" in cloud
+          and "repairDirectory" in cloud
+          and "isSandboxDirectory" in cloud)
+    check("download landing diag + verify",
+          "errorDescription" in cloud
+          and "NSUnderlyingErrorKey" in cloud
+          and "verifyLanded" in cloud
+          and "protectedDataAvailable" in cloud)
+    store = (root / "App/Store/TaskStore.swift").read_text()
+    check("launch ensure uses prepare",
+          "DownloadLanding.prepareDestinationDirectory("
+              in store)
+
+
 def main():
     test_md4()
     test_magnet()
@@ -797,6 +849,7 @@ def main():
     test_vr_ff_policy()
     test_source_regressions()
     test_senplayer_safe_items()
+    test_mpv_tap_and_download_landing()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED: {FAILURES}")
         return 1

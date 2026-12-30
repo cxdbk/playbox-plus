@@ -414,6 +414,41 @@ final class PanoramaVRTests: XCTestCase {
                                 sourceWidth: 3840), 60)
     }
 
+    /// mpv tap pacing: 30fps at the draw rate (the
+    /// old hard 20fps cap spread 20 unique frames
+    /// over 30 draws — 一卡一卡 while VLC vmem pushed
+    /// at source rate). Heat sheds, slow renders
+    /// stretch the interval by duty cycle, never
+    /// below the frame interval.
+    func testTapIntervalPacing() {
+        XCTAssertEqual(
+            panoramaTapInterval(renderCost: 0,
+                                thermalState: .nominal),
+            1.0 / 30, accuracy: 1e-9)
+        XCTAssertEqual(
+            panoramaTapInterval(renderCost: 0.008,
+                                thermalState: .fair),
+            1.0 / 30, accuracy: 1e-9)
+        XCTAssertEqual(
+            panoramaTapInterval(renderCost: 0.008,
+                                thermalState: .serious),
+            1.0 / 20, accuracy: 1e-9)
+        XCTAssertEqual(
+            panoramaTapInterval(renderCost: 0.008,
+                                thermalState: .critical),
+            1.0 / 12, accuracy: 1e-9)
+        // Slow render: interval = 1.5x cost (duty
+        // bound), capped at 100ms.
+        XCTAssertEqual(
+            panoramaTapInterval(renderCost: 0.040,
+                                thermalState: .nominal),
+            0.060, accuracy: 1e-9)
+        XCTAssertEqual(
+            panoramaTapInterval(renderCost: 0.200,
+                                thermalState: .nominal),
+            0.100, accuracy: 1e-9)
+    }
+
     func testDrawableSizeCappedForIPad() {
         // iPad Pro 11" landscape native: 2388×1668.
         // Pixel budget caps it well under native.

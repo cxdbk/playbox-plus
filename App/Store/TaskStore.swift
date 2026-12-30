@@ -58,27 +58,19 @@ final class TaskStore: ObservableObject {
 
     /// Downloads is the sandbox Documents/Downloads (not a
     /// mounted folder). A plain file sitting at that path
-    /// (copied in via the Files app, stray payload) made
-    /// every finished download fail to land with a
-    /// permission error at 100%: move the blocker aside
-    /// (preserved, not deleted) and recreate the directory.
-    /// DownloadLanding repeats this check at landing time;
-    /// doing it at launch keeps 本地文件/engines consistent.
+    /// (copied in via the Files app, stray payload), or a
+    /// directory whose permissions/protection class went
+    /// stale across re-signs, made every finished
+    /// download fail to land with NSCocoaErrorDomain 513
+    /// at 100%. DownloadLanding.prepareDestinationDirectory
+    /// probes real writability and repairs the directory
+    /// (blocker/old folder moved aside, contents moved
+    /// back, nothing deleted); it repeats pre-flight
+    /// before each transfer and after a 513 landing.
+    /// Doing it at launch keeps 本地文件/engines consistent.
     func ensureDownloadsDirectory() {
-        var isDir: ObjCBool = false
-        if fileManager.fileExists(
-            atPath: downloadsDirectory.path,
-            isDirectory: &isDir), !isDir.boolValue {
-            let aside = documentsDirectory
-                .appendingPathComponent(
-                    "Downloads-冲突文件-"
-                    + "\(Int(Date().timeIntervalSince1970))")
-            try? fileManager.moveItem(
-                at: downloadsDirectory, to: aside)
-        }
-        try? fileManager.createDirectory(
-            at: downloadsDirectory,
-            withIntermediateDirectories: true)
+        DownloadLanding.prepareDestinationDirectory(
+            downloadsDirectory)
     }
 
     private var storeURL: URL {

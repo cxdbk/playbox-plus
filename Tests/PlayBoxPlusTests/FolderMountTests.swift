@@ -108,7 +108,7 @@ final class FolderMountTests: XCTestCase {
                 .contains("文件和文件夹"))
         XCTAssertTrue(
             MountedFolderStore.failureGuidance
-                .contains("签名"))
+                .contains("旧授权"))
         XCTAssertTrue(
             (message ?? "").contains("判别办法"))
     }

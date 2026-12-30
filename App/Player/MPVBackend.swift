@@ -114,6 +114,11 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     // cheap and only earns width with headroom.
     private var tapWidthLevel = 0
     private var tapRendersSinceLevelChange = 0
+    /// Total actual tap renders, for the periodic
+    /// pacing diag log (device verification that the
+    /// tap really runs at draw rate, not the old
+    /// 20fps cap).
+    private var tapRenderTotal = 0
     /// Decoded size/fps cached on the main thread by
     /// panoramaPixelBuffer(): calling the mpv property
     /// API from the render thread can deadlock against
@@ -248,10 +253,22 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             // the update callback + draw vend instead.
             setOption(handle, "video-timing-offset", "0")
             setOption(handle, "video-latency-hacks", "yes")
-            // Drop late frames at the VO rather than
-            // accumulating lag the panorama then shows as
-            // judder while audio runs ahead.
-            setOption(handle, "framedrop", "vo")
+            // Drop late frames rather than accumulating
+            // lag the panorama then shows as judder while
+            // audio runs ahead. decoder+vo (tap only):
+            // when the SW render falls behind, dropping
+            // before decode also skips that frame's
+            // VideoToolbox copy-back + swscale pass —
+            // the two costs that made it fall behind.
+            // Normal playback keeps mpv's default.
+            setOption(handle, "framedrop", "decoder+vo")
+            // Network VR streams: mpv's default 1s
+            // demuxer readahead starved the tap on
+            // cloud direct links (VLC buffers 1.5s and
+            // was smooth on the same link). 5s ahead,
+            // still bounded by demuxer-max-bytes below.
+            setOption(handle, "demuxer-readahead-secs",
+                      "5")
             // SW render scales 4K equirect down on CPU
             // every frame. fast-bilinear alone was not
             // enough: without sws-fast, mpv still ORs in
@@ -430,6 +447,7 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         tapRenderScheduled = false
         tapRenderPending = false
         tapRenderRetryScheduled = false
+        tapRenderTotal = 0
         cachedVideoWidth = 0
         cachedVideoHeight = 0
         cachedVideoFPS = 0
@@ -483,44 +501,46 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             cachedVideoSizeAt = now
             tapStateLock.unlock()
         }
-        scheduleTapRender()
+        scheduleTapRender(newFrame: false)
         return latest
     }
 
     /// Coalescing render scheduler, called from mpv's
-    /// update callback (any thread), the draw poll (main)
-    /// and render completion (tap queue). At most one
-    /// render queued/running; arrivals during a render
-    /// set pending and run once more after it. The
-    /// interval gate (from render *start*, floored at
-    /// 60fps, capped at 20fps) only bites when the SW
-    /// render itself is slow, degrading frame rate
-    /// gracefully instead of choking playback.
-    private func scheduleTapRender() {
+    /// update callback (any thread, newFrame: true),
+    /// the draw poll (main, newFrame: false) and
+    /// render completion (tap queue). At most one
+    /// render queued/running; a new frame arriving
+    /// during a render sets pending and runs once
+    /// more after it. The draw poll must not set
+    /// pending: at 30 draws/s it forced a render
+    /// attempt after every render even when mpv had
+    /// no new frame, churning the queue against the
+    /// decoder. The interval gate (from render
+    /// *start*) paces at the 30fps draw rate via
+    /// panoramaTapInterval — the old hard 20fps cap
+    /// (12 under serious thermal) spread 20 unique
+    /// frames over 30 draws, the uneven cadence
+    /// behind "mpv VR 一卡一卡, VLC 正常" (VLC vmem
+    /// pushes unthrottled at source rate).
+    private func scheduleTapRender(newFrame: Bool = true) {
         let now = CACurrentMediaTime()
         tapStateLock.lock()
         if tapRenderScheduled {
-            tapRenderPending = true
+            if newFrame { tapRenderPending = true }
             tapStateLock.unlock()
             return
         }
-        // Cap the gate at 30fps, not 20: with the
-        // old floor a 25ms render locked VR to
-        // 20fps even when the source is 30.
-        // 24fps cap, 15 under serious heat: SW
-        // render + 4K decode + Metal at 30fps
-        // saturated the phone (v1.8.142 heat/crash).
-        let thermal = ProcessInfo.processInfo
-            .thermalState
-        let fpsCap = (thermal == .serious
-                      || thermal == .critical)
-            ? 12.0 : 20.0
-        let interval = min(1.0 / fpsCap,
-                           max(1.0 / 60.0, tapRenderCost))
+        let interval = panoramaTapInterval(
+            renderCost: tapRenderCost,
+            thermalState: ProcessInfo.processInfo
+                .thermalState)
         let wait = lastTapBuffer == nil
             ? 0
             : interval - (now - lastTapRenderStartedAt)
-        if wait > 0 {
+        // Sub-2ms waits are timer noise: rendering now
+        // keeps the cadence even instead of slipping a
+        // whole draw tick behind the retry timer.
+        if wait > 0.002 {
             tapRenderPending = true
             if tapRenderRetryScheduled {
                 tapStateLock.unlock()
@@ -648,6 +668,19 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         tapRenderCost = tapRenderCost == 0
             ? cost
             : tapRenderCost * 0.7 + cost * 0.3
+        tapRenderTotal += 1
+        // Pacing diag every ~10s at draw rate: cost,
+        // width and the gate interval it produces, so
+        // a device log proves the tap fps instead of
+        // another round of guessing at judder.
+        let diag: String? = tapRenderTotal % 300 == 0
+            ? "mpv VR tap renders=\(tapRenderTotal) "
+                + "width=\(Self.tapWidthLevels[tapWidthLevel]) "
+                + "costMs=\(Int(tapRenderCost * 1000)) "
+                + "intervalMs="
+                + "\(Int(panoramaTapInterval(renderCost: tapRenderCost, thermalState: ProcessInfo.processInfo.thermalState) * 1000)) "
+                + "srcFPS=\(videoFPS)"
+            : nil
         // Adaptive width, re-evaluated every ~45 rendered
         // frames so a level change (pool + texture realloc,
         // one redraw) never thrashes.
@@ -677,6 +710,9 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             }
         }
         tapStateLock.unlock()
+        if let diag {
+            AppLog.log(diag, category: "player")
+        }
     }
 
     private func setOption(_ handle: OpaquePointer,

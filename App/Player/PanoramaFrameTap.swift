@@ -437,6 +437,40 @@ func panoramaTapLevel(current: Int,
     return current
 }
 
+/// Minimum seconds between mpv tap render *starts*.
+/// The old gate capped the tap at 20fps (12 under any
+/// serious thermal) while the panorama draw runs at
+/// 30fps and VR sources at 30/60fps: 20 unique frames
+/// spread over 30 draws is an uneven 2-1-2-1 cadence —
+/// the 一卡一卡 judder the user reported on mpv while
+/// VLC (vmem, unthrottled, pushes at source rate) was
+/// smooth on the same file. The tap width has since
+/// dropped to 960-1600 (the 20 cap dates from the
+/// 2048-wide heat/crash era), so pace at the draw
+/// rate instead: 30fps normally, shedding only under
+/// real heat (serious 20, critical 12, mirroring
+/// panoramaPresentTier). A slow SW render still
+/// cannot saturate the queue: the interval stretches
+/// to 1.5x the measured render cost (<=~67% duty on
+/// the render queue, leaving the decoder CPU), and
+/// the adaptive width steps down when cost stays
+/// over budget. Pure, so the pacing is unit-testable.
+func panoramaTapInterval(
+    renderCost: TimeInterval,
+    thermalState: ProcessInfo.ThermalState)
+    -> TimeInterval {
+    let fpsCap: Double
+    switch thermalState {
+    case .critical: fpsCap = 12
+    case .serious: fpsCap = 20
+    default: fpsCap = 30
+    }
+    let frameInterval = 1.0 / fpsCap
+    guard renderCost > 0 else { return frameInterval }
+    return max(frameInterval,
+               min(renderCost * 1.5, 0.1))
+}
+
 /// Metal drawable size for the panorama layer: bounds ×
 /// native scale, capped by total pixels so the fragment
 /// shader (atan2/asin per pixel) never runs at full iPad

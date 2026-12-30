@@ -535,7 +535,12 @@ static const NSUInteger kPBVRQueueCap = 2;
     // Realtime catch-up is the decoder's job
     // (skip_nonref), not this drop's.
     if (!hasCurrent) return NO;
-    return currentPTS >= clock - 0.35;
+    // Incoming PTS is clock - lag. Drop only when it
+    // does not advance past what is on screen
+    // (showing it would rewind the picture); a late
+    // frame still newer than the current one is the
+    // only progress available below realtime.
+    return clock - lag <= currentPTS;
 }
 
 + (BOOL)shouldSkipNonRefWithLag:(double)lag

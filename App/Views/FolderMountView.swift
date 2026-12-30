@@ -117,7 +117,20 @@ struct MountedFoldersSection<Route: Hashable>: View {
             importerCompletionFired = true
             let seconds = importerOpenSeconds
             switch result {
-            case .success(let url):
+            case .success(let urls):
+                // fileImporter always yields [URL], even
+                // with allowsMultipleSelection: false.
+                guard let url = urls.first else {
+                    AppLog.log(
+                        "mount fileImporter picked: empty"
+                        + " openSeconds=\(seconds)",
+                        category: "files", level: .warning)
+                    PBHaptics.warning()
+                    toast = .warn(
+                        "没挂载上：没有选到文件夹。"
+                        + MountedFolderStore.failureGuidance)
+                    return
+                }
                 AppLog.log(
                     "mount fileImporter picked: "
                     + url.lastPathComponent

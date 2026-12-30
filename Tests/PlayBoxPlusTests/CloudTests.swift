@@ -251,4 +251,85 @@ final class DownloadLandingTests: XCTestCase {
             atPath: dest.path, isDirectory: &isDir)
             && isDir.boolValue)
     }
+
+    /// Downloads directory exists but is not writable
+    /// (stale permissions/protection — the device
+    /// 513 at 100%): landing must repair the
+    /// directory (rename aside, recreate, contents
+    /// back) and land at the real destination, not
+    /// hide the file in a fallback folder. The
+    /// pre-existing file inside must survive.
+    func testReadOnlyDownloadsRepairedAndLands()
+        throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-land-\(UUID().uuidString)",
+                isDirectory: true)
+        let downloads = root.appendingPathComponent(
+            "Downloads", isDirectory: true)
+        try fm.createDirectory(
+            at: downloads,
+            withIntermediateDirectories: true)
+        defer {
+            try? fm.setAttributes(
+                [.posixPermissions: 0o755],
+                ofItemAtPath: downloads.path)
+            try? fm.removeItem(at: root)
+        }
+        let old = downloads.appendingPathComponent(
+            "old.mp4")
+        try Data(repeating: 1, count: 10).write(to: old)
+        try fm.setAttributes(
+            [.posixPermissions: 0o555],
+            ofItemAtPath: downloads.path)
+        let tmp = root.appendingPathComponent("new.tmp")
+        try Data(repeating: 2, count: 50).write(to: tmp)
+        let dest = downloads.appendingPathComponent(
+            "a.mp4")
+        let landed = try DownloadLanding.land(
+            tmp: tmp, destination: dest,
+            expectedSize: 50)
+        XCTAssertEqual(landed, dest)
+        XCTAssertEqual(
+            try Data(contentsOf: dest).count, 50)
+        XCTAssertEqual(
+            try Data(contentsOf: old).count, 10)
+    }
+
+    /// Pre-flight probe: a missing destination
+    /// directory is created writable; a plain file
+    /// blocking the path is moved aside, preserved.
+    func testPrepareDestinationDirectory() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-land-\(UUID().uuidString)",
+                isDirectory: true)
+        try fm.createDirectory(
+            at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let downloads = root.appendingPathComponent(
+            "Downloads", isDirectory: true)
+        XCTAssertTrue(DownloadLanding
+            .prepareDestinationDirectory(downloads))
+        var isDir: ObjCBool = false
+        XCTAssertTrue(fm.fileExists(
+            atPath: downloads.path,
+            isDirectory: &isDir) && isDir.boolValue)
+        // Blocker file at the directory path.
+        try fm.removeItem(at: downloads)
+        try Data(repeating: 3, count: 7)
+            .write(to: downloads)
+        XCTAssertTrue(DownloadLanding
+            .prepareDestinationDirectory(downloads))
+        XCTAssertTrue(fm.fileExists(
+            atPath: downloads.path,
+            isDirectory: &isDir) && isDir.boolValue)
+        let siblings = try fm.contentsOfDirectory(
+            atPath: root.path)
+        XCTAssertTrue(siblings.contains {
+            $0.hasPrefix("Downloads-冲突文件-")
+        })
+    }
 }

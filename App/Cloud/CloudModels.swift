@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Where a task is downloading: on-device P2P, or a cloud drive's
 /// offline-download cache （光鸭 / 115), which is instant when the
@@ -258,6 +261,25 @@ enum CloudFileDownloader {
         control: DownloadControl? = nil,
         progress: @escaping @Sendable (DownloadProgressInfo) -> Void
     ) async throws -> URL {
+        // Pre-flight the destination folder BEFORE the
+        // transfer: a Downloads directory that exists
+        // but is not writable (protection class, stale
+        // permissions from a re-sign/container move)
+        // used to be discovered only at 100%, when the
+        // CFNetworkDownload tmp file's lifetime is
+        // already ending. Probe + repair it now; if it
+        // still refuses, the transfer proceeds anyway
+        // and landing fallbacks keep the file.
+        let parent = destination
+            .deletingLastPathComponent()
+        if !DownloadLanding
+            .prepareDestinationDirectory(parent) {
+            AppLog.log(
+                "download destination not writable "
+                + "pre-flight: \(parent.path) "
+                + "(landing fallback will be used)",
+                category: "download", level: .warning)
+        }
         let runner = DownloadRunner(
             request: request, destination: destination,
             expectedSize: expectedSize, control: control,
@@ -590,6 +612,12 @@ enum DownloadLanding {
     /// the first and sees the file already at destination
     /// instead of failing to open the moved tmp.
     private static let landLock = NSLock()
+    /// Serialises prepare/repair: a pre-flight probe
+    /// and a landing repair must not rename the same
+    /// directory under each other. Lock order is
+    /// landLock -> dirLock, never the reverse
+    /// (prepare never lands).
+    private static let dirLock = NSLock()
 
     static func land(tmp: URL, destination: URL,
                      expectedSize: Int64 = 0) throws -> URL {
@@ -598,14 +626,43 @@ enum DownloadLanding {
         let tmpSize = (try? FileManager.default
             .attributesOfItem(atPath: tmp.path))?[.size]
             as? NSNumber
+        // Diagnostics that distinguish the 513 causes
+        // the old log could not: tmp/destination
+        // protection class, whether protected data is
+        // available (device locked since reboot vs
+        // unlocked once), and free space. Without
+        // these every device failure looked identical.
+        let parentDir = destination
+            .deletingLastPathComponent()
+        let freeBytes = (try? parentDir.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage
         AppLog.log(
             "download landing start: "
             + "dest=\(destination.path) "
+            + "tmp=\(tmp.path) "
             + "tmpSize=\(tmpSize?.int64Value ?? -1) "
             + "expected=\(expectedSize) "
             + "tmpReadable="
-            + "\(FileManager.default.isReadableFile(atPath: tmp.path))",
+            + "\(FileManager.default.isReadableFile(atPath: tmp.path)) "
+            + "tmpProtection=\(protectionClass(of: tmp)) "
+            + "dirProtection=\(protectionClass(of: parentDir)) "
+            + "protectedData=\(protectedDataAvailable) "
+            + "freeBytes=\(freeBytes ?? -1)",
             category: "download")
+        // The CFNetworkDownload tmp file can carry a
+        // stricter protection class than the app's own
+        // files; moving it preserves that class, and a
+        // Complete-class file cannot be moved/read
+        // while the device is locked (background
+        // download finishing on a locked phone ->
+        // 513 at 100%). Relax it to the class the
+        // landed file gets anyway, best effort.
+        try? FileManager.default.setAttributes(
+            [.protectionKey:
+                FileProtectionType
+                    .completeUntilFirstUserAuthentication],
+            ofItemAtPath: tmp.path)
         // Another delegate already landed this download:
         // tmp is gone/unreadable but the destination holds
         // the full file. That is success, not permission
@@ -636,6 +693,42 @@ enum DownloadLanding {
         do {
             return try land(tmp: tmp, at: destination)
         } catch let primaryError {
+            // Permission wall (513) at the intended
+            // destination: the Downloads directory
+            // itself may be the broken part (stale
+            // permissions / protection class surviving
+            // re-signs). The candidate list below never
+            // fixed the directory, so every download
+            // hit the same wall and the file hid in
+            // Caches. Repair the directory (rename
+            // aside, recreate, move contents back) and
+            // retry the real destination once. Only on
+            // 513: other failures (disk full mid-copy)
+            // must not re-run an expensive copy.
+            if (primaryError as NSError).code
+                == NSFileWriteNoPermissionError,
+               FileManager.default.isReadableFile(
+                atPath: tmp.path),
+               prepareDestinationDirectory(parent) {
+                do {
+                    let landed = try land(
+                        tmp: tmp, at: destination)
+                    AppLog.log(
+                        "download landing recovered after "
+                        + "directory repair: "
+                        + landed.path,
+                        category: "download",
+                        level: .warning)
+                    return landed
+                } catch {
+                    AppLog.log(
+                        "download landing retry after "
+                        + "repair failed: "
+                        + errorDescription(error),
+                        category: "download",
+                        level: .warning)
+                }
+            }
             // Intended destination refused: keep the file.
             // First a fresh name in the same folder (covers a
             // locked/protected same-name file), then app-
@@ -652,16 +745,26 @@ enum DownloadLanding {
             var candidates = [uniqueURL(for: destination),
                               parent.appendingPathComponent(
                                 shortName)]
+            // Short name in the container tmp dir next:
+            // it is the least protection-walled writable
+            // place in the sandbox (a locked-device
+            // background finish can still land there),
+            // ahead of Application Support/Caches which
+            // share Documents' protection behaviour.
+            candidates.append(
+                FileManager.default.temporaryDirectory
+                    .appendingPathComponent(
+                        "PlayBoxDownloads",
+                        isDirectory: true)
+                    .appendingPathComponent(shortName))
             candidates += fallbackDirectories(
                 excluding: parent).map {
                 $0.appendingPathComponent(
                     destination.lastPathComponent)
             }
-            // 1.8.170: all same-name candidates failed
-            // 513 on device. Last resort: short ASCII
-            // name in Caches (bypasses long/special
-            // filename + protection-class walls); the
-            // queue row keeps the display name.
+            // Last resort: short ASCII name in Caches
+            // (bypasses long/special filename walls);
+            // the queue row keeps the display name.
             if let caches = FileManager.default.urls(
                 for: .cachesDirectory,
                 in: .userDomainMask).first {
@@ -695,13 +798,11 @@ enum DownloadLanding {
                         category: "download", level: .warning)
                     return landed
                 } catch {
-                    let nsError = error as NSError
                     AppLog.log(
                         "download landing candidate failed: "
                         + "target=\(target.path) "
-                        + "error=\(nsError.domain)"
-                        + "#\(nsError.code) "
-                        + nsError.localizedDescription,
+                        + "error="
+                        + errorDescription(error),
                         category: "download",
                         level: .warning)
                 }
@@ -711,7 +812,8 @@ enum DownloadLanding {
                 "download landing exhausted: "
                 + "dest=\(destination.path) "
                 + "tmp=\(tmp.path) "
-                + "error=\(primary.domain)#\(primary.code)",
+                + "error="
+                + errorDescription(primaryError),
                 category: "download", level: .warning)
             throw NSError(
                 domain: "CloudFileDownloader", code: -2,
@@ -752,6 +854,9 @@ enum DownloadLanding {
                 dirs.append(caches.appendingPathComponent(
                     "PlayBoxDownloads", isDirectory: true))
             }
+            dirs.append(fm.temporaryDirectory
+                .appendingPathComponent(
+                    "PlayBoxDownloads", isDirectory: true))
             for d in dirs {
                 let names = (try? fm.contentsOfDirectory(
                     atPath: d.path)) ?? []
@@ -813,9 +918,9 @@ enum DownloadLanding {
             dirs.append(support.appendingPathComponent(
                 "Downloads", isDirectory: true))
         }
-        dirs.append(fm.temporaryDirectory
-            .appendingPathComponent(
-                "PlayBoxDownloads", isDirectory: true))
+        // Container tmp is a landing candidate in its
+        // own right (short name, earlier in the list),
+        // not a same-name fallback here.
         let excluded = parent.standardizedFileURL.path
         return dirs.filter {
             $0.standardizedFileURL.path != excluded
@@ -827,6 +932,30 @@ enum DownloadLanding {
         let fm = FileManager.default
         let parent = destination.deletingLastPathComponent()
         try ensureWritableDirectory(parent)
+        // Size the landed file must match. A copy that
+        // silently truncated (disk pressure, interrupted
+        // stream) used to count as landed and the tmp
+        // source was then deleted — a corrupt "complete"
+        // download. Verify before the tmp is dropped;
+        // mismatch throws so the next candidate runs
+        // while the source still exists.
+        let tmpSize = (try? fm.attributesOfItem(
+            atPath: tmp.path))?[.size] as? NSNumber
+        func verifyLanded(_ target: URL) throws {
+            guard let expected = tmpSize?.int64Value,
+                  expected > 0 else { return }
+            let landed = (try? fm.attributesOfItem(
+                atPath: target.path))?[.size] as? NSNumber
+            guard landed?.int64Value == expected else {
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileWriteUnknownError,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "保存的文件大小不完整"
+                        + "（\(landed?.int64Value ?? -1)"
+                        + "/\(expected)）"])
+            }
+        }
         var target = destination
         var isDir: ObjCBool = false
         if fm.fileExists(atPath: target.path,
@@ -841,6 +970,7 @@ enum DownloadLanding {
         }
         do {
             try fm.moveItem(at: tmp, to: target)
+            try verifyLanded(target)
         } catch {
             // Move can refuse across volumes / protection
             // classes where a copy still works. The tmp file
@@ -859,9 +989,11 @@ enum DownloadLanding {
             try? fm.removeItem(at: target)
             do {
                 try fm.copyItem(at: tmp, to: target)
+                try verifyLanded(target)
             } catch {
                 try? fm.removeItem(at: target)
                 try streamCopy(from: tmp, to: target)
+                try verifyLanded(target)
             }
             try? fm.removeItem(at: tmp)
         }
@@ -926,13 +1058,252 @@ enum DownloadLanding {
         }
         try fm.createDirectory(
             at: dir, withIntermediateDirectories: true)
-        guard fm.isWritableFile(atPath: dir.path) else {
+        // Keep the directory itself at the protection
+        // class background downloads can write after
+        // first unlock; a Complete-class Downloads
+        // (created/restored under a stricter class)
+        // refuses every landing while the phone is
+        // locked, with isWritableFile still true.
+        try? fm.setAttributes(
+            [.protectionKey:
+                FileProtectionType
+                    .completeUntilFirstUserAuthentication],
+            ofItemAtPath: dir.path)
+        guard fm.isWritableFile(atPath: dir.path),
+              probeWritable(dir) else {
             throw NSError(
                 domain: NSCocoaErrorDomain,
                 code: NSFileWriteNoPermissionError,
                 userInfo: [NSLocalizedDescriptionKey:
                     "下载文件夹不可写"])
         }
+    }
+
+    /// Real write probe: access(W_OK) says yes for
+    /// protection-walled directories that then refuse
+    /// createFile/moveItem with 513. Writing and
+    /// deleting a tiny hidden file is the only check
+    /// that matches what landing will do.
+    private static func probeWritable(_ dir: URL) -> Bool {
+        let probe = dir.appendingPathComponent(
+            ".pb-write-probe-\(UUID().uuidString)")
+        let ok = FileManager.default.createFile(
+            atPath: probe.path, contents: Data([1]))
+        if ok {
+            try? FileManager.default.removeItem(at: probe)
+        }
+        return ok
+    }
+
+    /// Ensure `dir` exists and is really writable,
+    /// repairing it if not. Called at app launch
+    /// (TaskStore.ensureDownloadsDirectory), before
+    /// each transfer (pre-flight), and once after a
+    /// 513 landing failure. Returns writability;
+    /// never throws — landing fallbacks remain.
+    @discardableResult
+    static func prepareDestinationDirectory(
+        _ dir: URL) -> Bool {
+        dirLock.lock()
+        defer { dirLock.unlock() }
+        do {
+            try ensureWritableDirectory(dir)
+            return true
+        } catch {
+            AppLog.log(
+                "download dir not writable: \(dir.path) "
+                + errorDescription(error)
+                + " protectedData="
+                + "\(protectedDataAvailable)",
+                category: "download", level: .warning)
+        }
+        guard repairDirectory(dir) else { return false }
+        do {
+            try ensureWritableDirectory(dir)
+            AppLog.log(
+                "download dir repaired: \(dir.path)",
+                category: "download", level: .warning)
+            return true
+        } catch {
+            AppLog.log(
+                "download dir still not writable after "
+                + "repair: \(dir.path) "
+                + errorDescription(error),
+                category: "download", level: .warning)
+            return false
+        }
+    }
+
+    /// Rename a broken sandbox directory aside,
+    /// recreate it fresh (default permissions +
+    /// protection class), and move its contents
+    /// back. Contents are preserved: anything that
+    /// cannot move back (name collision, still
+    /// walled) stays in the aside folder, logged —
+    /// never deleted. Sandbox directories only:
+    /// renaming a mounted/security-scoped folder
+    /// would destroy the user's grant, so anything
+    /// outside the app container is refused.
+    private static func repairDirectory(_ dir: URL)
+        -> Bool {
+        let fm = FileManager.default
+        guard isSandboxDirectory(dir) else {
+            AppLog.log(
+                "download dir repair refused "
+                + "(outside sandbox): \(dir.path)",
+                category: "download", level: .warning)
+            return false
+        }
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dir.path,
+                            isDirectory: &isDir),
+              isDir.boolValue else {
+            // Nothing to repair: ensureWritableDirectory
+            // already creates a missing directory (and
+            // moves a blocking plain file aside); its
+            // failure here is the parent, not this dir.
+            return false
+        }
+        let parent = dir.deletingLastPathComponent()
+        var aside = parent.appendingPathComponent(
+            dir.lastPathComponent + "-旧文件夹-"
+            + "\(Int(Date().timeIntervalSince1970))",
+            isDirectory: true)
+        if fm.fileExists(atPath: aside.path) {
+            aside = parent.appendingPathComponent(
+                dir.lastPathComponent + "-旧文件夹-"
+                + String(UUID().uuidString.prefix(8)),
+                isDirectory: true)
+        }
+        do {
+            try fm.moveItem(at: dir, to: aside)
+        } catch {
+            AppLog.log(
+                "download dir repair rename failed: "
+                + errorDescription(error),
+                category: "download", level: .warning)
+            return false
+        }
+        do {
+            try fm.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+        } catch {
+            // Put the original back rather than leave
+            // Downloads missing entirely.
+            try? fm.moveItem(at: aside, to: dir)
+            AppLog.log(
+                "download dir repair recreate failed: "
+                + errorDescription(error),
+                category: "download", level: .warning)
+            return false
+        }
+        // The aside folder carries the broken
+        // permissions that caused the repair: without
+        // write on it, moving children out fails and
+        // everything is left behind. We own it (it is
+        // in our sandbox), so restore owner access
+        // before moving contents back.
+        try? fm.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: aside.path)
+        try? fm.setAttributes(
+            [.protectionKey:
+                FileProtectionType
+                    .completeUntilFirstUserAuthentication],
+            ofItemAtPath: aside.path)
+        var movedBack = 0
+        var leftBehind = 0
+        for name in (try? fm.contentsOfDirectory(
+            atPath: aside.path)) ?? [] {
+            let source = aside.appendingPathComponent(name)
+            let target = dir.appendingPathComponent(name)
+            if fm.fileExists(atPath: target.path) {
+                leftBehind += 1
+                continue
+            }
+            do {
+                try fm.moveItem(at: source, to: target)
+                movedBack += 1
+            } catch {
+                leftBehind += 1
+            }
+        }
+        if leftBehind == 0 {
+            try? fm.removeItem(at: aside)
+        }
+        AppLog.log(
+            "download dir repair: \(dir.lastPathComponent) "
+            + "movedBack=\(movedBack) "
+            + "leftBehind=\(leftBehind)"
+            + (leftBehind > 0
+               ? " aside=\(aside.lastPathComponent)"
+               : ""),
+            category: "download", level: .warning)
+        return true
+    }
+
+    /// Strict child of a container root (Documents /
+    /// Application Support / Caches / tmp), symlinks
+    /// resolved: a Downloads symlink pointing at a
+    /// mounted folder resolves outside and is refused.
+    private static func isSandboxDirectory(_ dir: URL)
+        -> Bool {
+        let fm = FileManager.default
+        let path = dir.resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        var roots: [URL] = [fm.temporaryDirectory]
+        for searchPath in [FileManager.SearchPathDirectory
+                .documentDirectory,
+            .applicationSupportDirectory,
+            .cachesDirectory] {
+            if let root = fm.urls(
+                for: searchPath,
+                in: .userDomainMask).first {
+                roots.append(root)
+            }
+        }
+        return roots.contains { root in
+            let rootPath = root.resolvingSymlinksInPath()
+                .standardizedFileURL.path
+            return path.hasPrefix(rootPath + "/")
+        }
+    }
+
+    /// Protection class raw value for diagnostics
+    /// ("none" when the item has none / is missing).
+    private static func protectionClass(of url: URL)
+        -> String {
+        let attrs = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
+        let value = attrs?[.protectionKey]
+            as? FileProtectionType
+        return value?.rawValue ?? "none"
+    }
+
+    private static var protectedDataAvailable: Bool {
+        #if canImport(UIKit)
+        return UIApplication.shared
+            .isProtectedDataAvailable
+        #else
+        return true
+        #endif
+    }
+
+    /// Domain/code plus the underlying POSIX errno:
+    /// NSCocoaErrorDomain 513 alone cannot tell
+    /// EACCES (permission) from EPERM (protection /
+    /// sandbox) from EROFS, which is why repeated
+    /// landing fixes kept guessing.
+    static func errorDescription(_ error: Error) -> String {
+        let nsError = error as NSError
+        var text = "\(nsError.domain)#\(nsError.code)"
+        if let underlying = nsError.userInfo[
+            NSUnderlyingErrorKey] as? NSError {
+            text += " underlying="
+                + "\(underlying.domain)#\(underlying.code)"
+        }
+        text += " " + nsError.localizedDescription
+        return text
     }
 
     private static func uniqueURL(for url: URL) -> URL {
@@ -1036,13 +1407,12 @@ private final class DownloadDelegate: NSObject,
                 category: "download")
             finish(.success(landed))
         } catch {
-            let nsError = error as NSError
             AppLog.log(
                 "download landing failed: "
                 + "dest=\(destination.path) "
                 + "tmp=\(location.path) "
-                + "error=\(nsError.domain)#\(nsError.code) "
-                + nsError.localizedDescription,
+                + "error="
+                + DownloadLanding.errorDescription(error),
                 category: "download", level: .warning)
             CloudFileDownloader.clearPending(
                 identifier: identifier)

@@ -58,9 +58,25 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// Last load, for in-backend recovery reloads (VO never
     /// configured / frame-upload failure) at the same spot.
     private var lastLoad: (url: URL, headers: [String: String])?
-    /// One software-decode retry per load after a frame
-    /// upload / hwdec mapping failure in the mpv log.
-    private var retriedSoftwareDecode = false
+    /// Staged hwdec fallback per load (normal mode):
+    /// 0 = videotoolbox zero-copy (8-bit first try),
+    /// 1 = videotoolbox-copy, 2 = software. A frame
+    /// upload / hwdec mapping failure (10-bit/HDR
+    /// zero-copy black screen) advances one stage —
+    /// never straight to software decode.
+    private var hwdecStage = 0
+    /// performLoad from the hwdec fallback keeps
+    /// the advanced stage instead of resetting to
+    /// zero-copy and looping the failure.
+    private var preserveHWDecStage = false
+    /// Real presented-frame count: distinct
+    /// video-pts values sampled by hasVideoOutput.
+    /// vo-configured + dwidth alone was a false
+    /// positive (8K P010: ready logged, screen
+    /// black with audio, watchdog disarmed).
+    private var presentFrameCount = 0
+    private var lastPresentPTS: Double = -1
+    private var lastDiagLogAt: TimeInterval = 0
     // Render-API tap state (panoramaTap only). renderLock
     // serialises panoramaPixelBuffer() against teardown's
     // mpv_render_context_free; renderReady is the
@@ -178,19 +194,57 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         ("interpolation", "no"),
         // cache=yes means cache-secs (default ~1000h)
         // overrides demuxer-readahead-secs; the real
-        // network buffer bound is demuxer-max-bytes. The
-        // shared 64MiB (sized for VR memory) is under half
-        // mpv's 150MiB default — high-bitrate cloud links
-        // had only seconds of jitter headroom. Normal
-        // playback has no tap surfaces resident, so 128MiB
-        // is safe; tap keeps 64MiB.
-        ("demuxer-max-bytes", "128MiB"),
+        // network buffer bound is demuxer-max-bytes.
+        // 64MiB (1.8.240, was 128MiB): an 8192x4096
+        // P010 source at videotoolbox-copy held
+        // footprint 2631MB — cache + back-buffer +
+        // copy frames resident together. 64MiB still
+        // covers seconds of high-bitrate jitter;
+        // back-bytes small so seek-back cache does
+        // not pin another slab.
+        ("demuxer-max-bytes", "64MiB"),
+        ("demuxer-max-back-bytes", "8MiB"),
+        // Decoder threads / extra hwdec surfaces are
+        // resident-frame multipliers at 8K (96MiB a
+        // P010 frame): keep both minimal.
+        ("vd-lavc-threads", "2"),
+        ("hwdec-extra-frames", "2"),
+        // Explicit HDR->SDR tone mapping for the
+        // 8-bit sRGB layer (target-prim/trc in
+        // setup): without it HDR PQ frames can land
+        // as raw code values — near-black picture,
+        // normal audio.
+        ("tone-mapping", "bt.2390"),
+        ("target-peak", "203"),
         // Resume after a stall with 2s buffered instead of
         // the 1s default, so a jittery link does not
         // pause/resume in a stutter cycle (VLC buffers
         // 1.5s on network streams).
         ("cache-pause-wait", "2"),
     ]
+
+    /// hwdec value per fallback stage (normal mode).
+    static func hwdecValue(stage: Int) -> String {
+        switch stage {
+        case 0: return "videotoolbox"
+        case 1: return "videotoolbox-copy"
+        default: return "no"
+        }
+    }
+
+    /// Next stage after a hwdec/upload failure, or
+    /// nil when already at software decode.
+    static func nextHWDecStage(_ stage: Int) -> Int? {
+        stage < 2 ? stage + 1 : nil
+    }
+
+    /// Drawable pixel cap for large normal sources
+    /// (width > 4096): ~2Mpx instead of iPad's full
+    /// 2388x1668 (3.98Mpx) gpu-next pass per frame.
+    static func drawableMaxPixels(
+        sourceWidth: Int) -> CGFloat {
+        sourceWidth > 4096 ? 2_000_000 : 0
+    }
 
     init(panoramaTap: Bool = false) {
         self.panoramaTap = panoramaTap
@@ -229,14 +283,35 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
               getDouble("dheight") > 0 else { return false }
         if panoramaTap {
             handleLock.lock()
-            defer { handleLock.unlock() }
-            return renderReady
+            let ready = renderReady
+            handleLock.unlock()
+            tapStateLock.lock()
+            let hasFrame = lastTapBuffer != nil
+            tapStateLock.unlock()
+            return ready && hasFrame
         }
         guard getFlag("vo-configured"),
               let vo = getString("current-vo"),
               !vo.isEmpty else { return false }
-        return true
+        // Real present evidence: video-pts (PTS of
+        // the frame the VO is displaying) must have
+        // advanced to a real value. Counting
+        // distinct sampled values gives the present
+        // frame count the diag log prints; a VO that
+        // configured but never presented (8K P010
+        // black-with-audio) stays not-ready, so the
+        // switch timeout / no-picture watchdog fire
+        // instead of logging a false ready.
+        if let pts = getDoubleIfAvailable("video-pts"),
+           pts >= 0, pts != lastPresentPTS {
+            lastPresentPTS = pts
+            presentFrameCount += 1
+        }
+        return presentFrameCount > 0
     }
+
+    /// Presented-frame count (see hasVideoOutput).
+    var presentedFrames: Int { presentFrameCount }
 
     /// Top-left video parameters for the mpv kernel.
     var videoInfo: VideoStreamInfo? {
@@ -260,6 +335,18 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         // frame there is a decode problem, handled by the
         // log retry / controller fallback.
         guard !panoramaTap else { return }
+        // VO configured but nothing ever presented:
+        // zero-copy mapping black screen. Advance
+        // the hwdec stage (copy, then software) and
+        // reload at the same spot instead of only
+        // re-hanging the drawable over black.
+        if loaded, presentFrameCount == 0,
+           Self.nextHWDecStage(hwdecStage) != nil,
+           lastLoad != nil {
+            advanceHWDecStage(
+                reason: "recover no presented frame")
+            return
+        }
         relayout()
         // Playing with audio but no configured VO: the VO
         // died at open (stale/zero drawable, swapchain
@@ -377,22 +464,27 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             setOption(handle, "target-prim", "bt.709")
             setOption(handle, "target-trc", "srgb")
         }
-        // Copy variant, not zero-copy videotoolbox: zero-copy
-        // frames reach gpu-next through mpv's
-        // VideoToolbox-to-Vulkan interop (hwdec_vt_pl), which
-        // only accepts some CVPixelBuffer formats — 10-bit /
-        // HDR HEVC fail the mapping and play audio over a
-        // black screen while 8-bit SDR files work. Copy mode
-        // still decodes in hardware and hands mpv ordinary
-        // frames every format can upload; it is also the
-        // only hwdec the SW render API can consume.
-        setOption(handle, "hwdec", "videotoolbox-copy")
-        if panoramaTap {
-            // NV12 copy-back is half the bytes of a
-            // BGRA copy and feeds swscale directly.
-            setOption(handle, "hwdec-image-format",
-                      "nv12")
-        }
+        // Normal mode: zero-copy videotoolbox FIRST
+        // (8-bit sources present without the
+        // 96MiB/frame RAM copy that held footprint
+        // 2631MB on 8192x4096 P010 copy mode).
+        // Zero-copy frames reach gpu-next through
+        // mpv's VideoToolbox-to-Vulkan interop,
+        // which rejects some 10-bit/HDR formats —
+        // those fail mapping / present nothing, and
+        // the staged fallback (retryHWDecFallback)
+        // drops to videotoolbox-copy, then software,
+        // logging each step. Tap mode keeps copy:
+        // it is the only hwdec the SW render API
+        // can consume.
+        setOption(handle, "hwdec",
+                  panoramaTap
+                    ? "videotoolbox-copy"
+                    : Self.hwdecValue(stage: hwdecStage))
+        // NV12 copy-back in BOTH modes: half the
+        // bytes of BGRA, feeds swscale/gpu-next
+        // upload directly (audit 1.8.240).
+        setOption(handle, "hwdec-image-format", "nv12")
         // iOS has no coreaudio AO; without this mpv can fail
         // audio init and abort playback on some files.
         setOption(handle, "ao", "avfoundation,audiounit")
@@ -839,7 +931,17 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         pendingStart = startAt
         errorText = nil
         lastLoad = (url, headers)
-        retriedSoftwareDecode = false
+        if !preserveHWDecStage {
+            hwdecStage = 0
+            setPropertyString(
+                "hwdec",
+                panoramaTap
+                    ? "videotoolbox-copy"
+                    : Self.hwdecValue(stage: 0))
+        }
+        preserveHWDecStage = false
+        presentFrameCount = 0
+        lastPresentPTS = -1
         metalView.syncDrawableSize()
         // Runtime options must go through properties:
         // mpv_set_option_string after mpv_initialize silently
@@ -865,7 +967,12 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
             let drawable = metalLayer.drawableSize
             AppLog.log(
                 "mpv normal vo=gpu-next scale=bilinear "
-                    + "framedrop=decoder+vo cache=128MiB "
+                    + "framedrop=decoder+vo cache=64MiB "
+                    + "hwdec="
+                    + Self.hwdecValue(stage: hwdecStage)
+                    + " hwdec-image-format=nv12 "
+                    + "tone-mapping=bt.2390 "
+                    + "target-peak=203 "
                     + "drawable=\(Int(drawable.width))x"
                     + "\(Int(drawable.height))",
                 category: "player")
@@ -926,6 +1033,18 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
                             self.seek(to: self.pendingStart)
                             self.pendingStart = 0
                         }
+                        self.applyLargeSourceLimits()
+                        // Diag after 1.5s of playback:
+                        // hwdec-current/format/cache/
+                        // drops/present count, so a
+                        // device log proves which hwdec
+                        // actually engaged.
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 1.5) {
+                            [weak self] in
+                            self?.logDiag(
+                                reason: "file-loaded")
+                        }
                     }
                 default:
                     break
@@ -935,15 +1054,18 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     }
 
     /// Frame-upload / hwdec-mapping failures are the
-    /// black-screen-with-audio signature: mpv keeps playing
-    /// (no END_FILE error for the controller to fall back
-    /// on) but no frame reaches the VO. One retry per load
-    /// with software decode at the same position; if that
-    /// also produces no picture, the controller's
-    /// no-picture watchdog switches kernel.
+    /// black-screen-with-audio signature: mpv keeps
+    /// playing (no END_FILE error for the controller
+    /// to fall back on) but no frame reaches the VO.
+    /// Advance ONE hwdec stage per failure —
+    /// zero-copy -> copy -> software, never straight
+    /// to software — reload at the same position,
+    /// and write the transition to AppLog (the mpv
+    /// log line that triggered it included).
     private func retrySoftwareDecodeIfNeeded(logLine: String) {
-        guard loaded, !retriedSoftwareDecode,
-              let last = lastLoad else { return }
+        guard loaded, !panoramaTap,
+              Self.nextHWDecStage(hwdecStage) != nil,
+              lastLoad != nil else { return }
         let lowered = logLine.lowercased()
         let markers = [
             "failed uploading", "failed to upload",
@@ -958,18 +1080,83 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
         guard isFailure,
               markers.contains(where: { lowered.contains($0) })
         else { return }
-        retriedSoftwareDecode = true
-        let position = currentTime
         DispatchQueue.main.async { [weak self] in
             guard let self, self.loaded else { return }
-            self.setPropertyString("hwdec", "no")
-            // performLoad resets retriedSoftwareDecode; set
-            // it again so the retry cannot loop.
-            self.performLoad(url: last.url,
-                             headers: last.headers,
-                             startAt: position)
-            self.retriedSoftwareDecode = true
+            self.advanceHWDecStage(
+                reason: "mpv log: "
+                    + String(logLine.prefix(90)))
         }
+    }
+
+    /// Advance the hwdec fallback stage and reload
+    /// at the current position. Main thread.
+    private func advanceHWDecStage(reason: String) {
+        guard let next = Self.nextHWDecStage(hwdecStage),
+              let last = lastLoad else { return }
+        let from = Self.hwdecValue(stage: hwdecStage)
+        hwdecStage = next
+        let to = Self.hwdecValue(stage: next)
+        AppLog.log(
+            "mpv hwdec fallback \(from) -> \(to) "
+            + "hwdec-current="
+            + (getString("hwdec-current") ?? "?")
+            + " presentFrames=\(presentFrameCount) "
+            + "reason=\(reason)",
+            category: "player", level: .warning)
+        setPropertyString("hwdec", to)
+        preserveHWDecStage = true
+        performLoad(url: last.url, headers: last.headers,
+                    startAt: currentTime)
+    }
+
+    /// Large normal source (>4096 wide): cap the
+    /// drawable at ~2Mpx (gpu-next pass cost) once
+    /// the decoded size is known. Main thread.
+    private func applyLargeSourceLimits() {
+        guard !panoramaTap else { return }
+        let width = Int(getDouble("dwidth"))
+        let cap = Self.drawableMaxPixels(
+            sourceWidth: width)
+        if cap > 0, metalView.maxDrawablePixels != cap {
+            metalView.maxDrawablePixels = cap
+            metalView.syncDrawableSize()
+            relayout()
+            AppLog.log(
+                "mpv normal large source width=\(width) "
+                + "drawable capped ~2Mpx drawable="
+                + "\(Int(metalLayer.drawableSize.width))x"
+                + "\(Int(metalLayer.drawableSize.height))",
+                category: "player")
+        }
+    }
+
+    /// Exportable diag: actual hwdec engaged,
+    /// format, cache state, drop counts and the
+    /// presented-frame count. Throttled.
+    func logDiag(reason: String) {
+        let now = CACurrentMediaTime()
+        guard now - lastDiagLogAt >= 2 else { return }
+        lastDiagLogAt = now
+        AppLog.log(
+            "mpv diag[\(reason)] hwdec-current="
+            + (getString("hwdec-current") ?? "?")
+            + " stage=\(hwdecStage) format="
+            + (getString("video-format") ?? "?")
+            + " codec="
+            + (getString("video-codec") ?? "?")
+            + " \(Int(getDouble("dwidth")))x"
+            + "\(Int(getDouble("dheight"))) "
+            + "fps=\(getDouble("container-fps")) "
+            + "cache=\(Int(getDouble("cache-buffering-state")))% "
+            + "cacheDuration="
+            + "\(getDouble("demuxer-cache-duration"))s "
+            + "frameDrop="
+            + "\(Int(getDouble("frame-drop-count"))) "
+            + "decoderDrop="
+            + "\(Int(getDouble("decoder-frame-drop-count"))) "
+            + "presentFrames=\(presentFrameCount) "
+            + "footprint=\(VRBackend.footprintMB())MB",
+            category: "player")
     }
 
     // MARK: PlayerBackend
@@ -1123,10 +1310,18 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     }
 
     private func getDouble(_ name: String) -> Double {
-        guard let mpv = handle else { return 0 }
+        getDoubleIfAvailable(name) ?? 0
+    }
+    /// nil when mpv has no such property / no value
+    /// yet — getDouble's 0 would read as a presented
+    /// frame at PTS 0.
+    private func getDoubleIfAvailable(
+        _ name: String) -> Double? {
+        guard let mpv = handle else { return nil }
         var value = Double()
-        mpv_get_property(mpv, name, MPV_FORMAT_DOUBLE, &value)
-        return value
+        let rc = mpv_get_property(
+            mpv, name, MPV_FORMAT_DOUBLE, &value)
+        return rc >= 0 ? value : nil
     }
     private func setDouble(_ name: String, _ value: Double) {
         guard let mpv = handle else { return }
@@ -1179,6 +1374,9 @@ final class MPVMetalView: UIView {
     /// Normal VO only (set by MPVBackend when not tap):
     /// cap the drawable scale at 2x.
     var capsDrawableScale = false
+    /// Large-source drawable pixel budget (0 = none),
+    /// set by MPVBackend for width > 4096.
+    var maxDrawablePixels: CGFloat = 0
 
     /// Drawable scale for the mpv VO surface. At
     /// nativeScale 3 (iPhone Pro Max) gpu-next/MoltenVK
@@ -1195,21 +1393,46 @@ final class MPVMetalView: UIView {
         capped ? min(native, 2) : native
     }
 
+    /// Drawable size for bounds at a scale cap and
+    /// an optional pixel budget. Pure, unit-tested:
+    /// iPad 1194x834 @2x = 2388x1668 (3.98Mpx);
+    /// a 2Mpx budget brings it to ~1692x1182.
+    static func drawableSize(
+        bounds: CGSize, nativeScale: CGFloat,
+        capped: Bool, maxPixels: CGFloat) -> CGSize {
+        guard bounds.width > 1, bounds.height > 1
+        else { return .zero }
+        var scale = drawableScale(
+            native: nativeScale, capped: capped)
+        if maxPixels > 0 {
+            let pixels = bounds.width * bounds.height
+                * scale * scale
+            if pixels > maxPixels {
+                scale *= sqrt(maxPixels / pixels)
+            }
+        }
+        return CGSize(
+            width: (bounds.width * scale).rounded(),
+            height: (bounds.height * scale).rounded())
+    }
+
     func syncDrawableSize() {
         // No bounds yet: keep the previous drawable instead
         // of guessing UIScreen.main.bounds, which is the
         // portrait full-screen size even in landscape /
         // iPad split view and baked a transposed swapchain.
         guard bounds.width > 1, bounds.height > 1 else { return }
+        let native = window?.screen.nativeScale
+            ?? UIScreen.main.nativeScale
         let scale = Self.drawableScale(
-            native: window?.screen.nativeScale
-                ?? UIScreen.main.nativeScale,
-            capped: capsDrawableScale)
+            native: native, capped: capsDrawableScale)
         if metalLayer.contentsScale != scale {
             metalLayer.contentsScale = scale
         }
-        let target = CGSize(width: bounds.width * scale,
-                            height: bounds.height * scale)
+        let target = Self.drawableSize(
+            bounds: bounds.size, nativeScale: native,
+            capped: capsDrawableScale,
+            maxPixels: maxDrawablePixels)
         // Only write on a real change: every drawableSize
         // write can force MoltenVK to recreate its
         // swapchain, and layoutSubviews fires far more

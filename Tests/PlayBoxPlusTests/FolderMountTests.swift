@@ -1,11 +1,11 @@
 import XCTest
 @testable import PlayBoxPlus
 
-/// Mount shape vs SenPlayer 6.2.3 package
-/// (binary + Info.plist, 2026-12-30): in-place +
-/// file sharing, NO public.folder declaration,
-/// page-root ZStack .fileImporter [.folder]
-/// allowsMultipleSelection=false, plain bookmark.
+/// Mount shape: in-place + file sharing, NO
+/// public.folder declaration (SenPlayer package
+/// shape), UIKit picker [.folder] asCopy=false
+/// (1.8.240 A/B off fileImporter),
+/// minimalBookmark first.
 final class FolderMountTests: XCTestCase {
 
     func testPlistCanonicalMountShape() {
@@ -154,6 +154,25 @@ final class FolderMountTests: XCTestCase {
                 "/tmp/com.blmay.playboxplus-Inbox/a.mp4")))
         XCTAssertFalse(MountedFolderStore.isPickerInboxCopy(
             URL(fileURLWithPath: "/var/mobile/Media/Inbox/a.mp4")))
+    }
+
+    /// 1.8.240 mount channel: single UIKit
+    /// request, [.folder] only, asCopy=false
+    /// (never a copy), single selection.
+    func testMountPickerRequestShape() {
+        let request = DocumentPickerRequest.mount
+        XCTAssertEqual(request.typeIdentifiers,
+                       ["public.folder"])
+        XCTAssertFalse(request.asCopy)
+        XCTAssertFalse(request.allowsMultipleSelection)
+        XCTAssertEqual(request.context, "mount")
+    }
+
+    func testBookmarkMintOrderMinimalFirst() {
+        let order = MountedFolderStore.bookmarkMintOrder
+        XCTAssertEqual(order.map(\.1),
+                       ["minimal", "plain"])
+        XCTAssertEqual(order.first?.0, .minimalBookmark)
     }
 
     func testURLInsideBoundary() {

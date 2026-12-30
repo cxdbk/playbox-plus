@@ -297,41 +297,54 @@ final class DownloadLandingTests: XCTestCase {
             try Data(contentsOf: old).count, 10)
     }
 
-    /// Original synchronous landing path: staging is
-    /// the first action in didFinishDownloadingTo and
-    /// moves tmp straight to the destination, creating
-    /// the destination folder like 1.3.0 did. Nothing
-    /// (lock/log/scan/probe) may run before this move:
-    /// the daemon tmp is only accessible during the
-    /// callback (真机 tmpSize=-1, moveItem 513).
-    func testStageSynchronouslyToDestination() throws {
+    /// 1.8.240 staging: first move goes to the
+    /// pre-built staging directory under a unique
+    /// name — not the destination (name race /
+    /// folder wall), no existence check, no log,
+    /// no lock, no directory creation in the
+    /// callback. Then land() renames to destination.
+    func testStageSynchronouslyToStaging() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory
             .appendingPathComponent(
                 "pb-stage-\(UUID().uuidString)",
                 isDirectory: true)
+        let staging = root.appendingPathComponent(
+            "PlayBoxStaging", isDirectory: true)
+        try fm.createDirectory(
+            at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
         let tmp = root.appendingPathComponent("new.tmp")
-        try fm.createDirectory(
-            at: root, withIntermediateDirectories: true)
         try Data(repeating: 2, count: 50).write(to: tmp)
-        // Destination folder does not exist yet.
         let dest = root
             .appendingPathComponent(
                 "Downloads", isDirectory: true)
             .appendingPathComponent("a.mp4")
-        let staged = DownloadLanding
-            .stageSynchronously(tmp: tmp, destination: dest)
-        XCTAssertEqual(staged, dest)
+        let result = DownloadLanding.stageSynchronously(
+            tmp: tmp, destination: dest,
+            stagingDirectory: staging)
+        let staged = try XCTUnwrap(result.staged)
+        XCTAssertNil(result.firstMoveError)
+        XCTAssertEqual(
+            staged.deletingLastPathComponent(), staging)
+        XCTAssertTrue(
+            staged.lastPathComponent.hasPrefix("stage-"))
+        XCTAssertEqual(staged.pathExtension, "mp4")
+        XCTAssertEqual(
+            try Data(contentsOf: staged).count, 50)
+        XCTAssertFalse(fm.fileExists(atPath: tmp.path))
+        XCTAssertFalse(fm.fileExists(atPath: dest.path))
+        let landed = try DownloadLanding.land(
+            tmp: staged, destination: dest,
+            expectedSize: 50)
+        XCTAssertEqual(landed, dest)
         XCTAssertEqual(
             try Data(contentsOf: dest).count, 50)
-        XCTAssertFalse(fm.fileExists(atPath: tmp.path))
     }
 
-    /// Destination name already taken: staging lands
-    /// beside it without touching the old file, then
-    /// land() on the staged file replaces the stale
-    /// destination with the new download.
+    /// Destination name already taken: staging is
+    /// unaffected (unique name elsewhere), land()
+    /// replaces the stale destination.
     func testStageSynchronouslyBesideTakenDestination()
         throws {
         let fm = FileManager.default
@@ -339,20 +352,21 @@ final class DownloadLandingTests: XCTestCase {
             .appendingPathComponent(
                 "pb-stage-\(UUID().uuidString)",
                 isDirectory: true)
+        let staging = dir.appendingPathComponent(
+            "PlayBoxStaging", isDirectory: true)
         try fm.createDirectory(
-            at: dir, withIntermediateDirectories: true)
+            at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: dir) }
         let dest = dir.appendingPathComponent("a.mp4")
         try Data(repeating: 1, count: 10).write(to: dest)
         let tmp = dir.appendingPathComponent("new.tmp")
         try Data(repeating: 2, count: 50).write(to: tmp)
         let staged = try XCTUnwrap(DownloadLanding
-            .stageSynchronously(tmp: tmp, destination: dest))
-        XCTAssertNotEqual(staged, dest)
+            .stageSynchronously(
+                tmp: tmp, destination: dest,
+                stagingDirectory: staging).staged)
         XCTAssertEqual(
             try Data(contentsOf: dest).count, 10)
-        XCTAssertEqual(
-            try Data(contentsOf: staged).count, 50)
         let landed = try DownloadLanding.land(
             tmp: staged, destination: dest,
             expectedSize: 50)
@@ -362,9 +376,10 @@ final class DownloadLandingTests: XCTestCase {
     }
 
     /// Tmp already gone (twin delegate landed it):
-    /// staging must return nil and must NOT delete
-    /// the destination the twin just landed; land()
-    /// then reports it as already landed.
+    /// staging reports the first-move error (with
+    /// underlying errno for the log) and must NOT
+    /// delete the destination; land() then reports
+    /// it as already landed.
     func testStageSynchronouslyTmpGoneKeepsDestination()
         throws {
         let fm = FileManager.default
@@ -372,15 +387,23 @@ final class DownloadLandingTests: XCTestCase {
             .appendingPathComponent(
                 "pb-stage-\(UUID().uuidString)",
                 isDirectory: true)
+        let staging = dir.appendingPathComponent(
+            "PlayBoxStaging", isDirectory: true)
         try fm.createDirectory(
-            at: dir, withIntermediateDirectories: true)
+            at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: dir) }
         let dest = dir.appendingPathComponent("a.mp4")
         try Data(repeating: 1, count: 100).write(to: dest)
         let gone = dir.appendingPathComponent("gone.tmp")
-        XCTAssertNil(DownloadLanding
-            .stageSynchronously(
-                tmp: gone, destination: dest))
+        let result = DownloadLanding.stageSynchronously(
+            tmp: gone, destination: dest,
+            stagingDirectory: staging)
+        XCTAssertNil(result.staged)
+        let error = try XCTUnwrap(result.firstMoveError)
+        XCTAssertTrue(
+            DownloadLanding.errorDescription(error)
+                .contains("underlying="),
+            DownloadLanding.errorDescription(error))
         XCTAssertEqual(
             try Data(contentsOf: dest).count, 100)
         let landed = try DownloadLanding.land(
@@ -389,10 +412,9 @@ final class DownloadLandingTests: XCTestCase {
         XCTAssertEqual(landed, dest)
     }
 
-    /// Destination folder refuses writes (513 wall):
-    /// staging still rescues the tmp file into
-    /// sandbox storage instead of losing it when the
-    /// delegate callback returns.
+    /// Destination folder refuses writes (513
+    /// wall): staging still rescues the tmp file
+    /// because it never touches that folder.
     func testStageSynchronouslyReadOnlyDestinationDir()
         throws {
         let fm = FileManager.default
@@ -402,9 +424,13 @@ final class DownloadLandingTests: XCTestCase {
                 isDirectory: true)
         let downloads = root.appendingPathComponent(
             "Downloads", isDirectory: true)
+        let staging = root.appendingPathComponent(
+            "PlayBoxStaging", isDirectory: true)
         try fm.createDirectory(
             at: downloads,
             withIntermediateDirectories: true)
+        try fm.createDirectory(
+            at: staging, withIntermediateDirectories: true)
         defer {
             try? fm.setAttributes(
                 [.posixPermissions: 0o755],
@@ -419,12 +445,31 @@ final class DownloadLandingTests: XCTestCase {
         let dest = downloads.appendingPathComponent(
             "a.mp4")
         let staged = try XCTUnwrap(DownloadLanding
-            .stageSynchronously(tmp: tmp, destination: dest))
-        defer { try? fm.removeItem(at: staged) }
-        XCTAssertNotEqual(staged, dest)
+            .stageSynchronously(
+                tmp: tmp, destination: dest,
+                stagingDirectory: staging).staged)
         XCTAssertEqual(
             try Data(contentsOf: staged).count, 50)
         XCTAssertFalse(fm.fileExists(atPath: tmp.path))
+    }
+
+    /// Staging directory is pre-built (launch /
+    /// pre-transfer), never in the callback.
+    func testPrepareStagingDirectory() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent(
+                "pb-stage-\(UUID().uuidString)",
+                isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let staging = root.appendingPathComponent(
+            "PlayBoxStaging", isDirectory: true)
+        XCTAssertTrue(DownloadLanding
+            .prepareStagingDirectory(staging))
+        var isDir: ObjCBool = false
+        XCTAssertTrue(fm.fileExists(
+            atPath: staging.path,
+            isDirectory: &isDir) && isDir.boolValue)
     }
 
     /// Pre-flight probe: a missing destination

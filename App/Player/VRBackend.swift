@@ -2,14 +2,52 @@ import CoreVideo
 import Darwin
 import UIKit
 
-/// VR-only backend (rPlayer route, batch 1): own FFmpeg
-/// demux + VideoToolbox hardware decode, NV12 frames
-/// zero-copy into PanoramaView's Metal shader, audio-clock
-/// sync via AVAudioEngine. Normal playback never uses it;
-/// the controller creates it only while panorama mode is on
-/// and falls back to the original kernel if it errors.
+/// VR pipeline backend (rPlayer route): own FFmpeg
+/// demux + VideoToolbox hardware decode, NV12/P010
+/// frames zero-copy into PanoramaView's Metal
+/// shader, audio-clock sync via AVAudioEngine.
+/// Serves panorama mode AND normal mode for
+/// >=6144-wide sources (flat rendering — the three
+/// kernels' VOs black-screen on 8K P010); falls
+/// back to the original kernel if it errors.
+///
+/// Sustained-decode monitor: two consecutive 5s
+/// windows decoding below 75% of the expected rate
+/// (min(source, tier)) WITH sync lag > 0.5s auto-
+/// downgrade one width tier (cap 4096, then 3072).
+/// Decoded ~28/s at tier30 on a 59.94 source with
+/// small lag is success (skip_nonref), not a
+/// downgrade trigger. Pure, unit-tested.
+struct VRDecodeWindowMonitor {
+    private(set) var strikes = 0
+    mutating func record(decodedFPS: Double,
+                         sourceFPS: Double,
+                         tier: Int,
+                         syncLag: Double) -> Bool {
+        let expected = min(
+            sourceFPS > 0 ? sourceFPS : Double(tier),
+            tier > 0 ? Double(tier) : sourceFPS)
+        guard expected > 0 else { return false }
+        if decodedFPS < expected * 0.75,
+           syncLag > 0.5 {
+            strikes += 1
+        } else {
+            strikes = 0
+        }
+        if strikes >= 2 {
+            strikes = 0
+            return true
+        }
+        return false
+    }
+}
 final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     private let player = PBVRFFmpegPlayer()
+    /// Opaque black backing view. The picture is
+    /// PanoramaView's Metal layer (360 or flat)
+    /// above it; PlayerView orders incoming kernels
+    /// above this view during a switch so it never
+    /// covers a presenting VO.
     private let blankView = UIView()
     private var lastBytes: Int64 = 0
     private var lastBytesAt = Date()
@@ -20,6 +58,8 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     private var lastQualityNotice: String?
     private var lastQuality: VRQuality?
     private var didLoad = false
+    private var decodeMonitor = VRDecodeWindowMonitor()
+    private var seenResyncCount: Int64 = 0
 
     private var memoryObserver: NSObjectProtocol?
     init() {
@@ -158,6 +198,18 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     func recoverVideoOutput() {}
     func relayout() {}
     func panoramaPixelBuffer() -> CVPixelBuffer? {
+        // Drain resync events into the exportable
+        // AppLog ([PBVR] NSLog never reaches it).
+        let resyncs = player.resyncCount
+        if resyncs != seenResyncCount {
+            seenResyncCount = resyncs
+            AppLog.log(
+                (player.lastResyncEvent
+                    ?? "VR resync event")
+                + " resyncs=\(resyncs) "
+                + "footprint=\(Self.footprintMB())MB",
+                category: "player", level: .warning)
+        }
         let frame = player.nextPanoramaFrame()
         if let frame, !loggedFirstFrame {
             loggedFirstFrame = true
@@ -217,6 +269,8 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
             let framePTS = player.currentFramePTS
             let syncLag = framePTS >= 0
                 ? player.currentTime - framePTS : -1
+            let decodedFPS = Double(decoded - lastDecoded)
+                / dt
             AppLog.log(
                 "VR pipeline fps decoded="
                 + "\(Int(Double(decoded - lastDecoded) / dt)) "
@@ -237,6 +291,19 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 category: "player")
             lastFrameLogAt = now
             lastDecoded = decoded
+            if decodeMonitor.record(
+                decodedFPS: decodedFPS,
+                sourceFPS: player.frameRate,
+                tier: Int(player.presentFPS),
+                syncLag: syncLag) {
+                let cap = player.applyAutoDowngrade()
+                AppLog.log(
+                    "VR auto downgrade: two windows "
+                    + "decoded below tier with lag, "
+                    + "cap=\(cap) "
+                    + "footprint=\(Self.footprintMB())MB",
+                    category: "player", level: .warning)
+            }
         }
         // Quality-tier notice (budget estimate / thermal
         // or memory downgrade): log once per change so a

@@ -1,55 +1,20 @@
-// 挂载文件夹 UI — SenPlayer 6.2.3 包内实证形状
-// (~/SenPlayer6.2.3.ipa 二进制反汇编，2026-12-30):
-//   Entry: 本地页右上 Menu「文件管理导入 /
-//     挂载文件夹」(mountFolder, icon
-//     square.grid.3x1.folder.badge.plus)，菜单
-//     action 直接 showMountFolder = true，无延迟、
-//     无二次确认 (closure 0x10002eb68 只写 @State)。
-//   Pick: FilePhyView body 的 ZStack 根节点上
-//     .fileImporter(isPresented: $showMountFolder,
-//       allowedContentTypes: [.folder],
-//       allowsMultipleSelection: false)
-//     onCompletion: Result<[URL], Error>
-//     (0x100030020, w4=0; .folder getter 唯一调用
-//     点就在它前面)。不是 directory 类型 (包内无
-//     UTType directory 引用，public directory
-//     字符串与选择器无关)，不是单 URL 重载 (那
-//     个重载包内用于 m3u/text 等)，无
-//     UIDocumentPicker、无 directory URL、无
-//     popover 锚点代码——iPad 上系统自己以
-//     form sheet 呈现。
-//   Result: handleMountFolder(_:) 取 urls.first，
-//     startAccessing，查 isDirectory 与 .Trash，
-//     plain bookmark (options []) 落库后
-//     stopAccessing；文件夹卡片点进列视频播放。
-//
-// 与此前 silent-close 版的差异 (真机日志
-// 2026-12-30 22:20: presenting types=public.folder
-// presented, 6s silent-close 无 completion;
-// 视频同为 iPad 分栏详情页内点「打开」关闭):
-//  1. 宿主层级: 此前 fileImporter 挂在 ScrollView
-//     内容里的 section VStack 上，祖先 ScrollView
-//     节点还叠着 fullScreenCover/sheet/两个
-//     confirmationDialog。SenPlayer 挂在页面根
-//     ZStack。现在导入器移到 LocalFilesView 页面
-//     根 ZStack (FolderMountImporter)，是该节点
-//     唯一 presentation，ScrollView 在其内层。
-//  2. 触发: 此前菜单 action 里 Task.sleep 350ms
-//     再置 true。SenPlayer 直接置 true。现在
-//     菜单 action 同步置 true (拷贝导入走 UIKit
-//     presenter，仍保留等菜单收起的延迟)。
-//  3. 参数本来就与 SenPlayer 一致 ([.folder] +
-//     allowsMultipleSelection:false + [URL]
-//     completion)，保持不动；directory 类型不用。
-// Cancel vs 授权被拒: fileImporter 取消不回调
-// onCompletion (iOS 16 无取消回调)，靠 binding
-// true→false + completion 标志判别: 快速关闭=
-// 用户取消不提示；导航后 (>=2s) 无 completion
-// 关闭=silent-close，日志具名 + toast 判别办法，
-// 绝不静默。若根宿主对齐后仍 silent-close，
-// 剩余嫌疑只剩系统拒绝原地授权 (安装身份/
-// 签名 appID，见 FolderMount.swift 头注)，
-// 代码侧已与 SenPlayer 选择器逐项一致。
+// 挂载文件夹 UI — 入口文案/卡片保留 SenPlayer
+// 形状（本地页右上 Menu「文件管理导入 / 挂载
+// 文件夹」+ 文件夹卡片点进列视频），选取通道
+// 1.8.240 换单变量 A/B：此前页面根 ZStack
+// SwiftUI fileImporter [.folder]（SenPlayer 形状）
+// 真机 1.8.239 仍挂不上，且导出日志只有播放器
+// 行、无挂载行——取消不回调、关闭无 completion
+// 时无从判别。现走 rPlayer/Apple 形状
+// UIDocumentPickerViewController([.folder],
+// asCopy: false)，顶层 VC 呈现、shared presenter
+// 强持有 delegate，picked/cancelled/dismissed
+// 三路必回调并记 openSeconds，日志带
+// channel=uikit-document-picker asCopy=false
+// 与旧 fileImporter 通道一眼区分。挂载绝不
+// asCopy（拷贝不算挂载）；拷贝导入仍 asCopy=true
+// 落 Downloads。bookmark 改 minimalBookmark
+// 优先、plain 兜底（FolderMount.swift）。
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -58,14 +23,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
     @EnvironmentObject private var store: TaskStore
     @State private var removeTarget: MountedFolder?
     @State private var showRemoveConfirm = false
-    /// Dedicated to the folder fileImporter only,
-    /// owned by the page root (LocalFilesView) so
-    /// the importer host is the root ZStack, not
-    /// this section inside the ScrollView. Never
-    /// shared with copy-import or any other
-    /// presentation — a reused Bool is how a stuck
-    /// true silently kills the next presentation.
-    @Binding var showFolderImporter: Bool
     @Binding var toast: PBToast?
     let mountedRoute: (MountedFolder) -> Route
     /// Copy-import landed files in Downloads: the
@@ -74,11 +31,9 @@ struct MountedFoldersSection<Route: Hashable>: View {
 
     init(mountedRoute: @escaping (MountedFolder) -> Route,
          toast: Binding<PBToast?>,
-         showFolderImporter: Binding<Bool>,
          onCopyImported: (() -> Void)? = nil) {
         self.mountedRoute = mountedRoute
         _toast = toast
-        _showFolderImporter = showFolderImporter
         self.onCopyImported = onCopyImported
     }
 
@@ -114,11 +69,12 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 .font(.headline)
                 .accessibilityIdentifier("mounted-section")
             Spacer()
-            // SenPlayer entry: top-right menu on the
-            // local page. 文件管理导入 = copy-import
-            // (proven UIKit picker, files land in
-            // Downloads, explicitly not a mount);
-            // 挂载文件夹 = the .folder fileImporter.
+            // Entry: top-right menu on the local
+            // page. 文件管理导入 = copy-import
+            // (UIKit picker asCopy=true, files land
+            // in Downloads, explicitly not a mount);
+            // 挂载文件夹 = UIKit picker [.folder]
+            // asCopy=false (in-place grant).
             Menu {
                 Button {
                     PBHaptics.tap()
@@ -159,9 +115,9 @@ struct MountedFoldersSection<Route: Hashable>: View {
         .padding(.top, 16)
         .padding(.bottom, 6)
         // Remove confirmation hangs off the header
-        // node; the fileImporter lives on the page
-        // root ZStack (FolderMountImporter below),
-        // never stacked with this dialog.
+        // node; the mount picker is presented by
+        // UIKit from the topmost VC, never stacked
+        // with this dialog.
         .confirmationDialog(
             "移除挂载？",
             isPresented: $showRemoveConfirm,
@@ -182,31 +138,68 @@ struct MountedFoldersSection<Route: Hashable>: View {
         }
     }
 
-    /// SenPlayer menu action shape: set the
-    /// importer Bool synchronously in the menu
-    /// action, no sleep/dispatch hop. A binding
-    /// already true here means a previous
-    /// presentation died without resetting it:
-    /// log it, force it down, then present fresh
-    /// on the next runloop instead of no-oping
-    /// on true→true.
+    /// Mount pick: single UIKit channel
+    /// ([.folder], asCopy=false) from the topmost
+    /// VC, delegate strongly held by the shared
+    /// presenter. Menu-dismiss delay matches the
+    /// proven copy-import presenter path. Every
+    /// outcome calls back: picked mounts
+    /// synchronously in the callback (security
+    /// scope + bookmark minted in the same call
+    /// stack that received the grant), cancelled
+    /// logs openSeconds and stays silent in UI,
+    /// failed toasts the reason — never a dead tap.
     private func presentFolderImporter() {
         AppLog.log(
-            "mount fileImporter presenting "
-            + "types=public.folder multi=false "
-            + "host=page-root-zstack trigger=direct",
+            "mount menu: presenting picker "
+            + "channel=uikit-document-picker "
+            + "types=public.folder asCopy=false",
             category: "files")
-        if showFolderImporter {
-            AppLog.log(
-                "mount fileImporter binding stuck true "
-                + "on re-tap; resetting before present",
-                category: "files", level: .warning)
-            showFolderImporter = false
-            DispatchQueue.main.async {
-                showFolderImporter = true
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 350_000_000)
+            DocumentPickerPresenter.shared.present(
+                request: .mount
+            ) { result in
+                switch result {
+                case .cancelled:
+                    AppLog.log(
+                        "mount picker cancelled "
+                        + "(user cancel, no mount)",
+                        category: "files")
+                case .failed(let message):
+                    PBHaptics.warning()
+                    toast = .warn(
+                        "没挂载上：\(message)"
+                        + MountedFolderStore
+                            .failureGuidance)
+                case .picked(let urls):
+                    guard let url = urls.first else {
+                        PBHaptics.warning()
+                        toast = .warn(
+                            "没挂载上：没有选到文件夹。"
+                            + MountedFolderStore
+                                .failureGuidance)
+                        return
+                    }
+                    if let error = mounts.add(url: url) {
+                        PBHaptics.warning()
+                        toast = .warn(error)
+                        return
+                    }
+                    PBHaptics.success()
+                    let sessionOnly =
+                        mounts.folders.contains {
+                            $0.name
+                                == url.lastPathComponent
+                                && $0.bookmark == nil
+                        }
+                    toast = .ok(sessionOnly
+                        ? "已挂载「\(url.lastPathComponent)」"
+                            + "（本次会话有效，重启后需重新挂载）"
+                        : "已挂载「\(url.lastPathComponent)」")
+                }
             }
-        } else {
-            showFolderImporter = true
         }
     }
 
@@ -347,156 +340,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
             if available,
                mounts.cachedVideoCount(in: folder) == nil {
                 await mounts.refreshVideos(in: folder)
-            }
-        }
-    }
-}
-
-/// Folder fileImporter host, applied to the
-/// LocalFilesView page-root ZStack — the
-/// SenPlayer FilePhyView shape (importer on the
-/// page root, not inside the scroll content,
-/// and the only presentation on that node; the
-/// page's cover/sheet/dialogs stay on the inner
-/// ScrollView node). Owns the presented-at /
-/// completion-fired discrimination state; the
-/// isPresented Bool is the page's dedicated
-/// mount Bool, set synchronously by the menu.
-struct FolderMountImporter: ViewModifier {
-    @Binding var isPresented: Bool
-    @Binding var toast: PBToast?
-    @State private var importerPresentedAt: Date?
-    @State private var importerCompletionFired = false
-    @ObservedObject private var mounts = MountedFolderStore.shared
-
-    init(isPresented: Binding<Bool>,
-         toast: Binding<PBToast?>) {
-        _isPresented = isPresented
-        _toast = toast
-    }
-
-    func body(content: Content) -> some View {
-        content
-            // The one and only presentation on the
-            // page-root ZStack. Single-select .folder, the
-            // SenPlayer shape; onCompletion runs
-            // mounts.add synchronously so the security
-            // scope opens and the bookmark is minted in
-            // the same call stack that got the grant.
-            .fileImporter(
-                isPresented: $isPresented,
-                allowedContentTypes: [.folder],
-                allowsMultipleSelection: false
-            ) { result in
-                importerCompletionFired = true
-                let seconds = importerOpenSeconds
-                switch result {
-                case .success(let urls):
-                    // fileImporter always yields [URL], even
-                    // with allowsMultipleSelection: false.
-                    guard let url = urls.first else {
-                        AppLog.log(
-                            "mount fileImporter picked: empty"
-                            + " openSeconds=\(seconds)",
-                            category: "files", level: .warning)
-                        PBHaptics.warning()
-                        toast = .warn(
-                            "没挂载上：没有选到文件夹。"
-                            + MountedFolderStore.failureGuidance)
-                        return
-                    }
-                    AppLog.log(
-                        "mount fileImporter picked: "
-                        + url.lastPathComponent
-                        + " openSeconds=\(seconds)",
-                        category: "files")
-                    if let error = mounts.add(url: url) {
-                        PBHaptics.warning()
-                        toast = .warn(error)
-                        return
-                    }
-                    PBHaptics.success()
-                    let sessionOnly = mounts.folders.contains {
-                        $0.name == url.lastPathComponent
-                            && $0.bookmark == nil
-                    }
-                    toast = .ok(sessionOnly
-                        ? "已挂载「\(url.lastPathComponent)」"
-                            + "（本次会话有效，重启后需重新挂载）"
-                        : "已挂载「\(url.lastPathComponent)」")
-                case .failure(let error):
-                    let nsError = error as NSError
-                    AppLog.log(
-                        "mount fileImporter failed: "
-                        + "\(nsError.domain) \(nsError.code) "
-                        + error.localizedDescription
-                        + " openSeconds=\(seconds)",
-                        category: "files", level: .warning)
-                    PBHaptics.warning()
-                    toast = .warn(
-                        "没挂载上：\(error.localizedDescription)。"
-                        + MountedFolderStore.failureGuidance)
-                }
-            }
-            .onChange(of: isPresented) { presented in
-                if presented {
-                    importerPresentedAt = Date()
-                    importerCompletionFired = false
-                    AppLog.log(
-                        "mount fileImporter presented "
-                        + "(binding true)",
-                        category: "files")
-                } else {
-                    handleImporterClosed()
-                }
-            }
-    }
-
-    private var importerOpenSeconds: Int {
-        guard let importerPresentedAt else { return 0 }
-        return Int(Date().timeIntervalSince(
-            importerPresentedAt))
-    }
-
-    /// Binding went true→false. If onCompletion
-    /// fired, it already handled the outcome. If
-    /// not (checked after a grace beat, since the
-    /// completion/binding order is unspecified),
-    /// the picker closed with no selection: quick
-    /// = user cancel, silent; after navigating
-    /// (>=2s) = 点了「打开」仍关闭， grant refused
-    /// or completion swallowed — log it under its
-    /// own name and tell the user, never silent.
-    private func handleImporterClosed() {
-        let seconds = importerOpenSeconds
-        Task { @MainActor in
-            try? await Task.sleep(
-                nanoseconds: 600_000_000)
-            guard !importerCompletionFired else {
-                AppLog.log(
-                    "mount fileImporter closed after "
-                    + "completion openSeconds=\(seconds)",
-                    category: "files")
-                return
-            }
-            if seconds >= 2 {
-                AppLog.log(
-                    "mount fileImporter silent-close "
-                    + "(no completion after navigating; "
-                    + "possible grant refusal) "
-                    + "openSeconds=\(seconds)",
-                    category: "files", level: .warning)
-                PBHaptics.warning()
-                toast = .warn(
-                    "没挂载上：选择器关闭但系统没给原地授权"
-                    + "（点了「打开」仍关闭）。"
-                    + MountedFolderStore.failureGuidance)
-            } else {
-                AppLog.log(
-                    "mount fileImporter cancelled-quick "
-                    + "(likely user cancel) "
-                    + "openSeconds=\(seconds)",
-                    category: "files")
             }
         }
     }

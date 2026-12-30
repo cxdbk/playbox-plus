@@ -487,9 +487,50 @@ enum DocumentPickerTypes {
     }
 }
 
-/// UIKit 文档选择器（asCopy: true），从最上层 VC 呈现。
-/// 仿 FolderPickerPresenter：强持有 picker 防回调被吃，
-/// 交互下滑关闭也释放 pending，呈现失败给可见错误。
+/// One document-picker request. Pure value so the
+/// mount channel's shape is unit-testable: mount is
+/// [.folder] + asCopy=false (in-place grant, never a
+/// copy), copy-import is media types + asCopy=true.
+/// 1.8.240 A/B: mount moved off SwiftUI fileImporter
+/// (1.8.239 device: still cannot mount, and the
+/// exported log had no mount lines at all to tell
+/// cancel from refused grant) onto this UIKit
+/// channel — rPlayer/Apple shape:
+/// UIDocumentPickerViewController([.folder],
+/// asCopy: false) presented from the topmost VC,
+/// delegate strongly held by the shared presenter,
+/// picked/cancelled/dismissed all call back and log
+/// openSeconds under channel=uikit-document-picker
+/// so a device log separates this channel from the
+/// old fileImporter one at a glance.
+struct DocumentPickerRequest: Equatable {
+    var typeIdentifiers: [String]
+    var asCopy: Bool
+    var allowsMultipleSelection: Bool
+    /// Log prefix / A/B channel tag.
+    var context: String
+
+    static let mount = DocumentPickerRequest(
+        typeIdentifiers: [UTType.folder.identifier],
+        asCopy: false,
+        allowsMultipleSelection: false,
+        context: "mount")
+
+    var types: [UTType] {
+        typeIdentifiers.compactMap {
+            UTType($0)
+        }
+    }
+}
+
+/// UIKit 文档选择器，从最上层 VC 呈现。asCopy 由
+/// request 决定：拷贝导入 true，挂载文件夹 false
+/// （绝不 asCopy，拷贝不算挂载）。强持有 picker +
+/// completion 防回调被吃，交互下滑关闭也回调
+/// cancelled，呈现失败给可见错误。picked /
+/// cancelled / dismissed 三路必回调并记
+/// openSeconds（fileImporter 取消不回调、关闭无
+/// completion 时日志无从判别，正是换通道的原因）。
 final class DocumentPickerPresenter: NSObject,
     UIDocumentPickerDelegate,
     UIAdaptivePresentationControllerDelegate {
@@ -504,9 +545,30 @@ final class DocumentPickerPresenter: NSObject,
     private var completion: ((Result) -> Void)?
     private var presentedPicker:
         UIDocumentPickerViewController?
+    private var presentedAt: Date?
+    private var context = "import"
+    private var asCopy = true
+
+    private var openSeconds: Int {
+        guard let presentedAt else { return 0 }
+        return Int(Date().timeIntervalSince(presentedAt))
+    }
 
     func present(types: [UTType],
+                 asCopy: Bool = true,
                  allowsMultipleSelection: Bool = false,
+                 context: String = "import",
+                 completion: @escaping (Result) -> Void) {
+        present(request: DocumentPickerRequest(
+            typeIdentifiers: types.map(\.identifier),
+            asCopy: asCopy,
+            allowsMultipleSelection:
+                allowsMultipleSelection,
+            context: context),
+            completion: completion)
+    }
+
+    func present(request: DocumentPickerRequest,
                  completion: @escaping (Result) -> Void) {
         if self.completion != nil,
            presentedPicker == nil {
@@ -518,33 +580,46 @@ final class DocumentPickerPresenter: NSObject,
             return
         }
         self.completion = completion
+        context = request.context
+        asCopy = request.asCopy
+        let fallback: [UTType] = request.asCopy
+            ? [.data] : [.folder]
         let types = DocumentPickerTypes.sanitized(
-            types, fallback: [.data],
-            context: "import")
+            request.types, fallback: fallback,
+            context: request.context)
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: types,
-            asCopy: true)
+            asCopy: request.asCopy)
         picker.delegate = self
         picker.allowsMultipleSelection =
-            allowsMultipleSelection
+            request.allowsMultipleSelection
         picker.shouldShowFileExtensions = true
         picker.modalPresentationStyle = .automatic
         picker.isModalInPresentation = false
         picker.presentationController?.delegate = self
         AppLog.log(
-            "import picker presenting types="
+            "\(context) picker presenting "
+            + "channel=uikit-document-picker "
+            + "asCopy=\(request.asCopy) types="
             + types.map(\.identifier)
                 .joined(separator: ","),
-            category: "import")
+            category: "files")
         guard let top = Self.topViewController(),
               !(top is UIDocumentPickerViewController)
         else {
             self.completion = nil
+            AppLog.log(
+                "\(context) picker present failed: "
+                + "no top view controller "
+                + "channel=uikit-document-picker "
+                + "asCopy=\(request.asCopy)",
+                category: "files", level: .warning)
             completion(.failed(
                 "文件选择器没能打开，请回到本页再点一次。"))
             return
         }
         presentedPicker = picker
+        presentedAt = Date()
         DispatchQueue.main.async { [weak self] in
             guard let self,
                   self.presentedPicker === picker,
@@ -552,8 +627,11 @@ final class DocumentPickerPresenter: NSObject,
             else { return }
             top.present(picker, animated: true) {
                 AppLog.log(
-                    "import picker presented",
-                    category: "import")
+                    "\(self.context) picker presented "
+                    + "channel=uikit-document-picker "
+                    + "asCopy=\(self.asCopy) "
+                    + "top=\(type(of: top))",
+                    category: "files")
             }
         }
     }
@@ -562,18 +640,23 @@ final class DocumentPickerPresenter: NSObject,
         let done = completion
         completion = nil
         presentedPicker = nil
+        presentedAt = nil
         done?(result)
     }
 
     func documentPicker(
         _ controller: UIDocumentPickerViewController,
         didPickDocumentsAt urls: [URL]) {
+        let seconds = openSeconds
         controller.dismiss(animated: true)
         AppLog.log(
-            "import picker picked \(urls.count): "
+            "\(context) picker picked \(urls.count): "
             + urls.map(\.lastPathComponent)
-                .joined(separator: ","),
-            category: "import")
+                .joined(separator: ",")
+            + " channel=uikit-document-picker"
+            + " asCopy=\(asCopy)"
+            + " openSeconds=\(seconds)",
+            category: "files")
         if urls.isEmpty {
             finish(.failed("没选到文件，请再点一次。"))
         } else {
@@ -583,8 +666,12 @@ final class DocumentPickerPresenter: NSObject,
 
     func documentPickerWasCancelled(
         _ controller: UIDocumentPickerViewController) {
-        AppLog.log("import picker cancelled",
-                   category: "import")
+        AppLog.log(
+            "\(context) picker cancelled "
+            + "channel=uikit-document-picker "
+            + "asCopy=\(asCopy) "
+            + "openSeconds=\(openSeconds)",
+            category: "files")
         finish(.cancelled)
     }
 
@@ -592,9 +679,21 @@ final class DocumentPickerPresenter: NSObject,
         _ presentationController:
             UIPresentationController) {
         guard completion != nil else { return }
+        AppLog.log(
+            "\(context) picker dismissed "
+            + "(swipe-down, treated as cancel) "
+            + "channel=uikit-document-picker "
+            + "asCopy=\(asCopy) "
+            + "openSeconds=\(openSeconds)",
+            category: "files")
         finish(.cancelled)
     }
 
+    /// Topmost VC: presented chain first, then
+    /// nav/tab/split containers down to the visible
+    /// leaf, so the picker presents from the page
+    /// the user actually sees (iPad split detail
+    /// included) instead of a covered root.
     private static func topViewController()
         -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes
@@ -603,8 +702,26 @@ final class DocumentPickerPresenter: NSObject,
             .first { $0.isKeyWindow }
             ?? scenes.flatMap(\.windows).first
         var top = window?.rootViewController
-        while let presented = top?.presentedViewController {
-            top = presented
+        while let current = top {
+            if let presented =
+                current.presentedViewController {
+                top = presented
+            } else if let nav =
+                current as? UINavigationController,
+                let visible = nav.visibleViewController {
+                top = visible
+            } else if let tab =
+                current as? UITabBarController,
+                let selected = tab.selectedViewController {
+                top = selected
+            } else if let split =
+                current as? UISplitViewController,
+                let last = split.viewControllers.last {
+                top = last
+            } else {
+                break
+            }
+            if top === current { break }
         }
         return top
     }

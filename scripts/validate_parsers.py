@@ -561,50 +561,43 @@ def test_source_regressions():
           and "isTombstoned" in admin)
     mount = (root / "App/Views/FolderMountView.swift").read_text()
     mount_store = (root / "App/Store/FolderMount.swift").read_text()
-    # SenPlayer 6.2.3 package replication (binary
-    # disassembly 2026-12-30): local-page Menu ->
-    # action sets Bool synchronously -> page-root
-    # ZStack .fileImporter [.folder]
-    # allowsMultipleSelection=false, Result<[URL]>
-    # completion -> folder card -> videos. The
-    # silent-close (iPad, picker presented, open
-    # closed it, no completion) guards: importer
-    # host is the page-root ZStack (not inside
-    # ScrollView), only presentation on that node,
-    # dedicated Bool owned by the page, direct
-    # trigger (no sleep), stuck-true self-heal.
-    # Cancel vs refused grant discriminated by
-    # binding onChange + completion flag logs.
+    # 1.8.240 mount A/B: entry menu/cards kept,
+    # channel is UIKit UIDocumentPicker [.folder]
+    # asCopy=false from the topmost VC (fileImporter
+    # still failed on device 1.8.239, exported log
+    # had no mount lines). Picked/cancelled/
+    # dismissed all callback + log openSeconds with
+    # channel=uikit-document-picker; bookmark
+    # minimalBookmark first.
     local_files = (root / "App/Views/LocalFilesView.swift").read_text()
-    check("mount SenPlayer fileImporter channel",
+    file_import = (root / "App/Store/FileImport.swift").read_text()
+    check("mount UIKit picker channel",
           "mount-folder-add" in mount
           and "mount-folder-pick" in mount
           and "Menu {" in mount
           and "文件管理导入" in mount
-          and ".fileImporter(" in mount
-          and "allowedContentTypes: [.folder]" in mount
-          and "allowsMultipleSelection: false" in mount
-          and "FolderMountPresenter" not in mount
-          and "forOpeningContentTypes" not in mount
-          and ".directory" not in mount
-          and "directoryURL" not in mount
-          and "mount fileImporter silent-close" in mount
-          and "mount fileImporter cancelled-quick" in mount
-          and "binding stuck true" in mount
-          and "struct FolderMountImporter" in mount
-          and "host=page-root-zstack trigger=direct" in mount
-          and "FolderMountImporter(" in local_files
-          and "ZStack {" in local_files
-          and local_files.index("ZStack {")
-              < local_files.index("ScrollView {")
-          and "showFolderImporter: $showFolderImporter" in local_files
+          and "request: .mount" in mount
+          and ".fileImporter(" not in mount
+          and "FolderMountImporter" not in mount
+          and "FolderMountImporter" not in local_files
+          and "showFolderImporter" not in local_files
           and "LazyVGrid(" in mount
           and "mount-remove-" in mount
           and local_files.index("MountedFoldersSection(")
               < local_files.index("LazyVStack(")
           and "NSFileCoordinator" in mount_store
-          and ".minimalBookmark" in mount_store
+          and "bookmarkMintOrder" in mount_store
+          and mount_store.index("(.minimalBookmark")
+              < mount_store.index('([], "plain")')
           and "failureGuidance" in mount_store)
+    check("mount picker request asCopy false",
+          "static let mount = DocumentPickerRequest(" in file_import
+          and "asCopy: false" in file_import
+          and "channel=uikit-document-picker" in file_import
+          and "openSeconds=" in file_import
+          and "documentPickerWasCancelled" in file_import
+          and "presentationControllerDidDismiss" in file_import
+          and "asCopy: request.asCopy" in file_import)
     # 2026-12-30 batch: JavDB magnet fallback paths,
     # detail play button, JaponX free-only.
     magnet = (root / "App/Sources/MagnetSources.swift").read_text()
@@ -739,9 +732,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.239 (253)",
-          'MARKETING_VERSION: "1.8.239"' in project
-          and 'CURRENT_PROJECT_VERSION: "253"' in project)
+    check("version 1.8.240 (254)",
+          'MARKETING_VERSION: "1.8.240"' in project
+          and 'CURRENT_PROJECT_VERSION: "254"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0
@@ -757,8 +750,14 @@ def test_senplayer_safe_items():
               in engine
           and '"network-caching": 1500' not in engine)
     mpv = (root / "App/Player/MPVBackend.swift").read_text()
-    check("mpv hwdec stays videotoolbox-copy",
-          '"hwdec", "videotoolbox-copy"' in mpv)
+    check("mpv hwdec zero-copy first, staged fallback",
+          'Self.hwdecValue(stage: hwdecStage)' in mpv
+          and 'return "videotoolbox"' in mpv
+          and 'return "videotoolbox-copy"' in mpv
+          and '"hwdec-image-format", "nv12"' in mpv
+          and "advanceHWDecStage" in mpv
+          and "hwdec-current" in mpv
+          and "presentFrameCount" in mpv)
     # Async mount scan + cache, no main-thread recurse
     mount = (root / "App/Store/FolderMount.swift").read_text()
     check("mount scan detached + cached",
@@ -852,29 +851,47 @@ def test_mpv_tap_and_download_landing():
           and "NSUnderlyingErrorKey" in cloud
           and "verifyLanded" in cloud
           and "protectedDataAvailable" in cloud)
-    # Synchronous staging (original 1.3.0 path): the
-    # daemon tmp file is only accessible during
-    # didFinishDownloadingTo, so moveItem must be the
-    # first action there — before land()'s lock, log
-    # write, scan and probe (真机 tmpSize=-1, 513).
+    # 1.8.240 staging: didFinishDownloadingTo's
+    # first line moves daemon tmp into the pre-built
+    # staging dir under a unique name — before HTTP
+    # check, lock, log, stat, existence check or
+    # directory creation. Staging pre-built at
+    # launch/pre-transfer/reconnect with
+    # completeUntilFirstUserAuthentication.
     delegate = cloud.split(
         "didFinishDownloadingTo location: URL) {", 1)[1]
-    check("download stages tmp synchronously first",
-          "stageSynchronously" in cloud
+    check("download stages tmp first line",
+          delegate.index("stageSynchronously")
+              < delegate.index("downloadTask.response")
           and delegate.index("stageSynchronously")
-              < delegate.index("DownloadLanding.land"))
+              < delegate.index("DownloadLanding.land")
+          and "staging first-move failed" in cloud
+          and "errno=" in cloud)
     stage = cloud.split(
         "static func stageSynchronously(", 1)[1].split(
         "static func land(tmp:", 1)[0]
-    check("staging moves tmp to destination first",
-          stage.index("moveItem(\n            at: tmp, to: destination)")
-              < stage.index("uniqueURL(for: destination)")
+    check("staging unique name, no checks before move",
+          "UUID().uuidString" in stage
           and "AppLog" not in stage
           and "landLock" not in stage
-          and "probeWritable" not in stage)
+          and "probeWritable" not in stage
+          and "createDirectory" not in stage
+          and "fileExists" not in stage
+          and "firstMoveError" in stage)
+    check("staging prebuilt + protection",
+          "prepareStagingDirectory" in cloud
+          and "PlayBoxStaging" in cloud
+          and cloud.count("prepareStagingDirectory()") >= 2
+          and "completeUntilFirstUserAuthentication"
+              in cloud)
+    check("claim false fails, reconnect discretionary off",
+          "guard CloudFileDownloader.claimSession(" in cloud
+          and cloud.count("config.isDiscretionary = false") >= 2)
     store = (root / "App/Store/TaskStore.swift").read_text()
     check("launch ensure uses prepare",
           "DownloadLanding.prepareDestinationDirectory("
+              in store
+          and "DownloadLanding.prepareStagingDirectory()"
               in store)
 
 
@@ -903,8 +920,13 @@ def test_mpv_normal_playback():
     check("mpv normal audio sync, no interpolation",
           '("video-sync", "audio")' in normal
           and '("interpolation", "no")' in normal)
-    check("mpv normal cache 128MiB over shared 64MiB",
-          '("demuxer-max-bytes", "128MiB")' in normal
+    check("mpv normal cache 64MiB bounded",
+          '("demuxer-max-bytes", "64MiB")' in normal
+          and '("demuxer-max-back-bytes", "8MiB")' in normal
+          and '("vd-lavc-threads", "2")' in normal
+          and '("hwdec-extra-frames", "2")' in normal
+          and '("tone-mapping", "bt.2390")' in normal
+          and '("target-peak", "203")' in normal
           and '("cache-pause-wait", "2")' in normal
           and "if !panoramaTap" in mpv)
     check("mpv normal no tap options leak",
@@ -913,7 +935,34 @@ def test_mpv_normal_playback():
                '"demuxer-readahead-secs"', '"hwdec"']))
     check("mpv normal drawable capped 2x, tap uncapped",
           "capsDrawableScale = !panoramaTap" in mpv
-          and "min(native, 2)" in mpv)
+          and "min(native, 2)" in mpv
+          and "drawableMaxPixels" in mpv
+          and "maxDrawablePixels" in mpv)
+    # 8K flat routing + tier30 + resync policy
+    engine = (root / "App/Player/PlayerEngine.swift").read_text()
+    view = (root / "App/Player/PlayerView.swift").read_text()
+    tap = (root / "App/Player/PanoramaFrameTap.swift").read_text()
+    vr = (root / "App/Player/VRFFmpegPlayer.m").read_text()
+    backend = (root / "App/Player/VRBackend.swift").read_text()
+    check("8K normal flat pipeline routing",
+          "flatPipelineMinWidth = 6144" in engine
+          and "shouldUseVRPipeline" in engine
+          and "8K normal -> VRBackend flat" in engine
+          and "layout: vrEnabled ? vrLayout : .flat" in view
+          and "case flat" in view
+          and "backend is VRBackend" in view)
+    check("balanced 8K tier30, skip hysteresis",
+          "quality == .balanced, sourceWidth >= 6144" in tap
+          and "return lag > -0.3;" in vr
+          and "AVDISCARD_NONREF" in vr
+          and "8K source default tier30" in vr)
+    check("resync accept clock-2, frames kept, AppLog",
+          "pktTime >= clock - 2.0" in vr
+          and "noteResyncEvent" in vr
+          and "resyncCount" in backend
+          and "VRDecodeWindowMonitor" in backend
+          and "applyAutoDowngrade" in backend
+          and "newFrameFps" in view)
 
 
 def main():

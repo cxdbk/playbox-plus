@@ -243,6 +243,9 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     int _budgetCapWidth;      // pre-decode budget estimate
     int _thermalCapWidth;     // serious/critical heat
     int _memoryCapWidth;      // memory-warning escalation
+    int _autoCapWidth;        // sustained-lag auto downgrade
+    atomic_llong _resyncCount;
+    NSString *_lastResyncEvent; // guarded by _lock
     int _userCapWidth;        // -1 none, 0 full, >0 cap
     int _scaleCapWidth;       // effective cap
     long long _queueByteCap;  // queue safety net (bytes)
@@ -277,6 +280,8 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
 }
 - (void)configureAudioSession:(NSString *)why;
 - (void)applyPitchGraph;
+- (void)refreshScaleCapLocked:(NSString *)reason;
+- (void)noteResyncEvent:(NSString *)event;
 @end
 
 @implementation PBVRFFmpegPlayer {
@@ -330,6 +335,7 @@ static const NSUInteger kPBVRQueueCap = 2;
         atomic_init(&_framesDecoded, 0);
         atomic_init(&_framesDropped, 0);
         atomic_init(&_audioUnderruns, 0);
+        atomic_init(&_resyncCount, 0);
         _audioHolding = YES; // prebuffer before 1st play
         _audioAnchorPending = YES;
         _nextAudioPTS = -1;
@@ -425,6 +431,7 @@ static const NSUInteger kPBVRQueueCap = 2;
         @"audioClock=%d engine=%d queued=%lu "
         @"audioAhead=%.2fs syncLag=%.2fs skipNonRef=%d "
         @"pktQueue=%lldKB "
+        @"resyncs=%lld "
         @"audioSrc=%dHz/%dch/fmt%d hold=%d underruns=%lld "
         @"pitchRate=%.2f bypass=%d pitchAttached=%d "
         @"sessionRate=%.0f playerRate=%.0f",
@@ -443,6 +450,7 @@ static const NSUInteger kPBVRQueueCap = 2;
             ? [self currentTime] - _currentFrame.pts : -1,
         _catchupSkip,
         [self videoPacketQueueBytes] / 1024,
+        atomic_load(&_resyncCount),
         _swrInRate, _audioSrcChannels, _swrInFormat,
         _audioHolding, atomic_load(&_audioUnderruns),
         _pitch ? _pitch.rate : _rate,
@@ -559,9 +567,15 @@ static const NSUInteger kPBVRQueueCap = 2;
         presentFPS > 0 && presentFPS < sourceFPS * 0.75;
     if (tierBelowSource) return YES;
     if (skipping) {
-        // Hysteresis: release only when frames
-        // arrive on/ahead of the clock again.
-        return lag > 0;
+        // Hysteresis (1.8.240): release only when
+        // frames arrive 0.3s AHEAD of the clock.
+        // Releasing at lag<=0 re-entered full
+        // decode the moment one frame touched the
+        // clock, lag regrew, resync discarded
+        // hundreds of packets — the periodic
+        // 播几秒卡几秒 cycle (dropped +243 in one
+        // window, present 2fps).
+        return lag > -0.3;
     }
     return lag > 0.12;
 }
@@ -701,6 +715,36 @@ static const NSUInteger kPBVRQueueCap = 2;
     long long count = (long long)_frames.count;
     [_lock unlock];
     return count;
+}
+- (long long)resyncCount {
+    return atomic_load(&_resyncCount);
+}
+- (NSString *)lastResyncEvent {
+    [_lock lock];
+    NSString *event = _lastResyncEvent;
+    [_lock unlock];
+    return event;
+}
+- (void)noteResyncEvent:(NSString *)event {
+    atomic_fetch_add(&_resyncCount, 1);
+    [_lock lock];
+    _lastResyncEvent = event;
+    [_lock unlock];
+    NSLog(@"[PBVR] %@", event);
+}
+- (int)applyAutoDowngrade {
+    [_lock lock];
+    int next = _autoCapWidth == 0 ? 4096
+        : _autoCapWidth > 3072 ? 3072 : _autoCapWidth;
+    if (_videoWidth > 0 && next >= _videoWidth)
+        next = _autoCapWidth;
+    _autoCapWidth = next;
+    _qualityNotice = nil;
+    [self refreshScaleCapLocked:@"解码持续跟不上自动降档"];
+    int cap = _scaleCapWidth;
+    [_lock unlock];
+    NSLog(@"[PBVR] auto downgrade cap=%d", cap);
+    return cap;
 }
 
 /// Configure + activate the audio session BEFORE
@@ -926,8 +970,9 @@ static int PBVRInterrupt(void *opaque) {
     int user = _userCapWidth > 0 ? _userCapWidth : 0;
     const int constraints[] = {budget, user,
                                _thermalCapWidth,
-                               _memoryCapWidth};
-    for (int i = 0; i < 4; i++) {
+                               _memoryCapWidth,
+                               _autoCapWidth};
+    for (int i = 0; i < 5; i++) {
         if (constraints[i] > 0 &&
             (cap == 0 || constraints[i] < cap))
             cap = constraints[i];
@@ -1291,13 +1336,23 @@ static int PBVRInterrupt(void *opaque) {
         // get_format reports the negotiated depth
         // back through opaque (see PBVRGetFormat).
         ctx->opaque = (__bridge void *)self;
-        // Start unskipped; handleVideoFrame enables
-        // AVDISCARD_NONREF when the tier is below
-        // the source rate or decode falls behind
-        // the audio clock (sync catch-up). Reference
+        // 8K-class source: skip_nonref from the
+        // FIRST frame (1.8.240). Starting unskipped
+        // decoded full 59.94fps until lag built and
+        // handleVideoFrame engaged skip — by then
+        // syncLag was already ~0.7s. Reference
         // frames always decode, so the prediction
-        // chain is never touched.
-        ctx->skip_frame = AVDISCARD_NONE;
+        // chain is never touched; hysteresis
+        // (lag < -0.3) releases it if the source
+        // proves sustainable (e.g. 原画 tier60).
+        if (stream->codecpar->width >= 6144) {
+            ctx->skip_frame = AVDISCARD_NONREF;
+            _catchupSkip = YES;
+            _catchupSkipSince =
+                [NSDate timeIntervalSinceReferenceDate];
+        } else {
+            ctx->skip_frame = AVDISCARD_NONE;
+        }
         // Low-delay: VT returns frames sooner instead
         // of holding a deep DPB reorder queue that
         // starves the 1-deep presentation queue.
@@ -1617,6 +1672,16 @@ static int PBVRInterrupt(void *opaque) {
           vs->codecpar->color_primaries,
           vs->codecpar->color_trc,
           vs->codecpar->color_space);
+    // 8K >40fps: default tier30 before the Metal
+    // view reports quality (均衡 default; 原画
+    // raises it to 60 when the view binds). Tier60
+    // here decoded ~28/s and lag/resync cycled.
+    if (_videoWidth >= 6144 && _frameRate > 40
+        && atomic_load(&_presentFPS) == 60) {
+        atomic_store(&_presentFPS, 30);
+        NSLog(@"[PBVR] 8K source default tier30 "
+              @"skipNonRef=%d", _catchupSkip);
+    }
     // Budget estimate + tier choice BEFORE decoding.
     [self computeBudgetForWidth:_videoWidth
                          height:_videoHeight];
@@ -2199,24 +2264,51 @@ static int PBVRInterrupt(void *opaque) {
         if (!resyncing && playing && _hasVideoOutput &&
             pktTime >= 0 && clock - pktTime > 0.8) {
             resyncing = YES;
+            // Do NOT clear queued frames (1.8.240):
+            // they keep vending while packets discard
+            // to the keyframe, so the picture moves
+            // instead of hard-freezing on one frame.
             [_lock lock];
-            [_frames removeAllObjects];
+            NSUInteger queuedKept = _frames.count;
             [_lock unlock];
-            NSLog(@"[PBVR] sync resync enter "
-                  @"frontier=%.2f clock=%.2f lag=%.2fs "
-                  @"skipNonRef=%d",
-                  pktTime, clock, clock - pktTime,
-                  _catchupSkip);
+            [self noteResyncEvent:[NSString
+                stringWithFormat:
+                @"VR resync enter frontier=%.2f "
+                @"clock=%.2f lag=%.2fs skipNonRef=%d "
+                @"queuedKept=%lu",
+                pktTime, clock, clock - pktTime,
+                _catchupSkip,
+                (unsigned long)queuedKept]];
         }
         if (resyncing) {
+            // Accept a keyframe up to 2.0s behind
+            // the clock (was 0.8): discarding to
+            // clock-0.8 threw away a whole GOP
+            // (dropped +243) and froze; decoding
+            // from clock-2.0 with skip_nonref
+            // catches up in ~1s of content.
             BOOL accept = (pkt->flags & AV_PKT_FLAG_KEY) &&
-                pktTime >= clock - 0.8;
+                pktTime >= clock - 2.0;
             if (!accept) {
                 atomic_fetch_add(&_framesDropped, 1);
                 continue; // box frees the packet
             }
-            NSLog(@"[PBVR] sync resync keyframe "
-                  @"pts=%.2f clock=%.2f", pktTime, clock);
+            [self noteResyncEvent:[NSString
+                stringWithFormat:
+                @"VR resync keyframe pts=%.2f "
+                @"clock=%.2f lag=%.2fs",
+                pktTime, clock, clock - pktTime]];
+            // Skip stays ON after resync: turning it
+            // off here re-entered full decode and
+            // the lag/resync cycle repeated seconds
+            // later. Hysteresis (lag < -0.3) is the
+            // only release.
+            if (_vctx) {
+                _catchupSkip = YES;
+                _catchupSkipSince =
+                    [NSDate timeIntervalSinceReferenceDate];
+                _vctx->skip_frame = AVDISCARD_NONREF;
+            }
         }
         _decodingGeneration = box.generation;
         [_videoCodecLock lock];
@@ -3129,9 +3221,11 @@ static int PBVRDepthForOSType(OSType type) {
     // full width back instead of staying pinned at
     // 2048. Callers dedupe unchanged quality, so this
     // does not fire on thermal tier changes.
-    if (_userCapWidth != width || _memoryCapWidth) {
+    if (_userCapWidth != width || _memoryCapWidth
+        || _autoCapWidth) {
         _userCapWidth = width;
         _memoryCapWidth = 0;
+        _autoCapWidth = 0;
         _qualityNotice = nil;
         [self refreshScaleCapLocked:
             width > 0 ? @"用户流畅档" : @"用户原画/均衡档"];

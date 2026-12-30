@@ -95,12 +95,58 @@ final class MPVNormalPlaybackTests: XCTestCase {
         XCTAssertEqual(options["interpolation"], "no")
     }
 
-    func testNetworkCacheAboveSharedVRCap() {
-        // cache=yes: demuxer-max-bytes is the real bound
-        // (cache-secs overrides readahead), so normal
-        // playback raises it over the shared 64MiB.
-        XCTAssertEqual(options["demuxer-max-bytes"], "128MiB")
+    func testNetworkCacheBoundedForLargeSources() {
+        // 1.8.240: 64MiB max + 8MiB back-bytes +
+        // minimal decoder threads/extra surfaces —
+        // 8192x4096 P010 copy mode held 2631MB with
+        // 128MiB cache resident beside copy frames.
+        XCTAssertEqual(options["demuxer-max-bytes"], "64MiB")
+        XCTAssertEqual(
+            options["demuxer-max-back-bytes"], "8MiB")
+        XCTAssertEqual(options["vd-lavc-threads"], "2")
+        XCTAssertEqual(options["hwdec-extra-frames"], "2")
         XCTAssertEqual(options["cache-pause-wait"], "2")
+    }
+
+    func testHDRToneMappingExplicit() {
+        XCTAssertEqual(options["tone-mapping"], "bt.2390")
+        XCTAssertEqual(options["target-peak"], "203")
+    }
+
+    func testHWDecStageSequence() {
+        // Zero-copy first, then copy, then software
+        // — never straight to software.
+        XCTAssertEqual(
+            MPVBackend.hwdecValue(stage: 0), "videotoolbox")
+        XCTAssertEqual(
+            MPVBackend.hwdecValue(stage: 1),
+            "videotoolbox-copy")
+        XCTAssertEqual(MPVBackend.hwdecValue(stage: 2), "no")
+        XCTAssertEqual(MPVBackend.nextHWDecStage(0), 1)
+        XCTAssertEqual(MPVBackend.nextHWDecStage(1), 2)
+        XCTAssertNil(MPVBackend.nextHWDecStage(2))
+    }
+
+    func testLargeSourceDrawableCap() {
+        XCTAssertEqual(
+            MPVBackend.drawableMaxPixels(sourceWidth: 8192),
+            2_000_000)
+        XCTAssertEqual(
+            MPVBackend.drawableMaxPixels(sourceWidth: 4096),
+            0)
+        // iPad 1194x834 @2x capped to ~2Mpx.
+        let size = MPVMetalView.drawableSize(
+            bounds: CGSize(width: 1194, height: 834),
+            nativeScale: 2, capped: true,
+            maxPixels: 2_000_000)
+        XCTAssertLessThanOrEqual(
+            size.width * size.height, 2_010_000)
+        XCTAssertGreaterThan(size.width, 1600)
+        let uncapped = MPVMetalView.drawableSize(
+            bounds: CGSize(width: 1194, height: 834),
+            nativeScale: 2, capped: true, maxPixels: 0)
+        XCTAssertEqual(
+            uncapped, CGSize(width: 2388, height: 1668))
     }
 
     func testNoTapOptionsLeakIntoNormal() {

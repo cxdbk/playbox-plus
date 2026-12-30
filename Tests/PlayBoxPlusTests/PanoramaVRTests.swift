@@ -399,9 +399,10 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 0,
                                 thermalState: .nominal), 30)
-        // 8K width no longer caps tier (1.8.237):
-        // resident surfaces are queue-capped, tier60
-        // only adds GPU passes.
+        // 原画 8K keeps tier60 (explicit choice);
+        // 均衡 8K >40fps defaults tier30 (1.8.240:
+        // tier60 decoded ~28/s, lag 2.76s, resync
+        // dropped +243, present 2fps).
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
                                 thermalState: .nominal,
@@ -410,8 +411,18 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
                                 thermalState: .nominal,
-                                quality: .original,
+                                quality: .balanced,
+                                sourceWidth: 8192), 30)
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 59.94,
+                                thermalState: .nominal,
+                                quality: .balanced,
                                 sourceWidth: 3840), 60)
+        XCTAssertEqual(
+            panoramaPresentTier(sourceFPS: 29.97,
+                                thermalState: .nominal,
+                                quality: .balanced,
+                                sourceWidth: 8192), 30)
     }
 
     /// mpv tap pacing: 30fps at the draw rate (the
@@ -1104,5 +1115,100 @@ final class VRFFmpegPolicyTests: XCTestCase {
             incomingIsVRPipeline: false,
             oldIsVRPipeline: false, oldIsMPV: true,
             incomingIsMPV: false))
+        // Flat 8K entry releases any outgoing kernel
+        // early (copy frames at 2.6GB footprint).
+        XCTAssertTrue(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: true,
+            oldIsVRPipeline: false, oldIsMPV: false,
+            incomingIsMPV: false, sourceWidth: 8192))
+        // Incoming mpv with a large source frees the
+        // outgoing backend first.
+        XCTAssertTrue(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: false,
+            oldIsVRPipeline: false, oldIsMPV: false,
+            incomingIsMPV: true, sourceWidth: 5120))
+        XCTAssertFalse(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: false,
+            oldIsVRPipeline: false, oldIsMPV: false,
+            incomingIsMPV: true, sourceWidth: 3840))
+    }
+
+    /// 8K normal routing: >=6144 uses the pipeline
+    /// (flat) in normal mode; three kernels <=4K.
+    func testFlatPipelineRouting() {
+        typealias C = PlayerController
+        XCTAssertTrue(C.shouldUseVRPipeline(
+            panoramaMode: false, sourceWidth: 8192,
+            vrPipelineFailed: false))
+        XCTAssertTrue(C.shouldUseVRPipeline(
+            panoramaMode: false, sourceWidth: 6144,
+            vrPipelineFailed: false))
+        XCTAssertFalse(C.shouldUseVRPipeline(
+            panoramaMode: false, sourceWidth: 3840,
+            vrPipelineFailed: false))
+        XCTAssertFalse(C.shouldUseVRPipeline(
+            panoramaMode: false, sourceWidth: 8192,
+            vrPipelineFailed: true))
+        XCTAssertTrue(C.shouldUseVRPipeline(
+            panoramaMode: true, sourceWidth: 3840,
+            vrPipelineFailed: false))
+        XCTAssertEqual(VRLayout.flat.next, .full)
+        XCTAssertFalse(
+            VRLayout.allCases.contains(.flat))
+    }
+
+    func testSkipNonRefHysteresis() {
+        // Tier30 on 59.94 always skips.
+        XCTAssertTrue(PBVRFFmpegPlayer.shouldSkipNonRef(
+            withLag: -1, presentFPS: 30,
+            sourceFPS: 59.94, currentlySkipping: false))
+        // Tier60 lagging: engage >0.12.
+        XCTAssertTrue(PBVRFFmpegPlayer.shouldSkipNonRef(
+            withLag: 0.2, presentFPS: 60,
+            sourceFPS: 59.94, currentlySkipping: false))
+        XCTAssertFalse(PBVRFFmpegPlayer.shouldSkipNonRef(
+            withLag: 0.05, presentFPS: 60,
+            sourceFPS: 59.94, currentlySkipping: false))
+        // Hysteresis: stays on until 0.3s ahead.
+        XCTAssertTrue(PBVRFFmpegPlayer.shouldSkipNonRef(
+            withLag: 0, presentFPS: 60,
+            sourceFPS: 59.94, currentlySkipping: true))
+        XCTAssertTrue(PBVRFFmpegPlayer.shouldSkipNonRef(
+            withLag: -0.2, presentFPS: 60,
+            sourceFPS: 59.94, currentlySkipping: true))
+        XCTAssertFalse(PBVRFFmpegPlayer.shouldSkipNonRef(
+            withLag: -0.4, presentFPS: 60,
+            sourceFPS: 59.94, currentlySkipping: true))
+    }
+
+    /// Two consecutive lagging windows downgrade;
+    /// tier30 skip_nonref success does not.
+    func testDecodeWindowMonitor() {
+        var monitor = VRDecodeWindowMonitor()
+        // 28/s decoded at tier30, small lag: fine.
+        XCTAssertFalse(monitor.record(
+            decodedFPS: 28, sourceFPS: 59.94,
+            tier: 30, syncLag: 0.3))
+        XCTAssertFalse(monitor.record(
+            decodedFPS: 28, sourceFPS: 59.94,
+            tier: 30, syncLag: 0.3))
+        // Below 75% of tier with lag: strike, then
+        // downgrade on the second consecutive window.
+        XCTAssertFalse(monitor.record(
+            decodedFPS: 18, sourceFPS: 59.94,
+            tier: 30, syncLag: 2.76))
+        XCTAssertTrue(monitor.record(
+            decodedFPS: 20, sourceFPS: 59.94,
+            tier: 30, syncLag: 1.2))
+        // Recovery resets strikes.
+        XCTAssertFalse(monitor.record(
+            decodedFPS: 18, sourceFPS: 59.94,
+            tier: 30, syncLag: 2.0))
+        XCTAssertFalse(monitor.record(
+            decodedFPS: 29, sourceFPS: 59.94,
+            tier: 30, syncLag: 0.2))
+        XCTAssertFalse(monitor.record(
+            decodedFPS: 18, sourceFPS: 59.94,
+            tier: 30, syncLag: 2.0))
     }
 }

@@ -71,6 +71,11 @@ final class TaskStore: ObservableObject {
     func ensureDownloadsDirectory() {
         DownloadLanding.prepareDestinationDirectory(
             downloadsDirectory)
+        // Pre-build the download staging directory
+        // at launch: didFinishDownloadingTo's first
+        // line moves the daemon tmp into it and must
+        // never create directories in the callback.
+        DownloadLanding.prepareStagingDirectory()
     }
 
     private var storeURL: URL {

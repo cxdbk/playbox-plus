@@ -342,30 +342,30 @@ func panoramaOSTypeFourCC(_ pixelFormat: OSType) -> String {
 /// the tier-change log prints the source rate it
 /// used so that case is visible in a device log.
 ///
-/// Source width no longer caps the tier: the old
-/// width>=6144 -> 30 hard cap pinned every 8K59.94
-/// stream to tier30 even in 原画 (presentCap 60),
-/// so the picture could never pass 30fps and the
-/// post-decode thinning target halved the source
-/// (1.8.236 log: 8192x4096 quality=原画 tier=30).
-/// The ~1.2GB footprint that motivated it was two
-/// pipelines resident + texture-cache surface
-/// pinning, both since fixed (early old-backend
-/// release, 48MB texture-cache budget); resident
-/// frames are bounded by the queue cap (2+1) at
-/// any tier, so tier60 adds GPU passes, not
-/// surfaces. Thermal serious/critical still shed
-/// 60 -> 30/20 when the device actually heats up.
-/// `sourceWidth` stays in the signature for the
-/// tier log / callers; it does not gate the tier.
+/// 均衡 (balanced) with an 8K-class source
+/// (width >= 6144) faster than 40fps defaults to
+/// tier30 (1.8.240): device log 8192x4096 P010
+/// 59.94 at tier60 decoded only ~28/s, syncLag
+/// grew to 2.76s, resync discarded 243 packets in
+/// one window and present fell to 2fps — the
+/// periodic 播几秒卡几秒. Tier30 + skip_nonref from
+/// the first frame decodes the ~30 reference
+/// pictures/s the hardware sustains, PTS advancing
+/// in realtime. 原画 keeps tier60 (explicit user
+/// choice), 流畅 is already 30. Smaller sources
+/// keep 60 in 均衡. Thermal serious/critical
+/// still shed 60 -> 30/20.
 func panoramaPresentTier(
     sourceFPS: Double,
     thermalState: ProcessInfo.ThermalState,
     quality: VRQuality = .balanced,
     sourceWidth: Int = 0) -> Int {
-    _ = sourceWidth
-    let base = min(quality.presentCap,
-                   sourceFPS > 40 ? 60 : 30)
+    var cap = quality.presentCap
+    if quality == .balanced, sourceWidth >= 6144,
+       sourceFPS > 40 {
+        cap = min(cap, 30)
+    }
+    let base = min(cap, sourceFPS > 40 ? 60 : 30)
     switch thermalState {
     case .critical: return min(base, 20)
     case .serious: return min(base, 30)

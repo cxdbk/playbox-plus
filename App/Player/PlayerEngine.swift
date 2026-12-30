@@ -328,6 +328,28 @@ final class PlayerController: ObservableObject {
     private var vrPipelineFailed = false
     private var incomingPanoramaMode = false
     private var preparedPanoramaMode = false
+    /// Decoded source width once any backend reports
+    /// it (reset per start()). >= 6144 in NORMAL mode
+    /// routes to the VRBackend flat renderer: the
+    /// three kernels' VOs do not present 8K P010
+    /// (1.8.239 iPad: VLC/mpv/系统 normal all black
+    /// with audio, ready logged at footprint 75MB —
+    /// less than one 96MiB frame). Three kernels
+    /// serve <= 4K-class sources only.
+    private(set) var knownSourceWidth = 0
+    static let flatPipelineMinWidth = 6144
+    var usesFlatPipeline: Bool {
+        knownSourceWidth >= Self.flatPipelineMinWidth
+            && !vrPipelineFailed
+    }
+    /// Pure routing rule, unit-tested.
+    static func shouldUseVRPipeline(
+        panoramaMode: Bool, sourceWidth: Int,
+        vrPipelineFailed: Bool) -> Bool {
+        !vrPipelineFailed
+            && (panoramaMode
+                || sourceWidth >= flatPipelineMinWidth)
+    }
     private var noPictureSince: Date?
     private var pictureRecoveries = 0
     private var bufferingSince: Date?
@@ -382,10 +404,17 @@ final class PlayerController: ObservableObject {
     private func makeBackend(_ kernel: PlayerKernel)
         -> PlayerBackend {
         // rPlayer route: while VR is on, the dedicated
-        // FFmpeg pipeline serves frames for every kernel
-        // (own demux + VideoToolbox hard decode, NV12
-        // zero-copy). Normal playback is untouched.
-        if panoramaMode && !vrPipelineFailed {
+        // FFmpeg pipeline serves frames for every
+        // kernel (own demux + VideoToolbox hard
+        // decode, NV12/P010 zero-copy). Normal mode
+        // with a >=6144-wide source uses the same
+        // pipeline with flat rendering (PlayerView
+        // layout .flat) — the three kernels' VOs
+        // black-screen on 8K P010 while logging ready.
+        if Self.shouldUseVRPipeline(
+            panoramaMode: panoramaMode,
+            sourceWidth: knownSourceWidth,
+            vrPipelineFailed: vrPipelineFailed) {
             return VRBackend()
         }
         switch kernel {
@@ -431,14 +460,22 @@ final class PlayerController: ObservableObject {
         incomingIsVRPipeline: Bool,
         oldIsVRPipeline: Bool,
         oldIsMPV: Bool,
-        incomingIsMPV: Bool) -> Bool {
+        incomingIsMPV: Bool,
+        sourceWidth: Int = 0) -> Bool {
         if incomingIsVRPipeline {
+            // Flat 8K entry: outgoing kernel may hold
+            // copy-back frames at footprint 2.6GB;
+            // free it before the pipeline allocates.
             return oldIsVRPipeline || oldIsMPV
+                || sourceWidth >= flatPipelineMinWidth
         }
         // Leaving VR into mpv is the same peak in
         // reverse: VR surfaces resident while mpv
-        // opens its own 8K decoder.
-        return oldIsVRPipeline && incomingIsMPV
+        // opens its own decoder. Incoming mpv with
+        // a large (>4096) source likewise frees the
+        // outgoing backend first.
+        return (oldIsVRPipeline && incomingIsMPV)
+            || (incomingIsMPV && sourceWidth > 4096)
     }
 
     func setPanoramaMode(_ enabled: Bool) {
@@ -465,6 +502,24 @@ final class PlayerController: ObservableObject {
         panoramaMode = enabled
         if enabled { vrPipelineFailed = false }
         guard url != nil else { return }
+        // Already on the FFmpeg pipeline (flat 8K
+        // normal, or VR): toggling only changes the
+        // render layout flat <-> 360 in PlayerView.
+        // Recreating here was the exit-VR black
+        // screen: incoming normal kernel under the
+        // outgoing blankView, ready false-positive,
+        // picture never presented.
+        if backend is VRBackend, !isSwitchingKernel {
+            backendPanoramaMode = enabled
+            AppLog.log(
+                "panorama toggle on VR pipeline: "
+                + "layout=\(enabled ? "360" : "flat") "
+                + "sourceWidth=\(knownSourceWidth) "
+                + "(no backend recreate)",
+                category: "player")
+            objectWillChange.send()
+            return
+        }
         if backend == nil {
             // Old backend was released early for the
             // in-flight switch: queue the recreate
@@ -512,6 +567,8 @@ final class PlayerController: ObservableObject {
         isLocalFile = url.isFileURL
         autoMode = preference == .auto
         triedKernels = []
+        knownSourceWidth = 0
+        vrPipelineFailed = false
         let resolved = autoMode
             ? PlayerKernel.resolved(url: url, title: title) : preference
         // History rows store a bare file URL: the
@@ -558,6 +615,25 @@ final class PlayerController: ObservableObject {
         autoMode = next == .auto
         let resolved = autoMode
             ? PlayerKernel.resolved(url: url, title: title) : next
+        // Flat 8K normal: three kernels only serve
+        // <=4K-class sources (their VOs black-screen
+        // on 8K P010). A kernel tap keeps the flat
+        // pipeline and says so, instead of recreating
+        // into a black VO. forceRecreate (the initial
+        // width-detected entry) is exempt: backend is
+        // not VRBackend yet there.
+        if !panoramaMode, usesFlatPipeline,
+           backend is VRBackend, !forceRecreate {
+            kernel = resolved
+            stallHint = "8K片源普通模式由硬解管线平铺渲染，三内核仅支持4K及以下"
+            AppLog.log(
+                "kernel switch kept flat pipeline: "
+                + "requested=\(resolved.label) "
+                + "sourceWidth=\(knownSourceWidth)",
+                category: "player")
+            objectWillChange.send()
+            return
+        }
         // Same kernel is a no-op unless the live backend was
         // created for the other panorama mode (VR toggle) —
         // then it must be recreated in the new mode.
@@ -610,7 +686,8 @@ final class PlayerController: ObservableObject {
                 incomingIsVRPipeline: created is VRBackend,
                 oldIsVRPipeline: self.backend is VRBackend,
                 oldIsMPV: self.backend is MPVBackend,
-                incomingIsMPV: resolved == .mpv),
+                incomingIsMPV: resolved == .mpv,
+                sourceWidth: knownSourceWidth),
                let old = self.backend {
                 // Free the outgoing 8K decoder before
                 // the incoming pipeline allocates its
@@ -741,12 +818,32 @@ final class PlayerController: ObservableObject {
             isSwitchingKernel = false
             if wasVRPipeline, panoramaMode {
                 vrPipelineFailed = true
-                stallHint = "VR管线打不开，已回退\(kernel.label)内核取帧"
+                stallHint = panoramaMode
+                ? "VR管线打不开，已回退\(kernel.label)内核取帧"
+                : "硬解管线打不开，已回退\(kernel.label)内核"
                 objectWillChange.send()
                 switchKernel(kernel, forceRecreate: true)
             } else {
                 stallHint = "内核切换失败，已恢复原内核"
-                if backend == nil {
+                if !panoramaMode, backend is VRBackend,
+                   !usesFlatPipeline {
+                    // Rollback with panorama off but
+                    // the retained backend still the VR
+                    // pipeline (exit-VR switch failed):
+                    // its view is a black blankView and
+                    // no panorama layer renders it, so
+                    // resuming it strands black-with-
+                    // audio. Activate the original
+                    // kernel fresh instead.
+                    AppLog.log(
+                        "kernel switch rollback: "
+                        + "panorama off, backend still "
+                        + "VRBackend, activating "
+                        + kernel.label,
+                        category: "player",
+                        level: .warning)
+                    activate(kernel, startAt: currentTime)
+                } else if backend == nil {
                     // Old backend was released early
                     // (mpv/VR memory peak): there is
                     // nothing to resume, recreate the
@@ -843,6 +940,35 @@ final class PlayerController: ObservableObject {
         }
         let newInfo = backend.videoInfo
         if newInfo != videoInfo { videoInfo = newInfo }
+        if let width = newInfo?.width, width > 0,
+           width != knownSourceWidth {
+            knownSourceWidth = width
+            AppLog.log(
+                "source width known: \(width)x"
+                + "\(newInfo?.height ?? 0) "
+                + "panorama=\(panoramaMode) "
+                + "backend="
+                + String(describing: type(of: backend)),
+                category: "player")
+        }
+        // Width-detected flat entry: normal mode,
+        // >=6144 source, still on a kernel VO that
+        // cannot present it. Recreate into the
+        // pipeline at the current position; the
+        // outgoing backend releases early (matrix
+        // above) so copy frames free first.
+        if !panoramaMode, usesFlatPipeline,
+           !(backend is VRBackend),
+           !isSwitchingKernel, url != nil {
+            AppLog.log(
+                "8K normal -> VRBackend flat: "
+                + "sourceWidth=\(knownSourceWidth) "
+                + "from=\(kernel.label) "
+                + "footprint=\(VRBackend.footprintMB())MB",
+                category: "player", level: .warning)
+            switchKernel(kernel, forceRecreate: true)
+            return
+        }
         // No-picture watchdog: playing (audio/time advancing)
         // but no video surface for >3s — VLC first-open black
         // screen, mpv VO/upload failure. Re-hang the
@@ -902,7 +1028,9 @@ final class PlayerController: ObservableObject {
             vrPipelineFailed = true
             AppLog.log("VR pipeline failed, fallback: \(error)",
                        category: "player")
-            stallHint = "VR管线打不开，已回退\(kernel.label)内核取帧"
+            stallHint = panoramaMode
+                ? "VR管线打不开，已回退\(kernel.label)内核取帧"
+                : "硬解管线打不开，已回退\(kernel.label)内核"
             activate(kernel, startAt: currentTime)
         } else if let error = backend.errorText, errorText == nil {
             // System decode failure (unsupported codec /

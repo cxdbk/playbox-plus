@@ -103,6 +103,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL catchupSkipActive;
 /// Decoded frames queued for presentation.
 @property (nonatomic, readonly) long long queuedFrameCount;
+/// Bounded-lag resync events (enter + keyframe
+/// accept). VRBackend drains these into AppLog so
+/// they reach the exported log; [PBVR] NSLog does
+/// not.
+@property (nonatomic, readonly) long long resyncCount;
+@property (nonatomic, readonly, nullable)
+    NSString *lastResyncEvent;
 
 - (void)loadURL:(NSURL *)url
         headers:(NSDictionary<NSString *, NSString *> *)headers
@@ -123,6 +130,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// and thermal safety caps still apply), >0 = cap.
 /// -1 = no user choice (budget estimate decides).
 - (void)setUserScaleCapWidth:(int)width;
+/// Auto-downgrade one width tier (0 -> 4096 ->
+/// 3072) after sustained decode below the tier
+/// with sync lag (two consecutive windows, decided
+/// by VRBackend). Returns the new effective cap.
+- (int)applyAutoDowngrade;
 
 /// Pure policy helpers (unit-tested off device).
 /// NV12 resident estimate: width*height*1.5*frames.
@@ -231,8 +243,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// throughput at ~24/s) or while frames arrive
 /// >0.12s behind the audio clock (decode below
 /// realtime at the 60 tier). Release only once
-/// frames arrive on/ahead of the clock (lag <= 0)
-/// and the tier can show the full source rate, so
+/// frames arrive 0.3s ahead of the clock
+/// (lag < -0.3, 1.8.240 hysteresis) and the tier
+/// can show the full source rate, so
 /// the toggle cannot flap per frame. Non-reference
 /// pictures are by definition unreferenced, so
 /// skipping them cannot corrupt the prediction

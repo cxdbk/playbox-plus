@@ -258,54 +258,92 @@ struct PlayerView: View {
         isRegular ? (immersive || isLandscape) : isLandscape
     }
 
+    @ViewBuilder
+    private var incomingLayer: some View {
+        if let incoming = controller.incomingBackend {
+            BackendView(backend: incoming, hasPicture: false)
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+                .scaleEffect(vrEnabled ? 1 : zoomScale)
+                .offset(vrEnabled ? .zero : zoomOffset)
+                .ignoresSafeArea()
+        }
+    }
+
+    @ViewBuilder
+    private var backendLayer: some View {
+        if let backend = controller.backend {
+            BackendView(backend: backend,
+                        hasPicture: controller.hasVideoOutput)
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+                .scaleEffect(vrEnabled ? 1 : zoomScale)
+                .offset(vrEnabled ? .zero : zoomOffset)
+                .ignoresSafeArea()
+        }
+    }
+
+    /// Metal frame layer: 360 panorama while VR is
+    /// on; FLAT rendering whenever the live backend
+    /// is the VR pipeline in normal mode (8K source,
+    /// three kernels cannot present it) and while
+    /// an exit-VR switch is in flight (retained
+    /// until incoming ready, then backend swaps and
+    /// this layer goes with it). Transparent until
+    /// a real frame arrives.
+    @ViewBuilder
+    private var panoramaLayer: some View {
+        if let backend = controller.backend,
+           vrEnabled || backend is VRBackend {
+            PanoramaView(
+                backend: backend,
+                layout: vrEnabled ? vrLayout : .flat,
+                quality: vrQuality,
+                viewpoint: vrViewpoint,
+                videoSize: controller.videoInfo?.size,
+                aspect: controller.aspect,
+                isPlaying: controller.isPlaying,
+                captureSuspended:
+                    controller.isSwitchingKernel,
+                frameState: vrFrameState,
+                onFrameState: { state in
+                    handleVRFrameState(state)
+                })
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+                .scaleEffect(vrEnabled ? 1 : zoomScale)
+                .offset(vrEnabled ? .zero : zoomOffset)
+                .ignoresSafeArea()
+                .opacity(vrEnabled
+                    ? (vrFrameState == .live ? 1 : 0)
+                    : 1)
+                .allowsHitTesting(false)
+        }
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            // Incoming kernel loads underneath the retained
-            // last frame during a switch (needs a window for
-            // VLC/mpv vout), then swaps in with picture.
-            if let incoming = controller.incomingBackend {
-                BackendView(backend: incoming, hasPicture: false)
-                    .frame(maxWidth: .infinity,
-                           maxHeight: .infinity)
-                    .scaleEffect(vrEnabled ? 1 : zoomScale)
-                    .offset(vrEnabled ? .zero : zoomOffset)
-                    .ignoresSafeArea()
-            }
-            if let backend = controller.backend {
-                BackendView(backend: backend,
-                            hasPicture: controller.hasVideoOutput)
-                    .frame(maxWidth: .infinity,
-                           maxHeight: .infinity)
-                    .scaleEffect(vrEnabled ? 1 : zoomScale)
-                    .offset(vrEnabled ? .zero : zoomOffset)
-                    .ignoresSafeArea()
-                if vrEnabled {
-                    // 360 panorama layer over the backend
-                    // view (which keeps decoding/rendering
-                    // underneath — the panorama samples its
-                    // frames). Transparent until a real
-                    // frame arrives / if capture fails.
-                    PanoramaView(
-                        backend: backend,
-                        layout: vrLayout,
-                        quality: vrQuality,
-                        viewpoint: vrViewpoint,
-                        videoSize: controller.videoInfo?.size,
-                        aspect: controller.aspect,
-                        isPlaying: controller.isPlaying,
-                        captureSuspended:
-                            controller.isSwitchingKernel,
-                        frameState: vrFrameState,
-                        onFrameState: { state in
-                            handleVRFrameState(state)
-                        })
-                        .frame(maxWidth: .infinity,
-                               maxHeight: .infinity)
-                        .ignoresSafeArea()
-                        .opacity(vrFrameState == .live ? 1 : 0)
-                        .allowsHitTesting(false)
-                }
+            // Layer order during a switch: incoming
+            // normally loads UNDER the retained last
+            // frame. Exception: outgoing is the VR
+            // pipeline, whose own view is an opaque
+            // black blankView — under it the incoming
+            // kernel presented into a covered surface
+            // and ready false-positived over black
+            // (exit-VR black-with-audio, all three
+            // kernels). Then incoming goes ABOVE the
+            // blankView but BELOW the retained
+            // panorama/flat layer, which stays up
+            // until the incoming is ready and swaps.
+            if controller.backend is VRBackend {
+                backendLayer
+                incomingLayer
+                panoramaLayer
+            } else {
+                incomingLayer
+                backendLayer
+                panoramaLayer
             }
             gestureLayer
             // Embedded (invisible) volume view: the system-volume
@@ -2563,13 +2601,22 @@ enum VRFrameFallback {
 /// side-by-side (左右眼） frame, or the top half of a
 /// top-bottom （上下眼） frame. Internal (not private) so
 /// unit tests can cover the format cycle / UV regions.
-enum VRLayout: CaseIterable {
+enum VRLayout {
     case full, sideBySide, topBottom
+    /// Flat (non-panorama) rendering of the VR
+    /// pipeline's frames for >=6144-wide sources in
+    /// normal mode. Not in allCases / the layout
+    /// cycle: it is a render mode, not a VR format.
+    case flat
+    static var allCases: [VRLayout] {
+        [.full, .sideBySide, .topBottom]
+    }
     var label: String {
         switch self {
         case .full: return "整幅360"
         case .sideBySide: return "左右眼360（取左）"
         case .topBottom: return "上下眼360（取上）"
+        case .flat: return "平铺"
         }
     }
     var icon: String {
@@ -2577,6 +2624,7 @@ enum VRLayout: CaseIterable {
         case .full: return "globe"
         case .sideBySide: return "rectangle.split.2x1"
         case .topBottom: return "rectangle.split.1x2"
+        case .flat: return "rectangle"
         }
     }
     /// 整幅 -> 左右眼 -> 上下眼 -> 整幅 …
@@ -2584,7 +2632,7 @@ enum VRLayout: CaseIterable {
         switch self {
         case .full: return .sideBySide
         case .sideBySide: return .topBottom
-        case .topBottom: return .full
+        case .topBottom, .flat: return .full
         }
     }
     /// Source region in normalised texture UV (origin
@@ -2599,6 +2647,8 @@ enum VRLayout: CaseIterable {
             return CGRect(x: 0, y: 0, width: 0.5, height: 1)
         case .topBottom:
             return CGRect(x: 0, y: 0, width: 1, height: 0.5)
+        case .flat:
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
         }
     }
 }
@@ -3456,19 +3506,42 @@ private struct PanoramaView: UIViewRepresentable {
                 let anisotropy = quality.anisotropy
                     && (quality == .original
                         || lastFrameWidth < 6144)
+                // params.w packs: transfer*2 + aniso
+                // + flat*8. Flat reuses rot0 for
+                // (videoAspect/drawableAspect, fill).
+                let flat = layout == .flat
+                let videoAspect: Double = {
+                    if let videoSize,
+                       videoSize.height > 0 {
+                        return Double(videoSize.width
+                            / videoSize.height)
+                    }
+                    if lastFrameHeight > 0 {
+                        return Double(lastFrameWidth)
+                            / Double(lastFrameHeight)
+                    }
+                    return 2
+                }()
                 var uniforms = Uniforms(
                     params: SIMD4<Float>(
                         Float(tanHalf), Float(aspectRatio),
                         isNV12 ? 1 : 0,
                         Float((cc?.transfer ?? 0) * 2
-                              + (anisotropy ? 1 : 0))),
+                              + (anisotropy ? 1 : 0)
+                              + (flat ? 8 : 0))),
                     colorR: cc?.rowR ?? SIMD4<Float>(1, 0, 0, 0),
                     colorG: cc?.rowG ?? SIMD4<Float>(1, 0, 0, 0),
                     colorB: cc?.rowB ?? SIMD4<Float>(1, 0, 0, 0),
                     uvRect: SIMD4<Float>(
                         Float(uv.minX), Float(uv.minY),
                         Float(uv.width), Float(uv.height)),
-                    rot0: SIMD4<Float>(cy, sp * sy, cp * sy, 0),
+                    rot0: flat
+                        ? SIMD4<Float>(
+                            Float(videoAspect
+                                / aspectRatio),
+                            aspect == .fill ? 1 : 0, 0, 0)
+                        : SIMD4<Float>(
+                            cy, sp * sy, cp * sy, 0),
                     rot1: SIMD4<Float>(0, cp, -sp, 0),
                     rot2: SIMD4<Float>(-sy, sp * cy, cp * cy, 0))
                 encoder.setRenderPipelineState(pipeline)
@@ -3519,21 +3592,29 @@ private struct PanoramaView: UIViewRepresentable {
                 diagSeqStart = frameSequence
                 diagPresents = 0
                 diagDrawableNil = 0
-                logPresentDiag(fps: nil, now: now)
+                logPresentDiag(
+                    fps: nil, newFrameFps: nil,
+                    now: now)
                 return
             }
             guard now - diagSince >= 2 else { return }
             let fps = Double(diagPresents)
                 / (now - diagSince)
-            logPresentDiag(fps: fps, now: now)
+            logPresentDiag(
+                fps: fps,
+                newFrameFps: Double(
+                    frameSequence - diagSeqStart)
+                    / (now - diagSince),
+                now: now)
             diagPresents = 0
             diagDrawableNil = 0
             diagSince = now
             diagSeqStart = frameSequence
         }
 
-        private func logPresentDiag(fps: Double?,
-                                    now: TimeInterval) {
+        private func logPresentDiag(
+            fps: Double?, newFrameFps: Double?,
+            now: TimeInterval) {
             let backendName = backend.map {
                 String(describing: type(of: $0))
             } ?? "none"
@@ -3551,10 +3632,19 @@ private struct PanoramaView: UIViewRepresentable {
             diag += "sourceFPS=\(currentSourceFPS) "
             diag += "seqDelta=\(frameSequence - diagSeqStart) "
             diag += "drawNil=\(diagDrawableNil) "
+            diag += "layout=\(layout.label) "
             if let fps {
                 diag += "present \(Int(fps.rounded()))fps"
             } else {
                 diag += "present first"
+            }
+            // Unique new frames per second (sequence
+            // advance), distinct from present draws:
+            // present 43fps with newFrameFps 29 is
+            // repeats, not decode headroom.
+            if let newFrameFps {
+                diag += " newFrameFps="
+                    + "\(Int(newFrameFps.rounded()))"
             }
             AppLog.log(diag, category: "player")
         }
@@ -3812,21 +3902,51 @@ private struct PanoramaView: UIViewRepresentable {
             // pixel at native drawable was the GPU
             // bottleneck; half doubles ALU throughput
             // on Apple GPUs, uv error < 1 texel at 8K.
-            half tanHalf = half(u.params.x);
-            half aspect = half(u.params.y);
-            half3 ray = normalize(half3(
-                half(in.ndc.x) * aspect * tanHalf,
-                half(in.ndc.y) * tanHalf, -1.0h));
-            half3 dir = half3(
-                dot(half3(u.rot0.xyz), ray),
-                dot(half3(u.rot1.xyz), ray),
-                dot(half3(u.rot2.xyz), ray));
-            half lon = atan2(dir.x, -dir.z);
-            half lat = asin(clamp(dir.y, -1.0h, 1.0h));
-            float2 uv = float2(
-                float(lon) / (2.0 * M_PI_F) + 0.5,
-                0.5 - float(lat) / M_PI_F);
-            uv = u.uvRect.xy + uv * u.uvRect.zw;
+            float2 uv;
+            bool flat = u.params.w >= 8.0;
+            if (flat) {
+                // Flat rendering (8K normal mode):
+                // direct UV, fit = letterbox black,
+                // fill = centre crop. rot0.x =
+                // videoAspect / drawableAspect,
+                // rot0.y = fill flag.
+                uv = float2(in.ndc.x * 0.5 + 0.5,
+                            0.5 - in.ndc.y * 0.5);
+                float r = u.rot0.x;
+                if (u.rot0.y > 0.5) {
+                    if (r > 1.0) {
+                        uv.x = 0.5 + (uv.x - 0.5) / r;
+                    } else if (r > 0.0) {
+                        uv.y = 0.5 + (uv.y - 0.5) * r;
+                    }
+                } else {
+                    if (r > 1.0) {
+                        uv.y = 0.5 + (uv.y - 0.5) * r;
+                    } else if (r > 0.0) {
+                        uv.x = 0.5 + (uv.x - 0.5) / r;
+                    }
+                    if (uv.x < 0.0 || uv.x > 1.0
+                        || uv.y < 0.0 || uv.y > 1.0) {
+                        return float4(0.0, 0.0, 0.0, 1.0);
+                    }
+                }
+            } else {
+                half tanHalf = half(u.params.x);
+                half aspect = half(u.params.y);
+                half3 ray = normalize(half3(
+                    half(in.ndc.x) * aspect * tanHalf,
+                    half(in.ndc.y) * tanHalf, -1.0h));
+                half3 dir = half3(
+                    dot(half3(u.rot0.xyz), ray),
+                    dot(half3(u.rot1.xyz), ray),
+                    dot(half3(u.rot2.xyz), ray));
+                half lon = atan2(dir.x, -dir.z);
+                half lat = asin(clamp(dir.y, -1.0h, 1.0h));
+                uv = float2(
+                    float(lon) / (2.0 * M_PI_F) + 0.5,
+                    0.5 - float(lat) / M_PI_F);
+                uv = u.uvRect.xy + uv * u.uvRect.zw;
+            }
             constexpr sampler s(
                 coord::normalized, filter::linear,
                 s_address::repeat,
@@ -3836,7 +3956,9 @@ private struct PanoramaView: UIViewRepresentable {
                 s_address::repeat,
                 t_address::clamp_to_edge,
                 max_anisotropy(4));
-            bool aniso = fmod(u.params.w, 2.0) > 0.5;
+            float packed = flat
+                ? u.params.w - 8.0 : u.params.w;
+            bool aniso = fmod(packed, 2.0) > 0.5;
             if (u.params.z > 0.5) {
                 // Biplanar YCbCr (NV12/P010): matrix +
                 // range offset negotiated on CPU from
@@ -3854,7 +3976,7 @@ private struct PanoramaView: UIViewRepresentable {
                 // Transfer: PQ/HLG code values shown
                 // as SDR gamma wash out. Decode EOTF
                 // then soft-tonemap to SDR.
-                float transfer = floor(u.params.w / 2.0);
+                float transfer = floor(packed / 2.0);
                 rgb = clamp(rgb, 0.0, 1.0);
                 if (transfer > 0.5 && transfer < 1.5) {
                     // ST2084 PQ inverse, 1000-nit ref.

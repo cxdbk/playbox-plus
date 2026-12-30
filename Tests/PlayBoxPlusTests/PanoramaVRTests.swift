@@ -1181,34 +1181,170 @@ final class VRFFmpegPolicyTests: XCTestCase {
             sourceFPS: 59.94, currentlySkipping: true))
     }
 
-    /// Two consecutive lagging windows downgrade;
-    /// tier30 skip_nonref success does not.
+    /// Two consecutive collapse windows downgrade;
+    /// stable tier30降帧 (28/s, 0.5-0.8s lag) and
+    /// moderate lag never do — the 4096 cap's
+    /// transfer cost decoded slower still
+    /// (2026-12-31 log), so downgrade is last
+    /// resort only.
     func testDecodeWindowMonitor() {
         var monitor = VRDecodeWindowMonitor()
-        // 28/s decoded at tier30, small lag: fine.
+        // Stable segment from the device log:
+        // decoded 28, syncLag 0.53-0.82, present
+        // 27-30. No strike, ever.
+        for lag in [0.53, 0.58, 0.82, 0.56] {
+            XCTAssertFalse(monitor.record(
+                decodedFPS: 28, sourceFPS: 59.94,
+                tier: 30, syncLag: lag))
+        }
+        // Moderate shortfall/lag: clock correction
+        // territory, not a width downgrade.
         XCTAssertFalse(monitor.record(
-            decodedFPS: 28, sourceFPS: 59.94,
-            tier: 30, syncLag: 0.3))
-        XCTAssertFalse(monitor.record(
-            decodedFPS: 28, sourceFPS: 59.94,
-            tier: 30, syncLag: 0.3))
-        // Below 75% of tier with lag: strike, then
-        // downgrade on the second consecutive window.
-        XCTAssertFalse(monitor.record(
-            decodedFPS: 18, sourceFPS: 59.94,
-            tier: 30, syncLag: 2.76))
-        XCTAssertTrue(monitor.record(
             decodedFPS: 20, sourceFPS: 59.94,
             tier: 30, syncLag: 1.2))
+        XCTAssertFalse(monitor.record(
+            decodedFPS: 20, sourceFPS: 59.94,
+            tier: 30, syncLag: 1.2))
+        // Collapse: below 60% of tier with lag
+        // past the resync bound, twice in a row.
+        XCTAssertFalse(monitor.record(
+            decodedFPS: 14, sourceFPS: 59.94,
+            tier: 30, syncLag: 2.4))
+        XCTAssertTrue(monitor.record(
+            decodedFPS: 16, sourceFPS: 59.94,
+            tier: 30, syncLag: 1.9))
         // Recovery resets strikes.
         XCTAssertFalse(monitor.record(
-            decodedFPS: 18, sourceFPS: 59.94,
+            decodedFPS: 14, sourceFPS: 59.94,
             tier: 30, syncLag: 2.0))
         XCTAssertFalse(monitor.record(
             decodedFPS: 29, sourceFPS: 59.94,
             tier: 30, syncLag: 0.2))
         XCTAssertFalse(monitor.record(
-            decodedFPS: 18, sourceFPS: 59.94,
+            decodedFPS: 14, sourceFPS: 59.94,
             tier: 30, syncLag: 2.0))
+    }
+
+    /// 周期卡 regression (2026-12-31 log): stable
+    /// 27-30fps at frontier lag ~0.83 must never
+    /// resync; only sustained unbounded desync
+    /// does, with a cooldown between jumps.
+    func testResyncPolicyStableLagNeverTriggers() {
+        typealias P = PBVRFFmpegPlayer
+        // Log values: frontier lag 0.80-0.83 in
+        // stable segments, displayed lag 0.5-0.8.
+        for lag in [0.53, 0.8, 0.83, 1.2, 1.6] {
+            XCTAssertFalse(P.shouldResync(
+                withFrontierLag: lag,
+                sustainedSeconds: 60,
+                secondsSinceLastResync: 1e9),
+                "lag \(lag) must not resync")
+        }
+        // Past the bound but not sustained, or
+        // inside the 12s cooldown: hold.
+        XCTAssertFalse(P.shouldResync(
+            withFrontierLag: 1.7, sustainedSeconds: 0.5,
+            secondsSinceLastResync: 1e9))
+        XCTAssertFalse(P.shouldResync(
+            withFrontierLag: 1.7, sustainedSeconds: 2,
+            secondsSinceLastResync: 5))
+        // Sustained past cooldown: resync.
+        XCTAssertTrue(P.shouldResync(
+            withFrontierLag: 1.7, sustainedSeconds: 1,
+            secondsSinceLastResync: 12))
+        // Emergency desync bypasses cooldown after
+        // a brief sustain, never instantly.
+        XCTAssertFalse(P.shouldResync(
+            withFrontierLag: 4.5, sustainedSeconds: 0,
+            secondsSinceLastResync: 1))
+        XCTAssertTrue(P.shouldResync(
+            withFrontierLag: 4.5, sustainedSeconds: 0.3,
+            secondsSinceLastResync: 1))
+    }
+
+    /// Clock correction: eases audio tempo down
+    /// a few percent at stable-降帧 lag, floors
+    /// at 0.94, releases as lag clears, never
+    /// speeds audio past the user rate, and
+    /// ramps slowly enough to be inaudible.
+    func testClockCorrectionController() {
+        typealias P = PBVRFFmpegPlayer
+        // One 1Hz step moves at most 0.004.
+        XCTAssertEqual(
+            P.clockCorrection(forLag: 0.55,
+                              currentCorrection: 1),
+            0.996, accuracy: 1e-9)
+        // Sustained 0.55s lag settles near 0.97.
+        var c = 1.0
+        for _ in 0..<30 {
+            c = P.clockCorrection(
+                forLag: 0.55, currentCorrection: c)
+        }
+        XCTAssertEqual(c, 0.97, accuracy: 0.002)
+        // Extreme lag floors at 0.94.
+        c = 1.0
+        for _ in 0..<60 {
+            c = P.clockCorrection(
+                forLag: 3, currentCorrection: c)
+        }
+        XCTAssertEqual(c, 0.94, accuracy: 1e-9)
+        // Lag cleared / picture ahead: releases
+        // back to exactly 1, never above.
+        for _ in 0..<60 {
+            c = P.clockCorrection(
+                forLag: -0.5, currentCorrection: c)
+        }
+        XCTAssertEqual(c, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(
+            P.clockCorrection(forLag: 0,
+                              currentCorrection: 1),
+            1.0, accuracy: 1e-9)
+    }
+
+    /// Vend-ahead: a resync jump landing 1.3s
+    /// ahead of the clock shows frames on
+    /// arrival instead of freezing until their
+    /// PTS; exits once the clock catches up.
+    func testVendAheadPolicy() {
+        typealias P = PBVRFFmpegPlayer
+        // Log jump: keyframe pts 525.47, clock
+        // 524.16, current frame stale behind.
+        XCTAssertTrue(P.shouldVendAhead(
+            withQueuedPTS: 525.47, clock: 524.16,
+            currentPTS: 523.6, hasCurrent: true,
+            aheadMode: true))
+        // Stale picture + only future frame:
+        // jump even without a prior resync.
+        XCTAssertTrue(P.shouldVendAhead(
+            withQueuedPTS: 101.3, clock: 100,
+            currentPTS: 99.4, hasCurrent: true,
+            aheadMode: false))
+        // Fresh picture: future frame waits for
+        // its PTS (normal sync).
+        XCTAssertFalse(P.shouldVendAhead(
+            withQueuedPTS: 101.3, clock: 100,
+            currentPTS: 99.8, hasCurrent: true,
+            aheadMode: false))
+        // Absurdly future is never vended early.
+        XCTAssertFalse(P.shouldVendAhead(
+            withQueuedPTS: 103.5, clock: 100,
+            currentPTS: 99, hasCurrent: true,
+            aheadMode: true))
+        XCTAssertFalse(P.shouldVendAhead(
+            withQueuedPTS: -1, clock: 100,
+            currentPTS: 99, hasCurrent: true,
+            aheadMode: true))
+        // Exit when clock catches the picture;
+        // decode may run 3s ahead only in mode.
+        XCTAssertTrue(P.shouldExitAheadMode(
+            withLag: -0.05))
+        XCTAssertFalse(P.shouldExitAheadMode(
+            withLag: -0.5))
+        XCTAssertEqual(
+            P.decodeAheadTolerance(withAheadMode: false),
+            0.25, accuracy: 1e-9)
+        XCTAssertEqual(
+            P.decodeAheadTolerance(withAheadMode: true),
+            3.0, accuracy: 1e-9)
     }
 }

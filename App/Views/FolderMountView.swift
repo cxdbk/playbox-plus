@@ -15,7 +15,12 @@
 // asCopy（拷贝不算挂载）；拷贝导入仍 asCopy=true
 // 落 Downloads。bookmark 改 minimalBookmark
 // 优先、plain 兜底（FolderMount.swift）。
+// 文件夹内文件页右上角可切换列表 / 封面网格
+// 展示（选择持久化，封面为视频缩略图，异步
+// 生成 + 内存缓存，见 MountedVideoThumbnailer）。
+import AVFoundation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct MountedFoldersSection<Route: Hashable>: View {
@@ -355,6 +360,21 @@ struct MountedFolderDetailView: View {
     @State private var playURL: URL?
     @State private var trimURL: URL?
     @State private var searchText = ""
+    /// 列表 / 封面展示选择，跨文件夹、跨重启
+    /// 持久化（UserDefaults）。
+    @AppStorage(MountedFolderDisplayMode.storageKey)
+    private var displayModeRaw =
+        MountedFolderDisplayMode.list.rawValue
+
+    private var displayMode: MountedFolderDisplayMode {
+        get {
+            MountedFolderDisplayMode(
+                storedRawValue: displayModeRaw)
+        }
+        nonmutating set {
+            displayModeRaw = newValue.rawValue
+        }
+    }
 
     private var filtered: [URL] {
         guard !searchText.isEmpty else { return videos }
@@ -366,28 +386,30 @@ struct MountedFolderDetailView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            Group {
                 if videos.isEmpty {
-                    Text(mounts.isAvailable(folder)
-                         && mounts.cachedVideoCount(in: folder) == nil
-                         ? "正在扫描文件夹…"
-                         : "这个文件夹里没有可播放的视频。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 16)
+                    emptyText(
+                        mounts.isAvailable(folder)
+                        && mounts.cachedVideoCount(
+                            in: folder) == nil
+                        ? "正在扫描文件夹…"
+                        : "这个文件夹里没有可播放的视频。")
+                } else if filtered.isEmpty {
+                    emptyText("没有匹配「\(searchText)」的视频。")
+                } else if displayMode == .cover {
+                    coverGrid
                 } else {
-                    ForEach(filtered, id: \.self) { url in
-                        videoRow(url)
-                        Divider()
-                            .overlay(Color.white.opacity(0.12))
-                            .padding(.leading, 20)
-                    }
+                    listRows
                 }
             }
             .padding(.bottom, 6 + PBLayout.tabClearance)
         }
         .navigationTitle(folder.name)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                displayModeToggle
+            }
+        }
         .pbGlassBar(.navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "搜索视频")
@@ -421,26 +443,142 @@ struct MountedFolderDetailView: View {
                 set: { trimURL = $0?.url })
     }
 
+    /// Right-top toggle: icon/label name the mode
+    /// a tap switches TO （列表 ↔ 封面）.
+    private var displayModeToggle: some View {
+        Button {
+            PBHaptics.tap()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                displayMode = displayMode.toggled
+            }
+            AppLog.log(
+                "mount detail display mode: "
+                + displayMode.rawValue
+                + " mount=" + folder.name,
+                category: "files")
+        } label: {
+            Image(systemName: displayMode.toggleIconName)
+        }
+        .accessibilityLabel(displayMode.toggleAccessibilityLabel)
+        .accessibilityIdentifier("mount-display-mode-toggle")
+    }
+
+    private func emptyText(_ text: String) -> some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+    }
+
+    private var listRows: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(filtered, id: \.self) { url in
+                videoRow(url)
+                Divider()
+                    .overlay(Color.white.opacity(0.12))
+                    .padding(.leading, 20)
+            }
+        }
+    }
+
+    /// 封面网格：手机两列、iPad 自动多列；封面
+    /// 为视频缩略图（异步生成 + 缓存，生成中 /
+    /// 生成不了显示 film 占位）。
+    private var coverGrid: some View {
+        LazyVGrid(
+            columns: [GridItem(
+                .adaptive(minimum: 160), spacing: 14)],
+            spacing: 16
+        ) {
+            ForEach(filtered, id: \.self) { url in
+                videoCoverCell(url)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+    }
+
+    private func videoCoverCell(_ url: URL) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .topTrailing) {
+                Button {
+                    play(url)
+                } label: {
+                    MountedVideoThumbnailView(url: url)
+                        .overlay(alignment: .bottomTrailing) {
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 22))
+                                .foregroundStyle(.white)
+                                .shadow(radius: 3)
+                                .padding(6)
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.pbPlain)
+                .accessibilityLabel(url.lastPathComponent)
+                .accessibilityIdentifier(
+                    "mount-video-\(url.lastPathComponent)")
+
+                if VideoTrimLogic.isTrimmable(
+                    fileExtension: url.pathExtension) {
+                    Button {
+                        PBHaptics.tap()
+                        trimURL = url
+                    } label: {
+                        Image(systemName: "scissors")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(
+                                Circle().fill(
+                                    Color.black.opacity(0.45)))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pbPlain)
+                    .padding(6)
+                    .accessibilityLabel("剪辑视频")
+                    .accessibilityIdentifier(
+                        "mount-trim-\(url.lastPathComponent)")
+                }
+            }
+            Text(url.lastPathComponent)
+                .font(.subheadline)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+            Text(subtitle(url))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func play(_ url: URL) {
+        PBHaptics.tap()
+        guard FileManager.default.fileExists(
+            atPath: url.path) else {
+            AppLog.log(
+                "mount detail play: file gone "
+                + url.lastPathComponent
+                + " mount=" + folder.name,
+                category: "files", level: .warning)
+            reload()
+            return
+        }
+        AppLog.log(
+            "mount detail play: "
+            + url.lastPathComponent
+            + " mount=" + folder.name,
+            category: "files")
+        playURL = url
+    }
+
     private func videoRow(_ url: URL) -> some View {
         HStack(spacing: 4) {
             Button {
-                PBHaptics.tap()
-                guard FileManager.default.fileExists(
-                    atPath: url.path) else {
-                    AppLog.log(
-                        "mount detail play: file gone "
-                        + url.lastPathComponent
-                        + " mount=" + folder.name,
-                        category: "files", level: .warning)
-                    reload()
-                    return
-                }
-                AppLog.log(
-                    "mount detail play: "
-                    + url.lastPathComponent
-                    + " mount=" + folder.name,
-                    category: "files")
-                playURL = url
+                play(url)
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "film")
@@ -504,5 +642,256 @@ struct MountedFolderDetailView: View {
         videos = mounts.videos(in: current)
         videos = await mounts.refreshVideos(
             in: current, force: force)
+    }
+}
+
+/// 挂载文件夹内文件的展示方式：列表 / 封面
+/// 网格。选择经 @AppStorage 持久化，跨文件夹、
+/// 跨重启保留；存了未知值时回退列表。
+enum MountedFolderDisplayMode: String, CaseIterable {
+    case list
+    case cover
+
+    static let storageKey =
+        "pb-mounted-folder-display-mode-v1"
+
+    init(storedRawValue: String) {
+        self = MountedFolderDisplayMode(
+            rawValue: storedRawValue) ?? .list
+    }
+
+    var toggled: MountedFolderDisplayMode {
+        self == .list ? .cover : .list
+    }
+
+    /// Toggle button shows the mode a tap switches
+    /// TO, not the current one.
+    var toggleIconName: String {
+        toggled == .cover
+            ? "square.grid.2x2" : "list.bullet"
+    }
+
+    var toggleAccessibilityLabel: String {
+        toggled == .cover ? "切换到封面展示" : "切换到列表展示"
+    }
+}
+
+/// 16:9 cover for one mounted video: placeholder
+/// until the thumbnail lands (or forever, for
+/// containers AVFoundation cannot decode, e.g.
+/// some mkv — the cell still plays via the
+/// player cores).
+struct MountedVideoThumbnailView: View {
+    let url: URL
+    @State private var image: UIImage?
+
+    var body: some View {
+        // Overlay, not ZStack: a scaledToFill image
+        // must not widen the grid cell; the 16:9
+        // base fixes layout, overflow is clipped.
+        Color.white.opacity(0.08)
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: "film")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        .task(id: url) {
+            // Cache hit returns immediately; a miss
+            // generates off the main thread. A cell
+            // scrolled away mid-generation still
+            // warms the cache for its return.
+            image = await MountedVideoThumbnailer
+                .shared.thumbnail(for: url)
+        }
+    }
+}
+
+/// Video-thumbnail generation for mounted-folder
+/// covers. Everything runs off the main thread:
+/// cache lookup first, identical in-flight
+/// requests share one generation, at most 4
+/// generations run at once (a big folder must not
+/// jank scrolling or heat the phone), and
+/// failures are remembered per file version so
+/// undecodable files are not retried on every
+/// scroll pass. Reads happen under the mount's
+/// already-open security scope, same as playback.
+final class MountedVideoThumbnailer: @unchecked Sendable {
+    static let shared = MountedVideoThumbnailer()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 300
+        // ~480px covers: bound decoded memory.
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+    private let lock = NSLock()
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private var failedKeys: Set<String> = []
+    private let gate = GenerationGate(permits: 4)
+
+    private init() {}
+
+    /// Cache identity includes size + modification
+    /// time, so a replaced file regenerates instead
+    /// of showing the old cover (or old failure).
+    static func cacheKey(
+        path: String, fileSize: Int64,
+        modifiedSeconds: Double
+    ) -> String {
+        "\(path)|\(fileSize)|\(Int(modifiedSeconds))"
+    }
+
+    /// Grab a frame a little into the video (intros
+    /// are often black), capped so long files do
+    /// not seek far. Unknown/short durations grab
+    /// at (near) the start.
+    static func thumbnailTimeSeconds(
+        durationSeconds: Double
+    ) -> Double {
+        guard durationSeconds.isFinite,
+              durationSeconds > 1 else { return 0 }
+        return min(5, max(1, durationSeconds * 0.1))
+    }
+
+    func thumbnail(for url: URL) async -> UIImage? {
+        // Nonisolated async: resource lookup and
+        // generation stay off the main thread.
+        let values = try? url.resourceValues(
+            forKeys: [.fileSizeKey,
+                      .contentModificationDateKey])
+        let key = Self.cacheKey(
+            path: url.path,
+            fileSize: Int64(values?.fileSize ?? 0),
+            modifiedSeconds: values?
+                .contentModificationDate?
+                .timeIntervalSince1970 ?? 0)
+        if let hit = cache.object(forKey: key as NSString) {
+            return hit
+        }
+
+        lock.lock()
+        if failedKeys.contains(key) {
+            lock.unlock()
+            return nil
+        }
+        if let existing = inFlight[key] {
+            lock.unlock()
+            return await existing.value
+        }
+        let task = Task<UIImage?, Never> {
+            await self.generate(for: url, key: key)
+        }
+        inFlight[key] = task
+        lock.unlock()
+        return await task.value
+    }
+
+    private func generate(
+        for url: URL, key: String
+    ) async -> UIImage? {
+        await gate.acquire()
+        let image = await Self.makeThumbnail(for: url)
+        await gate.release()
+
+        lock.lock()
+        inFlight[key] = nil
+        if image == nil {
+            if failedKeys.count > 1000 {
+                failedKeys.removeAll()
+            }
+            failedKeys.insert(key)
+        }
+        lock.unlock()
+
+        if let image {
+            let cost = Int(image.size.width
+                           * image.size.height * 4)
+            cache.setObject(image, forKey: key as NSString,
+                            cost: cost)
+        }
+        return image
+    }
+
+    private static func makeThumbnail(
+        for url: URL
+    ) async -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let duration = (try? await asset.load(.duration))
+            .map(CMTimeGetSeconds) ?? 0
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 480,
+                                       height: 480)
+        generator.requestedTimeToleranceBefore =
+            CMTime(seconds: 1, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter =
+            CMTime(seconds: 2, preferredTimescale: 600)
+        let time = CMTime(
+            seconds: thumbnailTimeSeconds(
+                durationSeconds: duration),
+            preferredTimescale: 600)
+        // One requested time = exactly one callback.
+        // The handler captures the generator: a
+        // deallocated generator cancels generation
+        // and may never call back, which would leak
+        // the continuation and a gate permit. The
+        // generator releases the handler (and thus
+        // itself) once generation finishes.
+        return await withCheckedContinuation { continuation in
+            generator.generateCGImagesAsynchronously(
+                forTimes: [NSValue(time: time)]
+            ) { [generator] _, image, _, result, _ in
+                _ = generator
+                if result == .succeeded, let image {
+                    continuation.resume(
+                        returning: UIImage(cgImage: image))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// Counting semaphore for async callers:
+    /// waiters suspend instead of blocking a
+    /// cooperative thread. A waiter whose cell
+    /// scrolled away still runs eventually and
+    /// warms the cache; the permit count bounds
+    /// total work regardless.
+    private actor GenerationGate {
+        private var permits: Int
+        private var waiters:
+            [CheckedContinuation<Void, Never>] = []
+
+        init(permits: Int) { self.permits = permits }
+
+        func acquire() async {
+            if permits > 0 {
+                permits -= 1
+                return
+            }
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+
+        func release() {
+            if waiters.isEmpty {
+                permits += 1
+            } else {
+                waiters.removeFirst().resume()
+            }
+        }
     }
 }

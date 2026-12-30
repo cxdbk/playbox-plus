@@ -194,6 +194,94 @@ final class FolderMountTests: XCTestCase {
         XCTAssertEqual(order.first?.0, .minimalBookmark)
     }
 
+    /// 列表 / 封面展示切换：选择持久化的
+    /// rawValue 稳定、未知值回退列表、按钮
+    /// 图标/文案指向将切换到的模式。
+    func testDisplayModeToggleAndPersistence() {
+        XCTAssertEqual(
+            MountedFolderDisplayMode.list.rawValue, "list")
+        XCTAssertEqual(
+            MountedFolderDisplayMode.cover.rawValue, "cover")
+        XCTAssertEqual(
+            MountedFolderDisplayMode(storedRawValue: "cover"),
+            .cover)
+        XCTAssertEqual(
+            MountedFolderDisplayMode(storedRawValue: "list"),
+            .list)
+        XCTAssertEqual(
+            MountedFolderDisplayMode(storedRawValue: ""),
+            .list)
+        XCTAssertEqual(
+            MountedFolderDisplayMode(storedRawValue: "grid"),
+            .list)
+        XCTAssertEqual(
+            MountedFolderDisplayMode.list.toggled, .cover)
+        XCTAssertEqual(
+            MountedFolderDisplayMode.cover.toggled, .list)
+        XCTAssertEqual(
+            MountedFolderDisplayMode.list.toggleIconName,
+            "square.grid.2x2")
+        XCTAssertEqual(
+            MountedFolderDisplayMode.cover.toggleIconName,
+            "list.bullet")
+        XCTAssertEqual(
+            MountedFolderDisplayMode.list
+                .toggleAccessibilityLabel,
+            "切换到封面展示")
+        XCTAssertEqual(
+            MountedFolderDisplayMode.cover
+                .toggleAccessibilityLabel,
+            "切换到列表展示")
+        XCTAssertFalse(
+            MountedFolderDisplayMode.storageKey.isEmpty)
+    }
+
+    /// 封面缩略图取帧时刻：避开片头黑帧、
+    /// 长片不深 seek、未知/极短时长取开头。
+    func testThumbnailTimeSeconds() {
+        typealias T = MountedVideoThumbnailer
+        XCTAssertEqual(
+            T.thumbnailTimeSeconds(durationSeconds: 0), 0)
+        XCTAssertEqual(
+            T.thumbnailTimeSeconds(durationSeconds: 0.5), 0)
+        XCTAssertEqual(
+            T.thumbnailTimeSeconds(durationSeconds: .nan), 0)
+        XCTAssertEqual(
+            T.thumbnailTimeSeconds(durationSeconds: .infinity),
+            0)
+        XCTAssertEqual(
+            T.thumbnailTimeSeconds(durationSeconds: 10), 1)
+        XCTAssertEqual(
+            T.thumbnailTimeSeconds(durationSeconds: 30), 3)
+        XCTAssertEqual(
+            T.thumbnailTimeSeconds(durationSeconds: 3600), 5)
+    }
+
+    /// 缩略图缓存键：同文件同键，文件被替换
+    /// （大小/修改时间变化）必须换键重新生成。
+    func testThumbnailCacheKey() {
+        typealias T = MountedVideoThumbnailer
+        let base = T.cacheKey(
+            path: "/Films/a.mp4", fileSize: 100,
+            modifiedSeconds: 1_700_000_000)
+        XCTAssertEqual(
+            base,
+            T.cacheKey(path: "/Films/a.mp4", fileSize: 100,
+                       modifiedSeconds: 1_700_000_000))
+        XCTAssertNotEqual(
+            base,
+            T.cacheKey(path: "/Films/b.mp4", fileSize: 100,
+                       modifiedSeconds: 1_700_000_000))
+        XCTAssertNotEqual(
+            base,
+            T.cacheKey(path: "/Films/a.mp4", fileSize: 200,
+                       modifiedSeconds: 1_700_000_000))
+        XCTAssertNotEqual(
+            base,
+            T.cacheKey(path: "/Films/a.mp4", fileSize: 100,
+                       modifiedSeconds: 1_700_000_100))
+    }
+
     func testURLInsideBoundary() {
         let root = URL(fileURLWithPath: "/var/mobile/Media/Films")
         XCTAssertTrue(MountedFolderStore.url(

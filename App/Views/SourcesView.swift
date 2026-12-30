@@ -2799,6 +2799,17 @@ struct PosterImage: View {
             for url in Self.imageURLs(
                 video: video,
                 previewFirst: previewFirst) {
+                // jdbstatic direct is known 403 on the
+                // user's node (2026-12-31 log: 3 direct
+                // attempts then proxy, seconds lost per
+                // cover): proxy first, direct only as
+                // fallback if the proxy fails.
+                if proxyEligible, Self.isJDBStatic(url),
+                   let proxy = Self.proxyURL(for: url) {
+                    candidates.append(Candidate(
+                        url: proxy, referer: nil,
+                        viaProxy: true, original: url))
+                }
                 candidates.append(Candidate(
                     url: url,
                     referer: Self.referer(for: video),
@@ -2811,12 +2822,7 @@ struct PosterImage: View {
                     candidates.append(Candidate(
                         url: url, referer: nil,
                         viaProxy: false, original: url))
-                    if Self.isJDBStatic(url),
-                       let proxy = Self.proxyURL(for: url) {
-                        candidates.append(Candidate(
-                            url: proxy, referer: nil,
-                            viaProxy: true, original: url))
-                    }
+                    // proxy already queued first above
                 } else {
                     candidates.append(Candidate(
                         url: url, referer: nil,

@@ -110,6 +110,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) long long resyncCount;
 @property (nonatomic, readonly, nullable)
     NSString *lastResyncEvent;
+/// Audio-clock rate correction (1.0 = none, floor
+/// 0.94): when stable frame-dropping decode still
+/// trails the audio clock by >~0.3s, the audio
+/// tempo eases down a few percent (pitch kept by
+/// the time-pitch unit) so the picture catches up
+/// instead of the lag growing into a resync jump.
+/// mpv-style audio-sync correction; never >1.
+@property (nonatomic, readonly) double clockCorrection;
 
 - (void)loadURL:(NSURL *)url
         headers:(NSDictionary<NSString *, NSString *> *)headers
@@ -308,6 +316,65 @@ NS_ASSUME_NONNULL_BEGIN
 + (double)reanchoredClockBaseForClock:(double)clock
                            sampleTime:(long long)sampleTime
                            sampleRate:(double)sampleRate;
+/// Bounded-lag resync verdict. The old trigger
+/// (decode-frontier DTS >0.8s behind the clock)
+/// sat inside this pipeline's normal operating
+/// envelope: 8192x4096 P010 59.94 at tier30 with
+/// skip_nonref presents a stable 27-30fps while
+/// displayed-frame lag idles at 0.5-0.8s (DTS lag
+/// ~0.83s incl. B-frame reorder), so jitter alone
+/// crossed 0.8, packets discarded to a keyframe
+/// 1.2-2.0s AHEAD of the clock, and presentation
+/// froze waiting for that future PTS (present
+/// 28 -> 2fps, dropped +131 in one window,
+/// 2026-12-31 log) — a self-exciting periodic
+/// freeze, GOP-phase-locked because each resync
+/// lands on a keyframe and the small decode
+/// deficit re-accumulates deterministically.
+/// Resync is now a last resort for unbounded
+/// desync only: frontier PTS lag >1.6s sustained
+/// >=1s, >=12s since the last resync (cooldown);
+/// lag >4s bypasses the cooldown after 0.25s
+/// sustained. Stable降帧 lag is absorbed by
+/// clockCorrection instead of a jump.
++ (BOOL)shouldResyncWithFrontierLag:(double)lag
+                   sustainedSeconds:(double)sustained
+            secondsSinceLastResync:(double)since;
+/// One 1Hz step of the audio-clock correction
+/// controller toward its lag target: target
+/// 1 - min(0.06, max(0, lag-0.25)*0.10) (lag
+/// 0.55s -> 0.97, lag >=0.85s -> 0.94 floor,
+/// lag <=0.25s -> 1.0), moving at most 0.004
+/// per step so the tempo change is inaudible.
+/// Never speeds audio up past the user rate.
++ (double)clockCorrectionForLag:(double)lag
+              currentCorrection:(double)current;
+/// Vend-ahead verdict: after a resync jump the
+/// accepted keyframe (and the frames after it)
+/// can sit 1-2s ahead of the audio clock.
+/// Waiting for their PTS froze the picture for
+/// seconds (the周期卡); vending them on arrival
+/// keeps 24-30 new frames/s with the picture
+/// temporarily ahead, shrinking as the clock
+/// catches up. Enter ahead mode on a resync
+/// jump, or whenever the on-screen frame is
+/// >0.5s stale and only a future frame is
+/// queued; sanity cap 3s ahead.
++ (BOOL)shouldVendAheadWithQueuedPTS:(double)queuedPTS
+                               clock:(double)clock
+                          currentPTS:(double)currentPTS
+                          hasCurrent:(BOOL)hasCurrent
+                           aheadMode:(BOOL)aheadMode;
+/// Leave ahead mode once the clock has caught
+/// up to the picture (vended lag >= -0.10s);
+/// normal due-frame vending resumes.
++ (BOOL)shouldExitAheadModeWithLag:(double)lag;
+/// How far past the clock decode may run:
+/// 0.25s normally, 3.0s in ahead mode (the
+/// 0.25s bound paused decode behind a future
+/// keyframe and re-froze the picture). The
+/// 2-frame queue cap still bounds memory.
++ (double)decodeAheadToleranceWithAheadMode:(BOOL)aheadMode;
 /// Latest frame due at the audio clock (NV12, IOSurface when
 /// hardware decoded). Main thread, non-blocking.
 - (nullable CVPixelBufferRef)nextPanoramaFrame CF_RETURNS_RETAINED;

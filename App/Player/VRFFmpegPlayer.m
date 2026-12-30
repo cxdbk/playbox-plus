@@ -254,6 +254,16 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     double _lastLagLogAt;     // decode thread
     BOOL _catchupSkip;        // skip_nonref while behind
     double _catchupSkipSince; // wall time skip turned on
+    // Stable-降帧 sync policy (2026-12-31周期卡):
+    // audio-clock correction permille (1000 = 1.0,
+    // floor 940), demux thread updates at 1Hz,
+    // applyPitchGraph reads it on any thread.
+    atomic_int _clockCorrectionPermille;
+    double _lastClockCorrectionAt; // demux thread
+    // Vend-ahead mode after a resync jump past
+    // the clock; guarded by _lock (present vends,
+    // decode thread enters, seek/pause clear).
+    BOOL _aheadVendMode;
     double _wallStart;        // no-audio clock fallback
     double _lastMemoryWarningAt; // escalation cooldown/recovery
     double _lastDemuxPTS;     // content pos demux reached (-1 none)
@@ -336,6 +346,7 @@ static const NSUInteger kPBVRQueueCap = 2;
         atomic_init(&_framesDropped, 0);
         atomic_init(&_audioUnderruns, 0);
         atomic_init(&_resyncCount, 0);
+        atomic_init(&_clockCorrectionPermille, 1000);
         _audioHolding = YES; // prebuffer before 1st play
         _audioAnchorPending = YES;
         _nextAudioPTS = -1;
@@ -434,6 +445,7 @@ static const NSUInteger kPBVRQueueCap = 2;
         @"resyncs=%lld "
         @"audioSrc=%dHz/%dch/fmt%d hold=%d underruns=%lld "
         @"pitchRate=%.2f bypass=%d pitchAttached=%d "
+        @"clockCorr=%.3f aheadVend=%d "
         @"sessionRate=%.0f playerRate=%.0f",
         stage ?: @"?", _openAttempt, elapsed,
         atomic_load(&_bytesRead),
@@ -456,6 +468,7 @@ static const NSUInteger kPBVRQueueCap = 2;
         _pitch ? _pitch.rate : _rate,
         _pitch ? _pitch.bypass : NO,
         (_pitch && _engine && _pitch.engine == _engine),
+        [self clockCorrection], _aheadVendMode,
         AVAudioSession.sharedInstance.sampleRate,
         _lastPlayerSampleRate];
 }
@@ -578,6 +591,62 @@ static const NSUInteger kPBVRQueueCap = 2;
         return lag > -0.3;
     }
     return lag > 0.12;
+}
+
++ (BOOL)shouldResyncWithFrontierLag:(double)lag
+                   sustainedSeconds:(double)sustained
+            secondsSinceLastResync:(double)since {
+    // Stable tier30/skip_nonref playback idles at
+    // 0.5-0.8s displayed lag on 8K59.94 P010
+    // (frontier PTS lag similar); anything at or
+    // below 1.6s is that operating envelope plus
+    // jitter, never a reason to discard to a
+    // keyframe and freeze on its future PTS.
+    if (lag <= 1.6) return NO;
+    // Emergency desync (stall / decode collapse):
+    // bypass the cooldown, but still require a
+    // brief sustain so a seek transient or one
+    // reorder-window packet cannot trigger it.
+    if (lag > 4.0) return sustained >= 0.25;
+    return sustained >= 1.0 && since >= 12.0;
+}
+
++ (double)clockCorrectionForLag:(double)lag
+              currentCorrection:(double)current {
+    double target = 1.0 - MIN(0.06,
+        MAX(0.0, lag - 0.25) * 0.10);
+    double cur = MIN(1.0, MAX(0.94, current));
+    // 1Hz caller, <=0.4%/s tempo ramp.
+    if (target < cur) return MAX(target, cur - 0.004);
+    return MIN(target, cur + 0.004);
+}
+
++ (BOOL)shouldVendAheadWithQueuedPTS:(double)queuedPTS
+                               clock:(double)clock
+                          currentPTS:(double)currentPTS
+                          hasCurrent:(BOOL)hasCurrent
+                           aheadMode:(BOOL)aheadMode {
+    if (queuedPTS < 0 || queuedPTS - clock > 3.0)
+        return NO; // absurdly future: not a jump, wait
+    if (aheadMode) return YES;
+    // Frozen/stale picture and only a future
+    // frame queued: jump to it instead of
+    // holding the stale frame until its PTS.
+    return hasCurrent && queuedPTS > clock &&
+        clock - currentPTS > 0.5;
+}
+
++ (BOOL)shouldExitAheadModeWithLag:(double)lag {
+    return lag >= -0.10;
+}
+
++ (double)decodeAheadToleranceWithAheadMode:(BOOL)aheadMode {
+    return aheadMode ? 3.0 : 0.25;
+}
+
+- (double)clockCorrection {
+    return atomic_load(&_clockCorrectionPermille)
+        / 1000.0;
 }
 
 + (BOOL)shouldDropFrameWithPTS:(double)pts
@@ -1371,9 +1440,22 @@ static int PBVRInterrupt(void *opaque) {
 /// setRate (rate changed mid-VR).
 - (void)applyPitchGraph {
     if (!_pitch || !_engine || !_node) return;
-    _pitch.rate = _rate;
+    // Serialised: setRate (main), setupAudio and
+    // the 1Hz clock-correction update (demux
+    // thread) can all land here; graph attach/
+    // detach must not interleave.
+    @synchronized (self) {
+    // Effective tempo = user rate x sync
+    // correction (<=1, floor 0.94). The node
+    // timeline is the master clock, so easing
+    // the tempo eases the clock with the audio
+    // content — A/V stay locked while video
+    // catches up, no resync jump needed.
+    float effective = _rate *
+        (float)[self clockCorrection];
+    _pitch.rate = effective;
     _pitch.pitch = 0; // cents: never shift pitch
-    BOOL wantPitch = fabsf(_rate - 1.0f) >= 0.01f;
+    BOOL wantPitch = fabsf(effective - 1.0f) >= 0.002f;
     BOOL attached = _pitch.engine == _engine;
     if (wantPitch && !attached) {
         [_engine attachNode:_pitch];
@@ -1381,7 +1463,7 @@ static int PBVRInterrupt(void *opaque) {
         [_engine connect:_node to:_pitch format:_audioFormat];
         [_engine connect:_pitch to:_engine.mainMixerNode
                   format:_audioFormat];
-        NSLog(@"[PBVR] time-pitch inserted rate=%.2f", _rate);
+        NSLog(@"[PBVR] time-pitch inserted rate=%.3f", effective);
     } else if (!wantPitch && attached) {
         [_engine disconnectNodeOutput:_node];
         [_engine disconnectNodeOutput:_pitch];
@@ -1397,6 +1479,40 @@ static int PBVRInterrupt(void *opaque) {
     }
     _nodeConnected = YES;
     _pitch.bypass = !wantPitch;
+    } // @synchronized
+}
+
+/// 1Hz audio-clock correction update (demux
+/// thread, from decodeLoop): ease the audio
+/// tempo down while the displayed frame trails
+/// the clock, back to the user rate as lag
+/// clears. Only with a real audio clock and a
+/// frame on screen; ahead-mode (picture ahead
+/// of the clock after a resync jump) reads as
+/// negative lag and releases the correction.
+- (void)updateClockCorrectionWithClock:(double)clock {
+    double now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - _lastClockCorrectionAt < 1.0) return;
+    _lastClockCorrectionAt = now;
+    if (!_hasAudioClock || !_hasVideoOutput ||
+        !atomic_load(&_playing) || _audioHolding)
+        return;
+    [_lock lock];
+    double currentPTS = _currentFrame
+        ? _currentFrame.pts : -1;
+    [_lock unlock];
+    if (currentPTS < 0) return;
+    double lag = clock - currentPTS;
+    double next = [PBVRFFmpegPlayer
+        clockCorrectionForLag:lag
+            currentCorrection:[self clockCorrection]];
+    int permille = (int)lround(next * 1000.0);
+    int prev = atomic_load(&_clockCorrectionPermille);
+    if (permille == prev) return;
+    atomic_store(&_clockCorrectionPermille, permille);
+    NSLog(@"[PBVR] clock correction %.3f lag=%.2fs",
+          next, lag);
+    [self applyPitchGraph];
 }
 
 - (BOOL)setupAudio:(AVStream *)stream {
@@ -1766,6 +1882,7 @@ static int PBVRInterrupt(void *opaque) {
     [_frames removeAllObjects];
     _currentFrame = nil;
     _scheduledFrames = 0;
+    _aheadVendMode = NO;
     [_lock unlock];
     [_node stop];
     _clockBasePTS = seconds;
@@ -1786,6 +1903,10 @@ static int PBVRInterrupt(void *opaque) {
     _audioHolding = YES;
     atomic_store(&_buffering,
                  atomic_load(&_playing));
+    // Fresh position, fresh sync estimate: do
+    // not carry a slowed tempo across a seek.
+    atomic_store(&_clockCorrectionPermille, 1000);
+    [self applyPitchGraph];
 }
 
 - (void)decodeLoop {
@@ -1844,6 +1965,7 @@ static int PBVRInterrupt(void *opaque) {
         }
         [self recoverMemoryCapIfQuiet];
         double clock = [self currentTime];
+        [self updateClockCorrectionWithClock:clock];
         double wallNow = [NSDate timeIntervalSinceReferenceDate];
         if (atomic_load(&_playing)) {
             if (fabs(clock - _lastClockValue) > 0.001) {
@@ -2164,18 +2286,32 @@ static int PBVRInterrupt(void *opaque) {
     // near the audio clock.
     BOOL resyncing = NO;
     int resyncGeneration = -1;
+    // Frontier = max packet PTS submitted this
+    // generation (display-order content reached,
+    // not DTS: B-frame reorder made DTS lag read
+    // ~0.27s worse than the picture's real lag
+    // and helped trip the old 0.8s resync inside
+    // stable playback). Candidate/cooldown state
+    // for shouldResyncWithFrontierLag:.
+    double frontierPTS = -1;
+    double resyncCandidateSince = 0;
+    double lastResyncAt = 0;
     while (!atomic_load(&_abort)) {
         double clock = [self currentTime];
         [_lock lock];
         NSUInteger queued = _frames.count;
         BOOL hasCurrent = _currentFrame != nil;
+        BOOL aheadMode = _aheadVendMode;
         double lastPTS = queued
             ? _frames.lastObject.pts : clock;
         [_lock unlock];
         BOOL playing = atomic_load(&_playing);
         if (_hasVideoOutput && playing &&
             (queued >= [self queueCap] ||
-             lastPTS - clock > 0.25)) {
+             lastPTS - clock >
+                 [PBVRFFmpegPlayer
+                     decodeAheadToleranceWithAheadMode:
+                         aheadMode])) {
             [NSThread sleepForTimeInterval:0.001];
             continue;
         }
@@ -2219,6 +2355,8 @@ static int PBVRInterrupt(void *opaque) {
         if (resyncGeneration != box.generation) {
             resyncing = NO;
             resyncGeneration = box.generation;
+            frontierPTS = -1;
+            resyncCandidateSince = 0;
         }
         if (!playing && _catchupSkip && _vctx) {
             // Paused poster/seek landing must decode
@@ -2232,27 +2370,29 @@ static int PBVRInterrupt(void *opaque) {
             NSLog(@"[PBVR] catchup skip_nonref off "
                   @"(paused)");
         }
-        // Bounded-lag resync: skip_nonref may still
-        // not reach realtime PTS advance (8K59.94
-        // P010 at ~24 pictures/s needs >50% of
-        // pictures skipped; a stream whose
-        // non-reference share is smaller keeps
-        // falling behind). Without a bound the
-        // picture slow-motions ever further behind
-        // the audio. When the decode frontier
-        // (packet DTS) is >0.8s behind the audio
-        // clock, discard packets until the first
-        // keyframe at/after clock-0.8, flush, and
-        // resume there: a brief freeze + jump, then
-        // sync, instead of unbounded desync. Audio
-        // is untouched. Never before the first
-        // frame (seek landing) or while paused
-        // (poster accuracy); the audio hold gate
-        // freezes the clock during network stalls,
-        // so a stall cannot false-trigger this.
+        // Bounded-lag resync, last resort only
+        // (shouldResyncWithFrontierLag:): stable
+        // tier30/skip_nonref playback of 8K59.94
+        // P010 presents 27-30fps at 0.5-0.8s lag —
+        // that envelope is absorbed by the audio
+        // clock correction, never by discarding
+        // to a keyframe (the old DTS>0.8s trigger
+        // fired inside it, landed 1.2-2.0s ahead
+        // of the clock and froze presentation
+        // waiting for that PTS:周期卡). Only
+        // sustained frontier PTS lag >1.6s (or
+        // >4s emergency) discards to the next
+        // keyframe at/after clock-2.0; vend-ahead
+        // mode then shows the jumped-to frames on
+        // arrival instead of freezing. Never
+        // before the first frame (seek landing)
+        // or while paused (poster accuracy); the
+        // audio hold gate freezes the clock during
+        // network stalls, so a stall cannot
+        // false-trigger this.
         AVPacket *pkt = box.packet;
-        int64_t pktTS = pkt->dts != AV_NOPTS_VALUE
-            ? pkt->dts : pkt->pts;
+        int64_t pktTS = pkt->pts != AV_NOPTS_VALUE
+            ? pkt->pts : pkt->dts;
         double pktTime = -1;
         if (pktTS != AV_NOPTS_VALUE &&
             _videoStream >= 0 &&
@@ -2261,9 +2401,31 @@ static int PBVRInterrupt(void *opaque) {
                 normalizedPTS:pktTS * av_q2d(
                     _fmt->streams[_videoStream]->time_base)
                        offset:_startTimeOffset];
+        if (pktTime > frontierPTS)
+            frontierPTS = pktTime;
+        double frontierLag = frontierPTS >= 0
+            ? clock - frontierPTS : -1;
+        double wallNow =
+            [NSDate timeIntervalSinceReferenceDate];
+        if (playing && _hasVideoOutput &&
+            frontierLag > 1.6) {
+            if (resyncCandidateSince <= 0)
+                resyncCandidateSince = wallNow;
+        } else {
+            resyncCandidateSince = 0;
+        }
+        double sustained = resyncCandidateSince > 0
+            ? wallNow - resyncCandidateSince : 0;
+        double sinceResync = lastResyncAt > 0
+            ? wallNow - lastResyncAt : 1e9;
         if (!resyncing && playing && _hasVideoOutput &&
-            pktTime >= 0 && clock - pktTime > 0.8) {
+            [PBVRFFmpegPlayer
+                shouldResyncWithFrontierLag:frontierLag
+                           sustainedSeconds:sustained
+                    secondsSinceLastResync:sinceResync]) {
             resyncing = YES;
+            lastResyncAt = wallNow;
+            resyncCandidateSince = 0;
             // Do NOT clear queued frames (1.8.240):
             // they keep vending while packets discard
             // to the keyframe, so the picture moves
@@ -2276,7 +2438,7 @@ static int PBVRInterrupt(void *opaque) {
                 @"VR resync enter frontier=%.2f "
                 @"clock=%.2f lag=%.2fs skipNonRef=%d "
                 @"queuedKept=%lu",
-                pktTime, clock, clock - pktTime,
+                frontierPTS, clock, frontierLag,
                 _catchupSkip,
                 (unsigned long)queuedKept]];
         }
@@ -2293,11 +2455,22 @@ static int PBVRInterrupt(void *opaque) {
                 atomic_fetch_add(&_framesDropped, 1);
                 continue; // box frees the packet
             }
+            // Jumped ahead of the clock: vend the
+            // coming frames on arrival (ahead
+            // mode) instead of freezing until
+            // their PTS is due.
+            BOOL jumpAhead = pktTime - clock > 0.25;
+            if (jumpAhead) {
+                [_lock lock];
+                _aheadVendMode = YES;
+                [_lock unlock];
+            }
             [self noteResyncEvent:[NSString
                 stringWithFormat:
                 @"VR resync keyframe pts=%.2f "
-                @"clock=%.2f lag=%.2fs",
-                pktTime, clock, clock - pktTime]];
+                @"clock=%.2f lag=%.2fs aheadVend=%d",
+                pktTime, clock, clock - pktTime,
+                jumpAhead]];
             // Skip stays ON after resync: turning it
             // off here re-entered full decode and
             // the lag/resync cycle repeated seconds
@@ -3173,12 +3346,43 @@ static int PBVRDepthForOSType(OSType type) {
     }
     if (dueCount > 1)
         atomic_fetch_add(&_framesDropped, dueCount - 1);
+    if (dueCount == 0 && _frames.count &&
+        [PBVRFFmpegPlayer
+            shouldVendAheadWithQueuedPTS:
+                _frames.lastObject.pts
+                                   clock:clock
+                              currentPTS:_currentFrame
+                                  ? _currentFrame.pts : -1
+                              hasCurrent:_currentFrame != nil
+                               aheadMode:_aheadVendMode]) {
+        // Resync jump / stale picture: show the
+        // newest queued frame now instead of
+        // freezing on the stale frame until the
+        // future PTS is due (周期卡). Stay in
+        // ahead mode until the clock catches up.
+        _aheadVendMode = YES;
+        if (_frames.count > 1)
+            atomic_fetch_add(&_framesDropped,
+                             _frames.count - 1);
+        _currentFrame = _frames.lastObject;
+        _currentFrameSeq = _currentFrame.seq;
+        [_frames removeAllObjects];
+    }
     if (!_currentFrame && _frames.count) {
         // Nothing due yet (start/seek): show the first frame
-        // rather than a transparent layer.
+        // rather than a transparent layer. A landing
+        // frame ahead of the clock enters ahead
+        // mode so decode/presentation keep flowing.
         _currentFrame = _frames.firstObject;
         _currentFrameSeq = _currentFrame.seq;
         [_frames removeObjectAtIndex:0];
+        if (_currentFrame.pts - clock > 0.25)
+            _aheadVendMode = YES;
+    }
+    if (_aheadVendMode && _currentFrame &&
+        [PBVRFFmpegPlayer shouldExitAheadModeWithLag:
+            clock - _currentFrame.pts]) {
+        _aheadVendMode = NO;
     }
     CVPixelBufferRef buffer = _currentFrame.buffer;
     if (buffer) CVPixelBufferRetain(buffer);
@@ -3202,6 +3406,7 @@ static int PBVRDepthForOSType(OSType type) {
     if (_node && !_audioHolding) [_node play];
 }
 - (void)pause {
+    [_lock lock]; _aheadVendMode = NO; [_lock unlock];
     _pausedClock = [self currentTime];
     atomic_store(&_playing, false);
     // Silence synchronously: only flipping the

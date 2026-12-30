@@ -366,6 +366,34 @@ def kept_count(source_fps, present_fps, rate=1.0, seconds=2.0):
         last = pts
     return kept
 
+def should_resync(lag, sustained, since):
+    # Mirror of shouldResyncWithFrontierLag: stable
+    # tier30/skip_nonref lag (0.5-0.83s in the
+    # 2026-12-31 log) never resyncs; sustained
+    # >1.6s past a 12s cooldown does; >4s is
+    # emergency after 0.25s sustained.
+    if lag <= 1.6:
+        return False
+    if lag > 4.0:
+        return sustained >= 0.25
+    return sustained >= 1.0 and since >= 12.0
+
+def clock_correction_step(lag, current):
+    target = 1.0 - min(0.06, max(0.0, lag - 0.25) * 0.10)
+    cur = min(1.0, max(0.94, current))
+    if target < cur:
+        return max(target, cur - 0.004)
+    return min(target, cur + 0.004)
+
+def should_vend_ahead(queued_pts, clock, current_pts,
+                      has_current, ahead_mode):
+    if queued_pts < 0 or queued_pts - clock > 3.0:
+        return False
+    if ahead_mode:
+        return True
+    return (has_current and queued_pts > clock
+            and clock - current_pts > 0.5)
+
 def should_hold_audio(ahead, holding, eof, demux_ahead, rate):
     if eof:
         return False
@@ -419,6 +447,41 @@ def test_vr_ff_policy():
     check("VR audio gate 2x cushion",
           should_hold_audio(1.0, True, False, 1.2, 2)
           and not should_hold_audio(1.5, True, False, 1.7, 2))
+    # 周期卡 policy (2026-12-31 log): stable
+    # 27-30fps at frontier lag 0.83 / syncLag
+    # 0.5-0.8 must not resync or downgrade; the
+    # old 0.8s DTS trigger discarded +131 packets
+    # to a keyframe 1.32s ahead of the clock and
+    # present froze 14 -> 2fps.
+    check("VR stable lag never resyncs",
+          not any(should_resync(lag, 60, 1e9)
+                  for lag in (0.53, 0.8, 0.83, 1.2, 1.6)))
+    check("VR resync sustained+cooldown",
+          not should_resync(1.7, 0.5, 1e9)
+          and not should_resync(1.7, 2, 5)
+          and should_resync(1.7, 1, 12))
+    check("VR resync emergency bypass",
+          not should_resync(4.5, 0, 1)
+          and should_resync(4.5, 0.3, 1))
+    c = 1.0
+    for _ in range(30):
+        c = clock_correction_step(0.55, c)
+    check("VR clock correction settles ~0.97 at 0.55s lag",
+          abs(c - 0.97) < 0.002, str(c))
+    c = 1.0
+    for _ in range(60):
+        c = clock_correction_step(3, c)
+    check("VR clock correction floors 0.94",
+          abs(c - 0.94) < 1e-9, str(c))
+    for _ in range(60):
+        c = clock_correction_step(-0.5, c)
+    check("VR clock correction releases to 1.0",
+          abs(c - 1.0) < 1e-9, str(c))
+    check("VR vend-ahead after resync jump",
+          should_vend_ahead(525.47, 524.16, 523.6, True, True)
+          and should_vend_ahead(101.3, 100, 99.4, True, False)
+          and not should_vend_ahead(101.3, 100, 99.8, True, False)
+          and not should_vend_ahead(103.5, 100, 99, True, True))
     root = Path(__file__).resolve().parent.parent
     # Resampler output must be planar FLTP to match
     # non-interleaved floatChannelData planes; packed
@@ -758,9 +821,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.241 (255)",
-          'MARKETING_VERSION: "1.8.241"' in project
-          and 'CURRENT_PROJECT_VERSION: "255"' in project)
+    check("version 1.8.242 (256)",
+          'MARKETING_VERSION: "1.8.242"' in project
+          and 'CURRENT_PROJECT_VERSION: "256"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0
@@ -999,6 +1062,29 @@ def test_mpv_normal_playback():
           and "VRDecodeWindowMonitor" in backend
           and "applyAutoDowngrade" in backend
           and "newFrameFps" in view)
+    # 周期卡 wiring: PTS frontier (not DTS),
+    # sustained/cooldown resync policy, clock
+    # correction into the pitch graph, vend-ahead
+    # present + decode tolerance, conservative
+    # auto-downgrade monitor.
+    check("resync PTS frontier + policy wiring",
+          "pkt->pts != AV_NOPTS_VALUE" in vr
+          and "frontierPTS" in vr
+          and "shouldResyncWithFrontierLag:frontierLag" in vr
+          and "clock - pktTime > 0.8" not in vr)
+    check("clock correction wiring",
+          "_clockCorrectionPermille" in vr
+          and "updateClockCorrectionWithClock:clock" in vr
+          and "[self clockCorrection]" in vr
+          and "clockCorr=" in backend)
+    check("vend-ahead wiring",
+          "_aheadVendMode" in vr
+          and "shouldVendAheadWithQueuedPTS:" in vr
+          and "decodeAheadToleranceWithAheadMode:" in vr
+          and "aheadVend=%d" in vr)
+    check("auto-downgrade last-resort thresholds",
+          "expected * 0.60" in backend
+          and "syncLag > 1.6" in backend)
 
 
 def main():

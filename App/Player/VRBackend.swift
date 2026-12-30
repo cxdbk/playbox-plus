@@ -12,12 +12,19 @@ import UIKit
 /// back to the original kernel if it errors.
 ///
 /// Sustained-decode monitor: two consecutive 5s
-/// windows decoding below 75% of the expected rate
-/// (min(source, tier)) WITH sync lag > 0.5s auto-
+/// windows decoding below 60% of the expected rate
+/// (min(source, tier)) WITH sync lag > 1.6s auto-
 /// downgrade one width tier (cap 4096, then 3072).
 /// Decoded ~28/s at tier30 on a 59.94 source with
-/// small lag is success (skip_nonref), not a
-/// downgrade trigger. Pure, unit-tested.
+/// 0.5-0.8s lag is stable降帧 success (skip_nonref
+/// + clock correction), not a downgrade trigger:
+/// the old 75%/0.5s thresholds fired on resync
+/// windows, and the 4096 cap's per-frame transfer
+/// then decoded even slower (7-16/s, present
+/// 5-20fps in the 2026-12-31 log) — a second
+/// self-exciting loop. Downgrade is a last resort
+/// for collapse, aligned with the resync lag
+/// bound. Pure, unit-tested.
 struct VRDecodeWindowMonitor {
     private(set) var strikes = 0
     mutating func record(decodedFPS: Double,
@@ -28,8 +35,8 @@ struct VRDecodeWindowMonitor {
             sourceFPS > 0 ? sourceFPS : Double(tier),
             tier > 0 ? Double(tier) : sourceFPS)
         guard expected > 0 else { return false }
-        if decodedFPS < expected * 0.75,
-           syncLag > 0.5 {
+        if decodedFPS < expected * 0.60,
+           syncLag > 1.6 {
             strikes += 1
         } else {
             strikes = 0
@@ -281,6 +288,8 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 + "syncLag="
                 + "\(String(format: "%.2f", syncLag))s "
                 + "skipNonRef=\(player.catchupSkipActive) "
+                + "clockCorr="
+                + "\(String(format: "%.3f", player.clockCorrection)) "
                 + "queued=\(player.queuedFrameCount) "
                 + "t=\(Int(player.currentTime))s "
                 + "audioAhead="

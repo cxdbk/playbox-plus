@@ -1686,7 +1686,7 @@ enum CodeMagnetClient {
             throw error("后台取链地址无效")
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 25
+        req.timeoutInterval = 12
         req.setValue(SiteCookieStore.browserUA,
                      forHTTPHeaderField: "User-Agent")
         req.setValue("application/json",
@@ -2187,7 +2187,7 @@ enum JavDBClient {
                 "backend url invalid")
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 25
+        req.timeoutInterval = 12
         // Explicit browser UA + Accept: the backend
         // (and any CDN in front of it) must not see
         // a bare URLSession request, and the log
@@ -3095,7 +3095,31 @@ enum JavDBClient {
         collect(
             pattern: "ed2k://\\|file\\|[^\"'<>]+",
             kind: "ed2k")
-        return out
+        // Fast-play order: 1080p / moderate size
+        // first (user: 1080p就行, speed first),
+        // huge 4K/8K magnets last.
+        func score(_ ep: Episode) -> Int {
+            let n = ep.name.lowercased()
+            var v = 0
+            if n.contains("1080") { v -= 100 }
+            if n.contains("720") { v -= 50 }
+            if n.contains("4k") || n.contains("2160")
+                || n.contains("8k") { v += 100 }
+            if let m = firstMatch(
+                "(\\d+(?:\\.\\d+)?)\\s*gb", in: n),
+               let gb = Double(m) {
+                if gb > 8 { v += 60 }
+                else if gb >= 1 { v -= 20 }
+            }
+            if n.contains("字幕") { v -= 10 }
+            return v
+        }
+        return out.enumerated().sorted {
+            let a = score($0.element)
+            let b = score($1.element)
+            return a != b ? a < b
+                : $0.offset < $1.offset
+        }.map(\.element)
     }
 
     static func firstMatch(_ pattern: String,

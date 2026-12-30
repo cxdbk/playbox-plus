@@ -28,8 +28,15 @@ NS_ASSUME_NONNULL_BEGIN
 /// is 60, so the incoming pipeline (created before
 /// the panorama view swaps to it) does not thin a
 /// 59.94fps source to 30 during startup. Decoder
-/// skip_frame (AVDISCARD_NONREF) is never used:
-/// see decodeLoop.
+/// skip_frame (AVDISCARD_NONREF) is the sync
+/// catch-up: when decode throughput is below the
+/// source rate (8K59.94 P010 decodes ~24/s on
+/// A15-class hardware), decoding every frame plays
+/// the picture in slow motion behind the audio
+/// clock; skipping non-reference pictures before
+/// VT submission is the only way the kept frames'
+/// PTS can advance in realtime. See decodeLoop /
+/// shouldSkipNonRefWithLag:.
 @interface PBVRFFmpegPlayer : NSObject
 
 @property (nonatomic, readonly) double currentTime;
@@ -86,6 +93,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// the node was held to rebuild a cushion (the
 /// audible 卡顿 count, for the device log).
 @property (nonatomic, readonly) long long audioUnderruns;
+/// PTS of the frame currently vended for display,
+/// -1 = none. currentTime - this is the real A/V
+/// sync error (audioAheadSeconds is only the PCM
+/// cushion, not a sync measure).
+@property (nonatomic, readonly) double currentFramePTS;
+/// Decoder non-reference skipping is active
+/// (sync catch-up / tier below source rate).
+@property (nonatomic, readonly) BOOL catchupSkipActive;
+/// Decoded frames queued for presentation.
+@property (nonatomic, readonly) long long queuedFrameCount;
 
 - (void)loadURL:(NSURL *)url
         headers:(NSDictionary<NSString *, NSString *> *)headers
@@ -185,22 +202,45 @@ NS_ASSUME_NONNULL_BEGIN
 + (int)seekLandingActionForPTS:(double)pts
                         target:(double)target
                        retries:(int)retries;
-/// Late-frame verdict: drop a frame >1.2s behind the
-/// clock only when something fresher is already queued
-/// or on screen. Dropping unconditionally death-spirals
-/// when decode throughput is below realtime (8K59.94
-/// decoding at ~30/s): every frame arrives >1.2s late,
-/// every frame is dropped, the presented sequence
-/// freezes (present = 0.5s heartbeat = 2fps, dropped in
-/// the thousands, decoded ~30/s, progress bar moving —
-/// 1.8.214 device log). Keeping the newest late frame
-/// when the queue is empty and the current frame is
-/// staler still advances the picture at decode rate.
+/// Late-frame verdict: drop a frame >0.35s behind
+/// the clock only when something fresher is already
+/// queued or on screen. The old 1.2s threshold
+/// baked in up to 1.2s of lip-sync error: at
+/// 8K59.94 decoding ~24/s every frame arrived
+/// 0.6-1.2s late, nothing was ever dropped
+/// (dropped少 in the 1.8.236 log) and the user saw
+/// audio ahead of a slow-motion picture. 0.35s is
+/// still ~10 frames at the 30 tier, far above
+/// jitter. Dropping unconditionally death-spirals
+/// when decode is below realtime and nothing
+/// fresher exists (present = 0.5s heartbeat = 2fps,
+/// 1.8.214 log), so the newest late frame is kept
+/// when the queue is empty and the current frame
+/// is staler — catch-up then comes from decoder
+/// non-reference skipping, not from dropping
+/// frames already paid for.
 + (BOOL)shouldDropLateFrameWithLag:(double)lag
                        queuedCount:(long long)queuedCount
                         currentPTS:(double)currentPTS
                              clock:(double)clock
                         hasCurrent:(BOOL)hasCurrent;
+/// Decoder non-reference skip policy (hysteresis).
+/// Skip while the presentation tier is well below
+/// the source rate (30 tier on 59.94: decoding the
+/// thinned-away half in full is what capped kept
+/// throughput at ~24/s) or while frames arrive
+/// >0.12s behind the audio clock (decode below
+/// realtime at the 60 tier). Release only once
+/// frames arrive on/ahead of the clock (lag <= 0)
+/// and the tier can show the full source rate, so
+/// the toggle cannot flap per frame. Non-reference
+/// pictures are by definition unreferenced, so
+/// skipping them cannot corrupt the prediction
+/// chain; reference frames always decode.
++ (BOOL)shouldSkipNonRefWithLag:(double)lag
+                     presentFPS:(double)presentFPS
+                      sourceFPS:(double)sourceFPS
+               currentlySkipping:(BOOL)skipping;
 /// Presentation thinning: drop a decoded frame that lands
 /// well inside the previous kept frame's display interval.
 + (BOOL)shouldDropFrameWithPTS:(double)pts

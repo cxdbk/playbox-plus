@@ -58,11 +58,25 @@ struct LocalFilesView<Route: Hashable>: View {
 
     var body: some View {
         ScrollView {
+          VStack(alignment: .leading, spacing: 0) {
+            // Mount section OUTSIDE the LazyVStack:
+            // its .fileImporter presentation state
+            // must keep a stable identity while the
+            // picker is up. Inside a lazy container
+            // SwiftUI may dispose/recreate the section
+            // on page state refresh (theme, file-list
+            // reload, mounts publishing), orphaning
+            // the importer completion — the picker
+            // closed on 「打开」 with no callback and
+            // the binding stuck true. SenPlayer's
+            // local page keeps the mount entry/menu
+            // on the stable page structure the same
+            // way.
+            MountedFoldersSection(
+                mountedRoute: mountedRoute,
+                toast: $toast,
+                onCopyImported: { reload() })
             LazyVStack(alignment: .leading, spacing: 0) {
-                MountedFoldersSection(
-                    mountedRoute: mountedRoute,
-                    toast: $toast,
-                    onCopyImported: { reload() })
                 sectionHeader("已下载文件", id: "local-downloaded-section")
                 if files.isEmpty {
                     Text("还没有下载完成的文件。本地或云端下载到本地完成后会出现在这里；也可以拷贝导入：在「文件」App 把视频拷进 PlayBox+ 的 Downloads 文件夹（浏览→我的 iPad/iPhone→PlayBox+→Downloads），回本页即可播放。拷贝导入会多占一份空间，不是原地挂载。")
@@ -108,6 +122,7 @@ struct LocalFilesView<Route: Hashable>: View {
                     }
                 }
             }
+          }
             .padding(.top, 6)
             .padding(.bottom, 6 + PBLayout.tabClearance)
         }

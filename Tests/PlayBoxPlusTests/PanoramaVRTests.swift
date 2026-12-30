@@ -399,13 +399,14 @@ final class PanoramaVRTests: XCTestCase {
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 0,
                                 thermalState: .nominal), 30)
-        // 8K huge frames cap at 30 even cool/original
-        // (footprint 1.2GB at tier60, 2026-12-30).
+        // 8K width no longer caps tier (1.8.237):
+        // resident surfaces are queue-capped, tier60
+        // only adds GPU passes.
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
                                 thermalState: .nominal,
                                 quality: .original,
-                                sourceWidth: 8192), 30)
+                                sourceWidth: 8192), 60)
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
                                 thermalState: .nominal,
@@ -857,11 +858,18 @@ final class VRFFmpegPolicyTests: XCTestCase {
                 withLag: 1.3, queuedCount: 0,
                 currentPTS: 14.5, clock: 15,
                 hasCurrent: true))
-        // Within tolerance: never drop.
-        XCTAssertFalse(
+        // 1.8.237 threshold 0.35s: lag 1.2 with a
+        // fresher frame queued drops (catch up).
+        XCTAssertTrue(
             PBVRFFmpegPlayer.shouldDropLateFrame(
                 withLag: 1.2, queuedCount: 2,
                 currentPTS: 10, clock: 15,
+                hasCurrent: true))
+        // Within tolerance: never drop.
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldDropLateFrame(
+                withLag: 0.3, queuedCount: 2,
+                currentPTS: 14.8, clock: 15,
                 hasCurrent: true))
     }
 

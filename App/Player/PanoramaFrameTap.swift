@@ -341,17 +341,30 @@ func panoramaOSTypeFourCC(_ pixelFormat: OSType) -> String {
 /// 59.94 stream) therefore pins the tier at 30 —
 /// the tier-change log prints the source rate it
 /// used so that case is visible in a device log.
+///
+/// Source width no longer caps the tier: the old
+/// width>=6144 -> 30 hard cap pinned every 8K59.94
+/// stream to tier30 even in 原画 (presentCap 60),
+/// so the picture could never pass 30fps and the
+/// post-decode thinning target halved the source
+/// (1.8.236 log: 8192x4096 quality=原画 tier=30).
+/// The ~1.2GB footprint that motivated it was two
+/// pipelines resident + texture-cache surface
+/// pinning, both since fixed (early old-backend
+/// release, 48MB texture-cache budget); resident
+/// frames are bounded by the queue cap (2+1) at
+/// any tier, so tier60 adds GPU passes, not
+/// surfaces. Thermal serious/critical still shed
+/// 60 -> 30/20 when the device actually heats up.
+/// `sourceWidth` stays in the signature for the
+/// tier log / callers; it does not gate the tier.
 func panoramaPresentTier(
     sourceFPS: Double,
     thermalState: ProcessInfo.ThermalState,
     quality: VRQuality = .balanced,
     sourceWidth: Int = 0) -> Int {
-    // 8K frames are ~96MiB (P010): tier60 +
-    // full width footprint hit 1.2GB and the
-    // app relaunched (2026-12-30). Cap huge
-    // frames at 30; width/quality unchanged.
-    let hugeCap = sourceWidth >= 6144 ? 30 : 60
-    let base = min(quality.presentCap, hugeCap,
+    _ = sourceWidth
+    let base = min(quality.presentCap,
                    sourceFPS > 40 ? 60 : 30)
     switch thermalState {
     case .critical: return min(base, 20)

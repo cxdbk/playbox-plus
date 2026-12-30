@@ -1,33 +1,30 @@
 import Foundation
 
-/// 挂载文件夹 (1.8.236 rewrite, old mount deleted).
-///
-/// Canonical minimal shape shared by SenPlayer and
-/// rPlayer (both inspected locally) and Apple's
-/// document-picker guidance — no file entitlement,
-/// no public.folder document-type declaration:
+/// 挂载文件夹 — SenPlayer shape (device-proven
+/// there; user installs via TrollStore, so a
+/// signing-identity refusal is ruled out):
 ///   Info.plist: LSSupportsOpeningDocumentsInPlace
-///     + UIFileSharingEnabled, both true.
-///   Pick: ONE UIKit UIDocumentPickerViewController
-///     ([.folder], asCopy: false, single-select,
-///     no directoryURL) — see FolderMountPresenter.
-///   Grant: inside the picker delegate callback,
+///     + UIFileSharingEnabled, both true. No file
+///     entitlement, no public.folder document-type
+///     declaration (neither reference app has one).
+///   Pick: SwiftUI .fileImporter(
+///     allowedContentTypes: [.folder],
+///     allowsMultipleSelection: false) from the
+///     local page's top-right menu — see
+///     FolderMountView for the entry, the card
+///     grid, and why the importer anchor/binding
+///     are kept structurally stable (the old
+///     点打开无反应 silent close).
+///   Grant: inside the importer completion,
 ///     synchronously startAccessing + mint a
 ///     minimalBookmark (plain bookmark, then
 ///     session-only, as fallbacks). No runloop hop
-///     between the delegate and the grant.
+///     between the completion and the grant.
 ///   Relaunch: resolve the bookmark, startAccessing,
 ///     enumerate through NSFileCoordinator.
 /// The folder's security scope stays open while
 /// mounted (balanced on remove) so in-place
 /// playback never loses access mid-stream.
-///
-/// Re-signing identity mismatch (bundle id / team
-/// changing under the same install) can make iOS
-/// refuse the grant or old bookmarks; there is no
-/// code workaround for that, so every failure path
-/// names the checks that can actually change it
-/// (failureGuidance) instead of failing silently.
 struct MountedFolder: Identifiable, Codable, Equatable {
     let id: UUID
     var name: String
@@ -71,19 +68,23 @@ final class MountedFolderStore: ObservableObject {
 
     /// Discriminating checks shown on every mount
     /// refusal, so a device failure separates
-    /// folder/privacy causes from a signing-identity
-    /// refusal instead of reading as a dead button.
+    /// folder-location/privacy causes from a stale
+    /// authorization instead of reading as a dead
+    /// button. (TrollStore install: signing
+    /// identity is not the suspect.)
     nonisolated static let failureGuidance =
         "判别办法：①在文件 App 的 iCloud 云盘或"
         + "「我的 iPhone/iPad」根目录新建一个文件夹，"
         + "放一个视频再挂载它——能挂说明原文件夹位置"
         + "或权限有问题；②设置→隐私与安全性→"
         + "文件和文件夹，确认 PlayBox+ 开关打开；"
-        + "③若换了签名/包名重装，先移除旧挂载再重新"
-        + "挂载（旧授权绑旧签名身份，代码绕不过）；"
-        + "新建文件夹也挂不上，多半是当前签名身份被"
-        + "系统拒绝原地授权。实在不行可用「拷贝导入"
-        + "视频」播放（占空间，不是挂载）。"
+        + "③若重装/换包后旧挂载失效，先移除旧挂载"
+        + "再重新挂载（旧授权绑旧安装）；"
+        + "新建文件夹也挂不上，把日志里 mount "
+        + "fileImporter 那几行发出来判别（silent-close"
+        + " 是系统没给授权，failed 带错误码）。"
+        + "实在不行可用菜单「文件管理导入」播放"
+        + "（拷贝占空间，不是挂载）。"
 
     private init() {
         load()
@@ -94,7 +95,7 @@ final class MountedFolderStore: ObservableObject {
 
     /// Mount a folder (or single media file opened
     /// in place). MUST be called synchronously from
-    /// the picker delegate callback: the security
+    /// the fileImporter completion: the security
     /// scope is opened and the bookmark minted here,
     /// in the same call stack that received the
     /// grant. Returns an error message, nil on

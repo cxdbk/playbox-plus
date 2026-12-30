@@ -551,23 +551,39 @@ def test_source_regressions():
           and "isTombstoned" in admin)
     mount = (root / "App/Views/FolderMountView.swift").read_text()
     mount_store = (root / "App/Store/FolderMount.swift").read_text()
-    # 2026-12-30 18:14 video: fileImporter 打开
-    # closed with no row and no toast (Apple: no
-    # onCompletion on cancel; refused grant closes
-    # like a cancel). Mount presentation is the
-    # UIKit picker from the top VC, like the
-    # device-proven copy-import picker; delegate
-    # always fires, openSeconds logged.
-    check("mount UIKit folder picker channel",
+    # SenPlayer replication (user device demo:
+    # local-page top-right menu -> file picker ->
+    # open target folder -> folder card -> videos).
+    # Mount pick is SwiftUI .fileImporter single
+    # .folder; the old silent close (point-open no
+    # reaction) is guarded structurally: importer is
+    # the only presentation on the section root,
+    # its Bool is dedicated, the section sits
+    # outside the page LazyVStack, presentation is
+    # deferred past menu dismissal, and a stuck-true
+    # binding self-heals. Cancel vs refused grant
+    # discriminated by binding onChange + completion
+    # flag logs.
+    local_files = (root / "App/Views/LocalFilesView.swift").read_text()
+    check("mount SenPlayer fileImporter channel",
           "mount-folder-add" in mount
-          and "FolderMountPresenter" in mount
-          and "forOpeningContentTypes: [.folder]" in mount
-          and "asCopy: false" in mount
-          and ".fileImporter(" not in mount
+          and "mount-folder-pick" in mount
+          and "Menu {" in mount
+          and "文件管理导入" in mount
+          and ".fileImporter(" in mount
+          and "allowedContentTypes: [.folder]" in mount
+          and "allowsMultipleSelection: false" in mount
+          and "FolderMountPresenter" not in mount
+          and "forOpeningContentTypes" not in mount
           and ".directory" not in mount
           and "directoryURL" not in mount
-          and "mount-folder-add-fallback" not in mount
-          and "DispatchQueue.main.async" not in mount
+          and "mount fileImporter silent-close" in mount
+          and "mount fileImporter cancelled-quick" in mount
+          and "binding stuck true" in mount
+          and "LazyVGrid(" in mount
+          and "mount-remove-" in mount
+          and local_files.index("MountedFoldersSection(")
+              < local_files.index("LazyVStack(")
           and "NSFileCoordinator" in mount_store
           and ".minimalBookmark" in mount_store
           and "failureGuidance" in mount_store)
@@ -593,7 +609,7 @@ def test_source_regressions():
     # import, JavDB parked+backoff, JaponX default.
     check("mount SenPlayer only + copy import",
           "copy-import-videos" in mount
-          and "拷贝导入视频（不是挂载）" in mount
+          and "文件管理导入" in mount
           and "FolderPickerPresenter" not in mount
           and "MountInPlaceLoader" not in mount
           and "pasteMount" not in mount)
@@ -705,9 +721,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.236 (250)",
-          'MARKETING_VERSION: "1.8.236"' in project
-          and 'CURRENT_PROJECT_VERSION: "250"' in project)
+    check("version 1.8.237 (251)",
+          'MARKETING_VERSION: "1.8.237"' in project
+          and 'CURRENT_PROJECT_VERSION: "251"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

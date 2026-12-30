@@ -210,6 +210,13 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
             let now = Date()
             let dt = now.timeIntervalSince(lastFrameLogAt)
             let decoded = player.framesDecoded
+            // Real A/V sync error: audio clock minus
+            // the PTS of the frame on screen.
+            // audioAhead below is only the scheduled
+            // PCM cushion (~2s by design), not sync.
+            let framePTS = player.currentFramePTS
+            let syncLag = framePTS >= 0
+                ? player.currentTime - framePTS : -1
             AppLog.log(
                 "VR pipeline fps decoded="
                 + "\(Int(Double(decoded - lastDecoded) / dt)) "
@@ -217,6 +224,10 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 + "presentTier=\(player.presentFPS) "
                 + "cap=\(player.scaleCapWidth) "
                 + "hw=\(player.hardwareDecoded) "
+                + "syncLag="
+                + "\(String(format: "%.2f", syncLag))s "
+                + "skipNonRef=\(player.catchupSkipActive) "
+                + "queued=\(player.queuedFrameCount) "
                 + "t=\(Int(player.currentTime))s "
                 + "audioAhead="
                 + "\(String(format: "%.2f", player.audioAheadSeconds))s "

@@ -250,6 +250,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     double _lastKeptPTS;      // thinning, decode thread
     double _lastLagLogAt;     // decode thread
     BOOL _catchupSkip;        // skip_nonref while behind
+    double _catchupSkipSince; // wall time skip turned on
     double _wallStart;        // no-audio clock fallback
     double _lastMemoryWarningAt; // escalation cooldown/recovery
     double _lastDemuxPTS;     // content pos demux reached (-1 none)
@@ -422,7 +423,8 @@ static const NSUInteger kPBVRQueueCap = 2;
         @"demuxPTS=%.1f clock=%.1f startOffset=%.1f "
         @"seekTarget=%.1f seekRetries=%d playing=%d "
         @"audioClock=%d engine=%d queued=%lu "
-        @"audioAhead=%.2fs pktQueue=%lldKB "
+        @"audioAhead=%.2fs syncLag=%.2fs skipNonRef=%d "
+        @"pktQueue=%lldKB "
         @"audioSrc=%dHz/%dch/fmt%d hold=%d underruns=%lld "
         @"pitchRate=%.2f bypass=%d pitchAttached=%d "
         @"sessionRate=%.0f playerRate=%.0f",
@@ -437,6 +439,9 @@ static const NSUInteger kPBVRQueueCap = 2;
         _engine ? _engine.isRunning : NO,
         (unsigned long)_frames.count,
         [self audioAheadSeconds],
+        _currentFrame
+            ? [self currentTime] - _currentFrame.pts : -1,
+        _catchupSkip,
         [self videoPacketQueueBytes] / 1024,
         _swrInRate, _audioSrcChannels, _swrInFormat,
         _audioHolding, atomic_load(&_audioUnderruns),
@@ -520,15 +525,40 @@ static const NSUInteger kPBVRQueueCap = 2;
                         currentPTS:(double)currentPTS
                              clock:(double)clock
                         hasCurrent:(BOOL)hasCurrent {
-    if (lag <= 1.2) return NO;
+    if (lag <= 0.35) return NO;
     // A fresher frame is already waiting: this one
     // can never be shown in order, drop it.
     if (queuedCount > 0) return YES;
     // Nothing queued and nothing (or only something
     // staler) on screen: keep it, or the picture
     // freezes while decode runs below realtime.
+    // Realtime catch-up is the decoder's job
+    // (skip_nonref), not this drop's.
     if (!hasCurrent) return NO;
-    return currentPTS >= clock - 1.2;
+    return currentPTS >= clock - 0.35;
+}
+
++ (BOOL)shouldSkipNonRefWithLag:(double)lag
+                     presentFPS:(double)presentFPS
+                      sourceFPS:(double)sourceFPS
+               currentlySkipping:(BOOL)skipping {
+    // Tier well below source (30 on 59.94, 20 on
+    // 59.94 thermal): the thinned-away frames must
+    // not be decoded in full first — post-decode
+    // thinning at 8K59.94 still paid ~42ms of VT
+    // time per source frame and kept only ~24/s,
+    // so PTS advanced at 0.4x realtime behind the
+    // audio clock (1.8.236: decoded 22-25/s,
+    // present 23-28, dropped少, audio ahead).
+    BOOL tierBelowSource = sourceFPS > 0 &&
+        presentFPS > 0 && presentFPS < sourceFPS * 0.75;
+    if (tierBelowSource) return YES;
+    if (skipping) {
+        // Hysteresis: release only when frames
+        // arrive on/ahead of the clock again.
+        return lag > 0;
+    }
+    return lag > 0.12;
 }
 
 + (BOOL)shouldDropFrameWithPTS:(double)pts
@@ -653,6 +683,19 @@ static const NSUInteger kPBVRQueueCap = 2;
 
 - (long long)audioUnderruns {
     return atomic_load(&_audioUnderruns);
+}
+- (double)currentFramePTS {
+    [_lock lock];
+    double pts = _currentFrame ? _currentFrame.pts : -1;
+    [_lock unlock];
+    return pts;
+}
+- (BOOL)catchupSkipActive { return _catchupSkip; }
+- (long long)queuedFrameCount {
+    [_lock lock];
+    long long count = (long long)_frames.count;
+    [_lock unlock];
+    return count;
 }
 
 /// Configure + activate the audio session BEFORE
@@ -809,14 +852,23 @@ static const NSUInteger kPBVRQueueCap = 2;
                   sampleRate:pt.sampleRate];
 }
 
-/// Samples the node timeline has already rendered
+/// Seconds the node timeline has already rendered
 /// (including underrun silence), 0 if unknown.
-- (long long)nodeSampleTime {
+/// Divided by the player time's own sampleRate:
+/// the raw sampleTime is in that rate's units, and
+/// comparing/dividing it as 48k PCM frames (the
+/// old anchor math) mis-anchored the clock by the
+/// rate ratio on a 44.1k route whenever the node
+/// had rendered silence before the first frame.
+- (double)nodeRenderedSeconds {
     if (!_node) return 0;
     AVAudioTime *t = _node.lastRenderTime;
     if (!t || !t.isSampleTimeValid) return 0;
     AVAudioTime *pt = [_node playerTimeForNodeTime:t];
-    return pt ? (long long)pt.sampleTime : 0;
+    if (!pt) return 0;
+    return [PBVRFFmpegPlayer
+        secondsForSampleTime:(long long)pt.sampleTime
+                  sampleRate:pt.sampleRate];
 }
 
 - (double)currentTime {
@@ -1234,9 +1286,12 @@ static int PBVRInterrupt(void *opaque) {
         // get_format reports the negotiated depth
         // back through opaque (see PBVRGetFormat).
         ctx->opaque = (__bridge void *)self;
-        // Never skip at the decoder: post-decode
-        // thinning + backpressure pace presentation
-        // without touching the reference chain.
+        // Start unskipped; handleVideoFrame enables
+        // AVDISCARD_NONREF when the tier is below
+        // the source rate or decode falls behind
+        // the audio clock (sync catch-up). Reference
+        // frames always decode, so the prediction
+        // chain is never touched.
         ctx->skip_frame = AVDISCARD_NONE;
         // Low-delay: VT returns frames sooner instead
         // of holding a deep DPB reorder queue that
@@ -1690,24 +1745,25 @@ static int PBVRInterrupt(void *opaque) {
             nodePlaying = NO; // gate replays after cushion
         }
         // Presentation-tier policy: post-decode
-        // thinning in handleVideoFrame only. Decoder
-        // skip_frame=AVDISCARD_NONREF is deliberately
-        // NOT used any more. In the native HEVC
-        // decoder it is designed to be safe (the skip
-        // check runs before hwaccel submission and
-        // only drops pictures nothing references, so
-        // it cannot corrupt the prediction chain, and
-        // post-decode thinning likewise cannot — the
-        // frame is already decoded, just not shown).
-        // But our tier toggles at runtime (60 default
-        // -> 30/20 on thermal, and the startup window
-        // before the panorama view binds), and each
-        // toggle changed which pictures reached the
-        // VT session mid-GOP; with the花屏 hunt open
-        // that variable is not worth the decode saving
-        // while backpressure already paces demux/
-        // decode to consumption. Revisit only with a
-        // verified-clean format path.
+        // thinning in handleVideoFrame, plus decoder
+        // skip_frame=AVDISCARD_NONREF when the tier
+        // is below the source rate or decode lags
+        // the audio clock (shouldSkipNonRefWithLag:).
+        // In the native HEVC decoder the skip check
+        // runs before hwaccel submission and only
+        // drops pictures nothing references, so it
+        // cannot corrupt the prediction chain. It
+        // was disabled while the花屏 hunt was open;
+        // the format path is now device-verified
+        // (P010 correct, no purple, 1.8.236), and
+        // without it an 8K59.94 stream decoding
+        // ~24/s can never advance PTS in realtime:
+        // post-decode thinning alone still pays full
+        // VT cost for every thinned-away frame, so
+        // the picture fell 0.6-1.2s behind the audio
+        // (the old lag tolerances) in slow motion.
+        // Hysteresis + a minimum on-time in
+        // handleVideoFrame keep toggles rare.
         int presentFPS = atomic_load(&_presentFPS);
         if (_vctx && presentFPS != _appliedPresentFPS) {
             _appliedPresentFPS = presentFPS;
@@ -2033,6 +2089,11 @@ static int PBVRInterrupt(void *opaque) {
     AVFrame *frame = av_frame_alloc();
     BOOL eofDrained = NO;
     int drainedGeneration = -1;
+    // Bounded-lag resync state (see packet check
+    // below): discarding packets until a keyframe
+    // near the audio clock.
+    BOOL resyncing = NO;
+    int resyncGeneration = -1;
     while (!atomic_load(&_abort)) {
         double clock = [self currentTime];
         [_lock lock];
@@ -2085,11 +2146,87 @@ static int PBVRInterrupt(void *opaque) {
         }
         if (box.generation != atomic_load(&_generation))
             continue; // pre-seek packet, box frees it
+        if (resyncGeneration != box.generation) {
+            resyncing = NO;
+            resyncGeneration = box.generation;
+        }
+        if (!playing && _catchupSkip && _vctx) {
+            // Paused poster/seek landing must decode
+            // the exact frame, not skip to the next
+            // reference picture. Done here (decode
+            // thread, before send) rather than in
+            // handleVideoFrame, which only runs after
+            // a frame already survived the skip.
+            _catchupSkip = NO;
+            _vctx->skip_frame = AVDISCARD_NONE;
+            NSLog(@"[PBVR] catchup skip_nonref off "
+                  @"(paused)");
+        }
+        // Bounded-lag resync: skip_nonref may still
+        // not reach realtime PTS advance (8K59.94
+        // P010 at ~24 pictures/s needs >50% of
+        // pictures skipped; a stream whose
+        // non-reference share is smaller keeps
+        // falling behind). Without a bound the
+        // picture slow-motions ever further behind
+        // the audio. When the decode frontier
+        // (packet DTS) is >0.8s behind the audio
+        // clock, discard packets until the first
+        // keyframe at/after clock-0.8, flush, and
+        // resume there: a brief freeze + jump, then
+        // sync, instead of unbounded desync. Audio
+        // is untouched. Never before the first
+        // frame (seek landing) or while paused
+        // (poster accuracy); the audio hold gate
+        // freezes the clock during network stalls,
+        // so a stall cannot false-trigger this.
+        AVPacket *pkt = box.packet;
+        int64_t pktTS = pkt->dts != AV_NOPTS_VALUE
+            ? pkt->dts : pkt->pts;
+        double pktTime = -1;
+        if (pktTS != AV_NOPTS_VALUE &&
+            _videoStream >= 0 &&
+            (unsigned)_videoStream < _fmt->nb_streams)
+            pktTime = [PBVRFFmpegPlayer
+                normalizedPTS:pktTS * av_q2d(
+                    _fmt->streams[_videoStream]->time_base)
+                       offset:_startTimeOffset];
+        if (!resyncing && playing && _hasVideoOutput &&
+            pktTime >= 0 && clock - pktTime > 0.8) {
+            resyncing = YES;
+            [_lock lock];
+            [_frames removeAllObjects];
+            [_lock unlock];
+            NSLog(@"[PBVR] sync resync enter "
+                  @"frontier=%.2f clock=%.2f lag=%.2fs "
+                  @"skipNonRef=%d",
+                  pktTime, clock, clock - pktTime,
+                  _catchupSkip);
+        }
+        if (resyncing) {
+            BOOL accept = (pkt->flags & AV_PKT_FLAG_KEY) &&
+                pktTime >= clock - 0.8;
+            if (!accept) {
+                atomic_fetch_add(&_framesDropped, 1);
+                continue; // box frees the packet
+            }
+            NSLog(@"[PBVR] sync resync keyframe "
+                  @"pts=%.2f clock=%.2f", pktTime, clock);
+        }
         _decodingGeneration = box.generation;
         [_videoCodecLock lock];
-        if (box.generation == atomic_load(&_generation))
+        if (box.generation == atomic_load(&_generation)) {
+            if (resyncing) {
+                // Clean reference chain from the
+                // keyframe; pre-resync DPB frames
+                // must never vend after the jump.
+                if (_vctx) avcodec_flush_buffers(_vctx);
+                resyncing = NO;
+                _lastKeptPTS = -1;
+            }
             [self decodePacket:box.packet context:_vctx
                          video:YES frame:frame];
+        }
         [_videoCodecLock unlock];
     }
     av_frame_free(&frame);
@@ -2367,14 +2504,59 @@ static int PBVRDepthForOSType(OSType type) {
         [self computeBudgetForWidth:frame->width
                              height:frame->height];
     }
-    // Realtime catch-up (宁丢帧不慢动作): a frame
-    // already >0.6s behind the audio clock will
-    // never be shown on time; dropping it (and
-    // enabling decoder skip_nonref while behind)
-    // lets decode chase the clock instead of
-    // playing every frame late in slow motion.
-    double lag = [self currentTime] - pts;
+    // Realtime catch-up (宁丢帧不慢动作), audio
+    // clock is master: lag = clock - frame PTS.
+    // The old tolerances (skip at lag>0.6, drop at
+    // lag>1.2) designed in 0.6-1.2s of lip-sync
+    // error whenever decode ran below the source
+    // rate — exactly the 1.8.236 report (audio
+    // ahead, picture slow, dropped少). Now:
+    // skip_nonref engages at lag>0.12 (or whenever
+    // the tier is below the source rate, so
+    // thinned-away frames are never decoded in
+    // full), and a decoded frame >0.35s late drops
+    // when something fresher exists. Frames ahead
+    // of the clock wait in the queue and vend at
+    // their PTS in nextPanoramaFrame.
+    double clock = [self currentTime];
+    double lag = clock - pts;
     BOOL playing = atomic_load(&_playing);
+    if (_vctx) {
+        // Paused: never skip — a seek poster frame
+        // must be the landing frame, not the next
+        // reference frame after it.
+        BOOL wantSkip = playing &&
+            [PBVRFFmpegPlayer
+                shouldSkipNonRefWithLag:lag
+                             presentFPS:atomic_load(&_presentFPS)
+                              sourceFPS:_frameRate
+                       currentlySkipping:_catchupSkip];
+        double wallNow =
+            [NSDate timeIntervalSinceReferenceDate];
+        if (wantSkip && !_catchupSkip) {
+            _catchupSkip = YES;
+            _catchupSkipSince = wallNow;
+            _vctx->skip_frame = AVDISCARD_NONREF;
+            NSLog(@"[PBVR] catchup skip_nonref on "
+                  @"lag=%.2fs tier=%d source=%.2ffps",
+                  lag, atomic_load(&_presentFPS),
+                  _frameRate);
+        } else if (!wantSkip && _catchupSkip &&
+                   (wallNow - _catchupSkipSince >= 2.0 ||
+                    !playing)) {
+            // Minimum 2s on-time: releasing the
+            // instant lag touches 0 re-enters full
+            // decode, falls behind again in ~0.2s
+            // at 8K59.94, and flaps the VT session's
+            // picture set mid-GOP.
+            _catchupSkip = NO;
+            _vctx->skip_frame = AVDISCARD_NONE;
+            NSLog(@"[PBVR] catchup skip_nonref off "
+                  @"lag=%.2fs tier=%d source=%.2ffps",
+                  lag, atomic_load(&_presentFPS),
+                  _frameRate);
+        }
+    }
     // Never lag-drop before the first frame is out:
     // a seek landing at an earlier keyframe (long
     // GOP) or a refused range seek then dropped
@@ -2383,12 +2565,7 @@ static int PBVRDepthForOSType(OSType type) {
     // stayed false for ~startAt seconds and the
     // switch timed out. Vend the landing frame;
     // catch-up dropping applies from frame two.
-    if (playing && _hasVideoOutput && lag > 0.6) {
-        if (!_catchupSkip && _vctx) {
-            _catchupSkip = YES;
-            _vctx->skip_frame = AVDISCARD_NONREF;
-            NSLog(@"[PBVR] catchup skip_nonref on lag=%.2fs", lag);
-        }
+    if (playing && _hasVideoOutput && lag > 0.35) {
         [_lock lock];
         long long queuedLate = (long long)_frames.count;
         double currentPTS = _currentFrame
@@ -2399,7 +2576,7 @@ static int PBVRDepthForOSType(OSType type) {
                 shouldDropLateFrameWithLag:lag
                                queuedCount:queuedLate
                                 currentPTS:currentPTS
-                                     clock:[self currentTime]
+                                     clock:clock
                                 hasCurrent:hasCurrent]) {
             CVPixelBufferRelease(buffer);
             atomic_fetch_add(&_framesDropped, 1);
@@ -2407,15 +2584,11 @@ static int PBVRDepthForOSType(OSType type) {
             if (now - _lastLagLogAt > 2) {
                 _lastLagLogAt = now;
                 NSLog(@"[PBVR] lag drop pts=%.2f clock=%.2f lag=%.2fs dropped=%lld",
-                      pts, [self currentTime], lag,
+                      pts, clock, lag,
                       atomic_load(&_framesDropped));
             }
             return;
         }
-    } else if (_catchupSkip && lag < 0.25 && _vctx) {
-        _catchupSkip = NO;
-        _vctx->skip_frame = AVDISCARD_NONE;
-        NSLog(@"[PBVR] catchup skip_nonref off lag=%.2fs", lag);
     }
     // Presentation thinning BEFORE downscale/enqueue:
     // a 59.94fps source on the 30fps tier keeps every
@@ -2762,12 +2935,18 @@ static int PBVRDepthForOSType(OSType type) {
         // late, gate released on demuxAhead), anchor
         // against the rendered position or the clock
         // stays offset by that silence forever.
-        long long timeline = MAX(scheduled
-                                     + _pcmPendingFrames,
-                                 [self nodeSampleTime]);
+        // Scheduled/pending are 48k PCM frames; the
+        // rendered position is seconds at the player
+        // time's own rate — compare in seconds, not
+        // raw sample counts.
+        double timelineSeconds = MAX(
+            (double)(scheduled + _pcmPendingFrames)
+                / 48000.0,
+            [self nodeRenderedSeconds]);
         _clockBasePTS = [PBVRFFmpegPlayer
             audioClockBaseForFramePTS:framePTS
-                      scheduledFrames:timeline];
+                      scheduledFrames:(long long)llround(
+                          timelineSeconds * 48000.0)];
         _audioAnchorPending = NO;
         NSLog(@"[PBVR] audio clock anchored pts=%.2f "
               @"base=%.2f", framePTS, _clockBasePTS);
@@ -2870,18 +3049,33 @@ static int PBVRDepthForOSType(OSType type) {
 
 - (CVPixelBufferRef)nextPanoramaFrame {
     double clock = [self currentTime];
+    // Show the frame whose PTS is due within half a
+    // display interval: the old fixed +40ms showed
+    // frames up to 2.4 intervals early at the 60
+    // tier (video ahead of audio by up to 40ms on
+    // top of every other offset). Half-interval is
+    // the standard nearest-frame choice; frames
+    // further ahead wait in the queue for their PTS.
+    double tolerance = 0.5 /
+        MAX(10.0, (double)atomic_load(&_presentFPS));
     [_lock lock];
     // Advance to the latest frame due at the audio clock;
     // drop everything older (late frames are worse than
     // skipped frames for panorama smoothness).
     // Latest due frame wins; intermediate due frames
-    // are dropped, never played out late (slow-mo).
+    // are dropped, never played out late (slow-mo),
+    // and counted — uncounted, the diag log read
+    // dropped少 while frames were being skipped here.
+    long long dueCount = 0;
     while (_frames.count &&
-           _frames.firstObject.pts <= clock + 0.04) {
+           _frames.firstObject.pts <= clock + tolerance) {
+        dueCount++;
         _currentFrame = _frames.firstObject;
         _currentFrameSeq = _currentFrame.seq;
         [_frames removeObjectAtIndex:0];
     }
+    if (dueCount > 1)
+        atomic_fetch_add(&_framesDropped, dueCount - 1);
     if (!_currentFrame && _frames.count) {
         // Nothing due yet (start/seek): show the first frame
         // rather than a transparent layer.

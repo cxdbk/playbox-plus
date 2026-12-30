@@ -3347,6 +3347,8 @@ private struct PanoramaView: UIViewRepresentable {
                 AppLog.log(
                     "VR panorama quality=\(quality.label) tier=\(tier) "
                     + "sourceFPS=\(sourceFPS) "
+                    + "sourceWidth="
+                    + "\((backend as? VRBackend)?.videoInfo?.width ?? 0) "
                     + "thermal=\(thermal.rawValue) "
                     + "backend="
                     + "\(backend.map { String(describing: type(of: $0)) } ?? "none")",

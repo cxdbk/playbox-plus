@@ -16,10 +16,13 @@ final class MountedFolderTests: XCTestCase {
                 "UIFileSharingEnabled"] as? Bool, true)
     }
 
-    /// In-place opening also needs the document
-    /// types declared: without video/audio types
-    /// the picker grant had no shape and Files
-    /// never offered the app for videos.
+    /// rPlayer 8.1.0 shape (2026-12-30对照）: one
+    /// broad document type (public.data/item/
+    /// movie/video + folder/audio, no role) and
+    /// no imported declarations redeclaring other
+    /// owners' UTIs — broad public.data covers
+    /// mkv/rmvb/flv/m2ts. Only our torrent type
+    /// stays imported.
     func testDocumentTypesDeclareVideoAudio() {
         let types = Bundle.main.infoDictionary?[
             "CFBundleDocumentTypes"]
@@ -27,10 +30,10 @@ final class MountedFolderTests: XCTestCase {
         let contentTypes = types.flatMap {
             $0["LSItemContentTypes"] as? [String] ?? []
         }
-        for expected in ["public.folder",
+        for expected in ["public.data", "public.item",
+                         "public.folder",
                          "public.movie", "public.video",
-                         "public.audio",
-                         "org.matroska.mkv"] {
+                         "public.audio"] {
             XCTAssertTrue(
                 contentTypes.contains(expected),
                 "missing document type \(expected)")
@@ -41,19 +44,9 @@ final class MountedFolderTests: XCTestCase {
         let importedIDs = imported.compactMap {
             $0["UTTypeIdentifier"] as? String
         }
-        XCTAssertTrue(
-            importedIDs.contains("org.matroska.mkv"))
-        // System UTIs must not be redeclared as
-        // imported types (LaunchServices poison);
-        // m2ts gets an app-owned identifier.
-        XCTAssertFalse(
-            importedIDs.contains("public.avi"))
-        XCTAssertFalse(importedIDs.contains(
-            "public.mpeg-2-transport-stream"))
-        XCTAssertTrue(importedIDs.contains(
-            "com.blmay.playboxplus.m2ts"))
-        XCTAssertTrue(contentTypes.contains(
-            "com.blmay.playboxplus.m2ts"))
+        XCTAssertEqual(
+            importedIDs,
+            ["com.blmay.playboxplus.torrent"])
     }
 
     @MainActor

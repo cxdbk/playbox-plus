@@ -163,6 +163,22 @@ NS_ASSUME_NONNULL_BEGIN
 + (int)seekLandingActionForPTS:(double)pts
                         target:(double)target
                        retries:(int)retries;
+/// Late-frame verdict: drop a frame >1.2s behind the
+/// clock only when something fresher is already queued
+/// or on screen. Dropping unconditionally death-spirals
+/// when decode throughput is below realtime (8K59.94
+/// decoding at ~30/s): every frame arrives >1.2s late,
+/// every frame is dropped, the presented sequence
+/// freezes (present = 0.5s heartbeat = 2fps, dropped in
+/// the thousands, decoded ~30/s, progress bar moving —
+/// 1.8.214 device log). Keeping the newest late frame
+/// when the queue is empty and the current frame is
+/// staler still advances the picture at decode rate.
++ (BOOL)shouldDropLateFrameWithLag:(double)lag
+                       queuedCount:(long long)queuedCount
+                        currentPTS:(double)currentPTS
+                             clock:(double)clock
+                        hasCurrent:(BOOL)hasCurrent;
 /// Presentation thinning: drop a decoded frame that lands
 /// well inside the previous kept frame's display interval.
 + (BOOL)shouldDropFrameWithPTS:(double)pts

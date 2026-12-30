@@ -175,10 +175,10 @@ struct PlayerView: View {
     private var vrQuality: VRQuality {
         VRQuality(rawValue: vrQualityRaw) ?? .balanced
     }
-    @State private var vrYaw: Double = 0
-    @State private var vrPitch: Double = 0
-    /// Vertical field of view in degrees (pinch to change).
-    @State private var vrFOV: Double = VRMath.defaultFOV
+    /// Viewpoint box (see VRViewpoint): held in
+    /// @State only for identity; mutating its
+    /// fields does not re-render the player.
+    @State private var vrViewpoint = VRViewpoint()
     /// Panorama texture state: the layer stays transparent
     /// (original picture visible) until the first real frame
     /// lands, and again if frame capture fails, instead
@@ -290,8 +290,7 @@ struct PlayerView: View {
                         backend: backend,
                         layout: vrLayout,
                         quality: vrQuality,
-                        yaw: vrYaw, pitch: vrPitch,
-                        fovDegrees: vrFOV,
+                        viewpoint: vrViewpoint,
                         videoSize: controller.videoInfo?.size,
                         aspect: controller.aspect,
                         isPlaying: controller.isPlaying,
@@ -890,14 +889,14 @@ struct PlayerView: View {
                 if vrEnabled {
                     // VR panorama: pinch changes FOV.
                     if vrPinchAnchorFOV == nil {
-                        vrPinchAnchorFOV = vrFOV
+                        vrPinchAnchorFOV = vrViewpoint.fovDegrees
                         dragAnchor = nil
                         scrubPreview = nil
                         vrSuppressDrag = true
                     }
                     if let anchorFOV = vrPinchAnchorFOV {
                         // Pinch out = zoom in = narrower FOV.
-                        vrFOV = VRMath.clampedFOV(
+                        vrViewpoint.fovDegrees = VRMath.clampedFOV(
                             anchorFOV / Double(scale))
                     }
                     if ended { vrPinchAnchorFOV = nil }
@@ -1055,7 +1054,8 @@ struct PlayerView: View {
                 startBrightness: UIScreen.main.brightness,
                 startVolume: AVAudioSession.sharedInstance().outputVolume,
                 startTime: controller.currentTime,
-                startVRYaw: vrYaw, startVRPitch: vrPitch)
+                startVRYaw: vrViewpoint.yaw,
+                startVRPitch: vrViewpoint.pitch)
         }
         guard let anchor = dragAnchor else { return }
         let height = max(viewSize.height, 1)
@@ -1070,9 +1070,9 @@ struct PlayerView: View {
                 pitch: anchor.startVRPitch,
                 dx: dx, dy: dy,
                 viewHeight: viewSize.height,
-                fovDegrees: vrFOV)
-            vrYaw = look.yaw
-            vrPitch = look.pitch
+                fovDegrees: vrViewpoint.fovDegrees)
+            vrViewpoint.yaw = look.yaw
+            vrViewpoint.pitch = look.pitch
         case .scrub:
             let width = max(viewSize.width, 1)
             let delta = Double(dx / width) * 120
@@ -2300,9 +2300,7 @@ struct PlayerView: View {
     }
 
     private func resetVRViewpoint() {
-        vrYaw = 0
-        vrPitch = 0
-        vrFOV = VRMath.defaultFOV
+        vrViewpoint.reset()
     }
 
     private func toggleVR() {
@@ -2594,6 +2592,28 @@ enum ZoomMath {
     }
 }
 
+/// VR viewpoint in a plain reference box, NOT
+/// SwiftUI @State: yaw/pitch/fov change at touch
+/// rate while dragging, and as @State every pan
+/// event re-evaluated the whole PlayerView body
+/// (bars, materials, danmaku/subtitle overlays,
+/// updateUIView) on the main thread the MTKView
+/// draw also runs on — 滑动卡住 while the 0.5s
+/// progress poll still moved. The coordinator
+/// reads the box in draw(); mutations here never
+/// invalidate SwiftUI. Main-thread only (gesture
+/// handlers + draw), like the state it replaces.
+final class VRViewpoint {
+    var yaw: Double = 0
+    var pitch: Double = 0
+    var fovDegrees: Double = VRMath.defaultFOV
+    func reset() {
+        yaw = 0
+        pitch = 0
+        fovDegrees = VRMath.defaultFOV
+    }
+}
+
 enum VRMath {
     static let defaultFOV: Double = 90
     static let minFOV: Double = 30
@@ -2859,9 +2879,9 @@ private struct PanoramaView: UIViewRepresentable {
     let backend: PlayerBackend
     var layout: VRLayout
     var quality: VRQuality = .balanced
-    var yaw: Double
-    var pitch: Double
-    var fovDegrees: Double
+    /// Live viewpoint box, read in draw() (see
+    /// VRViewpoint for why this is not @State).
+    var viewpoint: VRViewpoint
     var videoSize: CGSize?
     var aspect: PlayerAspect
     var isPlaying: Bool
@@ -2900,6 +2920,18 @@ private struct PanoramaView: UIViewRepresentable {
         // CADisplayLink with a full drawable queue).
         (view.layer as? CAMetalLayer)?
             .maximumDrawableCount = 3
+        // Never block the main thread waiting for a
+        // drawable: when the GPU falls behind (8K
+        // texture + full-screen atan2/asin pass),
+        // currentDrawable otherwise stalls draw AND
+        // touch handling — the picture froze while
+        // dragging （滑动卡住） and only the 0.5s
+        // progress poll moved. With the timeout,
+        // currentDrawable vends nil and this draw
+        // is skipped; the next display-link tick
+        // retries with the newest frame/viewpoint.
+        (view.layer as? CAMetalLayer)?
+            .allowsNextDrawableTimeout = true
         view.enableSetNeedsDisplay = false
         view.isPaused = false
         // Drawable size is managed explicitly (capped,
@@ -2962,6 +2994,7 @@ private struct PanoramaView: UIViewRepresentable {
         /// same-buffer re-vends undercounted it — a
         /// 60fps tier could log "present 19-25fps".
         private var diagPresents = 0
+        private var diagDrawableNil = 0
         private var diagSince: TimeInterval = 0
         private var diagSeqStart: Int64 = 0
         /// Last acquired frame's actual format/size,
@@ -3058,9 +3091,7 @@ private struct PanoramaView: UIViewRepresentable {
         private var layout: VRLayout = .full
         private var quality: VRQuality = .balanced
         private var appliedQuality: VRQuality?
-        private var yaw: Double = 0
-        private var pitch: Double = 0
-        private var fovDegrees: Double = VRMath.defaultFOV
+        private var viewpoint = VRViewpoint()
         private var videoSize: CGSize?
         private var aspect: PlayerAspect = .fit
         private var isPlaying = false
@@ -3139,9 +3170,7 @@ private struct PanoramaView: UIViewRepresentable {
             }
             layout = parent.layout
             quality = parent.quality
-            yaw = parent.yaw
-            pitch = parent.pitch
-            fovDegrees = parent.fovDegrees
+            viewpoint = parent.viewpoint
             videoSize = parent.videoSize
             aspect = parent.aspect
             isPlaying = parent.isPlaying
@@ -3315,6 +3344,9 @@ private struct PanoramaView: UIViewRepresentable {
             // present covers the system discarding layer
             // contents (background/foreground) while
             // nothing else changes.
+            let yaw = viewpoint.yaw
+            let pitch = viewpoint.pitch
+            let fovDegrees = viewpoint.fovDegrees
             let key = PresentKey(
                 bufferID: textureBufferID,
                 frameSequence: frameSequence, yaw: yaw,
@@ -3330,7 +3362,15 @@ private struct PanoramaView: UIViewRepresentable {
             }
             guard let drawable = view.currentDrawable,
                   let pass = view.currentRenderPassDescriptor
-            else { return }
+            else {
+                // GPU behind: skip, do not block
+                // (allowsNextDrawableTimeout). Counted
+                // in the present diag so a device log
+                // separates GPU-bound present from
+                // decode-bound sequence freeze.
+                diagDrawableNil += 1
+                return
+            }
             lastPresentedKey = key
             lastPresentAt = now
             guard let commandBuffer = queue.makeCommandBuffer(),
@@ -3356,12 +3396,20 @@ private struct PanoramaView: UIViewRepresentable {
                 let cy = Float(cos(yaw))
                 let sy = Float(sin(yaw))
                 let cc = colorConversion
+                // Anisotropic sampling of an 8K texture
+                // is a real GPU cost beside the decode;
+                // balanced drops it for huge frames
+                // (frame rate over oblique sharpness),
+                // 原画 keeps it.
+                let anisotropy = quality.anisotropy
+                    && (quality == .original
+                        || lastFrameWidth < 6144)
                 var uniforms = Uniforms(
                     params: SIMD4<Float>(
                         Float(tanHalf), Float(aspectRatio),
                         isNV12 ? 1 : 0,
                         Float((cc?.transfer ?? 0) * 2
-                              + (quality.anisotropy ? 1 : 0))),
+                              + (anisotropy ? 1 : 0))),
                     colorR: cc?.rowR ?? SIMD4<Float>(1, 0, 0, 0),
                     colorG: cc?.rowG ?? SIMD4<Float>(1, 0, 0, 0),
                     colorB: cc?.rowB ?? SIMD4<Float>(1, 0, 0, 0),
@@ -3418,6 +3466,7 @@ private struct PanoramaView: UIViewRepresentable {
                 diagSince = now
                 diagSeqStart = frameSequence
                 diagPresents = 0
+                diagDrawableNil = 0
                 logPresentDiag(fps: nil, now: now)
                 return
             }
@@ -3426,6 +3475,7 @@ private struct PanoramaView: UIViewRepresentable {
                 / (now - diagSince)
             logPresentDiag(fps: fps, now: now)
             diagPresents = 0
+            diagDrawableNil = 0
             diagSince = now
             diagSeqStart = frameSequence
         }
@@ -3448,6 +3498,7 @@ private struct PanoramaView: UIViewRepresentable {
             diag += "tier=\(currentTier) "
             diag += "sourceFPS=\(currentSourceFPS) "
             diag += "seqDelta=\(frameSequence - diagSeqStart) "
+            diag += "drawNil=\(diagDrawableNil) "
             if let fps {
                 diag += "present \(Int(fps.rounded()))fps"
             } else {

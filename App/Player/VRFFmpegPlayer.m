@@ -415,6 +415,22 @@ static const NSUInteger kPBVRQueueCap = 2;
     return width > 2048 ? 2048 : 0;
 }
 
++ (BOOL)shouldDropLateFrameWithLag:(double)lag
+                       queuedCount:(long long)queuedCount
+                        currentPTS:(double)currentPTS
+                             clock:(double)clock
+                        hasCurrent:(BOOL)hasCurrent {
+    if (lag <= 1.2) return NO;
+    // A fresher frame is already waiting: this one
+    // can never be shown in order, drop it.
+    if (queuedCount > 0) return YES;
+    // Nothing queued and nothing (or only something
+    // staler) on screen: keep it, or the picture
+    // freezes while decode runs below realtime.
+    if (!hasCurrent) return NO;
+    return currentPTS >= clock - 1.2;
+}
+
 + (BOOL)shouldDropFrameWithPTS:(double)pts
                  lastKeptPTS:(double)lastKeptPTS
                   presentFPS:(double)presentFPS
@@ -1778,7 +1794,18 @@ static int PBVRDepthForOSType(OSType type) {
             _vctx->skip_frame = AVDISCARD_NONREF;
             NSLog(@"[PBVR] catchup skip_nonref on lag=%.2fs", lag);
         }
-        if (lag > 1.2) {
+        [_lock lock];
+        long long queuedLate = (long long)_frames.count;
+        double currentPTS = _currentFrame
+            ? _currentFrame.pts : -1;
+        BOOL hasCurrent = _currentFrame != nil;
+        [_lock unlock];
+        if ([PBVRFFmpegPlayer
+                shouldDropLateFrameWithLag:lag
+                               queuedCount:queuedLate
+                                currentPTS:currentPTS
+                                     clock:[self currentTime]
+                                hasCurrent:hasCurrent]) {
             CVPixelBufferRelease(buffer);
             atomic_fetch_add(&_framesDropped, 1);
             double now = [NSDate timeIntervalSinceReferenceDate];

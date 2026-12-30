@@ -113,21 +113,20 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(VideoSourceStore.presets
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["黄果", "采集源2", "JaponX",
+            ["黄果", "采集源2", "Jable", "JaponX",
              "LTX", "JavDB"])
         // Dead slots deleted v1.8.67; Perverzija removed
         // 2026-12-28. 2026-12-29 full-chain audit:
         // SupJav play URL unreachable, ONE/TXVlog
         // no-token dead — presets removed (clients
-        // kept for user-added). Jable challenge
-        // wall: removed in that audit, briefly
-        // restored v1.8.183, removed again
-        // 2026-12-30 (看不了的源清掉又回来） — it
-        // must not come back as a preset.
+        // kept for user-added). Jable: removed in
+        // that audit, then explicitly added back by
+        // the user 2026-12-30 with playback-speed
+        // work (host race + stream cache + prefetch).
         XCTAssertFalse(VideoSourceStore.presets.contains {
             ["采集源1", "采集源3", "GetAV", "INSAV",
              "MRDS", "HDDJ", "Perverzija",
-             "SupJav", "ONE", "TXVlog", "Jable"]
+             "SupJav", "ONE", "TXVlog"]
                 .contains($0.name)
         })
         XCTAssertEqual(VideoSourceStore.mockCategories
@@ -252,22 +251,55 @@ final class ReverseSourceTests: XCTestCase {
             base: URL(string: "https://jable.tv")!)
         XCTAssertEqual(stream?.absoluteString,
                        "https://cdn.example/v.m3u8")
+        // Speed work: working host races first, and
+        // the resolved-stream cache honors its TTL.
+        let raced = JableClient.candidateBases(
+            source: source,
+            workingHost: "www.jable.tv")
+            .compactMap(\.host)
+        XCTAssertEqual(raced,
+                       ["www.jable.tv", "jable.tv"])
+        let page = "https://jable.tv/videos/demo-1/"
+        let now = Date()
+        JableClient.storeStream(
+            URL(string: "https://cdn.example/v.m3u8")!,
+            page: page, now: now)
+        XCTAssertEqual(
+            JableClient.cachedStream(
+                page: page, now: now)?.absoluteString,
+            "https://cdn.example/v.m3u8")
+        XCTAssertNil(JableClient.cachedStream(
+            page: page,
+            now: now.addingTimeInterval(
+                JableClient.streamCacheTTL + 1)))
     }
 
     func testJaponXEmbeddedParseAndPOVDefault() throws {
-        // 主观视角 first = default landing category.
+        // Free-only (2026-12-30): 主观视角·免费 is
+        // its own first/default category, then
+        // 免费观看； no VIP-heavy sections remain.
         XCTAssertEqual(JaponXClient.headCategories
-            .first?.name, "主观视角")
+            .map(\.name),
+            ["主观视角·免费", "免费观看"])
         XCTAssertEqual(JaponXClient.headCategories
-            .first?.id, "tag:285")
+            .first?.id, "free-pov")
         XCTAssertEqual(
             JaponXClient.listQuery(
-                categoryID: "tag:285", page: 2),
+                categoryID: "free-pov", page: 2),
             "tag=285&page=2")
         XCTAssertEqual(
             JaponXClient.listQuery(
                 categoryID: "section:free", page: 1),
             "section=free")
+        // VIP markers in any shape drop the item.
+        XCTAssertTrue(JaponXClient.isFree(
+            item: ["vip": false]))
+        XCTAssertFalse(JaponXClient.isFree(
+            item: ["vip": true]))
+        XCTAssertFalse(JaponXClient.isFree(
+            item: ["is_vip": 1]))
+        XCTAssertFalse(JaponXClient.isFree(
+            item: ["vip": "vip"]))
         let source = VideoSource(
             name: "JaponX",
             apiBase: "https://japonx.net",
@@ -304,6 +336,15 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(
             video.lines[0].episodes[0].url,
             "japonx://abc123?type=1")
+        // Free-only filter drops the VIP fixture
+        // item, keeps a free twin, dedupes by id.
+        let freeItem: [String: Any] = [
+            "id": "free1", "number": "DSOD-150",
+            "title": "免费演示", "vip": false]
+        let filtered = JaponXClient.freeVideos(
+            items: [items[0], freeItem, freeItem],
+            source: source)
+        XCTAssertEqual(filtered.map(\.vodID), ["free1"])
         XCTAssertEqual(
             JaponXClient.code(fromTitle: video.title),
             "DSOD-149")

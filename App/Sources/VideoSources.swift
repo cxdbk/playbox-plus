@@ -349,7 +349,7 @@ final class VideoSourceStore: ObservableObject {
                   && ["采集源1", "采集源3", "GetAV",
                       "INSAV", "MRDS", "HDDJ",
                       "Perverzija", "SupJav",
-                      "ONE", "TXVlog", "Jable"]
+                      "ONE", "TXVlog"]
                       .contains(source.name))
                     && source.kind != "hongguo"
                     && source.name != "红果短剧"
@@ -396,12 +396,32 @@ final class VideoSourceStore: ObservableObject {
                     }
                 }
             }
-            // Jable: removed as a preset again
-            // 2026-12-30 (challenge wall, 看不了）;
-            // the v1.8.183 restore seed is gone and
-            // the purge above drops existing preset
-            // copies. JableClient stays for a
-            // user-added copy.
+            // Jable: user asked to add it back as a
+            // preset 2026-12-30 with faster playback
+            // (parallel host race + stream cache +
+            // detail prefetch in JableClient). Seed
+            // once into existing installs; this
+            // explicit re-add clears any old
+            // tombstone, but the flag + tombstone
+            // sweep below keep a later user deletion
+            // deleted.
+            if !UserDefaults.standard.bool(
+                forKey: "pb-jable-v2") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-jable-v2")
+                if !seeded.contains(where: {
+                    $0.kind == "jable" }),
+                   let preset = Self.presets.first(
+                       where: { $0.kind == "jable" }) {
+                    Self.clearTombstones(for: [preset])
+                    if let idx = seeded.firstIndex(
+                        where: { $0.kind == "japonx" }) {
+                        seeded.insert(preset, at: idx)
+                    } else {
+                        seeded.append(preset)
+                    }
+                }
+            }
             // JaponX seed (user-requested 2026-12-29):
             // insert ahead of LTX so existing installs
             // match the fresh-install preset order.
@@ -447,12 +467,16 @@ final class VideoSourceStore: ObservableObject {
             // Final tombstone sweep: no seed block
             // above (or added later with a fresh flag)
             // may resurrect a user-deleted source.
+            // Re-read keys: the Jable explicit re-add
+            // seed above clears its own tombstone.
+            let finalDeletedKeys =
+                Self.deletedSourceKeys()
             seeded.removeAll { source in
                 Self.isTombstoned(
                     name: source.name,
                     apiBase: source.apiBase,
                     kind: source.kind,
-                    deletedKeys: deletedKeys)
+                    deletedKeys: finalDeletedKeys)
             }
             _sources = Published(initialValue: seeded)
             // Persist migrations/seeds immediately:
@@ -494,12 +518,19 @@ final class VideoSourceStore: ObservableObject {
             name: "采集源2",
             apiBase: "https://360zy.com/api.php/provide/vod/",
             enabled: true, preset: true),
-        // Jable: NOT a preset (2026-12-29 audit
-        // challenge wall; briefly restored v1.8.183,
-        // removed again 2026-12-30 — 看不了的源清掉
-        // 又回来）. JableClient stays for user-added
-        // copies; the init purge drops preset copies
-        // and tombstones keep deleted ones deleted.
+        // Jable: back as a preset at the user's
+        // request 2026-12-30, with playback-speed
+        // work in JableClient (parallel apex/www
+        // race, working-host memory, resolved-stream
+        // cache, detail-page prefetch). Challenge
+        // wall still surfaces honestly with the
+        // 过验证/换节点 guidance.
+        VideoSource(
+            name: "Jable",
+            apiBase: "https://jable.tv",
+            enabled: true, preset: true, kind: "jable",
+            note: "在线播放；被拦截时到源管理过验证"
+                + "或换节点"),
         // JaponX (user-requested 2026-12-29, live-
         // checked same day): embedded-JSON catalog,
         // 主观视角 (tag 285) is the default category;
@@ -509,8 +540,8 @@ final class VideoSourceStore: ObservableObject {
             name: "JaponX",
             apiBase: "https://japonx.net",
             enabled: true, preset: true, kind: "japonx",
-            note: "默认主观视角；免费片可直接播，"
-                + "VIP 片需登录"),
+            note: "只显示免费片；主观视角·免费置顶，"
+                + "免费片可直接播"),
         // ONE: cloud-issued token (v1.8.43 deep-dive).
         // Original strings confirm a gate host pool with
         // /box/api/splash + /v1/one/token; gate requires
@@ -565,9 +596,9 @@ final class VideoSourceStore: ObservableObject {
             name: "JavDB",
             apiBase: "https://javdb.com",
             enabled: true, preset: true, kind: "javdb",
-            note: "磁链源，先到源管理过验证/登录一次；"
-                + "版权地区禁止时换节点，或在源管理填"
-                + "JavDB 自定义域名"),
+            note: "磁链源，详情点播放取链（JavDB+"
+                + "备用源）；版权地区禁止时换节点，"
+                + "或在源管理填 JavDB 自定义域名"),
     ]
 
     private func persist() {
@@ -1348,7 +1379,8 @@ enum SourceClients {
     /// single requests answered 200.
     static func fetchText(_ url: URL,
                           referer: String? = nil,
-                          attempts: Int = 4)
+                          attempts: Int = 4,
+                          timeout: TimeInterval = 15)
         async throws -> String {
         let maxAttempts = max(1, attempts)
         var lastError: Error?
@@ -1358,7 +1390,7 @@ enum SourceClients {
                     nanoseconds: UInt64(attempt) * 800_000_000)
             }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 15
+            req.timeoutInterval = timeout
             req.setValue(
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1",
                 forHTTPHeaderField: "User-Agent")
@@ -1947,15 +1979,43 @@ enum JableClient {
                        name: "全新上市"),
     ]
 
-    /// Hosts tried in order: the configured address
-    /// first (user may fill a working mirror in 源管理
-    /// by editing the source), then www/apex variants.
-    /// 403s come in bursts per host, so rotation plus
-    /// fetchText retry + saved verification cookies
-    /// clears most of them.
+    /// Hosts raced in parallel: last working host
+    /// first, then the configured address (user may
+    /// fill a working mirror in 源管理）, then
+    /// www/apex variants. Playback-speed work
+    /// 2026-12-30: the old path tried hosts
+    /// sequentially, each with fetchText's 4
+    /// attempts + backoff, so one blocked host cost
+    /// ~30s before the working one was even tried.
+    /// Now both hosts race single-attempt with an
+    /// 8s timeout, first valid page wins and the
+    /// loser is cancelled; one short second wave
+    /// covers 403 bursts.
+    private static let workingHostKey =
+        "pb-jable-working-host"
+    static var workingHost: String? {
+        get {
+            UserDefaults.standard.string(
+                forKey: workingHostKey)
+        }
+        set {
+            if let newValue, !newValue.isEmpty {
+                UserDefaults.standard.set(
+                    newValue, forKey: workingHostKey)
+            } else {
+                UserDefaults.standard.removeObject(
+                    forKey: workingHostKey)
+            }
+        }
+    }
+
     static func candidateBases(
-        source: VideoSource) -> [URL] {
+        source: VideoSource,
+        workingHost: String? = nil) -> [URL] {
         var hosts: [String] = []
+        if let workingHost, !workingHost.isEmpty {
+            hosts.append(workingHost)
+        }
         if let host = SourceClients
             .baseURL(source.apiBase)?.host {
             hosts.append(host)
@@ -1973,43 +2033,193 @@ enum JableClient {
         }
     }
 
+    /// One parallel wave over `bases`; first page
+    /// passing `accept` wins, losers cancelled.
+    private static func raceFetch(
+        bases: [URL], path: String,
+        accept: @escaping @Sendable (String) -> Bool)
+        async -> (html: String, base: URL)? {
+        await withTaskGroup(
+            of: (String, URL)?.self
+        ) { group in
+            for base in bases {
+                group.addTask {
+                    guard let url = URL(
+                        string: base.absoluteString
+                            + path),
+                          let html = try? await
+                              SourceClients.fetchText(
+                                  url,
+                                  referer: base
+                                      .absoluteString
+                                      + "/",
+                                  attempts: 1,
+                                  timeout: 8),
+                          accept(html)
+                    else { return nil }
+                    return (html, base)
+                }
+            }
+            while let result = await group.next() {
+                if let result {
+                    group.cancelAll()
+                    return (result.0, result.1)
+                }
+            }
+            return nil
+        }
+    }
+
     static func fetchPage(
         source: VideoSource, path: String)
         async throws -> (html: String, base: URL) {
-        var lastError: Error?
-        for base in candidateBases(source: source) {
-            guard let url = URL(
-                string: base.absoluteString + path)
-            else { continue }
-            do {
-                let html = try await SourceClients
-                    .fetchText(
-                        url,
-                        referer: base.absoluteString + "/")
-                // A lander/challenge shell is not a
-                // listing; rotate instead of parsing
-                // it as empty.
-                if html.contains("video-img-box")
-                    || html.contains("/videos/") {
-                    return (html, base)
-                }
-                lastError = NSError(
-                    domain: "Jable", code: 403,
-                    userInfo: [NSLocalizedDescriptionKey:
-                                  "HTTP 403"])
-            } catch {
-                lastError = error
-            }
+        let bases = candidateBases(
+            source: source, workingHost: workingHost)
+        // A lander/challenge shell is not a listing.
+        let accept: @Sendable (String) -> Bool = {
+            $0.contains("video-img-box")
+                || $0.contains("/videos/")
+        }
+        if let hit = await raceFetch(
+            bases: bases, path: path, accept: accept) {
+            workingHost = hit.base.host
+            return hit
+        }
+        // 403s come in bursts: one short second wave
+        // after a breath, still parallel.
+        try? await Task.sleep(
+            nanoseconds: 600_000_000)
+        if let hit = await raceFetch(
+            bases: bases, path: path, accept: accept) {
+            workingHost = hit.base.host
+            return hit
         }
         throw NSError(
             domain: "Jable", code: 403,
             userInfo: [NSLocalizedDescriptionKey:
-                "Jable 被拦截（403，已重试并轮换域名"
+                "Jable 被拦截（403，双域名并行重试"
                 + "仍失败）：请到源管理对 Jable 点"
                 + "「过验证」保存 cookie 后重试，"
-                + "或换一个节点再试。原始错误："
-                + (lastError?.localizedDescription
-                   ?? "未知")])
+                + "或换一个节点再试。"])
+    }
+
+    // MARK: Playback resolve (cached + raced)
+
+    /// Resolved-stream cache: detail-page prefetch
+    /// warms it, so tapping 播放 starts the player
+    /// immediately instead of re-fetching the
+    /// detail page. Signed CDN URLs expire, hence
+    /// the short TTL.
+    private static let streamCacheLock = NSLock()
+    private static var streamCache:
+        [String: (url: URL, at: Date)] = [:]
+    static let streamCacheTTL: TimeInterval = 600
+
+    static func cachedStream(
+        page: String, now: Date = Date()) -> URL? {
+        streamCacheLock.lock()
+        defer { streamCacheLock.unlock() }
+        guard let hit = streamCache[page],
+              now.timeIntervalSince(hit.at)
+                  < streamCacheTTL
+        else { return nil }
+        return hit.url
+    }
+
+    static func storeStream(
+        _ url: URL, page: String,
+        now: Date = Date()) {
+        streamCacheLock.lock()
+        defer { streamCacheLock.unlock() }
+        if streamCache.count > 64 {
+            streamCache.removeAll()
+        }
+        streamCache[page] = (url, now)
+    }
+
+    /// Detail page -> HLS stream, racing apex/www
+    /// variants of the page host in parallel
+    /// (single attempt, 8s) and caching the winner.
+    /// Falls back to the generic HTML resolver
+    /// (player-iframe patterns) when the race finds
+    /// no hlsUrl.
+    static func resolveStream(
+        page: String) async throws -> URL {
+        if let cached = cachedStream(page: page) {
+            return cached
+        }
+        guard let pageURL = URL(string: page),
+              let host = pageURL.host
+        else {
+            throw NSError(
+                domain: "Jable", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                               "Jable 详情地址无效"])
+        }
+        var hosts = [host,
+                     host.hasPrefix("www.")
+                         ? String(host.dropFirst(4))
+                         : "www." + host]
+        if let workingHost,
+           !hosts.contains(workingHost) {
+            hosts.insert(workingHost, at: 0)
+        }
+        let path = pageURL.path.isEmpty
+            ? "/" : pageURL.path
+        let bases = hosts.compactMap {
+            URL(string: "https://\($0)")
+        }
+        let raced = await withTaskGroup(
+            of: (URL, String)?.self
+        ) { group in
+            for base in bases {
+                group.addTask {
+                    guard let url = URL(
+                        string: base.absoluteString
+                            + path),
+                          let html = try? await
+                              SourceClients.fetchText(
+                                  url,
+                                  referer: base
+                                      .absoluteString
+                                      + "/",
+                                  attempts: 1,
+                                  timeout: 8),
+                          let stream = HTMLSourceClient
+                              .extractStream(
+                                  html: html, base: url)
+                    else { return nil }
+                    return (stream, base.host ?? host)
+                }
+            }
+            while let result = await group.next() {
+                if let result {
+                    group.cancelAll()
+                    return result
+                }
+            }
+            return nil
+        }
+        if let raced {
+            workingHost = raced.1
+            storeStream(raced.0, page: page)
+            return raced.0
+        }
+        let stream = try await HTMLSourceClient
+            .resolveStream(page: page)
+        storeStream(stream, page: page)
+        return stream
+    }
+
+    /// Warm the stream cache from the detail page
+    /// (fire-and-forget; failure stays silent, the
+    /// play tap resolves again and reports).
+    static func prefetchStream(page: String) {
+        guard cachedStream(page: page) == nil
+        else { return }
+        Task.detached(priority: .utility) {
+            _ = try? await resolveStream(page: page)
+        }
     }
 
     static func list(source: VideoSource,

@@ -118,31 +118,33 @@ enum FolderPickerPresenter {
         // Folder and file pickers stay separate
         // entries with separate type lists: mixing
         // .folder with file types made the nav-bar
-        // 打开 unreliable. File pick also names the
-        // container types iOS has no system UTType
-        // for (declared as imported types in
-        // Info.plist) so mkv/rmvb/flv are selectable.
-        // Explicit identifiers only — never
-        // UTType(filenameExtension:), which mints a
-        // dyn.* dynamic type for any extension with
-        // no declared type (m2ts, before its imported
-        // declaration) and can poison the pick.
-        // UTType(_:) returns nil for an identifier
-        // with no active declaration, so a missing
-        // Info.plist declaration drops that one type
-        // instead of breaking selection; sanitized()
-        // is the second line of defence.
+        // 打开 unreliable.
+        // rPlayer 8.1.0对照 (2026-12-30, binary
+        // strings + Info.plist): its picker is
+        // initForOpeningContentTypes:asCopy: with
+        // UTTypeFolder/Movie/Video/Data references,
+        // startAccessingSecurityScopedResource +
+        // bookmark — and NO allowsMultipleSelection
+        // or shouldShowFileExtensions selector at
+        // all (defaults). Its Info.plist declares
+        // ONE broad document type (public.data /
+        // public.item / public.movie / public.video
+        // / public.image, no CFBundleTypeRole) and
+        // no UTImportedTypeDeclarations. Ours had
+        // drifted to the opposite shape: multi-
+        // select folder picker, five Viewer-role
+        // document types, and imported declarations
+        // redeclaring other owners' UTIs
+        // (org.matroska.mkv, com.adobe.flash.video,
+        // …) — each a LaunchServices-resolution
+        // suspect for 打开 closing as cancelled.
+        // Align to rPlayer: broad .data makes
+        // mkv/rmvb/flv/m2ts selectable with no
+        // imported declarations; the pick handler
+        // validates the extension before mounting.
         let mediaTypes: [UTType] =
             [.movie, .video, .audiovisualContent,
-             .audio, .avi, .mpeg2TransportStream]
-            + ["org.matroska.mkv",
-               "org.webmproject.webm",
-               "com.adobe.flash.video",
-               "com.microsoft.windows-media-wmv",
-               "com.real.realmedia",
-               "com.blmay.playboxplus.m2ts",
-               "org.xiph.flac"]
-                .compactMap { UTType($0) }
+             .audio, .data]
         let types: [UTType] = DocumentPickerTypes
             .sanitized(
                 folderOnly ? [.folder] : mediaTypes,
@@ -152,23 +154,24 @@ enum FolderPickerPresenter {
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: types,
             asCopy: false)
-        // rPlayer (8.1.0 strings) sets
-        // allowsMultipleSelection on its folder
-        // picker; value unknown, but multi-select
-        // changes the folder interaction (tick +
-        // 打开 vs navigate-in + 打开) and is the
-        // one picker parameter left differing.
-        picker.allowsMultipleSelection = folderOnly
-        if !folderOnly {
-            picker.shouldShowFileExtensions = true
-        }
+        // Single selection, exactly rPlayer's
+        // default (no allowsMultipleSelection
+        // selector in its binary): multi-select
+        // changed the folder interaction to
+        // tick-then-打开, and tapping 打开 with
+        // nothing ticked closes as cancelled —
+        // indistinguishable from a refused grant
+        // in the log. Navigate-in + 打开 is the
+        // single-select folder flow.
+        picker.allowsMultipleSelection = false
         let inPlace = Bundle.main.infoDictionary?[
             "LSSupportsOpeningDocumentsInPlace"]
             as? Bool ?? false
         AppLog.log(
             "folder picker presenting "
             + "folderOnly=\(folderOnly) "
-            + "asCopy=false inPlace=\(inPlace) "
+            + "asCopy=false multi=false "
+            + "inPlace=\(inPlace) "
             + "bundle="
             + (Bundle.main.bundleIdentifier ?? "?")
             + " types="
@@ -520,6 +523,19 @@ struct MountedFoldersSection<Route: Hashable>: View {
                             PBHaptics.warning()
                             toast = .warn(message)
                         case .picked(let url):
+                            // Broad .data picker type
+                            // (rPlayer shape): a
+                            // non-media file must not
+                            // mount its parent folder
+                            // by accident.
+                            guard MountedFolderStore
+                                .mediaExtensions.contains(
+                                    url.pathExtension
+                                        .lowercased())
+                            else {
+                                toast = .warn("选中的不是视频文件，没挂载。请选一个视频，或用「挂载文件夹」选整个文件夹。")
+                                return
+                            }
                             let parent = url
                                 .deletingLastPathComponent()
                             AppLog.log(
@@ -650,7 +666,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.folder],
-            allowsMultipleSelection: true
+            allowsMultipleSelection: false
         ) { result in
             switch result {
             case .success(let urls):

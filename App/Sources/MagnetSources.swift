@@ -1391,6 +1391,389 @@ private extension URL {
     }
 }
 
+// MARK: - 番号磁链备用源 (JavBus / Sukebei)
+
+/// JavDB 取不到磁链时的内置备用取链路径
+/// (2026-12-30): JavDB 详情页磁链区对匿名/地区
+/// 受限节点常只给登录墙，后台匿名代理也拿不到，
+/// 于是按番号走公开索引兜底，顺序：
+/// 1. 现有后台代理 /api/magnet/search（服务器并行
+///    查 JavBus + Sukebei，绕开手机节点拦截）；
+/// 2. App 直连 JavBus（详情页 gid/uc/img →
+///    /ajax/uncledatoolsbyajax.php 磁链表，公开
+///    页面参数，非付费墙）；
+/// 3. App 直连 Sukebei RSS（nyaa:infoHash +
+///    seeders/size，公开 RSS）。
+/// 只按用户点开的单个番号查询，不批量爬取，
+/// 不绕任何付费/登录墙；取不到就如实报错。
+enum CodeMagnetClient {
+    /// "abc123 标题" / "ABC-123" / "FC2-PPV-1234567"
+    /// -> normalized 番号，取不到返回 nil。
+    static func normalizedCode(
+        from text: String) -> String? {
+        let upper = text.uppercased()
+        let patterns = [
+            #"\b(FC2(?:-PPV)?)-?(\d{5,8})\b"#,
+            #"\b([A-Z]{2,10})-(\d{2,5})\b"#,
+            #"\b([A-Z]{3,10})(\d{3,5})\b"#,
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern),
+                let match = regex.firstMatch(
+                    in: upper,
+                    range: NSRange(
+                        location: 0,
+                        length: (upper as NSString)
+                            .length)),
+                match.numberOfRanges > 2
+            else { continue }
+            let ns = upper as NSString
+            let head = ns.substring(
+                with: match.range(at: 1))
+            let digits = ns.substring(
+                with: match.range(at: 2))
+            // 纯年份/分辨率之类的误报挡掉。
+            if head == "FC2" || head == "FC2-PPV" {
+                return "FC2-PPV-\(digits)"
+            }
+            return "\(head)-\(digits)"
+        }
+        return nil
+    }
+
+    static func codeKey(_ code: String) -> String {
+        code.uppercased().filter {
+            $0.isLetter || $0.isNumber
+        }
+    }
+
+    /// Dedupe by btih hash, first (best-ranked)
+    /// copy wins. Fixture-tested.
+    static func dedupe(
+        _ episodes: [Episode]) -> [Episode] {
+        var seen = Set<String>()
+        return episodes.filter { episode in
+            let link = MagnetLinkEpisodes
+                .rawLink(episode.url).lowercased()
+            let key: String
+            if let range = link.range(
+                of: "urn:btih:") {
+                key = "btih:" + String(
+                    link[range.upperBound...].prefix {
+                        $0.isLetter || $0.isNumber
+                    })
+            } else {
+                key = link
+            }
+            return seen.insert(key).inserted
+        }
+    }
+
+    // MARK: Sukebei RSS
+
+    /// RSS item -> magnet episode. Title must carry
+    /// the 番号 (letters+digits, dash-insensitive)
+    /// so a fuzzy search hit never masquerades as
+    /// this title. Sorted 做种 desc. Fixture-tested.
+    static func parseSukebeiRSS(
+        xml: String, code: String) -> [Episode] {
+        let wanted = codeKey(code)
+        var rows: [(seeders: Int, episode: Episode)] = []
+        for chunk in xml.components(
+            separatedBy: "<item>").dropFirst() {
+            let item = chunk.components(
+                separatedBy: "</item>").first ?? chunk
+            let title = rssField("title", in: item)
+            guard codeKey(title).contains(wanted)
+            else { continue }
+            let hash = rssField(
+                "nyaa:infoHash", in: item)
+                .lowercased()
+            guard hash.count == 40,
+                  hash.allSatisfy({ $0.isHexDigit })
+            else { continue }
+            let size = rssField("nyaa:size", in: item)
+            let seeders = Int(rssField(
+                "nyaa:seeders", in: item)) ?? 0
+            let subtitle = title.contains("字幕")
+                || title.contains("中字")
+                || title.uppercased().contains("-C")
+            let label = ["磁链", size,
+                         seeders > 0
+                             ? "做种\(seeders)" : "",
+                         subtitle ? "字幕" : "",
+                         "Sukebei"]
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            let dn = code.addingPercentEncoding(
+                withAllowedCharacters:
+                    .urlQueryAllowed) ?? code
+            let link = "magnet:?xt=urn:btih:\(hash)"
+                + "&dn=\(dn)"
+                + "&tr=udp%3A%2F%2Ftracker.opentrackr"
+                + ".org%3A1337%2Fannounce"
+                + "&tr=udp%3A%2F%2Fopen.stealth.si"
+                + "%3A80%2Fannounce"
+            rows.append((seeders, Episode(
+                name: label, url: link)))
+        }
+        return dedupe(rows.sorted {
+            $0.seeders > $1.seeders
+        }.map(\.episode)).enumerated().map {
+            Episode(name: "\($0.offset + 1). "
+                        + $0.element.name,
+                    url: $0.element.url)
+        }
+    }
+
+    static func rssField(
+        _ tag: String, in item: String) -> String {
+        guard let start = item.range(
+            of: "<\(tag)>"),
+              let end = item.range(
+                of: "</\(tag)>",
+                range: start.upperBound
+                    ..< item.endIndex)
+        else { return "" }
+        var value = String(
+            item[start.upperBound..<end.lowerBound])
+        value = value
+            .replacingOccurrences(
+                of: "<![CDATA[", with: "")
+            .replacingOccurrences(
+                of: "]]>", with: "")
+            .replacingOccurrences(
+                of: "&amp;", with: "&")
+            .replacingOccurrences(
+                of: "&lt;", with: "<")
+            .replacingOccurrences(
+                of: "&gt;", with: ">")
+            .replacingOccurrences(
+                of: "&quot;", with: "\"")
+        return value.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+    }
+
+    // MARK: JavBus
+
+    /// Detail-page script params for the magnet
+    /// table ajax. Fixture-tested.
+    static func javbusParams(html: String)
+        -> (gid: String, uc: String, img: String)? {
+        guard let gid = JavDBClient.firstMatch(
+                #"var gid\s*=\s*(\d+)"#, in: html),
+              let uc = JavDBClient.firstMatch(
+                #"var uc\s*=\s*(\d+)"#, in: html)
+        else { return nil }
+        let img = JavDBClient.firstMatch(
+            #"var img\s*=\s*'([^']*)'"#, in: html) ?? ""
+        return (gid, uc, img)
+    }
+
+    static func javbusMagnets(
+        code: String) async throws -> [Episode] {
+        var lastError: Error?
+        for host in ["www.javbus.com",
+                     "www.javbus.org"] {
+            do {
+                let detail = "https://\(host)/\(code)"
+                guard let detailURL = URL(
+                    string: detail) else { continue }
+                let html = try await SourceClients
+                    .fetchText(
+                        detailURL,
+                        referer: "https://\(host)/",
+                        attempts: 1, timeout: 10)
+                guard let params = javbusParams(
+                    html: html) else {
+                    throw error(
+                        "JavBus 详情页没解析到磁链参数")
+                }
+                var comps = URLComponents(
+                    string: "https://\(host)/ajax/"
+                        + "uncledatoolsbyajax.php")
+                comps?.queryItems = [
+                    URLQueryItem(
+                        name: "gid", value: params.gid),
+                    URLQueryItem(
+                        name: "lang", value: "zh"),
+                    URLQueryItem(
+                        name: "img", value: params.img),
+                    URLQueryItem(
+                        name: "uc", value: params.uc),
+                    URLQueryItem(
+                        name: "floor", value: "800"),
+                ]
+                guard let ajaxURL = comps?.url
+                else { continue }
+                let table = try await SourceClients
+                    .fetchText(
+                        ajaxURL, referer: detail,
+                        attempts: 1, timeout: 10)
+                let episodes = JavDBClient
+                    .parseMagnets(html: table).map {
+                        Episode(
+                            name: $0.name + " · JavBus",
+                            url: $0.url)
+                    }
+                if !episodes.isEmpty {
+                    return episodes
+                }
+                lastError = error("JavBus 没返回磁链")
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? error("JavBus 取链失败")
+    }
+
+    static func sukebeiMagnets(
+        code: String) async throws -> [Episode] {
+        var comps = URLComponents(
+            string: "https://sukebei.nyaa.si/")
+        comps?.queryItems = [
+            URLQueryItem(name: "page", value: "rss"),
+            URLQueryItem(name: "q", value: code),
+            URLQueryItem(name: "s", value: "seeders"),
+            URLQueryItem(name: "o", value: "desc"),
+        ]
+        guard let url = comps?.url else {
+            throw error("Sukebei 地址无效")
+        }
+        let xml = try await SourceClients.fetchText(
+            url, attempts: 1, timeout: 12)
+        let episodes = parseSukebeiRSS(
+            xml: xml, code: code)
+        guard !episodes.isEmpty else {
+            throw error("Sukebei 没搜到 \(code) 的磁链")
+        }
+        return episodes
+    }
+
+    // MARK: Backend proxy
+
+    /// /api/magnet/search JSON -> episodes.
+    /// Fixture-tested; incomplete links dropped.
+    static func parseBackendMagnets(
+        data: Data) -> [Episode] {
+        guard let root = (try? JSONSerialization
+                .jsonObject(with: data))
+                as? [String: Any],
+              let rows = root["magnets"]
+                as? [[String: Any]]
+        else { return [] }
+        let episodes = rows.compactMap {
+            row -> Episode? in
+            guard let link = row["link"] as? String,
+                  MagnetLinkEpisodes
+                      .isCompleteDownloadLink(link)
+            else { return nil }
+            let name = (row["name"] as? String)
+                ?? "磁链"
+            return Episode(name: name, url: link)
+        }
+        return dedupe(episodes)
+    }
+
+    static func backendMagnets(
+        code: String) async throws -> [Episode] {
+        var comps = URLComponents(
+            string: AdminBackend.baseURLString
+                + "/api/magnet/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "code", value: code)]
+        guard let url = comps?.url else {
+            throw error("后台取链地址无效")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 25
+        req.setValue(SiteCookieStore.browserUA,
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json",
+                     forHTTPHeaderField: "Accept")
+        let (data, response) = try await URLSession
+            .shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?
+            .statusCode ?? 0
+        let episodes = parseBackendMagnets(data: data)
+        guard status == 200, !episodes.isEmpty
+        else {
+            throw error(
+                "后台备用取链没结果（HTTP \(status)）")
+        }
+        return episodes
+    }
+
+    /// Backend first (server-side parallel JavBus +
+    /// Sukebei), then direct JavBus/Sukebei in
+    /// parallel. First non-empty wins per stage.
+    static func magnets(
+        byCode rawCode: String) async throws
+        -> [Episode] {
+        guard let code = normalizedCode(from: rawCode)
+        else {
+            throw error("没解析到番号，备用取链用不了")
+        }
+        var failures: [String] = []
+        do {
+            return try await backendMagnets(code: code)
+        } catch {
+            failures.append(
+                "后台：\(error.localizedDescription)")
+        }
+        let direct = await withTaskGroup(
+            of: (Int, [Episode], String?).self
+        ) { group in
+            group.addTask {
+                do {
+                    return (0, try await javbusMagnets(
+                        code: code), nil)
+                } catch {
+                    return (0, [], "JavBus："
+                        + error.localizedDescription)
+                }
+            }
+            group.addTask {
+                do {
+                    return (1, try await sukebeiMagnets(
+                        code: code), nil)
+                } catch {
+                    return (1, [], "Sukebei："
+                        + error.localizedDescription)
+                }
+            }
+            var byIndex: [Int: [Episode]] = [:]
+            var errors: [String] = []
+            for await (index, episodes, failure)
+                in group {
+                byIndex[index] = episodes
+                if let failure { errors.append(failure) }
+            }
+            return (dedupe(
+                        (byIndex[0] ?? [])
+                            + (byIndex[1] ?? [])),
+                    errors)
+        }
+        if !direct.0.isEmpty { return direct.0 }
+        failures += direct.1
+        AppLog.log(
+            "code magnet fallback failed code=\(code) "
+            + failures.joined(separator: " | "),
+            category: "sources", level: .warning)
+        throw error(
+            "备用源也没取到 \(code) 的磁链（"
+            + failures.joined(separator: "；") + "）")
+    }
+
+    private static func error(
+        _ message: String) -> NSError {
+        NSError(domain: "CodeMagnet", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                               message])
+    }
+}
+
 // MARK: - JavDB
 
 enum JavDBClient {
@@ -2082,15 +2465,47 @@ enum JavDBClient {
         } else {
             path = "/v/\(video.vodID)"
         }
-        let magnets = try await magnets(
-            path: path, source: source,
-            preferredHost: preferredHost)
         var result = video
-        if !magnets.isEmpty {
-            result.lines = [PlayLine(
-                name: "磁链", episodes: magnets)]
+        do {
+            let magnets = try await magnets(
+                path: path, source: source,
+                preferredHost: preferredHost)
+            if !magnets.isEmpty {
+                result.lines = [PlayLine(
+                    name: "磁链", episodes: magnets)]
+                return result
+            }
+            throw NSError(
+                domain: "JavDB", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                               "JavDB 详情页没解析到磁链"])
+        } catch {
+            // JavDB 磁链区登录墙/地区封锁时按番号走
+            // 内置备用源（后台 JavBus/Sukebei →
+            // 直连），不再让用户反复过验证碰运气。
+            let code = CodeMagnetClient
+                .normalizedCode(from: video.intro)
+                ?? CodeMagnetClient
+                    .normalizedCode(from: video.title)
+            guard let code else { throw error }
+            do {
+                let fallback = try await CodeMagnetClient
+                    .magnets(byCode: code)
+                result.lines = [PlayLine(
+                    name: "磁链（备用源）",
+                    episodes: fallback)]
+                return result
+            } catch let fallbackError {
+                throw NSError(
+                    domain: "JavDB", code: -5,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "JavDB 没取到磁链："
+                        + error.localizedDescription
+                        + "；"
+                        + fallbackError
+                            .localizedDescription])
+            }
         }
-        return result
     }
 
     /// Fetch a JavDB detail page (over18 + saved
@@ -2110,13 +2525,58 @@ enum JavDBClient {
             preferredHost: url.host)
     }
 
-    /// Magnets by 番号 via search (backend proxy
-    /// first). LTX verification sessions do not replay
-    /// outside the web view (gated stays true with the
-    /// saved cookie, and the backend is gated too), so
-    /// LTX detail falls back to this instead of
-    /// looping the user through 过验证 again.
+    /// Magnets by 番号：JavDB 搜索→详情 与内置
+    /// 备用源（后台 JavBus/Sukebei→直连）并行
+    /// 竞速，先拿到完整磁链的一路胜出，另一路
+    /// 取消。JavDB 磁链区登录墙时不用等它整轮
+    /// 域名轮换失败才兜底（2026-12-30 取不到
+    /// 磁链报告）。LTX/JaponX 复制磁链也走这里。
     static func magnetsByCode(
+        _ code: String) async throws -> [Episode] {
+        let outcome = await withTaskGroup(
+            of: ([Episode], String?).self
+        ) { group in
+            group.addTask {
+                do {
+                    return (try await
+                        magnetsByCodeViaJavDB(code), nil)
+                } catch {
+                    return ([], "JavDB："
+                        + error.localizedDescription)
+                }
+            }
+            group.addTask {
+                do {
+                    return (try await CodeMagnetClient
+                        .magnets(byCode: code), nil)
+                } catch {
+                    return ([], error
+                        .localizedDescription)
+                }
+            }
+            var failures: [String] = []
+            while let (episodes, failure)
+                = await group.next() {
+                if !episodes.isEmpty {
+                    group.cancelAll()
+                    return (episodes, failures)
+                }
+                if let failure {
+                    failures.append(failure)
+                }
+            }
+            return ([Episode](), failures)
+        }
+        if !outcome.0.isEmpty { return outcome.0 }
+        throw NSError(
+            domain: "JavDB", code: -5,
+            userInfo: [NSLocalizedDescriptionKey:
+                "没取到 \(code) 的磁链（"
+                + outcome.1.joined(separator: "；")
+                + "）"])
+    }
+
+    private static func magnetsByCodeViaJavDB(
         _ code: String) async throws -> [Episode] {
         let query = code.addingPercentEncoding(
             withAllowedCharacters: .urlQueryAllowed)

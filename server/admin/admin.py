@@ -118,8 +118,13 @@ def javdb_upstream_hosts(d):
         if host not in hosts: hosts.append(host)
     return hosts
 
-def classify_javdb_page(status, body):
-    """Mirror of the app's JavDBClient.classify."""
+def classify_javdb_page(status, body, path=""):
+    """Mirror of the app's JavDBClient.classify.
+    Detail pages (/v/...) only count as normal when
+    the magnet section is actually present: a
+    login-walled detail page still links other /v/
+    pages, and serving/caching it as normal made the
+    app report 取不到磁链 with no fallback trigger."""
     text = body.decode("utf-8", "ignore") \
         if isinstance(body, (bytes, bytearray)) else str(body or "")
     lower = text.lower()
@@ -161,8 +166,12 @@ def classify_javdb_page(status, body):
     if status != 200 and status != 401:
         return "upstream"
     # Expected content present beats login markup
-    # (hidden login modal on a normal page).
-    if "/v/" in lower or "magnet:" in lower:
+    # (hidden login modal on a normal page). Detail
+    # pages need actual magnets, not just /v/ links.
+    if path.startswith("/v/"):
+        if "magnet:" in lower or "ed2k://" in lower:
+            return "normal"
+    elif "/v/" in lower or "magnet:" in lower:
         return "normal"
     if 'type="password"' in lower or "type='password'" in lower \
             or 'action="/login"' in lower \
@@ -174,6 +183,8 @@ def classify_javdb_page(status, body):
             or "please log in" in lower \
             or "login required" in lower:
         return "login_wall"
+    if path.startswith("/v/"):
+        return "no_content"
     if "<html" in lower and "<title" in lower:
         return "normal"
     # Explicit search no-result page (app accepts it
@@ -182,6 +193,183 @@ def classify_javdb_page(status, body):
             or "找不到" in lower or "no results" in lower):
         return "normal"
     return "no_content"
+
+# ---- 番号磁链备用取链 (/api/magnet/search) ----
+# JavDB detail magnets sit behind a login wall for
+# anonymous/region-blocked nodes (backend proxy
+# included), so the app falls back by 番号 to public
+# indexes: JavBus magnet table (detail-page
+# gid/uc/img -> /ajax/uncledatoolsbyajax.php) and
+# Sukebei RSS (nyaa:infoHash/seeders/size). Fixed
+# hosts only, single-code queries, rate-limited and
+# cached; no bulk crawling, no paywall/login bypass.
+MAGNET_CODE_RE = re.compile(
+    r"^(?:FC2-PPV-\d{5,8}|[A-Z]{2,10}-\d{2,5})$")
+MAGNET_CACHE = {}   # code -> (ts, magnets)
+MAGNET_CACHE_TTL = 1800
+_MAGNET_RE = re.compile(
+    r"magnet:\?xt=urn:btih:([0-9a-fA-F]{40})[^\s\"'<>]*")
+
+def normalize_magnet_code(raw):
+    text = str(raw or "").strip().upper()
+    m = re.fullmatch(r"(FC2)(?:-PPV)?-?(\d{5,8})", text)
+    if m: return "FC2-PPV-" + m.group(2)
+    m = re.fullmatch(r"([A-Z]{2,10})-?(\d{2,5})", text)
+    if m: return m.group(1) + "-" + m.group(2)
+    return None
+
+def _magnet_fetch(url, referer=None, timeout=10):
+    headers = {"User-Agent": JAVDB_UA,
+               "Accept": JAVDB_ACCEPT,
+               "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    if referer: headers["Referer"] = referer
+    host = urlparse(url).hostname
+    if not _public_host(host):
+        raise ValueError("unreachable")
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        if r.status != 200:
+            raise ValueError("upstream_%d" % r.status)
+        return r.read(2 * 1024 * 1024).decode("utf-8", "ignore")
+
+def parse_magnet_table(text, source):
+    """Magnet links out of a JavBus ajax table (or
+    any HTML), labelled with nearby size/subtitle."""
+    out, seen = [], set()
+    for m in _MAGNET_RE.finditer(text or ""):
+        link = html.unescape(m.group(0))
+        key = m.group(1).lower()
+        if key in seen: continue
+        seen.add(key)
+        after = text[m.end():m.end() + 600]
+        cut = after.lower().find("magnet:")
+        if cut >= 0: after = after[:cut]
+        size_m = re.search(
+            r"(\d+(?:\.\d+)?\s*(?:GB|MB|GiB|MiB))", after)
+        size = size_m.group(1) if size_m else ""
+        subtitle = ("字幕" in after or "中字" in after
+                    or "subtitle" in after.lower())
+        label = " · ".join(x for x in [
+            "磁链", size, "字幕" if subtitle else "",
+            source] if x)
+        out.append({"name": "%d. %s" % (len(out) + 1, label),
+                    "link": link, "source": source,
+                    "size": size, "seeders": 0})
+    return out
+
+def javbus_magnets(code):
+    last = "unreachable"
+    for host in ("www.javbus.com", "www.javbus.org"):
+        try:
+            detail = "https://%s/%s" % (host, quote(code))
+            page = _magnet_fetch(
+                detail, referer="https://%s/" % host)
+            gid = re.search(r"var gid\s*=\s*(\d+)", page)
+            uc = re.search(r"var uc\s*=\s*(\d+)", page)
+            img = re.search(r"var img\s*=\s*'([^']*)'", page)
+            if not gid or not uc:
+                last = "no_content"; continue
+            ajax = ("https://%s/ajax/uncledatoolsbyajax.php"
+                    "?gid=%s&lang=zh&img=%s&uc=%s&floor=800"
+                    % (host, gid.group(1),
+                       quote(img.group(1) if img else "",
+                             safe=""),
+                       uc.group(1)))
+            table = _magnet_fetch(ajax, referer=detail)
+            magnets = parse_magnet_table(table, "JavBus")
+            if magnets: return magnets
+            last = "no_content"
+        except Exception as e:
+            last = str(e)[:40] or "unreachable"
+    raise ValueError(last)
+
+def _rss_field(tag, item):
+    m = re.search(r"<%s>(.*?)</%s>" % (re.escape(tag),
+                                        re.escape(tag)),
+                  item, re.S)
+    if not m: return ""
+    value = m.group(1).replace("<![CDATA[", "") \
+                      .replace("]]>", "")
+    return html.unescape(value).strip()
+
+def parse_sukebei_rss(xml, code):
+    wanted = re.sub(r"[^A-Z0-9]", "", code.upper())
+    rows = []
+    for chunk in (xml or "").split("<item>")[1:]:
+        item = chunk.split("</item>")[0]
+        title = _rss_field("title", item)
+        if wanted not in re.sub(
+                r"[^A-Z0-9]", "", title.upper()):
+            continue
+        info_hash = _rss_field("nyaa:infoHash", item).lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", info_hash):
+            continue
+        size = _rss_field("nyaa:size", item)
+        try:
+            seeders = int(_rss_field("nyaa:seeders", item))
+        except Exception:
+            seeders = 0
+        subtitle = ("字幕" in title or "中字" in title
+                    or "-C" in title.upper())
+        label = " · ".join(x for x in [
+            "磁链", size,
+            "做种%d" % seeders if seeders > 0 else "",
+            "字幕" if subtitle else "", "Sukebei"] if x)
+        link = ("magnet:?xt=urn:btih:%s&dn=%s"
+                "&tr=udp%%3A%%2F%%2Ftracker.opentrackr"
+                ".org%%3A1337%%2Fannounce"
+                "&tr=udp%%3A%%2F%%2Fopen.stealth.si"
+                "%%3A80%%2Fannounce"
+                % (info_hash, quote(code)))
+        rows.append((seeders, {"name": label, "link": link,
+                               "source": "Sukebei",
+                               "size": size,
+                               "seeders": seeders}))
+    rows.sort(key=lambda r: -r[0])
+    out, seen = [], set()
+    for _, row in rows:
+        key = row["link"].split("btih:")[1][:40]
+        if key in seen: continue
+        seen.add(key)
+        row = dict(row)
+        row["name"] = "%d. %s" % (len(out) + 1, row["name"])
+        out.append(row)
+    return out
+
+def sukebei_magnets(code):
+    url = ("https://sukebei.nyaa.si/?page=rss&q=%s"
+           "&s=seeders&o=desc" % quote(code))
+    magnets = parse_sukebei_rss(
+        _magnet_fetch(url, timeout=12), code)
+    if not magnets: raise ValueError("no_content")
+    return magnets
+
+def search_code_magnets(code):
+    """JavBus + Sukebei in parallel; merge deduped
+    by infohash (JavBus first). Returns
+    (magnets, errors-dict)."""
+    results, errors = {}, {}
+    def run(name, fn):
+        try: results[name] = fn(code)
+        except Exception as e:
+            errors[name] = str(e)[:40] or "unreachable"
+    threads = [threading.Thread(
+                   target=run, args=("javbus", javbus_magnets),
+                   daemon=True),
+               threading.Thread(
+                   target=run, args=("sukebei", sukebei_magnets),
+                   daemon=True)]
+    for t in threads: t.start()
+    for t in threads: t.join(timeout=22)
+    magnets, seen = [], set()
+    for name in ("javbus", "sukebei"):
+        for row in results.get(name, []):
+            m = _MAGNET_RE.search(row["link"])
+            key = m.group(1).lower() if m else row["link"]
+            if key in seen: continue
+            seen.add(key)
+            magnets.append(row)
+    return magnets, errors
 
 # ---- JavDB cover image proxy (/api/javdb/cover) ----
 # Device report: JavDB list pages load via the backend
@@ -305,6 +493,7 @@ class H(BaseHTTPRequestHandler):
             src = [s for s in sorted(d["sources"], key=lambda x: x.get("sort", 0)) if s.get("enabled")]
             return self.json(200, {"ok": True, "sources": src, "updated": d.get("updated", 0)})
         if p == "/api/javdb/page": return self.javdb_page(q)
+        if p == "/api/magnet/search": return self.magnet_search(q)
         if p == "/api/javdb/cover": return self.javdb_cover(q)
         if p == "/api/announcements":
             ann = [a for a in d["announcements"] if a.get("enabled")]
@@ -366,7 +555,7 @@ class H(BaseHTTPRequestHandler):
         RATE["javdb:"+ip].append(now)
         hit = self.JAVDB_CACHE.get(path)
         if hit and now-hit[0] < 600:
-            if classify_javdb_page(200, hit[1]) == "normal":
+            if classify_javdb_page(200, hit[1], path) == "normal":
                 return self.send_body(200, hit[1], "text/html; charset=utf-8",
                     extra={"X-PlayBox-JavDB-Category": "normal"})
             del self.JAVDB_CACHE[path]  # never serve a bad page from cache
@@ -399,7 +588,7 @@ class H(BaseHTTPRequestHandler):
                 cand = (priority[category], category, status)
                 if worst is None or cand[0] > worst[0]: worst = cand
                 continue
-            category = classify_javdb_page(status, body)
+            category = classify_javdb_page(status, body, path)
             if category == "normal" and status == 200:
                 self.JAVDB_CACHE[path] = (time.time(), body)
                 if len(self.JAVDB_CACHE) > 200: self.JAVDB_CACHE.clear()
@@ -415,6 +604,41 @@ class H(BaseHTTPRequestHandler):
                                 "category": category,
                                 "upstream_status": worst[2] if worst else 0,
                                 "tried": tried})
+
+    # 番号磁链备用取链: JavBus + Sukebei parallel
+    # (see search_code_magnets). Single code only,
+    # rate-limited, success cached 30 min.
+    def magnet_search(self, q):
+        code = normalize_magnet_code((q.get("code") or [""])[0])
+        if not code or not MAGNET_CODE_RE.match(code):
+            return self.json(400, {"ok": False,
+                                   "error": "bad code"})
+        ip = self.headers.get("CF-Connecting-IP") \
+            or self.client_address[0]
+        now = time.time()
+        RATE.setdefault("magnet:" + ip, [])
+        RATE["magnet:" + ip] = [
+            t for t in RATE["magnet:" + ip] if now - t < 60]
+        if len(RATE["magnet:" + ip]) >= 30:
+            return self.json(429, {"ok": False,
+                                   "error": "too many"})
+        RATE["magnet:" + ip].append(now)
+        hit = MAGNET_CACHE.get(code)
+        if hit and now - hit[0] < MAGNET_CACHE_TTL:
+            return self.json(200, {"ok": True, "code": code,
+                                   "magnets": hit[1],
+                                   "cached": True})
+        magnets, errors = search_code_magnets(code)
+        if magnets:
+            MAGNET_CACHE[code] = (time.time(), magnets)
+            if len(MAGNET_CACHE) > 500: MAGNET_CACHE.clear()
+            return self.json(200, {"ok": True, "code": code,
+                                   "magnets": magnets,
+                                   "errors": errors})
+        return self.json(502, {"ok": False, "code": code,
+                               "magnets": [],
+                               "error": "no_content",
+                               "errors": errors})
 
     # JavDB cover proxy: fetch a whitelisted jdbstatic
     # cover/thumbnail with rotating mirror Referers.

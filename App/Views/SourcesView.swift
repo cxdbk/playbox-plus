@@ -765,6 +765,10 @@ struct SourceDetailView: View {
     @State private var submittingCloud = false
     /// JaponX 详情复制磁链进行中 (by 番号 lookup).
     @State private var fetchingMagnet = false
+    /// 磁链源详情「播放」取链进行中.
+    @State private var fetchingPlay = false
+    /// 自动取链还没完就点了播放：取完自动弹选择.
+    @State private var pendingPlayChoice = false
 
     init(video: SourceVideo) {
         _video = State(initialValue: video)
@@ -810,6 +814,48 @@ struct SourceDetailView: View {
         .disabled(fetchingMagnet)
         .accessibilityIdentifier("japonx-copy-magnet")
         .accessibilityLabel("复制磁链")
+    }
+
+    /// JavDB/LTX 详情播放按钮 (2026-12-30): 取链
+    /// （JavDB + 内置备用源）后直接弹云播/本地播
+    /// 入口，不用先点「取磁链」再找磁链条目。
+    private var magnetPlayButton: some View {
+        Button {
+            playMagnet()
+        } label: {
+            if fetchingPlay || loadingDetail {
+                ProgressView().controlSize(.small)
+            } else {
+                Label("播放", systemImage: "play.fill")
+                    .padding(.vertical, 2)
+            }
+        }
+        .buttonStyle(.pbBordered())
+        .disabled(fetchingPlay)
+        .accessibilityIdentifier("source-play-magnet")
+        .accessibilityLabel("播放")
+    }
+
+    private func playMagnet() {
+        guard !fetchingPlay else { return }
+        if let magnet = video.lines
+            .flatMap({ $0.episodes })
+            .first(where: {
+                MagnetLinkEpisodes
+                    .isCompleteDownloadLink($0.url)
+            }) {
+            cloudChoice = magnet
+            return
+        }
+        fetchingPlay = true
+        PBHaptics.tap()
+        if loadingDetail {
+            pendingPlayChoice = true
+            return
+        }
+        resolveMagnetDetail(openChoice: true) {
+            fetchingPlay = false
+        }
     }
 
     private func copyJaponXMagnet() {
@@ -890,6 +936,10 @@ struct SourceDetailView: View {
                     }
                     HStack(spacing: 8) {
                         favoriteButton
+                        if ["javdb", "ltx"].contains(
+                            video.sourceKind) {
+                            magnetPlayButton
+                        }
                         if video.sourceKind == "japonx" {
                             japonxMagnetButton
                         }
@@ -1008,14 +1058,14 @@ struct SourceDetailView: View {
         .navigationTitle(video.title)
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog(
-            "下载方式",
+            "播放方式",
             isPresented: Binding(
                 get: { cloudChoice != nil },
                 set: { if !$0 { cloudChoice = nil } }),
             titleVisibility: .visible) {
             if let episode = cloudChoice {
                 ForEach(CloudProvider.allCases) { provider in
-                    Button("\(provider.label)云下载（推荐）") {
+                    Button("\(provider.label)云播（推荐）") {
                         cloudChoice = nil
                         submitOrLogin(provider,
                                       episode: episode)
@@ -1023,7 +1073,7 @@ struct SourceDetailView: View {
                     .accessibilityIdentifier(
                         "source-cloud-\(provider.rawValue)")
                 }
-                Button("本地下载") {
+                Button("本地下载播放") {
                     cloudChoice = nil
                     startLocalDownload(episode)
                 }
@@ -1040,8 +1090,8 @@ struct SourceDetailView: View {
                 }
             }
         } message: {
-            Text("磁链先走云端离线（光鸭/115 有缓存时秒好），"
-                 + "本地 P2P 兜底。")
+            Text("云播先走云端离线（光鸭/115 有缓存时秒好，"
+                 + "提交后到任务页点开播），本地 P2P 兜底。")
         }
         .sheet(item: $loginProvider) { provider in
             CloudLoginSheet(provider: provider) {
@@ -1122,9 +1172,15 @@ struct SourceDetailView: View {
                              placeholder: next.url)
             }
             if next.url.hasPrefix("htmlpage://") {
+                let page = String(
+                    next.url.dropFirst(11))
+                // Jable: raced + cached resolve.
+                if video.sourceKind == "jable" {
+                    return try await JableClient
+                        .resolveStream(page: page)
+                }
                 return try await HTMLSourceClient
-                    .resolveStream(page: String(
-                        next.url.dropFirst(11)))
+                    .resolveStream(page: page)
             }
             guard let nextURL = URL(string: next.url)
             else {
@@ -1155,6 +1211,18 @@ struct SourceDetailView: View {
     }
 
     private func loadTokenDetail() async {
+        // Jable: warm the resolved-stream cache so
+        // tapping 播放 starts immediately.
+        if video.sourceKind == "jable",
+           let episode = video.lines
+               .flatMap({ $0.episodes })
+               .first(where: {
+                   $0.url.hasPrefix("htmlpage://")
+               }) {
+            JableClient.prefetchStream(
+                page: String(
+                    episode.url.dropFirst(11)))
+        }
         let needsMagnetDetail =
             ["ltx", "javdb"].contains(video.sourceKind)
             && video.lines.flatMap({ $0.episodes })
@@ -1183,6 +1251,18 @@ struct SourceDetailView: View {
             toast = .warn(error.localizedDescription)
         }
         loadingDetail = false
+        if pendingPlayChoice {
+            pendingPlayChoice = false
+            fetchingPlay = false
+            if let magnet = video.lines
+                .flatMap({ $0.episodes })
+                .first(where: {
+                    MagnetLinkEpisodes
+                        .isCompleteDownloadLink($0.url)
+                }) {
+                cloudChoice = magnet
+            }
+        }
     }
 
     private func play(_ episode: Episode) {
@@ -1260,11 +1340,25 @@ struct SourceDetailView: View {
             }
         } else if episode.url.hasPrefix("htmlpage://") {
             let page = String(episode.url.dropFirst(11))
+            // Jable detail prefetch usually warmed
+            // the cache: start instantly, no toast.
+            if video.sourceKind == "jable",
+               let cached = JableClient
+                   .cachedStream(page: page) {
+                playing = Episode(
+                    name: episode.name,
+                    url: cached.absoluteString)
+                return
+            }
             toast = .ok("正在解析播放地址…")
+            let isJable = video.sourceKind == "jable"
             Task {
                 do {
-                    let stream = try await HTMLSourceClient
-                        .resolveStream(page: page)
+                    let stream = isJable
+                        ? try await JableClient
+                            .resolveStream(page: page)
+                        : try await HTMLSourceClient
+                            .resolveStream(page: page)
                     playing = Episode(name: episode.name,
                                       url: stream.absoluteString)
                 } catch {
@@ -1276,10 +1370,19 @@ struct SourceDetailView: View {
         }
     }
 
-    /// Placeholder episode （取磁链）: fetch the real
-    /// magnet list via detail, then let the user pick.
-    private func resolveMagnetDetail() {
-        guard !loadingDetail else { return }
+    /// Placeholder episode （取磁链）/ 播放按钮：
+    /// fetch the real magnet list via detail.
+    /// openChoice (播放按钮） pops the 云播/本地播
+    /// choice with the best magnet; otherwise the
+    /// first magnet is copied + pre-filled into
+    /// 首页's parse box, staying on this page.
+    private func resolveMagnetDetail(
+        openChoice: Bool = false,
+        completion: @escaping () -> Void = {}) {
+        guard !loadingDetail else {
+            completion()
+            return
+        }
         loadingDetail = true
         Task {
             do {
@@ -1293,24 +1396,23 @@ struct SourceDetailView: View {
                         MagnetLinkEpisodes
                             .isCompleteDownloadLink($0.url)
                     }) {
-                    // Stay on the detail page: copy the
-                    // first magnet and pre-fill 首页's
-                    // parse box (pendingParseText is
-                    // consumed there without switching
-                    // tabs), instead of yanking the user
-                    // home mid-detail.
-                    copyToParseBox(magnet)
-                    toast = .ok(
-                        "磁链已复制，已填到首页解析框")
+                    if openChoice {
+                        cloudChoice = magnet
+                    } else {
+                        copyToParseBox(magnet)
+                        toast = .ok(
+                            "磁链已复制，已填到首页解析框")
+                    }
                 } else {
                     toast = .warn(
-                        "还没取到磁链，可能需要到源管理"
-                        + "过验证/登录后再试")
+                        "还没取到磁链（JavDB 与备用源"
+                        + "都没返回），换个节点再试")
                 }
             } catch {
                 toast = .warn(error.localizedDescription)
             }
             loadingDetail = false
+            completion()
         }
     }
 

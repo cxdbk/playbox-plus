@@ -401,25 +401,37 @@ def test_vr_ff_policy():
           plist.get("UIFileSharingEnabled") is True)
     content = [t for d in plist.get("CFBundleDocumentTypes", [])
                for t in d.get("LSItemContentTypes", [])]
-    for expected in ("public.movie", "public.video",
-                     "public.audio", "org.matroska.mkv"):
+    # rPlayer 8.1.0 shape (2026-12-30): ONE broad
+    # document type (public.data/item/movie/video
+    # + folder/audio), no CFBundleTypeRole on it.
+    # Broad public.data covers mkv/rmvb/flv/m2ts;
+    # redeclaring other owners' UTIs (org.matroska.mkv
+    # etc.) as imported types is gone — a poisoned
+    # imported declaration can break LaunchServices
+    # resolution for the in-place picker grant.
+    for expected in ("public.data", "public.item",
+                     "public.movie", "public.video",
+                     "public.audio", "public.folder"):
         check(f"Info.plist document type {expected}",
               expected in content)
+    broad = [d for d in plist.get("CFBundleDocumentTypes", [])
+             if "public.data" in d.get("LSItemContentTypes", [])]
+    check("Info.plist broad type single no role",
+          len(broad) == 1
+          and "CFBundleTypeRole" not in broad[0])
     imported = [d.get("UTTypeIdentifier")
                 for d in plist.get("UTImportedTypeDeclarations", [])]
-    check("Info.plist imported mkv type",
-          "org.matroska.mkv" in imported)
-    check("Info.plist folder document type",
-          "public.folder" in content)
-    # System UTIs redeclared as imported types can
-    # poison picker type resolution; m2ts is
-    # app-owned instead.
+    # Only our own torrent type stays imported;
+    # no system/other-owner UTI redeclaration.
+    check("Info.plist imported only own torrent",
+          imported == ["com.blmay.playboxplus.torrent"])
     check("Info.plist no imported system UTI",
           "public.avi" not in imported
-          and "public.mpeg-2-transport-stream" not in imported)
-    check("Info.plist imported m2ts type",
-          "com.blmay.playboxplus.m2ts" in imported
-          and "com.blmay.playboxplus.m2ts" in content)
+          and "public.mpeg-2-transport-stream" not in imported
+          and "org.matroska.mkv" not in imported
+          and "org.matroska.mkv" not in content
+          and "com.blmay.playboxplus.m2ts" not in imported
+          and "com.blmay.playboxplus.m2ts" not in content)
 
 
 def test_source_regressions():
@@ -439,8 +451,16 @@ def test_source_regressions():
     check("deleted-source tombstones",
           "pb-deleted-sources-v1" in sources
           and "recordDeleted" in sources)
-    check("Jable not a preset",
-          'name: "Jable"' not in sources)
+    # Jable explicitly added back as a preset by the
+    # user 2026-12-30 (seed once, tombstone-respecting
+    # afterwards), with raced/cached playback resolve.
+    check("Jable preset restored",
+          'name: "Jable"' in sources
+          and "pb-jable-v2" in sources)
+    check("Jable raced resolve + cache",
+          "raceFetch" in sources
+          and "prefetchStream" in sources
+          and "streamCacheTTL" in sources)
     check("empty source list respected",
           "!decoded.isEmpty" not in sources)
     admin = (root / "App/Sources/AdminBackend.swift").read_text()
@@ -451,6 +471,70 @@ def test_source_regressions():
     check("mount fileImporter channel",
           "mount-via-file-importer" in mount
           and ".fileImporter(" in mount)
+    # 2026-12-30 batch: JavDB magnet fallback paths,
+    # detail play button, JaponX free-only.
+    magnet = (root / "App/Sources/MagnetSources.swift").read_text()
+    check("code magnet fallback built in",
+          "enum CodeMagnetClient" in magnet
+          and "/api/magnet/search" in magnet
+          and "uncledatoolsbyajax.php" in magnet
+          and "sukebei.nyaa.si" in magnet)
+    detail = (root / "App/Views/SourcesView.swift").read_text()
+    check("detail play button cloud/local",
+          "source-play-magnet" in detail
+          and "云播（推荐）" in detail
+          and "本地下载播放" in detail)
+    japonx = (root / "App/Sources/JaponXSource.swift").read_text()
+    check("japonx free-only pov category",
+          "主观视角·免费" in japonx
+          and "freeVideos" in japonx
+          and "section:vip" not in japonx)
+    # Backend magnet endpoint parsers (fixtures, no
+    # network): import admin.py as a module.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "playbox_admin", root / "server/admin/admin.py")
+    admin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(admin)
+    check("admin magnet code normalize",
+          admin.normalize_magnet_code("abc123") == "ABC-123"
+          and admin.normalize_magnet_code("FC2-1234567")
+              == "FC2-PPV-1234567"
+          and admin.normalize_magnet_code("bad code!") is None)
+    hash_a, hash_b = "a" * 40, "b" * 40
+    rss = ("<rss><channel>"
+           "<item><title>ABC-123 demo</title>"
+           "<nyaa:seeders>5</nyaa:seeders>"
+           "<nyaa:size>1.5 GiB</nyaa:size>"
+           f"<nyaa:infoHash>{hash_a}</nyaa:infoHash></item>"
+           "<item><title>XYZ-999 other</title>"
+           "<nyaa:seeders>99</nyaa:seeders>"
+           "<nyaa:size>3 GiB</nyaa:size>"
+           f"<nyaa:infoHash>{hash_b}</nyaa:infoHash></item>"
+           "</channel></rss>")
+    rows = admin.parse_sukebei_rss(rss, "ABC-123")
+    check("admin sukebei rss parse",
+          len(rows) == 1 and hash_a in rows[0]["link"]
+          and rows[0]["seeders"] == 5)
+    table = (f'<tr><td><a href="magnet:?xt=urn:btih:{hash_b}'
+             '&amp;dn=ABC-123">ABC-123</a></td>'
+             "<td>2.0GB</td><td>字幕</td></tr>")
+    rows = admin.parse_magnet_table(table, "JavBus")
+    check("admin javbus table parse",
+          len(rows) == 1 and hash_b in rows[0]["link"]
+          and "2.0GB" in rows[0]["name"])
+    check("admin javdb detail needs magnets",
+          admin.classify_javdb_page(
+              200, "<html><title>x</title>"
+                   "<a href='/v/abc'>r</a></html>",
+              "/v/abc123") == "no_content"
+          and admin.classify_javdb_page(
+              200, "<html><title>x</title>magnet:?xt=1</html>",
+              "/v/abc123") == "normal"
+          and admin.classify_javdb_page(
+              200, "<html><title>x</title>"
+                   "<a href='/v/abc'>r</a></html>",
+              "/") == "normal")
 
 
 def main():

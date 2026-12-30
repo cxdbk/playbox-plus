@@ -829,6 +829,54 @@ final class VRFFmpegPolicyTests: XCTestCase {
                 forPTS: 0, target: 0, retries: 0), 0)
     }
 
+    func testLateFrameDropDoesNotDeathSpiral() {
+        // Decode below realtime: every frame >1.2s
+        // late, queue empty, current staler — keep
+        // the newest late frame or present freezes
+        // at the 2fps heartbeat (1.8.214 log).
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldDropLateFrame(
+                withLag: 3, queuedCount: 0,
+                currentPTS: 10, clock: 15,
+                hasCurrent: true))
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldDropLateFrame(
+                withLag: 3, queuedCount: 0,
+                currentPTS: -1, clock: 15,
+                hasCurrent: false))
+        // Fresher frame queued: late one drops.
+        XCTAssertTrue(
+            PBVRFFmpegPlayer.shouldDropLateFrame(
+                withLag: 3, queuedCount: 1,
+                currentPTS: 10, clock: 15,
+                hasCurrent: true))
+        // Current frame still fresh: late duplicate
+        // drops instead of rewinding the picture.
+        XCTAssertTrue(
+            PBVRFFmpegPlayer.shouldDropLateFrame(
+                withLag: 1.3, queuedCount: 0,
+                currentPTS: 14.5, clock: 15,
+                hasCurrent: true))
+        // Within tolerance: never drop.
+        XCTAssertFalse(
+            PBVRFFmpegPlayer.shouldDropLateFrame(
+                withLag: 1.2, queuedCount: 2,
+                currentPTS: 10, clock: 15,
+                hasCurrent: true))
+    }
+
+    func testVRViewpointBoxReset() {
+        let viewpoint = VRViewpoint()
+        viewpoint.yaw = 1
+        viewpoint.pitch = 0.5
+        viewpoint.fovDegrees = 60
+        viewpoint.reset()
+        XCTAssertEqual(viewpoint.yaw, 0)
+        XCTAssertEqual(viewpoint.pitch, 0)
+        XCTAssertEqual(viewpoint.fovDegrees,
+                       VRMath.defaultFOV)
+    }
+
     func testVRSwitchProgressAwareTimeout() {
         // Zero progress: fail fast after grace,
         // not after the old fixed 25s.

@@ -18,30 +18,72 @@ import Foundation
 /// fetches (SourceClients.fetchText) plus the play
 /// POST below; VIP playback then follows whatever
 /// the account is entitled to. 主观视角 is tag 285
-/// (主観, 208 items at
-/// check time, mostly VIP) and is the first/default
-/// category at the user's request.
+/// (主観, 208 items at check time, mostly VIP).
+/// Free-only (user request 2026-12-30): lists and
+/// search drop every VIP item, the VIP-heavy
+/// sections （最新上架/精选/排行/全部） are gone,
+/// and 主观视角·免费 is its own first/default
+/// category, aggregated across the tag's pages so
+/// the free subset is not scattered one-per-page.
 enum JaponXClient {
     static let povTagID = "285"
+    /// 主观视角·免费 category id (tag 285, free
+    /// items only, aggregated).
+    static let freePOVCategoryID = "free-pov"
+    /// Pages scanned when aggregating a tag
+    /// category's free subset (bounded, parallel;
+    /// listing pages only, no paid content). The
+    /// POV tag had 18 pages at check time, so the
+    /// cap covers it whole.
+    static let aggregatePages = 20
 
-    /// Fixed head categories: 主观视角 first so it is
-    /// the default landing category (the list view
-    /// truncates to categories.first), then the
-    /// site's own sections. Site tag categories are
-    /// appended by categories(source:) when reachable.
+    /// Fixed head categories: 主观视角·免费 first
+    /// so it is the default landing category (the
+    /// list view truncates to categories.first),
+    /// then 免费观看. Site tag categories are
+    /// appended by categories(source:) when
+    /// reachable; their lists are free-filtered too.
     static let headCategories: [SourceCategory] = [
-        SourceCategory(id: "tag:\(povTagID)",
-                       name: "主观视角"),
+        SourceCategory(id: freePOVCategoryID,
+                       name: "主观视角·免费"),
         SourceCategory(id: "section:free",
                        name: "免费观看"),
-        SourceCategory(id: "section:vip",
-                       name: "最新上架"),
-        SourceCategory(id: "section:recommended",
-                       name: "精选推荐"),
-        SourceCategory(id: "section:top",
-                       name: "本周排行"),
-        SourceCategory(id: "all", name: "全部"),
     ]
+
+    /// Free unless a VIP marker says otherwise
+    /// (vip / is_vip / isVip / vip_only as bool,
+    /// number or string). Fixture-tested.
+    static func isFree(item: [String: Any]) -> Bool {
+        for key in ["vip", "is_vip", "isVip",
+                    "vip_only", "vipOnly"] {
+            switch item[key] {
+            case let flag as Bool:
+                if flag { return false }
+            case let number as NSNumber:
+                if number.intValue != 0 { return false }
+            case let text as String:
+                let lower = text.lowercased()
+                if lower == "true" || lower == "1"
+                    || lower == "vip" {
+                    return false
+                }
+            default:
+                continue
+            }
+        }
+        return true
+    }
+
+    /// Free items only, mapped + deduped by id.
+    /// Fixture-tested.
+    static func freeVideos(
+        items: [[String: Any]],
+        source: VideoSource) -> [SourceVideo] {
+        var seen = Set<String>()
+        return items.filter(isFree).compactMap {
+            video(from: $0, source: source)
+        }.filter { seen.insert($0.vodID).inserted }
+    }
 
     static func base(source: VideoSource) -> URL {
         SourceClients.baseURL(source.apiBase)
@@ -70,10 +112,67 @@ enum JaponXClient {
         return out
     }
 
+    /// Free-only list. 免费观看 paginates normally
+    /// (still filtered, in case a VIP item leaks
+    /// in). Tag categories — 主观视角·免费 first —
+    /// aggregate the free subset across up to
+    /// `aggregatePages` listing pages in parallel
+    /// and return it as one page, because per-page
+    /// filtering left most pages empty (POV tag is
+    /// mostly VIP) and the grid has no dedupe for
+    /// overlapping scan-ahead pages.
     static func list(source: VideoSource,
                      categoryID: String, page: Int)
         async throws
         -> (videos: [SourceVideo], pageCount: Int) {
+        if categoryID == "section:free" {
+            let (videos, last) = try await fetchListPage(
+                source: source,
+                categoryID: categoryID, page: page)
+            return (videos, max(last, page))
+        }
+        // Old stored categories (tag:285 / section:
+        // vip / all …) land on 主观视角·免费.
+        let effective = categoryID.hasPrefix("tag:")
+            ? categoryID : freePOVCategoryID
+        guard page <= 1 else { return ([], 1) }
+        let (first, last) = try await fetchListPage(
+            source: source,
+            categoryID: effective, page: 1)
+        let scanLast = min(max(last, 1), aggregatePages)
+        guard scanLast > 1 else { return (first, 1) }
+        let rest = await withTaskGroup(
+            of: (Int, [SourceVideo]).self
+        ) { group in
+            for scanPage in 2...scanLast {
+                group.addTask {
+                    let videos = (try? await
+                        fetchListPage(
+                            source: source,
+                            categoryID: effective,
+                            page: scanPage).videos) ?? []
+                    return (scanPage, videos)
+                }
+            }
+            var byPage: [Int: [SourceVideo]] = [:]
+            for await (scanPage, videos) in group {
+                byPage[scanPage] = videos
+            }
+            return (2...scanLast).flatMap {
+                byPage[$0] ?? []
+            }
+        }
+        var seen = Set<String>()
+        let videos = (first + rest).filter {
+            seen.insert($0.vodID).inserted
+        }
+        return (videos, 1)
+    }
+
+    private static func fetchListPage(
+        source: VideoSource, categoryID: String,
+        page: Int) async throws
+        -> (videos: [SourceVideo], lastPage: Int) {
         let query = listQuery(categoryID: categoryID,
                               page: page)
         let root = try await fetchPage(
@@ -82,17 +181,16 @@ enum JaponXClient {
             as? [String: Any] ?? [:]
         let items = catalog["items"]
             as? [[String: Any]] ?? []
-        let videos = items.compactMap {
-            video(from: $0, source: source)
-        }
-        let last = int(catalog["lastPage"]) ?? page
-        return (videos, max(last, page))
+        return (freeVideos(items: items, source: source),
+                int(catalog["lastPage"]) ?? page)
     }
 
     static func listQuery(categoryID: String,
                           page: Int) -> String {
         var parts: [String] = []
-        if categoryID.hasPrefix("tag:") {
+        if categoryID == freePOVCategoryID {
+            parts.append("tag=\(povTagID)")
+        } else if categoryID.hasPrefix("tag:") {
             parts.append(
                 "tag=\(categoryID.dropFirst(4))")
         } else if categoryID.hasPrefix("section:") {
@@ -116,9 +214,7 @@ enum JaponXClient {
             as? [String: Any] ?? [:]
         let items = catalog["items"]
             as? [[String: Any]] ?? []
-        return items.compactMap {
-            video(from: $0, source: source)
-        }
+        return freeVideos(items: items, source: source)
     }
 
     static func detail(source: VideoSource,

@@ -661,6 +661,84 @@ final class MagnetSourcesTests: XCTestCase {
                 categoryID: "latest", page: 1), "/")
     }
 
+    // MARK: 番号磁链备用源 (JavBus / Sukebei / 后台）
+
+    func testCodeMagnetNormalizedCode() {
+        XCTAssertEqual(CodeMagnetClient
+            .normalizedCode(from: "ABC-123 标题"),
+            "ABC-123")
+        XCTAssertEqual(CodeMagnetClient
+            .normalizedCode(from: "abc123"),
+            "ABC-123")
+        XCTAssertEqual(CodeMagnetClient
+            .normalizedCode(from: "FC2-PPV-1234567"),
+            "FC2-PPV-1234567")
+        XCTAssertNil(CodeMagnetClient
+            .normalizedCode(from: "没有番号"))
+    }
+
+    func testCodeMagnetSukebeiRSS() {
+        let hashA = String(repeating: "a", count: 40)
+        let hashB = String(repeating: "b", count: 40)
+        let hashC = String(repeating: "c", count: 40)
+        let xml = """
+        <rss><channel>
+        <item><title><![CDATA[ABC-123 演示 中字]]></title>
+        <nyaa:seeders>5</nyaa:seeders>
+        <nyaa:size>1.5 GiB</nyaa:size>
+        <nyaa:infoHash>\(hashA)</nyaa:infoHash></item>
+        <item><title>ABC123 演示</title>
+        <nyaa:seeders>50</nyaa:seeders>
+        <nyaa:size>2.0 GiB</nyaa:size>
+        <nyaa:infoHash>\(hashB)</nyaa:infoHash></item>
+        <item><title>XYZ-999 别的片</title>
+        <nyaa:seeders>99</nyaa:seeders>
+        <nyaa:size>3.0 GiB</nyaa:size>
+        <nyaa:infoHash>\(hashC)</nyaa:infoHash></item>
+        </channel></rss>
+        """
+        let episodes = CodeMagnetClient
+            .parseSukebeiRSS(xml: xml, code: "ABC-123")
+        // Wrong-番号 hit dropped; 做种 desc order.
+        XCTAssertEqual(episodes.count, 2)
+        XCTAssertTrue(episodes[0].url.contains(hashB))
+        XCTAssertTrue(episodes[0].name.contains("做种50"))
+        XCTAssertTrue(episodes[1].name.contains("字幕"))
+        XCTAssertTrue(episodes.allSatisfy {
+            MagnetLinkEpisodes
+                .isCompleteDownloadLink($0.url)
+        })
+    }
+
+    func testCodeMagnetJavBusParamsAndBackend() {
+        let html = "var gid = 123456; var uc = 0; "
+            + "var img = 'https://img.example/c.jpg';"
+        let params = CodeMagnetClient
+            .javbusParams(html: html)
+        XCTAssertEqual(params?.gid, "123456")
+        XCTAssertEqual(params?.uc, "0")
+        XCTAssertEqual(params?.img,
+                       "https://img.example/c.jpg")
+        XCTAssertNil(CodeMagnetClient
+            .javbusParams(html: "<html>no params</html>"))
+        let hash = String(repeating: "d", count: 40)
+        let json = Data("""
+        {"ok":true,"code":"ABC-123","magnets":[
+          {"name":"1. 磁链 · 2 GB · JavBus",
+           "link":"magnet:?xt=urn:btih:\(hash)",
+           "source":"JavBus","size":"2 GB","seeders":0},
+          {"name":"dup",
+           "link":"magnet:?xt=urn:btih:\(hash)&dn=x",
+           "source":"Sukebei","size":"","seeders":3},
+          {"name":"bad","link":"magnet:?xt=urn:btih:xyz",
+           "source":"Sukebei","size":"","seeders":0}]}
+        """.utf8)
+        let episodes = CodeMagnetClient
+            .parseBackendMagnets(data: json)
+        XCTAssertEqual(episodes.count, 1)
+        XCTAssertTrue(episodes[0].name.contains("JavBus"))
+    }
+
     func testPresetsContainLTXAndJavDB() {
         let kinds = VideoSourceStore.presets.map(\.kind)
         XCTAssertTrue(kinds.contains("ltx"))

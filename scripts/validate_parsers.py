@@ -943,16 +943,17 @@ def test_source_regressions():
     # dialog, copy-folder asCopy=true, signing diag).
     signing_diag = (root / "App/Store"
                     / "SigningDiagnostics.swift").read_text()
-    check("cert-sign mount diag + copy fallback",
+    check("cert-sign mount diag, no copy-folder",
           "enum SigningDiagnostics" in signing_diag
           and "fakeEntitlementsPreserved" in signing_diag
           and "embedded.mobileprovision" in signing_diag
           and "case refusedGrant" in file_import
-          and "static let copyFolder" in file_import
+          and "static let copyFolder" not in file_import
           and "static let mountFiles" in file_import
-          and "mount-fallback-copy-folder" in mount
-          and "copy-folder-import" in mount
-          and "FolderCopyImport" in mount_store
+          and "mount-fallback-copy-folder" not in mount
+          and "copy-folder-import" not in mount
+          and "FolderCopyImport" not in mount_store
+          and "PBRunCatchingException" in file_import
           and "signing diag" in signing_diag)
     # suffix-mismatch exact fix + copy-folder
     # presentation crash: guidance must name the
@@ -989,15 +990,14 @@ def test_source_regressions():
           and "修复文件导入" in signing_diag
           and (root / "docs" / "CERT-SIGN-MOUNT.md")
               .exists())
-    check("copy-folder present waits out dialog",
+    check("picker present waits out dialog",
           "presentationBlocker" in file_import
           and "alert-top" in file_import
           and "top-being-dismissed" in file_import
           and "maxPresentationAttempts" in file_import
           and "picker present waiting" in file_import
           and "showMountFallback = false" in mount
-          and "presentCopyFolderPicker" in mount
-          and "450_000_000" in mount)
+          and "presentMountFallback" in mount)
     # 2026-12-30 batch: JavDB magnet fallback paths,
     # detail play button, JaponX free-only.
     magnet = (root / "App/Sources/MagnetSources.swift").read_text()
@@ -1132,9 +1132,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.248 (262)",
-          'MARKETING_VERSION: "1.8.248"' in project
-          and 'CURRENT_PROJECT_VERSION: "262"' in project)
+    check("version 1.8.249 (263)",
+          'MARKETING_VERSION: "1.8.249"' in project
+          and 'CURRENT_PROJECT_VERSION: "263"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

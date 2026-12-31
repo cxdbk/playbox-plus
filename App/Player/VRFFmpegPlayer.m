@@ -11,6 +11,7 @@
 #include <libswresample/swresample.h>
 #include <stdatomic.h>
 #include <errno.h>
+#include <limits.h>
 
 /// Private negotiation hook: get_format learns the
 /// real bit depth from the decoder's format list
@@ -632,11 +633,15 @@ static const NSUInteger kPBVRQueueCap = 2;
 
 + (double)clockCorrectionForLag:(double)lag
               currentCorrection:(double)current {
-    double target = 1.0 - MIN(0.06,
-        MAX(0.0, lag - 0.25) * 0.10);
-    double cur = MIN(1.0, MAX(0.94, current));
-    // 1Hz caller, <=0.4%/s tempo ramp.
-    if (target < cur) return MAX(target, cur - 0.004);
+    // 3840 local log: decode fell to 0.5x, lag grew
+    // 0.44s/s; 0.94 floor + 0.004/s ramp could never
+    // catch up (syncLag 3.33 -> resync 6.08).
+    double floor = lag > 1.2 ? 0.90 : 0.94;
+    double target = 1.0 - MIN(1.0 - floor,
+        MAX(0.0, lag - 0.12) * 0.10);
+    double cur = MIN(1.0, MAX(floor, current));
+    double step = lag > 0.8 ? 0.012 : 0.004;
+    if (target < cur) return MAX(target, cur - step);
     return MIN(target, cur + 0.004);
 }
 
@@ -886,10 +891,17 @@ static const NSUInteger kPBVRQueueCap = 2;
 }
 - (int)applyAutoDowngrade {
     [_lock lock];
-    int next = _autoCapWidth == 0 ? 4096
-        : _autoCapWidth > 3072 ? 3072 : _autoCapWidth;
-    if (_videoWidth > 0 && next >= _videoWidth)
-        next = _autoCapWidth;
+    // Ladder must skip rungs >= source width:
+    // 3840 source previously got 4096>=3840 and
+    // downgrade was a no-op forever.
+    int rungs[] = {4096, 3072, 2048};
+    int next = _autoCapWidth;
+    for (int i = 0; i < 3; i++) {
+        if (rungs[i] < (_autoCapWidth == 0 ? INT_MAX : _autoCapWidth) &&
+            (_videoWidth <= 0 || rungs[i] < _videoWidth)) {
+            next = rungs[i]; break;
+        }
+    }
     _autoCapWidth = next;
     _qualityNotice = nil;
     [self refreshScaleCapLocked:@"解码持续跟不上自动降档"];
@@ -1485,7 +1497,7 @@ static int PBVRInterrupt(void *opaque) {
     if (avcodec_parameters_to_context(ctx, stream->codecpar) < 0) {
         avcodec_free_context(&ctx); return NULL;
     }
-    ctx->thread_count = video ? (stream->codecpar->width >= 6144 ? 1 : 2) : 0; // hw decode: frame threading only piles up 8K surfaces
+    ctx->thread_count = video ? 1 : 0; // VT hw: frame threading halves 3840 decode // hw decode: frame threading only piles up 8K surfaces
     if (video) {
         ctx->get_format = PBVRGetFormat;
         // get_format reports the negotiated depth
@@ -2215,6 +2227,16 @@ static int PBVRInterrupt(void *opaque) {
                                          eof:atomic_load(&_demuxEOF)
                                   demuxAhead:demuxAhead
                                         rate:_rate];
+            // Video-lag hold: display frame >1s behind
+            // clock -> freeze clock, let decode catch
+            // up instead of resync jump. Release <0.35.
+            double curPTS = [self currentFramePTS];
+            double displayLag = curPTS >= 0 ? clock - curPTS : 0;
+            if (_hasVideoOutput && !atomic_load(&_demuxEOF)) {
+                if (!_audioHolding && displayLag > 1.0) hold = YES;
+                else if (_audioHolding && displayLag > 0.35 &&
+                         audioAhead > 0.05) hold = YES;
+            }
             if (hold != _audioHolding) {
                 if (hold && nodePlaying)
                     atomic_fetch_add(&_audioUnderruns, 1);

@@ -2835,6 +2835,9 @@ struct SubtitleSheetView: View {
                                 break
                             case .failed(let failure):
                                 message = failure
+                            case .refusedGrant:
+                                message = result
+                                    .refusedGrantMessage
                             }
                         }
                     } label: {

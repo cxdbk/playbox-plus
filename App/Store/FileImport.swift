@@ -516,6 +516,32 @@ struct DocumentPickerRequest: Equatable {
         allowsMultipleSelection: false,
         context: "mount")
 
+    /// 拷贝文件夹兜底：[.folder] asCopy=true，
+    /// 系统把整个文件夹拷进 tmp，媒体文件再按
+    /// 相对结构移进 Downloads（FolderCopyImport）。
+    /// 原地授权被拒（证书签身份不符）时保证能播，
+    /// 明确是拷贝不是挂载。
+    static let copyFolder = DocumentPickerRequest(
+        typeIdentifiers: [UTType.folder.identifier],
+        asCopy: true,
+        allowsMultipleSelection: false,
+        context: "copy-folder")
+
+    /// 选文件原地挂载兜底：多选媒体 asCopy=false，
+    /// 逐个单文件挂载。文件夹授权被拒时文件授权
+    /// 有时能过（不占空间）；同样被拒则回落到
+    /// 拷贝文件夹。类型只用已声明的系统类型，
+    /// 动态类型会被 sanitized 丢弃。
+    static let mountFiles = DocumentPickerRequest(
+        typeIdentifiers: [
+            UTType.movie.identifier,
+            UTType.video.identifier,
+            UTType.audiovisualContent.identifier,
+        ],
+        asCopy: false,
+        allowsMultipleSelection: true,
+        context: "mount-files")
+
     var types: [UTType] {
         typeIdentifiers.compactMap {
             UTType($0)
@@ -540,6 +566,24 @@ final class DocumentPickerPresenter: NSObject,
         case picked([URL])
         case cancelled
         case failed(String)
+        /// asCopy=false 点「打开」后按 cancelled
+        /// 返回 = 系统拒绝原地授权（非用户取消）。
+        /// 单独成 case，挂载页据此弹兜底（选文件
+        /// 原地挂载 / 拷贝文件夹），而不是只弹一
+        /// 句失败；其他调用方按 failed 文案处理。
+        case refusedGrant(openSeconds: Int)
+
+        var refusedGrantMessage: String {
+            switch self {
+            case .refusedGrant(let seconds):
+                return "选择器按取消返回了"
+                    + "（openSeconds=\(seconds)）。"
+                    + "若你刚点了「打开」，是系统"
+                    + "拒绝了原地授权，不是你取消的。"
+            default:
+                return ""
+            }
+        }
     }
 
     private var completion: ((Result) -> Void)?
@@ -690,10 +734,13 @@ final class DocumentPickerPresenter: NSObject,
             category: "files")
         if Self.cancelIsRefusedGrant(
             asCopy: asCopy, openSeconds: seconds) {
-            finish(.failed(
-                "选择器按取消返回了（openSeconds="
-                + "\(seconds)）。若你刚点了「打开」，"
-                + "是系统拒绝了原地授权，不是你取消的。"))
+            // 被拒当场记签名身份，日志直接判别
+            // 证书签坏法（改 bundle id / 保留假
+            // entitlements / 剥离 / 通配）。
+            SigningDiagnostics.logSummary(
+                context: "mount-refused")
+            finish(.refusedGrant(
+                openSeconds: seconds))
         } else {
             finish(.cancelled)
         }

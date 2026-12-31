@@ -251,6 +251,11 @@ struct ParseSectionView: View {
                         case .failed(let message):
                             errorMessage = message
                             toast = .warn(message)
+                        case .refusedGrant:
+                            let message = result
+                                .refusedGrantMessage
+                            errorMessage = message
+                            toast = .warn(message)
                         }
                     }
                 } label: {

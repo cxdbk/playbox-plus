@@ -699,11 +699,34 @@ def test_source_regressions():
               == "PLAYBOX001.com.blmay.playboxplus"
           and ents.get("com.apple.developer.team-identifier")
               == "PLAYBOX001"
+          # Slimmed to identity only: fake app-group /
+          # keychain groups conflict with certificate
+          # profiles when a signer merges entitlements.
+          and "com.apple.security.application-groups"
+              not in ents
+          and "keychain-access-groups" not in ents
           and "ldid -S" in fake_sign
           and "PLAYBOX001.com.blmay.playboxplus" in fake_sign
           and all("fake-sign-app.sh" in c for c in ci_paths)
           and "cancelIsRefusedGrant" in file_import
           and "shouldShowFileExtensions" not in file_import)
+    # Cert-sign mount refusal: identity cannot be
+    # fixed in-app; diagnostics + copy fallbacks
+    # must stay wired (refusedGrant -> fallback
+    # dialog, copy-folder asCopy=true, signing diag).
+    signing_diag = (root / "App/Store"
+                    / "SigningDiagnostics.swift").read_text()
+    check("cert-sign mount diag + copy fallback",
+          "enum SigningDiagnostics" in signing_diag
+          and "fakeEntitlementsPreserved" in signing_diag
+          and "embedded.mobileprovision" in signing_diag
+          and "case refusedGrant" in file_import
+          and "static let copyFolder" in file_import
+          and "static let mountFiles" in file_import
+          and "mount-fallback-copy-folder" in mount
+          and "copy-folder-import" in mount
+          and "FolderCopyImport" in mount_store
+          and "signing diag" in signing_diag)
     # 2026-12-30 batch: JavDB magnet fallback paths,
     # detail play button, JaponX free-only.
     magnet = (root / "App/Sources/MagnetSources.swift").read_text()
@@ -838,9 +861,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.246 (260)",
-          'MARKETING_VERSION: "1.8.246"' in project
-          and 'CURRENT_PROJECT_VERSION: "260"' in project)
+    check("version 1.8.247 (261)",
+          'MARKETING_VERSION: "1.8.247"' in project
+          and 'CURRENT_PROJECT_VERSION: "261"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

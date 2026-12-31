@@ -85,3 +85,47 @@ CI 以 `CODE_SIGNING_ALLOWED=NO` 出包，主二进制连签名槽都没有。
   若仍 cancelled 且 openSeconds≥2，界面会弹拒绝提示，
   下一嫌疑才是「文件和文件夹」隐私开关或文件夹位置。
   旧包（≤1.8.240）无论怎么装都挂不上，不要再拿旧包测。
+
+## 证书签仍被拒（1.8.246 后，用户证书签真机）
+
+巨魔可挂、证书签（lssign/Feather 等）点「打开」没用，
+日志 `mount picker cancelled openSeconds=11`、期间多次
+`app launched`。证书重签改写身份，App 内无法修复签名，
+只能判别 + 兜底。坏法四种（`SigningDiagnostics` 判别，
+启动/点挂载/被拒各打一行 `signing diag[...]` 日志，含
+bundle id、entitlements 可读项 application-identifier/
+team/keychain 组/app 组、描述文件 app-id/team、verdict）：
+
+1. 签名工具改 bundle id（加随机后缀防封/防冲突），
+   entitlements 后缀没跟上 → `verdict=suffix-mismatch`。
+2. 「保留原 entitlements」把假身份 `PLAYBOX001.*`
+   原样保留，与证书 team 不符 →
+   `fakeEntitlementsPreserved=true`。
+3. 剥离 entitlements → `verdict=missing`。
+4. 通配 App ID 描述文件（`TEAM.*`）→ `verdict=wildcard`，
+   可能不发原地授权，换显式 App ID。
+身份形状正常（`verdict=ok`）仍被拒，才查隐私开关/位置。
+
+落地组合（最稳）：
+
+- entitlements 精简为只留 application-identifier +
+  team-identifier：删假 app-group（代码未用）与假
+  keychain 组。合并型签名工具保留假组、描述文件未
+  provision，是证书签的冲突面；删掉后巨魔默认钥匙串
+  组仍为 application-identifier 本身，不变。
+- 被拒不再只弹失败：`DocumentPickerPresenter.Result`
+  新增 `refusedGrant`，挂载页弹兜底弹窗（判别话按当场
+  身份生成）：①选视频原地挂载（多选媒体 asCopy=false，
+  不占空间，文件授权有时能过）；②拷贝整个文件夹
+  （[.folder] asCopy=true，媒体按相对结构移进
+  Downloads/<名>/，已下载文件递归可见，保证能播，
+  占空间、峰值约两倍、不是挂载）。菜单亦有直达
+  「拷贝文件夹导入」。拷贝查空间、报进度、跳非媒体。
+- 判别办法文案更新证书签重签要求：不改 bundle id、
+  不保留原 entitlements、不剥离权限、显式 App ID。
+
+真机判据：证书签装新版，日志先看 `signing diag[launch]`
+verdict；挂载被拒应弹兜底弹窗，拷贝文件夹后视频在
+「已下载文件」可播。若 verdict=ok 仍 cancelled，嫌疑
+转隐私开关/文件夹位置。多次 launched 本身不判故障，
+对照每行 diag 身份是否一致。

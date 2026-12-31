@@ -15,6 +15,13 @@
 // asCopy（拷贝不算挂载）；拷贝导入仍 asCopy=true
 // 落 Downloads。bookmark 改 minimalBookmark
 // 优先、plain 兜底（FolderMount.swift）。
+// 证书签（lssign/Feather 等）身份不符时原地
+// 授权必被拒（cancelled openSeconds=11 真机
+// 日志），App 内修不了签名：被拒后弹兜底——
+// 选文件原地挂载（不占空间，有时能过）/ 拷贝
+// 整个文件夹（asCopy=true，保证能播，占空间、
+// 不是挂载）；签名判别见 SigningDiagnostics，
+// 菜单亦可直接「拷贝文件夹导入」。
 // 文件夹内文件页右上角可切换列表 / 封面网格
 // 展示（选择持久化，封面为视频缩略图，异步
 // 生成 + 内存缓存，见 MountedVideoThumbnailer）。
@@ -28,6 +35,12 @@ struct MountedFoldersSection<Route: Hashable>: View {
     @EnvironmentObject private var store: TaskStore
     @State private var removeTarget: MountedFolder?
     @State private var showRemoveConfirm = false
+    /// 原地授权被拒后的兜底弹窗（选文件原地
+    /// 挂载 / 拷贝整个文件夹）。
+    @State private var showMountFallback = false
+    @State private var fallbackReason = ""
+    @State private var fallbackGuidance = ""
+    @State private var copyingFolder = false
     @Binding var toast: PBToast?
     let mountedRoute: (MountedFolder) -> Route
     /// Copy-import landed files in Downloads: the
@@ -110,6 +123,21 @@ struct MountedFoldersSection<Route: Hashable>: View {
                           systemImage: "folder.badge.plus")
                 }
                 .accessibilityIdentifier("mount-folder-pick")
+                Button {
+                    PBHaptics.tap()
+                    AppLog.log(
+                        "mount menu: 拷贝文件夹导入 tapped",
+                        category: "files")
+                    Task { @MainActor in
+                        try? await Task.sleep(
+                            nanoseconds: 350_000_000)
+                        copyFolderImport()
+                    }
+                } label: {
+                    Label("拷贝文件夹导入",
+                          systemImage: "folder.badge.gearshape")
+                }
+                .accessibilityIdentifier("copy-folder-import")
             } label: {
                 Label("添加", systemImage: "ellipsis.circle")
                     .font(.subheadline)
@@ -141,6 +169,33 @@ struct MountedFoldersSection<Route: Hashable>: View {
         } message: {
             Text("将移除「\(removeTarget?.name ?? "")」的挂载授权，文件夹和里面的文件不会被删除，之后可重新挂载。")
         }
+        // 原地授权被拒兜底：不只报失败，给两条
+        // 能走的路。拷贝明确占空间、不是挂载。
+        .confirmationDialog(
+            "没挂载上，换个方式？",
+            isPresented: $showMountFallback,
+            titleVisibility: .visible
+        ) {
+            Button("选视频原地挂载（不占空间）") {
+                mountFilesFallback()
+            }
+            .accessibilityIdentifier("mount-fallback-files")
+            Button("拷贝整个文件夹到本地（占空间）") {
+                copyFolderImport()
+            }
+            .accessibilityIdentifier(
+                "mount-fallback-copy-folder")
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(fallbackReason + fallbackGuidance
+                + "「选视频原地挂载」多选视频逐个挂载，"
+                + "文件夹授权被拒时文件授权有时能过；"
+                + "「拷贝整个文件夹」把文件夹里的视频"
+                + "按原结构拷进已下载文件，保证能播，"
+                + "但占一份空间（选取时系统还会先拷"
+                + "一份，峰值约两倍）、原文件夹增删"
+                + "不跟随，不是挂载。")
+        }
     }
 
     /// Mount pick: single UIKit channel
@@ -160,6 +215,8 @@ struct MountedFoldersSection<Route: Hashable>: View {
             + "channel=uikit-document-picker "
             + "types=public.folder asCopy=false",
             category: "files")
+        SigningDiagnostics.logSummary(
+            context: "mount-present")
         Task { @MainActor in
             try? await Task.sleep(
                 nanoseconds: 350_000_000)
@@ -178,6 +235,13 @@ struct MountedFoldersSection<Route: Hashable>: View {
                         "没挂载上：\(message)"
                         + MountedFolderStore
                             .failureGuidance)
+                case .refusedGrant:
+                    // 系统拒绝原地授权（证书签身份
+                    // 不符等）：弹兜底，不只报失败。
+                    PBHaptics.warning()
+                    presentMountFallback(
+                        reason: result
+                            .refusedGrantMessage)
                 case .picked(let urls):
                     guard let url = urls.first else {
                         PBHaptics.warning()
@@ -188,8 +252,11 @@ struct MountedFoldersSection<Route: Hashable>: View {
                         return
                     }
                     if let error = mounts.add(url: url) {
+                        // 选到了但读不到/Inbox 拷贝：
+                        // 同样是原地授权没给，弹兜底。
                         PBHaptics.warning()
-                        toast = .warn(error)
+                        presentMountFallback(
+                            reason: error)
                         return
                     }
                     PBHaptics.success()
@@ -226,6 +293,9 @@ struct MountedFoldersSection<Route: Hashable>: View {
             case .failed(let message):
                 PBHaptics.warning()
                 toast = .warn(message)
+            case .refusedGrant:
+                PBHaptics.warning()
+                toast = .warn(result.refusedGrantMessage)
             case .picked(let urls):
                 store.ensureDownloadsDirectory()
                 var imported: [String] = []
@@ -270,6 +340,179 @@ struct MountedFoldersSection<Route: Hashable>: View {
                         + (skipped.isEmpty
                            ? ""
                            : "；跳过 \(skipped.count) 个非视频/失败文件"))
+                }
+            }
+        }
+    }
+
+    /// 被拒后弹兜底弹窗。等选择器关闭动画结束
+    /// 再弹，同 runloop 叠弹窗会被系统吞掉。
+    /// 判别话按当场签名身份生成（证书签坏法
+    /// 各不相同），不写死巨魔说法。
+    private func presentMountFallback(reason: String) {
+        let identity = SigningDiagnostics.logSummary(
+            context: "mount-fallback")
+        fallbackReason = reason
+        fallbackGuidance = SigningDiagnostics
+            .guidance(for: identity)
+            + MountedFolderStore.failureGuidance
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 450_000_000)
+            showMountFallback = true
+        }
+    }
+
+    /// 兜底一：多选视频原地挂载（asCopy=false，
+    /// 不占空间）。逐个走 mounts.add 单文件挂载；
+    /// 同样被拒则再弹兜底（此时拷贝是唯一保证
+    /// 能播的路）。
+    private func mountFilesFallback() {
+        AppLog.log(
+            "mount-files fallback presenting "
+            + "asCopy=false multiple=true",
+            category: "files")
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 350_000_000)
+            DocumentPickerPresenter.shared.present(
+                request: .mountFiles
+            ) { result in
+                switch result {
+                case .cancelled:
+                    AppLog.log(
+                        "mount-files cancelled",
+                        category: "files")
+                case .failed(let message):
+                    PBHaptics.warning()
+                    toast = .warn(message)
+                case .refusedGrant:
+                    PBHaptics.warning()
+                    presentMountFallback(
+                        reason: "选文件原地挂载也被系统"
+                            + "拒绝了。 "
+                            + result.refusedGrantMessage)
+                case .picked(let urls):
+                    var mounted = 0
+                    var refused = 0
+                    for url in urls {
+                        if mounts.add(url: url) == nil {
+                            mounted += 1
+                        } else {
+                            refused += 1
+                        }
+                    }
+                    AppLog.log(
+                        "mount-files done mounted="
+                        + "\(mounted) refused=\(refused)",
+                        category: "files")
+                    if mounted > 0 {
+                        PBHaptics.success()
+                        toast = .ok(
+                            "已原地挂载 \(mounted) 个视频"
+                            + (refused > 0
+                               ? "，\(refused) 个没挂上"
+                               : ""))
+                    } else {
+                        PBHaptics.warning()
+                        presentMountFallback(
+                            reason: "选中的视频都没挂上"
+                                + "（系统没给原地授权）。")
+                    }
+                }
+            }
+        }
+    }
+
+    /// 兜底二 / 菜单直达：拷贝整个文件夹
+    /// （[.folder] asCopy=true）。系统先把文件夹
+    /// 拷进 tmp（大文件夹选取阶段就会等），再
+    /// 后台把媒体文件按相对结构移进 Downloads。
+    private func copyFolderImport() {
+        guard !copyingFolder else {
+            toast = .warn("正在拷贝上一个文件夹，"
+                + "等它完成再拷下一个。")
+            return
+        }
+        AppLog.log(
+            "copy-folder presenting asCopy=true",
+            category: "files")
+        DocumentPickerPresenter.shared.present(
+            request: .copyFolder
+        ) { result in
+            switch result {
+            case .cancelled:
+                AppLog.log("copy-folder cancelled",
+                           category: "files")
+            case .failed(let message):
+                PBHaptics.warning()
+                toast = .warn(message)
+            case .refusedGrant:
+                PBHaptics.warning()
+                toast = .warn(result.refusedGrantMessage)
+            case .picked(let urls):
+                guard let url = urls.first else {
+                    PBHaptics.warning()
+                    toast = .warn("没选到文件夹。")
+                    return
+                }
+                startFolderCopy(source: url)
+            }
+        }
+    }
+
+    private func startFolderCopy(source: URL) {
+        copyingFolder = true
+        store.ensureDownloadsDirectory()
+        let downloads = store.downloadsDirectory
+        let toastBinding = $toast
+        toast = .ok("正在拷贝文件夹「"
+            + source.lastPathComponent
+            + "」到本地（占空间，不是挂载）…")
+        Task.detached(priority: .userInitiated) {
+            let outcome = Result {
+                try FolderCopyImport.copyMediaFiles(
+                    from: source,
+                    intoDownloads: downloads,
+                    move: true
+                ) { done, total, percent in
+                    Task { @MainActor in
+                        toastBinding.wrappedValue = .ok(
+                            "正在拷贝文件夹… "
+                            + "\(done)/\(total)"
+                            + "（\(percent)%）")
+                    }
+                }
+            }
+            await MainActor.run {
+                copyingFolder = false
+                switch outcome {
+                case .success(let copied)
+                    where copied.copied > 0:
+                    PBHaptics.success()
+                    onCopyImported?()
+                    toast = .ok(
+                        "已拷贝 \(copied.copied) 个视频"
+                        + "（\(PBFormat.bytes(copied.bytes))）"
+                        + "到「已下载文件」/"
+                        + copied.destination
+                            .lastPathComponent
+                        + (copied.skipped > 0
+                           ? "，跳过 \(copied.skipped) 个失败文件"
+                           : "")
+                        + "（拷贝占空间，不是挂载）")
+                case .success:
+                    PBHaptics.warning()
+                    toast = .warn(
+                        "没拷贝：文件夹里的文件都拷失败了，"
+                        + "看日志 copy-folder 那几行。")
+                case .failure(let error):
+                    PBHaptics.warning()
+                    toast = .warn(
+                        (error as? LocalizedError)?
+                            .errorDescription
+                        ?? "拷贝文件夹失败："
+                            + error.localizedDescription)
                 }
             }
         }

@@ -1378,6 +1378,46 @@ final class SmokeUITests: XCTestCase {
                        "mount row gone after remove")
     }
 
+    /// 1.8.251 回归（真机 1.8.250 点挂载直接
+    /// 弹失败、系统选择器不弹）：点「挂载文件
+    /// 夹」必须先弹系统文档选择器，任何签名
+    /// 身份都不许预检拦截。模拟器身份 verdict
+    /// 非 ok，正好覆盖旧预检拦截形状。
+    func testMountTapPresentsSystemPicker() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-local-files"]
+        app.launch()
+        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
+        let entry = element(app, "home-local-files")
+        scrollUntilHittable(app, entry)
+        entry.tap()
+        let add = element(app, "mount-folder-add")
+        XCTAssertTrue(add.waitForExistence(timeout: 10),
+                      "mount add menu should render")
+        add.tap()
+        let pick = element(app, "mount-folder-pick")
+        XCTAssertTrue(pick.waitForExistence(timeout: 8),
+                      "mount folder menu item should appear")
+        pick.tap()
+        // System document picker: Cancel/取消 button
+        // or its navigation/search chrome. The old
+        // preflight showed our own failure dialog
+        // instead and none of these appeared.
+        let cancel = app.buttons.matching(NSPredicate(
+            format: "label == 'Cancel' OR label == '取消'"))
+            .firstMatch
+        let pickerChrome = app.searchFields.firstMatch
+        let appeared = cancel.waitForExistence(timeout: 10)
+            || pickerChrome.waitForExistence(timeout: 5)
+        XCTAssertTrue(appeared,
+                      "system document picker must present on mount tap")
+        screenshot(app, "40c-mount-system-picker")
+        XCTAssertFalse(
+            labelExists(app, containing: "没挂载上", timeout: 2),
+            "no failure dialog before user picks")
+        if cancel.exists { cancel.tap() }
+    }
+
     /// v1.8.8 theme switch: 清透玻璃 / 原版深色 / 跟随系统 in
     /// 我的, immediate effect + persisted. Screenshots show each
     /// theme; restores 清透玻璃 at the end so the persisted

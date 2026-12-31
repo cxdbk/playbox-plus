@@ -365,6 +365,19 @@ enum SigningDiagnostics {
     private static func ownEntitlements()
         -> [String: Any]?
     {
+        // iPadOS 16.4.1 TrollStore: tapping mount
+        // crashed right where this private-symbol
+        // diagnostic ran (removed at launch in
+        // 1.8.273, still on mount-present). Never
+        // touch SecTask below iOS 17; unreadable
+        // verdict is fine, picker must open.
+        guard ProcessInfo.processInfo
+            .isOperatingSystemAtLeast(
+                OperatingSystemVersion(
+                    majorVersion: 17,
+                    minorVersion: 0,
+                    patchVersion: 0))
+        else { return nil }
         typealias CreateFn = @convention(c) (
             UnsafeRawPointer?
         ) -> UnsafeMutableRawPointer?

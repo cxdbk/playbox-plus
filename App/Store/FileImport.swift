@@ -707,7 +707,11 @@ final class DocumentPickerPresenter: NSObject,
         picker.delegate = self
         picker.allowsMultipleSelection =
             request.allowsMultipleSelection
-        picker.modalPresentationStyle = .automatic
+        // iPad: .automatic can resolve to a
+        // popover with no source anchor and
+        // crash on present; formSheet is the
+        // proven SourcesView shape.
+        picker.modalPresentationStyle = .formSheet
         picker.isModalInPresentation = false
         picker.presentationController?.delegate = self
         AppLog.log(
@@ -770,6 +774,17 @@ final class DocumentPickerPresenter: NSObject,
                 picker, generation: generation,
                 attempt: attempt, blocker: blocker)
             return
+        }
+        // Belt and braces for iPad popover
+        // resolution: always give an anchor.
+        if let pop = picker
+            .popoverPresentationController {
+            pop.sourceView = top.view
+            pop.sourceRect = CGRect(
+                x: top.view.bounds.midX,
+                y: top.view.bounds.midY,
+                width: 1, height: 1)
+            pop.permittedArrowDirections = []
         }
         presentedAt = Date()
         var presentError: String?

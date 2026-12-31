@@ -194,6 +194,16 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     atomic_bool _eof;
     double _seekRequest;      // -1 = none, guarded by _lock
     int _audioSwitchRequest;  // -1 = none, guarded by _lock
+    // Atomic mirror for the FFmpeg interrupt
+    // callback: a seek tap while av_read_frame is
+    // blocked on the network/local IO must break
+    // the read so the loop head consumes the seek
+    // now, not whenever the read eventually
+    // returns (三内核全景拖进度条卡死: panorama
+    // always runs this pipeline, and the seek
+    // request sat unprocessed behind a blocked
+    // read with the picture frozen).
+    atomic_bool _seekPending;
     NSLock *_lock;
     NSMutableArray<PBVRFrameBox *> *_frames; // guarded by _lock
     PBVRFrameBox *_currentFrame;             // guarded by _lock
@@ -1401,6 +1411,14 @@ static const NSUInteger kPBVRQueueCap = 2;
 static int PBVRInterrupt(void *opaque) {
     PBVRFFmpegPlayer *self = (__bridge PBVRFFmpegPlayer *)opaque;
     if (atomic_load(&self->_abort)) return 1;
+    // A pending seek breaks a blocked read/seek so
+    // the demux loop head processes it immediately.
+    // The request is consumed (flag cleared) before
+    // doSeek runs, so this never aborts the seek
+    // it is servicing; a newer tap during doSeek
+    // aborts the stale seek and wins.
+    if (self->_hasVideoOutput &&
+        atomic_load(&self->_seekPending)) return 1;
     // First-frame total deadline: rw_timeout only
     // bounds inactivity, so a trickling second
     // connection (old kernel still holding the
@@ -2383,6 +2401,7 @@ static int PBVRInterrupt(void *opaque) {
         double seek = _seekRequest; _seekRequest = -1;
         int aswitch = _audioSwitchRequest; _audioSwitchRequest = -1;
         [_lock unlock];
+        if (seek >= 0) atomic_store(&_seekPending, false);
         if (aswitch >= 0 && aswitch != _audioStream &&
             (unsigned)aswitch < _fmt->nb_streams) {
             if (_actx) avcodec_free_context(&_actx);
@@ -2832,9 +2851,12 @@ static int PBVRInterrupt(void *opaque) {
                 atomic_store(&_demuxEOF, true);
             }
             av_packet_unref(pkt);
-            [NSThread sleepForTimeInterval:0.1];
-            // Stay alive for a seek back from the end
-            // (the loop head consumes the request).
+            // Interrupted by a pending seek: go
+            // straight to the loop head and seek,
+            // no retry sleep. Stay alive for a seek
+            // back from the end likewise.
+            if (!atomic_load(&_seekPending))
+                [NSThread sleepForTimeInterval:0.1];
             continue;
         }
         _readErrorStreak = 0;
@@ -4339,6 +4361,7 @@ static int PBVRDepthForOSType(OSType type) {
 }
 - (void)seekTo:(double)seconds {
     [_lock lock]; _seekRequest = MAX(0, seconds); [_lock unlock];
+    atomic_store(&_seekPending, true);
     _pausedClock = MAX(0, seconds);
 }
 - (void)setRate:(float)rate {

@@ -4,3 +4,5 @@ build-libtorrent/
 Vendor/
 *.xcodeproj/
 DerivedData/
+
+.scratch-ipad/

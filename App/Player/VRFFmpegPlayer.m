@@ -322,6 +322,18 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     NSString *_lastResyncEvent; // guarded by _lock
     atomic_llong _clockFreezeCount;
     NSString *_lastClockFreezeEvent; // guarded by _lock
+    atomic_llong _seekEventCount;
+    NSString *_lastSeekEvent; // guarded by _lock
+    // Generation whose first packet must flush
+    // the video codec ON THE VIDEO THREAD.
+    // doSeek used to flush under _videoCodecLock
+    // on the demux thread: while VT was busy
+    // with an 8K packet that wait froze demux+
+    // audio+clock behind the decode (drag =
+    // whole app卡死, 1.8.264). -1 = none.
+    atomic_int _flushGeneration;
+    double _seekStartedAt; // demux, for event timing
+    double _seekFrameTarget; // guarded by _lock, -1 none
     int _userCapWidth;        // -1 none, 0 full, >0 cap
     int _scaleCapWidth;       // effective cap
     long long _queueByteCap;  // queue safety net (bytes)
@@ -388,6 +400,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
 - (void)refreshScaleCapLocked:(NSString *)reason;
 - (void)noteResyncEvent:(NSString *)event;
 - (void)noteClockFreezeEvent:(NSString *)event;
+- (void)noteSeekEvent:(NSString *)event;
 - (void)setAudioHoldReasons:(PBVRAudioHoldReason)reasons
                      atWall:(double)wallNow;
 - (double)audioAheadWithClock:(double)clock;
@@ -451,6 +464,8 @@ static const NSUInteger kPBVRQueueCap = 2;
         atomic_init(&_resyncCount, 0);
         atomic_init(&_clockFreezeCount, 0);
         _seekDiscardUntilPTS = -1;
+        atomic_store(&_flushGeneration, -1);
+        _seekFrameTarget = -1;
         _prebufferHoldSince =
             [NSDate timeIntervalSinceReferenceDate];
         atomic_init(&_clockCorrectionPermille, 1000);
@@ -1063,6 +1078,28 @@ static const NSUInteger kPBVRQueueCap = 2;
     [_lock unlock];
     NSLog(@"[PBVR] %@", event);
 }
+- (long long)seekEventCount {
+    return atomic_load(&_seekEventCount);
+}
+- (NSString *)lastSeekEvent {
+    [_lock lock];
+    NSString *event = _lastSeekEvent;
+    [_lock unlock];
+    return event;
+}
+- (void)noteSeekEvent:(NSString *)event {
+    atomic_fetch_add(&_seekEventCount, 1);
+    [_lock lock];
+    _lastSeekEvent = event;
+    [_lock unlock];
+    NSLog(@"[PBVR] %@", event);
+}
+- (void)failSeekStall {
+    [self noteSeekEvent:
+        @"VR seek stall watchdog: no new frame "
+        @"after drag, failing pipeline for fallback"];
+    [self fail:@"VR拖动后无新帧，已回退原内核"];
+}
 + (int)clockFreezeActionWithFrozenSeconds:(double)frozen
                               holdReasons:(PBVRAudioHoldReason)reasons
                                demuxAhead:(double)demuxAhead
@@ -1431,8 +1468,7 @@ static int PBVRInterrupt(void *opaque) {
     // doSeek runs, so this never aborts the seek
     // it is servicing; a newer tap during doSeek
     // aborts the stale seek and wins.
-    if (self->_hasVideoOutput &&
-        atomic_load(&self->_seekPending)) return 1;
+    if (atomic_load(&self->_seekPending)) return 1;
     // Seek IO hard deadline: av_seek_frame on a
     // range-refusing/slow source (or FileProvider
     // IPC) blocked the demux+audio thread for
@@ -1441,7 +1477,7 @@ static int PBVRInterrupt(void *opaque) {
     // in decodeLoop recovers from the failure.
     if (self->_seekIOStartedAt > 0 &&
         [NSDate timeIntervalSinceReferenceDate]
-            - self->_seekIOStartedAt > 3.0)
+            - self->_seekIOStartedAt > 2.0)
         return 1;
     // First-frame total deadline: rw_timeout only
     // bounds inactivity, so a trickling second
@@ -2316,6 +2352,13 @@ static int PBVRInterrupt(void *opaque) {
     // clip the first samples. Backward/initial
     // seeks show the landing frame as poster.
     double clockBeforeSeek = [self currentTime];
+    _seekStartedAt =
+        [NSDate timeIntervalSinceReferenceDate];
+    [self noteSeekEvent:[NSString stringWithFormat:
+        @"VR seek start from=%.1fs to=%.1fs "
+        @"playing=%d hasOutput=%d",
+        clockBeforeSeek, seconds,
+        atomic_load(&_playing), _hasVideoOutput]];
     // Discard-to-target only for short hops:
     // 8K long-GOP discard at frozen decode
     // rates took tens of seconds (拖动加载
@@ -2336,8 +2379,13 @@ static int PBVRInterrupt(void *opaque) {
     int seekRet = av_seek_frame(_fmt, -1, ts,
                                 AVSEEK_FLAG_BACKWARD);
     _seekIOStartedAt = 0;
-    NSLog(@"[PBVR] seek to %.1fs offset=%.1f ret=%d",
-          seconds, _startTimeOffset, seekRet);
+    [self noteSeekEvent:[NSString stringWithFormat:
+        @"VR seek av_seek_frame to=%.1fs ret=%d "
+        @"io=%.2fs discardUntil=%.1f",
+        seconds, seekRet,
+        [NSDate timeIntervalSinceReferenceDate]
+            - _seekStartedAt,
+        _seekDiscardUntilPTS]];
     [self setStage:seekRet < 0 ? @"seek-failed" : @"seek"];
     // Invalidate everything queued/decoding from
     // before the seek BEFORE flushing: generation
@@ -2346,31 +2394,22 @@ static int PBVRInterrupt(void *opaque) {
     // thread may be mid-decode of a pre-seek packet;
     // its frame is dropped by the generation check
     // in handleVideoFrame).
-    atomic_fetch_add(&_generation, 1);
+    int newGeneration =
+        atomic_fetch_add(&_generation, 1) + 1;
+    atomic_store(&_flushGeneration, newGeneration);
+    [_lock lock];
+    _seekFrameTarget = seconds;
+    [_lock unlock];
     atomic_store(&_demuxEOF, false);
     [_packetLock lock];
     [_videoPackets removeAllObjects];
     _videoPacketBytes = 0;
     [_packetLock unlock];
-    [_videoCodecLock lock];
-    if (_vctx) {
-        avcodec_flush_buffers(_vctx);
-        // Discard frames return before the catch-up
-        // skip evaluation in handleVideoFrame, so
-        // without this every GOP-remainder frame
-        // decoded in full (8K59.94 ~24fps) and a
-        // forward drag froze for seconds. Force
-        // skip_nonref for the discard window; the
-        // normal lag evaluation releases it after.
-        if (_seekDiscardUntilPTS > 0
-            && atomic_load(&_playing)) {
-            _vctx->skip_frame = AVDISCARD_NONREF;
-            _catchupSkip = YES;
-            _catchupSkipSince =
-                [NSDate timeIntervalSinceReferenceDate];
-        }
-    }
-    [_videoCodecLock unlock];
+    // Video codec flush happens on the video
+    // thread before its first packet of this
+    // generation (see _flushGeneration): waiting
+    // for _videoCodecLock here froze demux/audio
+    // behind a busy 8K VT decode on every drag.
     if (_actx) avcodec_flush_buffers(_actx);
     // Resampler delay line holds pre-seek samples:
     // without a reset they are prepended to the
@@ -2933,9 +2972,13 @@ static int PBVRInterrupt(void *opaque) {
                     seekLandingActionForPTS:pktPTS
                                      target:_seekVerifyTarget
                                     retries:_seekRetries];
-                NSLog(@"[PBVR] seek landing pts=%.1f "
-                      @"target=%.1f action=%d",
-                      pktPTS, _seekVerifyTarget, action);
+                [self noteSeekEvent:[NSString
+                    stringWithFormat:
+                    @"VR seek landing packet pts=%.1f "
+                    @"target=%.1f action=%d after=%.2fs",
+                    pktPTS, _seekVerifyTarget, action,
+                    [NSDate timeIntervalSinceReferenceDate]
+                        - _seekStartedAt]];
                 if (action == 1) {
                     // Landed far behind (range seek
                     // refused/ignored): retry once,
@@ -3245,6 +3288,24 @@ static int PBVRInterrupt(void *opaque) {
         }
         [_videoCodecLock lock];
         if (box.generation == atomic_load(&_generation)) {
+            if (atomic_load(&_flushGeneration)
+                    == box.generation) {
+                atomic_store(&_flushGeneration, -1);
+                if (_vctx) {
+                    avcodec_flush_buffers(_vctx);
+                    if (_seekDiscardUntilPTS > 0
+                        && atomic_load(&_playing)) {
+                        _vctx->skip_frame =
+                            AVDISCARD_NONREF;
+                        _catchupSkip = YES;
+                        _catchupSkipSince = [NSDate
+                            timeIntervalSinceReferenceDate];
+                    }
+                }
+                [self noteSeekEvent:
+                    @"VR seek codec flushed on "
+                    @"video thread"];
+            }
             if (resyncing) {
                 // Clean reference chain from the
                 // keyframe; pre-resync DPB frames
@@ -3525,10 +3586,12 @@ static int PBVRDepthForOSType(OSType type) {
         // schedule from here (same var gates audio
         // discard) instead of freezing until the
         // exact target decodes.
-        NSLog(@"[PBVR] seek discard abandoned "
-              @"pts=%.1f target=%.1f after %.2fs",
-              pts, _seekDiscardUntilPTS,
-              discardNow - _seekDiscardArmedAt);
+        [self noteSeekEvent:[NSString
+            stringWithFormat:
+            @"VR seek discard abandoned pts=%.1f "
+            @"target=%.1f after=%.2fs",
+            pts, _seekDiscardUntilPTS,
+            discardNow - _seekDiscardArmedAt]];
         _seekDiscardUntilPTS = -1;
         _seekDiscardArmedAt = 0;
     }
@@ -3720,6 +3783,19 @@ static int PBVRDepthForOSType(OSType type) {
         return;
     }
     [_frames addObject:box];
+    if (_seekFrameTarget >= 0) {
+        double target = _seekFrameTarget;
+        _seekFrameTarget = -1;
+        [_lock unlock];
+        [self noteSeekEvent:[NSString
+            stringWithFormat:
+            @"VR seek first frame pts=%.1f "
+            @"target=%.1f after=%.2fs",
+            pts, target,
+            [NSDate timeIntervalSinceReferenceDate]
+                - _seekStartedAt]];
+        [_lock lock];
+    }
     // Resident cap: 2 queued + 1 current = 3 frames.
     // Byte cap (the pre-decode budget) is the safety
     // net behind it. Drop oldest first; the old

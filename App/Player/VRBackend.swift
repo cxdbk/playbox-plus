@@ -92,6 +92,15 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     private var decodeMonitor = VRDecodeWindowMonitor()
     private var seenResyncCount: Int64 = 0
     private var seenClockFreezeCount: Int64 = 0
+    private var seenSeekEventCount: Int64 = 0
+    /// Seek watchdog: drag time + frame sequence
+    /// then; no sequence advance for 6s while
+    /// playing = seek froze the pipeline, fail
+    /// over to the original kernel instead of a
+    /// frozen picture until the user kills it.
+    private var seekWatchdogAt: Date?
+    private var seekWatchdogSeq: Int64 = 0
+    private var seekWatchdogFired = false
 
     private var memoryObserver: NSObjectProtocol?
     init() {
@@ -193,7 +202,18 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     func pause() { player.pause() }
     /// PBVR pause silences the node synchronously.
     func silenceForSwitch() { player.pause() }
-    func seek(to seconds: Double) { player.seek(to: seconds) }
+    func seek(to seconds: Double) {
+        AppLog.log(
+            "VR seek request to=\(Int(seconds))s "
+            + "from=\(Int(player.currentTime))s "
+            + "seq=\(player.currentFrameSequence) "
+            + "footprint=\(Self.footprintMB())MB",
+            category: "player")
+        seekWatchdogAt = Date()
+        seekWatchdogSeq = player.currentFrameSequence
+        seekWatchdogFired = false
+        player.seek(to: seconds)
+    }
     func setRate(_ rate: Float) { player.setRate(rate) }
     /// Presentation tier from PanoramaView (60 for
     /// >40fps sources, 30 otherwise, 20 thermal):
@@ -256,6 +276,37 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 + " freezes=\(freezes) "
                 + "footprint=\(Self.footprintMB())MB",
                 category: "player", level: .warning)
+        }
+        let seekEvents = player.seekEventCount
+        if seekEvents != seenSeekEventCount {
+            seenSeekEventCount = seekEvents
+            AppLog.log(
+                (player.lastSeekEvent ?? "VR seek event")
+                + " footprint=\(Self.footprintMB())MB",
+                category: "player")
+        }
+        if let at = seekWatchdogAt, !seekWatchdogFired {
+            if player.currentFrameSequence
+                != seekWatchdogSeq {
+                seekWatchdogAt = nil
+                AppLog.log(
+                    "VR seek landed, new frame seq="
+                    + "\(player.currentFrameSequence) "
+                    + "after "
+                    + String(format: "%.2f",
+                             Date().timeIntervalSince(at))
+                    + "s",
+                    category: "player")
+            } else if player.isPlaying,
+                      Date().timeIntervalSince(at) > 6 {
+                seekWatchdogFired = true
+                seekWatchdogAt = nil
+                AppLog.log(
+                    "VR seek watchdog: no new frame "
+                    + "6s after drag, fallback",
+                    category: "player", level: .warning)
+                player.failSeekStall()
+            }
         }
         let frame = player.nextPanoramaFrame()
         if let frame, !loggedFirstFrame {

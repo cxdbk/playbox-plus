@@ -148,6 +148,22 @@ typedef NS_OPTIONS(NSInteger, PBVRAudioHoldReason) {
 @property (nonatomic, readonly) long long clockFreezeCount;
 @property (nonatomic, readonly, nullable)
     NSString *lastClockFreezeEvent;
+/// Seek lifecycle events (request consumed,
+/// av_seek_frame ret/duration, landing packet,
+/// first post-seek frame, discard abandon).
+/// Drained into AppLog: [PBVR] NSLog alone never
+/// reached the export, so a seek freeze log
+/// showed first frame then relaunch with no
+/// seek line at all (1.8.264).
+@property (nonatomic, readonly) long long seekEventCount;
+@property (nonatomic, readonly, nullable)
+    NSString *lastSeekEvent;
+/// Seek watchdog fired from the presenter: no
+/// new frame vended for seconds after a drag.
+/// Fails the pipeline so PlayerEngine falls
+/// back to the original kernel instead of
+/// leaving a frozen picture until jetsam/kill.
+- (void)failSeekStall;
 /// Audio-clock rate correction (1.0 = none, floor
 /// 0.94): when stable frame-dropping decode still
 /// trails the audio clock by >~0.3s, the audio

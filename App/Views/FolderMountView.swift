@@ -128,11 +128,9 @@ struct MountedFoldersSection<Route: Hashable>: View {
                     AppLog.log(
                         "mount menu: 拷贝文件夹导入 tapped",
                         category: "files")
-                    Task { @MainActor in
-                        try? await Task.sleep(
-                            nanoseconds: 350_000_000)
-                        copyFolderImport()
-                    }
+                    // copyFolderImport itself delays
+                    // past the menu/dialog dismissal.
+                    copyFolderImport()
                 } label: {
                     Label("拷贝文件夹导入",
                           systemImage: "folder.badge.gearshape")
@@ -368,6 +366,11 @@ struct MountedFoldersSection<Route: Hashable>: View {
     /// 同样被拒则再弹兜底（此时拷贝是唯一保证
     /// 能播的路）。
     private func mountFilesFallback() {
+        // Close the fallback dialog first; the
+        // picker must not present from its
+        // UIAlertController while it dismisses
+        // (presenter also waits/retries on that).
+        showMountFallback = false
         AppLog.log(
             "mount-files fallback presenting "
             + "asCopy=false multiple=true",
@@ -428,15 +431,32 @@ struct MountedFoldersSection<Route: Hashable>: View {
     /// （[.folder] asCopy=true）。系统先把文件夹
     /// 拷进 tmp（大文件夹选取阶段就会等），再
     /// 后台把媒体文件按相对结构移进 Downloads。
+    /// 呈现前先关兜底弹窗并延迟：此前兜底弹窗里
+    /// 点拷贝是零延迟呈现，top VC 还是正在关闭的
+    /// confirmationDialog（UIAlertController），
+    /// picker 呈现后约 1 秒 app 重启。延迟 +
+    /// DocumentPickerPresenter 等稳定 top VC
+    /// 重试，双保险，绝不从弹窗上呈现。
     private func copyFolderImport() {
         guard !copyingFolder else {
             toast = .warn("正在拷贝上一个文件夹，"
                 + "等它完成再拷下一个。")
             return
         }
+        showMountFallback = false
         AppLog.log(
-            "copy-folder presenting asCopy=true",
+            "copy-folder presenting asCopy=true "
+            + "(delayed past dialog dismissal)",
             category: "files")
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 450_000_000)
+            guard !copyingFolder else { return }
+            presentCopyFolderPicker()
+        }
+    }
+
+    private func presentCopyFolderPicker() {
         DocumentPickerPresenter.shared.present(
             request: .copyFolder
         ) { result in

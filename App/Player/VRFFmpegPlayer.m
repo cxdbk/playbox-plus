@@ -164,6 +164,23 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
 - (void)dealloc { if (_packet) av_packet_free(&_packet); }
 @end
 
+/// One coalesced PCM buffer ready for the player
+/// node but possibly deferred by the scheduled-
+/// ahead cap (see drainDeferredAudio). endPTS is
+/// the content PTS just past its last sample on
+/// the audio timeline (silence included), so the
+/// cap and the cushion are accounted in PTS, not
+/// in cumulative frames against a movable clock
+/// base. Guarded by _lock once queued.
+@interface PBVRPCMBox : NSObject
+@property (nonatomic) AVAudioPCMBuffer *buffer;
+@property (nonatomic) long long frames;
+@property (nonatomic) double endPTS;
+@property (nonatomic) int generation;
+@end
+@implementation PBVRPCMBox
+@end
+
 @interface PBVRFFmpegPlayer () {
     AVFormatContext *_fmt;
     AVCodecContext *_vctx;
@@ -186,7 +203,17 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     BOOL _currentFrameStale;                 // guarded by _lock
     double _seekDiscardUntilPTS; // fwd-seek target, -1 off
     BOOL _seekAudioPadPending;   // 0.2s silence pre-pad
-    double _audioHoldingSince;   // wall time hold began
+    // Audio hold reasons (PBVRAudioHoldReason bits)
+    // + per-reason start wall times. _audioHolding
+    // is the derived reasons!=0 cache for readers
+    // outside the demux thread. Demux thread owns
+    // transitions (setAudioHoldReasons:atWall:).
+    PBVRAudioHoldReason _audioHoldReasons;
+    double _prebufferHoldSince;
+    double _preOutputHoldSince;
+    double _videoLagHoldSince;
+    BOOL _preOutputHoldEscaped; // timeout latch
+    double _videoLagCooldownUntil; // after escape
     double _duration;
     double _clockBasePTS;     // PTS at audio sample 0
     double _pausedClock;      // frozen clock while paused
@@ -198,6 +225,11 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     AVAudioFormat *_audioFormat;
     double _lastPlayerSampleRate; // diag: pt.sampleRate
     BOOL _nodeConnected; // graph built at least once
+    // PCM frames actually handed to the node since
+    // the last node stop (anchor math only; the
+    // cushion is end-PTS accounted below, because
+    // this count against a re-anchored clock base
+    // is what made audioAhead虚高/negative).
     long long _scheduledFrames; // guarded by _lock
     // Coalesced PCM awaiting scheduleBuffer (demux
     // thread only): AAC frames are ~21ms, and queueing
@@ -205,6 +237,28 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     // unit underran on any decode/network hiccup.
     AVAudioPCMBuffer *_pcmPending;
     int _pcmPendingFrames;
+    // Coalesced buffers ready for the node, held
+    // back by the scheduled-ahead cap in the
+    // scheduling path itself (drainDeferredAudio).
+    // Guarded by _lock (buffer-completion handlers
+    // drain from the audio thread).
+    NSMutableArray<PBVRPCMBox *> *_pcmDeferred;
+    long long _deferredAudioFrames; // guarded by _lock
+    // End PTS (audio timeline, silence included)
+    // of everything appended: node-scheduled +
+    // deferred + coalescing pending. audioAhead =
+    // this - clock. _nodeScheduledEndPTS is the
+    // end of what the node itself holds, for the
+    // scheduling cap. Both guarded by _lock.
+    double _scheduledAudioEndPTS;
+    BOOL _hasScheduledAudioEndPTS;
+    double _nodeScheduledEndPTS;
+    BOOL _hasNodeScheduledEndPTS;
+    // Source-PTS -> audio-timeline offset after a
+    // discontinuity jump (demux thread): a >3s /
+    // backward jump rebases onto the queued end
+    // instead of inflating the cushion by the jump.
+    double _audioTimelineOffset;
     // Resampler input as actually decoded (demux
     // thread): built/rebuilt from the first frame
     // and on any mid-stream format change, never
@@ -215,7 +269,7 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     BOOL _swrInLayoutValid;
     int _audioSrcChannels;    // diag, demux-written
     BOOL _audioAnchorPending; // first frame sets base
-    BOOL _audioHolding;       // prebuffer/rebuffer gate
+    BOOL _audioHolding;       // derived: reasons != none
     BOOL _resamplerFailed;    // latch: no per-frame retry
     double _nextAudioPTS;     // expected next frame PTS
     atomic_llong _audioUnderruns;
@@ -281,6 +335,22 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     double _lastNodePlayAssertAt; // demux thread: node play re-assert
     atomic_bool _tornDown;
     double _lastDecodedAt;    // wall time, stall watchdog
+    // Decode frontier shared with the demux thread
+    // for the video-lag hold: max packet PTS the
+    // video thread has submitted (not resync-
+    // discarded), and max PTS actually decoded.
+    // Guarded by _lock; reset on seek.
+    double _decodeFrontierPTS;
+    BOOL _hasDecodeFrontierPTS;
+    double _lastDecodedPTS;
+    BOOL _hasLastDecodedPTS;
+    // Decode PTS-progress rate sampler (demux
+    // thread): content seconds decoded per wall
+    // second, EMA over >=0.5s windows.
+    double _decodeRateSamplePTS;
+    double _decodeRateSampleAt;
+    double _decodePTSRate;
+    BOOL _hasDecodePTSRate;
     double _lastStallLogAt;
     double _lastClockValue;   // frozen-audio-clock watchdog
     double _lastClockAdvanceAt;
@@ -306,6 +376,13 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
 - (void)refreshScaleCapLocked:(NSString *)reason;
 - (void)noteResyncEvent:(NSString *)event;
 - (void)noteClockFreezeEvent:(NSString *)event;
+- (void)setAudioHoldReasons:(PBVRAudioHoldReason)reasons
+                     atWall:(double)wallNow;
+- (double)audioAheadWithClock:(double)clock;
+- (void)noteAudioAppendedEndingAtPTS:(double)endPTS;
+- (void)drainDeferredAudio;
+- (void)flushPendingAudio;
+- (void)updateDecodeRateAtWall:(double)wallNow;
 @end
 
 @implementation PBVRFFmpegPlayer {
@@ -362,10 +439,15 @@ static const NSUInteger kPBVRQueueCap = 2;
         atomic_init(&_resyncCount, 0);
         atomic_init(&_clockFreezeCount, 0);
         _seekDiscardUntilPTS = -1;
-        _audioHoldingSince =
+        _prebufferHoldSince =
             [NSDate timeIntervalSinceReferenceDate];
         atomic_init(&_clockCorrectionPermille, 1000);
-        _audioHolding = YES; // prebuffer before 1st play
+        // Prebuffer before 1st play; the pre-output
+        // reason joins once the cushion is ready
+        // but no frame has vended yet.
+        _audioHoldReasons = PBVRAudioHoldReasonPrebuffer;
+        _audioHolding = YES;
+        _pcmDeferred = [NSMutableArray array];
         _audioAnchorPending = YES;
         _nextAudioPTS = -1;
         _swrInFormat = -1;
@@ -450,7 +532,12 @@ static const NSUInteger kPBVRQueueCap = 2;
           atomic_load(&_framesDecoded));
 }
 - (NSString *)diagnosticText {
-    [_lock lock]; NSString *stage = _stage; [_lock unlock];
+    [_lock lock];
+    NSString *stage = _stage;
+    double frontierPTS = _hasDecodeFrontierPTS
+        ? _decodeFrontierPTS : -1;
+    NSUInteger deferredCount = _pcmDeferred.count;
+    [_lock unlock];
     double elapsed = _loadStartedAt > 0
         ? [NSDate timeIntervalSinceReferenceDate]
               - _loadStartedAt : 0;
@@ -463,7 +550,9 @@ static const NSUInteger kPBVRQueueCap = 2;
         @"audioAhead=%.2fs syncLag=%.2fs skipNonRef=%d "
         @"pktQueue=%lldKB "
         @"resyncs=%lld "
-        @"audioSrc=%dHz/%dch/fmt%d hold=%d underruns=%lld "
+        @"audioSrc=%dHz/%dch/fmt%d hold=%d reasons=%ld "
+        @"frontier=%.2f decodeRate=%.2f deferred=%lu "
+        @"underruns=%lld "
         @"pitchRate=%.2f bypass=%d pitchAttached=%d "
         @"clockCorr=%.3f aheadVend=%d "
         @"sessionRate=%.0f playerRate=%.0f",
@@ -484,7 +573,11 @@ static const NSUInteger kPBVRQueueCap = 2;
         [self videoPacketQueueBytes] / 1024,
         atomic_load(&_resyncCount),
         _swrInRate, _audioSrcChannels, _swrInFormat,
-        _audioHolding, atomic_load(&_audioUnderruns),
+        _audioHolding, (long)_audioHoldReasons,
+        frontierPTS,
+        _hasDecodePTSRate ? _decodePTSRate : -1,
+        (unsigned long)deferredCount,
+        atomic_load(&_audioUnderruns),
         _pitch ? _pitch.rate : _rate,
         _pitch ? _pitch.bypass : NO,
         (_pitch && _engine && _pitch.engine == _engine),
@@ -731,13 +824,16 @@ static const NSUInteger kPBVRQueueCap = 2;
 
 + (BOOL)shouldBackpressurePreOutputWithDemuxPTS:(double)demuxPTS
                                      anchorPTS:(double)anchorPTS
-                                   packetBytes:(long long)packetBytes
-                                hasVideoOutput:(BOOL)hasVideoOutput {
-    if (hasVideoOutput || anchorPTS < 0 ||
-        demuxPTS < 0)
+                                hasVideoOutput:(BOOL)hasVideoOutput
+                                   holdEscaped:(BOOL)holdEscaped {
+    if (hasVideoOutput || holdEscaped ||
+        anchorPTS < 0 || demuxPTS < 0)
         return NO;
-    return demuxPTS - anchorPTS > 4.0 &&
-        packetBytes > 8LL * 1024 * 1024;
+    // Single condition, aligned with the 2.5s
+    // demux hard bound: span alone paces demux
+    // before the first frame, however small the
+    // compressed packet queue still is.
+    return demuxPTS - anchorPTS > 2.5;
 }
 
 + (double)normalizedPTS:(double)pts offset:(double)offset {
@@ -765,28 +861,120 @@ static const NSUInteger kPBVRQueueCap = 2;
     return retries < 1 ? 1 : 2;
 }
 
-+ (BOOL)shouldHoldAudioWithAhead:(double)audioAhead
-                         holding:(BOOL)holding
-                             eof:(BOOL)eof
-                      demuxAhead:(double)demuxAhead
-                            rate:(double)rate {
++ (double)audioAheadWithScheduledEndPTS:(double)endPTS
+                                  clock:(double)clock
+                        hasScheduledEnd:(BOOL)hasEnd {
+    if (!hasEnd) return 0;
+    return endPTS - clock;
+}
+
++ (double)maxScheduledAudioAheadSeconds {
+    return 2.0;
+}
+
++ (BOOL)shouldScheduleAudioWithNodeAhead:(double)nodeAhead
+                           chunkDuration:(double)chunkDuration {
+    if (chunkDuration <= 0) return NO;
+    double cap = [self maxScheduledAudioAheadSeconds];
+    if (nodeAhead + chunkDuration <= cap) return YES;
+    // One oversized chunk into a dry queue: the
+    // alternative is deferring it forever, since
+    // the clock cannot drain what was never
+    // scheduled.
+    return nodeAhead <= 0.05 && chunkDuration > cap;
+}
+
++ (BOOL)shouldHoldPrebufferWithAhead:(double)audioAhead
+                             holding:(BOOL)holding
+                                 eof:(BOOL)eof
+                          demuxAhead:(double)demuxAhead
+                         heldSeconds:(double)heldSeconds
+                                rate:(double)rate {
     if (eof) return NO; // play the tail out
-    // Demux already >2s past the clock yet nothing
-    // scheduled for that window: silent stretch or
-    // the audio track ended early. Holding would
-    // freeze the clock and backpressure demux
-    // forever, so let the clock run through it.
-    if (demuxAhead > 2.0) return NO;
     if (holding) {
         // Release only with a real cushion; at 2x the
         // same content seconds are half the wall time.
         double release = 0.75 * MIN(2.0, MAX(1.0, rate));
-        return audioAhead < release;
+        if (audioAhead >= release) return NO;
+        // Silent-stretch escape, sustained only:
+        // demux raced >2s past the clock and the
+        // demuxed window extends >1.5s past the
+        // scheduled audio end, yet 1.5s of holding
+        // formed no cushion — there is no audio in
+        // that window to wait for. Demux-ahead
+        // alone (a local file reaches it in
+        // milliseconds, heldSeconds ~0) must never
+        // release the gate.
+        if (heldSeconds >= 1.5 && demuxAhead > 2.0 &&
+            demuxAhead - audioAhead > 1.5)
+            return NO;
+        return YES;
     }
     // Re-hold just before the queue runs dry, not
     // after: once the node renders silence its
     // timeline has already drifted from content.
     return audioAhead <= 0.05;
+}
+
++ (BOOL)shouldHoldPreOutputWithHasVideoOutput:(BOOL)hasVideoOutput
+                                   audioAhead:(double)audioAhead
+                                  heldSeconds:(double)heldSeconds
+                                      escaped:(BOOL)escaped
+                                          eof:(BOOL)eof
+                                         rate:(double)rate {
+    if (hasVideoOutput || escaped || eof) return NO;
+    // Cushion not ready: prebuffer owns the hold
+    // and this reason's timeout has not started.
+    double release = 0.75 * MIN(2.0, MAX(1.0, rate));
+    if (audioAhead < release) return NO;
+    // Timeout escape: first frame gets 4s of
+    // frozen clock after the cushion is ready;
+    // beyond that, play audio and let the frame
+    // land late rather than freeze forever.
+    return heldSeconds < 4.0;
+}
+
++ (BOOL)shouldHoldForVideoLagWithFrontierLag:(double)frontierLag
+                                 hasFrontier:(BOOL)hasFrontier
+                                  displayLag:(double)displayLag
+                                  hasDisplay:(BOOL)hasDisplay
+                                  decodeRate:(double)decodeRate
+                               hasDecodeRate:(BOOL)hasDecodeRate
+                                playbackRate:(double)playbackRate
+                                     holding:(BOOL)holding
+                                         eof:(BOOL)eof
+                                 heldSeconds:(double)heldSeconds {
+    if (eof) return NO;
+    if (!hasFrontier && !hasDisplay) return NO;
+    double lag = hasFrontier ? frontierLag : displayLag;
+    double rate = MAX(0.1, playbackRate);
+    if (holding) {
+        // Escape: a decode that cannot catch up in
+        // 4s of frozen clock is collapsed, not
+        // merely behind; caller cools down before
+        // re-holding so audio moves in between.
+        if (heldSeconds >= 4.0) return NO;
+        if (lag <= 0.15 &&
+            (!hasDisplay || displayLag <= 0.35))
+            return NO;
+        // Decode now closing the gap at/above
+        // playback rate: release early, clock
+        // correction absorbs the rest.
+        if (hasDecodeRate && decodeRate >= rate &&
+            lag <= 0.5)
+            return NO;
+        return YES;
+    }
+    if (lag > 1.0) return YES;
+    if (hasDisplay && displayLag > 1.0 &&
+        (!hasFrontier || frontierLag > 0.35))
+        return YES;
+    // Frontier trailing and decode PTS progress
+    // below playback: lag grows every second the
+    // clock runs, however fresh the vended
+    // (possibly vend-ahead) picture looks.
+    return lag > 0.35 && hasDecodeRate &&
+        decodeRate < 0.85 * rate;
 }
 
 + (double)audioClockBaseForFramePTS:(double)pts
@@ -864,20 +1052,29 @@ static const NSUInteger kPBVRQueueCap = 2;
     NSLog(@"[PBVR] %@", event);
 }
 + (int)clockFreezeActionWithFrozenSeconds:(double)frozen
-                                  holding:(BOOL)holding
+                              holdReasons:(PBVRAudioHoldReason)reasons
                                demuxAhead:(double)demuxAhead
                             hasAudioClock:(BOOL)hasAudioClock
                                   playing:(BOOL)playing {
     if (!playing || !hasAudioClock) return 0;
-    if (holding) {
+    // Intentional freeze (pre-output / video-lag):
+    // the breaker must not restart the node or
+    // fall back to wall clock under it — that is
+    // what打掉 the deliberate hold and let the
+    // clock run away from a collapsing decode.
+    // Those reasons carry their own timeouts.
+    if (reasons & (PBVRAudioHoldReasonPreOutput |
+                   PBVRAudioHoldReasonVideoLag))
+        return 0;
+    if (reasons & PBVRAudioHoldReasonPrebuffer) {
         // Cushion should form in <1s; holding
-        // >2.5s with content demuxed is a dead
-        // audio path (2026-12-31 t=0 freeze,
-        // audioAhead pinned at 2.0). Restart
-        // node first, wall-clock at 4s.
+        // >2.5s with content demuxed past the
+        // clock is a dead audio path. Network
+        // starvation (demux not ahead) never
+        // breaks, however long it lasts.
+        if (demuxAhead <= 0.5) return 0;
         if (frozen >= 4.0) return 2;
-        if (frozen >= 2.5 && demuxAhead > 0.5)
-            return 1;
+        if (frozen >= 2.5) return 1;
         return 0;
     }
     if (frozen >= 3.0) return 2;
@@ -1029,12 +1226,120 @@ static const NSUInteger kPBVRQueueCap = 2;
 
 - (NSArray<NSNumber *> *)audioTrackIDs { return _audioTrackIDs; }
 - (NSArray<NSString *> *)audioTrackNames { return _audioTrackNames; }
+
+/// Single writer for hold-reason transitions
+/// (demux thread, plus init/doSeek/fallback on
+/// that same thread): stamps each newly active
+/// reason's start, keeps the derived _audioHolding
+/// cache in sync, and gives the clock-freeze
+/// breaker a fresh grace period when an
+/// intentional freeze ends — otherwise the
+/// prebuffer reason that outlives a video-lag /
+/// pre-output escape would instantly trip the
+/// breaker on freeze time that was deliberate.
+- (void)setAudioHoldReasons:(PBVRAudioHoldReason)reasons
+                     atWall:(double)wallNow {
+    PBVRAudioHoldReason old = _audioHoldReasons;
+    if (reasons == old) {
+        _audioHolding = reasons !=
+            PBVRAudioHoldReasonNone;
+        return;
+    }
+    if ((reasons & PBVRAudioHoldReasonPrebuffer) &&
+        !(old & PBVRAudioHoldReasonPrebuffer))
+        _prebufferHoldSince = wallNow;
+    if ((reasons & PBVRAudioHoldReasonPreOutput) &&
+        !(old & PBVRAudioHoldReasonPreOutput))
+        _preOutputHoldSince = wallNow;
+    if ((reasons & PBVRAudioHoldReasonVideoLag) &&
+        !(old & PBVRAudioHoldReasonVideoLag))
+        _videoLagHoldSince = wallNow;
+    PBVRAudioHoldReason intentional =
+        PBVRAudioHoldReasonPreOutput |
+        PBVRAudioHoldReasonVideoLag;
+    if ((old & intentional) &&
+        !(reasons & intentional)) {
+        _lastClockAdvanceAt = wallNow;
+        if (reasons & PBVRAudioHoldReasonPrebuffer)
+            _prebufferHoldSince = wallNow;
+    }
+    if (old != PBVRAudioHoldReasonNone &&
+        reasons == PBVRAudioHoldReasonNone) {
+        _lastClockAdvanceAt = wallNow;
+        _lastClockValue = [self currentTime];
+    }
+    _audioHoldReasons = reasons;
+    _audioHolding = reasons != PBVRAudioHoldReasonNone;
+}
+
+/// Cushion from end-PTS accounting (node +
+/// deferred + pending, silence included) against
+/// a caller-supplied clock snapshot.
+- (double)audioAheadWithClock:(double)clock {
+    [_lock lock];
+    double endPTS = _scheduledAudioEndPTS;
+    BOOL hasEnd = _hasScheduledAudioEndPTS;
+    [_lock unlock];
+    return [PBVRFFmpegPlayer
+        audioAheadWithScheduledEndPTS:endPTS
+                                clock:clock
+                      hasScheduledEnd:hasEnd];
+}
+
 - (double)audioAheadSeconds {
     if (!_hasAudioClock) return 0;
-    [_lock lock]; long long scheduled = _scheduledFrames;
+    return [self audioAheadWithClock:[self currentTime]];
+}
+
+/// Record appended PCM/silence ending at endPTS
+/// on the audio timeline. Called as samples land
+/// in the coalescing pending buffer (not at
+/// scheduleBuffer time), so pending silence and
+/// PCM count toward the cushion and the cap.
+- (void)noteAudioAppendedEndingAtPTS:(double)endPTS {
+    [_lock lock];
+    _scheduledAudioEndPTS = endPTS;
+    _hasScheduledAudioEndPTS = YES;
     [_lock unlock];
-    return (double)scheduled / 48000.0
-        - ([self currentTime] - _clockBasePTS);
+}
+
+/// Decode PTS-progress rate sampler (demux
+/// thread): content seconds decoded per wall
+/// second over >=0.5s windows, EMA-smoothed. A
+/// resync/seek jump (>3 content seconds in one
+/// window) invalidates the sample instead of
+/// reading as infinite decode speed.
+- (void)updateDecodeRateAtWall:(double)wallNow {
+    [_lock lock];
+    double decodedPTS = _lastDecodedPTS;
+    BOOL hasDecoded = _hasLastDecodedPTS;
+    [_lock unlock];
+    if (!hasDecoded) {
+        _decodeRateSampleAt = 0;
+        _hasDecodePTSRate = NO;
+        return;
+    }
+    if (_decodeRateSampleAt <= 0 ||
+        decodedPTS < _decodeRateSamplePTS) {
+        _decodeRateSamplePTS = decodedPTS;
+        _decodeRateSampleAt = wallNow;
+        _hasDecodePTSRate = NO;
+        return;
+    }
+    double dt = wallNow - _decodeRateSampleAt;
+    if (dt < 0.5) return;
+    double dpts = decodedPTS - _decodeRateSamplePTS;
+    _decodeRateSamplePTS = decodedPTS;
+    _decodeRateSampleAt = wallNow;
+    if (dpts > 3.0) {
+        _hasDecodePTSRate = NO;
+        return;
+    }
+    double instant = dpts / dt;
+    _decodePTSRate = _hasDecodePTSRate
+        ? 0.5 * _decodePTSRate + 0.5 * instant
+        : instant;
+    _hasDecodePTSRate = YES;
 }
 - (long long)videoPacketQueueBytes {
     [_packetLock lock];
@@ -1931,6 +2236,13 @@ static int PBVRInterrupt(void *opaque) {
     videoThread.qualityOfService =
         NSQualityOfServiceUserInteractive;
     [videoThread start];
+    // Hold timers start at demux, not at load:
+    // open/probe time must not consume the
+    // prebuffer silent-escape or breaker grace
+    // before a single packet could form a cushion.
+    _prebufferHoldSince =
+        [NSDate timeIntervalSinceReferenceDate];
+    _lastClockAdvanceAt = _prebufferHoldSince;
     [self decodeLoop];
     // Demux exited (abort/fail): stop the video
     // thread and join it before freeing codecs it
@@ -2002,6 +2314,7 @@ static int PBVRInterrupt(void *opaque) {
     _pcmPending = nil;
     _pcmPendingFrames = 0;
     _nextAudioPTS = -1;
+    _audioTimelineOffset = 0;
     _audioAnchorPending = YES;
     _resamplerFailed = NO; // one retry per seek
     [_lock lock];
@@ -2013,8 +2326,23 @@ static int PBVRInterrupt(void *opaque) {
     // the presenter and the paused poster gate.
     _currentFrameStale = _currentFrame != nil;
     _scheduledFrames = 0;
+    // Deferred PCM + end-PTS accounting are
+    // pre-seek timeline: clear both, or the new
+    // position inherits the old cushion figure.
+    [_pcmDeferred removeAllObjects];
+    _deferredAudioFrames = 0;
+    _hasScheduledAudioEndPTS = NO;
+    _hasNodeScheduledEndPTS = NO;
+    _hasDecodeFrontierPTS = NO;
+    _hasLastDecodedPTS = NO;
     _aheadVendMode = NO;
     [_lock unlock];
+    _decodeRateSampleAt = 0;
+    _hasDecodePTSRate = NO;
+    _videoLagCooldownUntil = 0;
+    // A seek before the first frame gets a fresh
+    // pre-output hold window for its landing.
+    if (!_hasVideoOutput) _preOutputHoldEscaped = NO;
     [_node stop];
     _clockBasePTS = seconds;
     _pausedClock = seconds;
@@ -2030,11 +2358,13 @@ static int PBVRInterrupt(void *opaque) {
     // (the master clock) would run ahead of the
     // first scheduled sample. The decodeLoop
     // prebuffer gate plays it once ~0.75s of PCM
-    // is scheduled; node stop above reset its
+    // is scheduled (and, pre-first-frame, the
+    // pre-output gate keeps holding until the
+    // frame lands); node stop above reset its
     // sample time, so the anchor stays exact.
-    _audioHolding = YES;
-    _audioHoldingSince =
-        [NSDate timeIntervalSinceReferenceDate];
+    _audioHoldReasons = PBVRAudioHoldReasonNone;
+    [self setAudioHoldReasons:PBVRAudioHoldReasonPrebuffer
+                       atWall:_wallStart];
     atomic_store(&_buffering,
                  atomic_load(&_playing));
     // Fresh position, fresh sync estimate: do
@@ -2107,21 +2437,32 @@ static int PBVRInterrupt(void *opaque) {
                 _lastClockAdvanceAt = wallNow;
             } else {
                 // Clock-freeze circuit breaker (see
-                // clockFreezeAction...): restart the
-                // node at 1.5s frozen, wall-clock
-                // fallback at 3s; a holding gate with
-                // content already demuxed past the
-                // clock breaks at 4s instead of
-                // deadlocking at t=0. Events drain
-                // into AppLog via VRBackend.
-                double frozen = _audioHolding
-                    ? wallNow - _audioHoldingSince
+                // clockFreezeAction...): an intentional
+                // pre-output / video-lag freeze never
+                // breaks — restarting the node at
+                // 2.5s and falling back to wall clock
+                // at 4s打掉 the deliberate hold and
+                // let audio run away from a collapsing
+                // decode (1.8.247: ahead=7.13s at
+                // t=0, decoded=8, dropped=92). Only a
+                // prebuffer freeze with content demuxed
+                // past the clock (dead audio path) or
+                // an unheld frozen clock (dead node)
+                // breaks. Events drain into AppLog
+                // via VRBackend.
+                double frozen =
+                    (_audioHoldReasons &
+                     PBVRAudioHoldReasonPrebuffer) &&
+                    !(_audioHoldReasons &
+                      (PBVRAudioHoldReasonPreOutput |
+                       PBVRAudioHoldReasonVideoLag))
+                    ? wallNow - _prebufferHoldSince
                     : wallNow - _lastClockAdvanceAt;
                 double demuxAhead = _lastDemuxPTS >= 0
                     ? _lastDemuxPTS - clock : 0;
                 int action = [PBVRFFmpegPlayer
                     clockFreezeActionWithFrozenSeconds:frozen
-                                               holding:_audioHolding
+                                           holdReasons:_audioHoldReasons
                                             demuxAhead:demuxAhead
                                          hasAudioClock:_hasAudioClock
                                                playing:YES];
@@ -2154,11 +2495,14 @@ static int PBVRInterrupt(void *opaque) {
                             @"VR clock freeze breaker: "
                             @"wall-clock fallback at "
                             @"%.2fs frozen=%.1fs "
-                            @"holding=%d demuxAhead=%.2fs",
+                            @"reasons=%ld demuxAhead=%.2fs",
                             clock, frozen,
-                            _audioHolding, demuxAhead]];
+                            (long)_audioHoldReasons,
+                            demuxAhead]];
                     _hasAudioClock = NO;
-                    _audioHolding = NO;
+                    [self setAudioHoldReasons:
+                        PBVRAudioHoldReasonNone
+                                       atWall:wallNow];
                     _clockBasePTS = clock;
                     _pausedClock = clock;
                     _wallStart = wallNow;
@@ -2186,12 +2530,14 @@ static int PBVRInterrupt(void *opaque) {
                       atomic_load(&_presentFPS));
             }
         }
-        [_lock lock];
-        long long scheduled = _scheduledFrames;
-        [_lock unlock];
+        // Cushion by end-PTS accounting (node +
+        // deferred + pending, silence included),
+        // never cumulative frames against the
+        // movable clock base. No audio clock: 999
+        // sentinel, demux paces on demuxPTS instead.
         double audioAhead = _hasAudioClock
-            ? (double)scheduled / 48000.0 -
-              (clock - _clockBasePTS) : 999;
+            ? [self audioAheadWithClock:clock] : 999;
+        [self updateDecodeRateAtWall:wallNow];
         if (!atomic_load(&_playing)) {
             if (nodePlaying) { [_node pause]; nodePlaying = NO; }
             // Paused: prefetch ~1s of audio + the
@@ -2209,53 +2555,138 @@ static int PBVRInterrupt(void *opaque) {
                 continue;
             }
         } else {
-            // Prebuffer/rebuffer gate: never play the
-            // node into an empty/thin queue. Its
-            // timeline advances through underrun
-            // silence, so each network/decode hiccup
-            // both gapped the audio （卡） and offset
-            // the master clock from the content by
-            // the gap. Holding pauses the node
-            // (freezing playerTime) until demux has
-            // rebuilt a ~0.75s cushion.
+            // Audio hold gates, one reason each:
+            // prebuffer (cushion), pre-output (first
+            // frame not vended yet — this is what
+            // freezes the clock before the first
+            // frame; the old display-lag hold was
+            // gated on hasVideoOutput and never
+            // fired there), video-lag (decode
+            // frontier trailing at a decode rate
+            // that cannot close the gap — display
+            // lag alone never fired under
+            // vend-ahead, which pins syncLag ~0).
+            // Holding pauses the node, freezing
+            // playerTime (the master clock), while
+            // demux/decode catch up.
             double demuxAhead = _lastDemuxPTS >= 0
                 ? _lastDemuxPTS - clock : 0;
-            BOOL hold = _hasAudioClock && _node &&
-                [PBVRFFmpegPlayer
-                    shouldHoldAudioWithAhead:audioAhead
-                                     holding:_audioHolding
-                                         eof:atomic_load(&_demuxEOF)
-                                  demuxAhead:demuxAhead
-                                        rate:_rate];
-            // Video-lag hold: display frame >1s behind
-            // clock -> freeze clock, let decode catch
-            // up instead of resync jump. Release <0.35.
+            BOOL eof = atomic_load(&_demuxEOF);
+            PBVRAudioHoldReason oldReasons =
+                _audioHoldReasons;
+            PBVRAudioHoldReason reasons =
+                PBVRAudioHoldReasonNone;
             double curPTS = [self currentFramePTS];
-            double displayLag = curPTS >= 0 ? clock - curPTS : 0;
-            if (_hasVideoOutput && !atomic_load(&_demuxEOF)) {
-                if (!_audioHolding && displayLag > 1.0) hold = YES;
-                else if (_audioHolding && displayLag > 0.35 &&
-                         audioAhead > 0.05) hold = YES;
-            }
-            if (hold != _audioHolding) {
-                if (hold && nodePlaying)
-                    atomic_fetch_add(&_audioUnderruns, 1);
-                NSLog(@"[PBVR] audio %@ ahead=%.2fs "
-                      @"demuxAhead=%.2fs underruns=%lld",
-                      hold ? @"hold (rebuffer)"
-                           : @"release",
-                      audioAhead, demuxAhead,
-                      atomic_load(&_audioUnderruns));
-                _audioHolding = hold;
-                if (hold) {
-                    _audioHoldingSince = wallNow;
-                } else {
-                    // Clock resumes from here; do
-                    // not count the intentional hold
-                    // as freeze time.
-                    _lastClockAdvanceAt = wallNow;
-                    _lastClockValue = clock;
+            BOOL hasDisplay = curPTS >= 0;
+            double displayLag = hasDisplay
+                ? clock - curPTS : 0;
+            [_lock lock];
+            BOOL hasFrontier = _hasDecodeFrontierPTS;
+            double frontierLag = hasFrontier
+                ? clock - _decodeFrontierPTS : 0;
+            [_lock unlock];
+            if (_hasAudioClock && _node) {
+                double prebufferHeld =
+                    (oldReasons &
+                     PBVRAudioHoldReasonPrebuffer)
+                    ? wallNow - _prebufferHoldSince : 0;
+                if ([PBVRFFmpegPlayer
+                        shouldHoldPrebufferWithAhead:audioAhead
+                                             holding:(oldReasons &
+                                                 PBVRAudioHoldReasonPrebuffer) != 0
+                                                 eof:eof
+                                          demuxAhead:demuxAhead
+                                         heldSeconds:prebufferHeld
+                                                rate:_rate])
+                    reasons |= PBVRAudioHoldReasonPrebuffer;
+                double preOutputHeld =
+                    (oldReasons &
+                     PBVRAudioHoldReasonPreOutput)
+                    ? wallNow - _preOutputHoldSince : 0;
+                if ([PBVRFFmpegPlayer
+                        shouldHoldPreOutputWithHasVideoOutput:_hasVideoOutput
+                                                   audioAhead:audioAhead
+                                                  heldSeconds:preOutputHeld
+                                                      escaped:_preOutputHoldEscaped
+                                                          eof:eof
+                                                         rate:_rate]) {
+                    reasons |= PBVRAudioHoldReasonPreOutput;
+                } else if (!_hasVideoOutput &&
+                           !_preOutputHoldEscaped &&
+                           (oldReasons &
+                            PBVRAudioHoldReasonPreOutput) &&
+                           preOutputHeld >= 4.0) {
+                    // Timeout escape, latched: play
+                    // audio, span backpressure lifts,
+                    // frame lands late.
+                    _preOutputHoldEscaped = YES;
+                    NSLog(@"[PBVR] pre-output hold "
+                          @"timeout escape ahead=%.2fs "
+                          @"demuxAhead=%.2fs",
+                          audioAhead, demuxAhead);
                 }
+                double videoLagHeld =
+                    (oldReasons &
+                     PBVRAudioHoldReasonVideoLag)
+                    ? wallNow - _videoLagHoldSince : 0;
+                BOOL videoLag = _hasVideoOutput &&
+                    wallNow >= _videoLagCooldownUntil &&
+                    [PBVRFFmpegPlayer
+                        shouldHoldForVideoLagWithFrontierLag:frontierLag
+                                                 hasFrontier:hasFrontier
+                                                  displayLag:displayLag
+                                                  hasDisplay:hasDisplay
+                                                  decodeRate:_decodePTSRate
+                                               hasDecodeRate:_hasDecodePTSRate
+                                                playbackRate:_rate *
+                                                    [self clockCorrection]
+                                                     holding:(oldReasons &
+                                                         PBVRAudioHoldReasonVideoLag) != 0
+                                                         eof:eof
+                                                 heldSeconds:videoLagHeld];
+                if (videoLag) {
+                    reasons |= PBVRAudioHoldReasonVideoLag;
+                } else if ((oldReasons &
+                            PBVRAudioHoldReasonVideoLag) &&
+                           videoLagHeld >= 4.0 &&
+                           (frontierLag > 0.35 ||
+                            displayLag > 0.35) && !eof) {
+                    // Escape + cooldown: decode could
+                    // not catch up in 4s frozen; let
+                    // audio move 2s (resync territory)
+                    // before holding again.
+                    _videoLagCooldownUntil = wallNow + 2.0;
+                    NSLog(@"[PBVR] video-lag hold "
+                          @"escape frontierLag=%.2fs "
+                          @"decodeRate=%.2f",
+                          frontierLag,
+                          _hasDecodePTSRate
+                              ? _decodePTSRate : -1);
+                }
+            }
+            BOOL hold = reasons != PBVRAudioHoldReasonNone;
+            if (reasons != oldReasons) {
+                // Only a prebuffer re-hold while the
+                // node was playing is an audible
+                // underrun; intentional freezes are not.
+                if ((reasons & PBVRAudioHoldReasonPrebuffer) &&
+                    !(oldReasons &
+                      PBVRAudioHoldReasonPrebuffer) &&
+                    nodePlaying)
+                    atomic_fetch_add(&_audioUnderruns, 1);
+                NSLog(@"[PBVR] audio hold reasons %ld->%ld "
+                      @"ahead=%.2fs demuxAhead=%.2fs "
+                      @"frontierLag=%.2fs displayLag=%.2fs "
+                      @"decodeRate=%.2f underruns=%lld",
+                      (long)oldReasons, (long)reasons,
+                      audioAhead, demuxAhead,
+                      hasFrontier ? frontierLag : -999,
+                      hasDisplay ? displayLag : -999,
+                      _hasDecodePTSRate
+                          ? _decodePTSRate : -1,
+                      atomic_load(&_audioUnderruns));
+                [self setAudioHoldReasons:reasons
+                                   atWall:wallNow];
             }
             if (hold) {
                 if (nodePlaying) {
@@ -2281,6 +2712,11 @@ static int PBVRInterrupt(void *opaque) {
                 }
                 atomic_store(&_buffering, false);
             }
+            // Top the node up from the deferred queue
+            // as the clock drains space under the
+            // scheduled-ahead cap (completion handlers
+            // also drain between demux turns).
+            [self drainDeferredAudio];
             // Demux backpressure is by the audio clock
             // and the compressed packet queue ONLY —
             // never by the presentation frame queue.
@@ -2312,10 +2748,22 @@ static int PBVRInterrupt(void *opaque) {
             // + 63MB of packets before the first frame
             // landed (2026-12-31 log), after which the
             // frozen clock + queued future frame
-            // deadlocked decode/presentation. A 2s
-            // cushion cannot deadlock first frame:
-            // the hold gate releases at 0.75s and the
-            // clock then drains the cushion.
+            // deadlocked decode/presentation. The
+            // span bound is single-condition now
+            // (2.5 content seconds, no packet-byte
+            // co-condition that only trips after
+            // demux already raced ahead), and the
+            // pre-output hold keeps the clock frozen
+            // until the first frame instead of
+            // releasing at a 0.75s cushion into a
+            // decode that is still seconds behind.
+            // Its 4s timeout escape lifts both the
+            // hold and this span bound, so a sparse
+            // audio-only head can still demux to the
+            // first video packet. No-audio sources
+            // escape the span too (packet-queue byte
+            // bound still applies; there is no audio
+            // clock to hold).
             if ([PBVRFFmpegPlayer
                     shouldBackpressureDemuxPTS:_lastDemuxPTS
                                          clock:clock
@@ -2325,8 +2773,9 @@ static int PBVRInterrupt(void *opaque) {
                     shouldBackpressurePreOutputWithDemuxPTS:
                         _lastDemuxPTS
                     anchorPTS:_demuxAnchorPTS
-                    packetBytes:[self videoPacketQueueBytes]
-                    hasVideoOutput:_hasVideoOutput] ||
+                    hasVideoOutput:_hasVideoOutput
+                    holdEscaped:_preOutputHoldEscaped ||
+                        !_hasAudioClock] ||
                 [PBVRFFmpegPlayer
                     shouldBackpressurePacketQueueBytes:
                         [self videoPacketQueueBytes]
@@ -2436,7 +2885,12 @@ static int PBVRInterrupt(void *opaque) {
                     // caught the old clock in
                     // realtime was the 25s timeout.
                     [_lock lock];
-                    long long scheduled = _scheduledFrames;
+                    // All appended PCM (node +
+                    // deferred + pending), matching
+                    // the end-PTS accounting.
+                    long long scheduled = _scheduledFrames
+                        + _deferredAudioFrames
+                        + _pcmPendingFrames;
                     [_lock unlock];
                     // Playing from the landing PTS:
                     // pre-target discard no longer
@@ -2516,7 +2970,17 @@ static int PBVRInterrupt(void *opaque) {
             ? _frames.lastObject.pts : clock;
         [_lock unlock];
         BOOL playing = atomic_load(&_playing);
-        if (_hasVideoOutput && playing &&
+        // Pacing applies before the first frame too:
+        // with the clock held at the start PTS,
+        // unpaced decode raced through the packet
+        // queue dropping queued frames as fast as
+        // it made them (dropped=92 in the 1.8.247
+        // t=0 window). It cannot deadlock first
+        // frame: pacing only sleeps once a frame is
+        // already queued ahead of the clock, and
+        // B-frame reorder packets decode freely
+        // while the queue is empty.
+        if (playing &&
             (queued >= [self queueCap] ||
              lastPTS - clock >
                  [PBVRFFmpegPlayer
@@ -2694,6 +3158,21 @@ static int PBVRInterrupt(void *opaque) {
             }
         }
         _decodingGeneration = box.generation;
+        // Shared decode frontier for the demux
+        // thread's video-lag hold: packets actually
+        // submitted, not resync-discarded ones
+        // (discards would fake the frontier caught
+        // up while nothing decoded).
+        if (pktTime >= 0 &&
+            box.generation == atomic_load(&_generation)) {
+            [_lock lock];
+            if (!_hasDecodeFrontierPTS ||
+                pktTime > _decodeFrontierPTS) {
+                _decodeFrontierPTS = pktTime;
+                _hasDecodeFrontierPTS = YES;
+            }
+            [_lock unlock];
+        }
         [_videoCodecLock lock];
         if (box.generation == atomic_load(&_generation)) {
             if (resyncing) {
@@ -2972,6 +3451,17 @@ static int PBVRDepthForOSType(OSType type) {
     CVPixelBufferRef buffer = NULL;
     atomic_fetch_add(&_framesDecoded, 1);
     _lastDecodedAt = [NSDate timeIntervalSinceReferenceDate];
+    // Decoded-PTS progress for the demux thread's
+    // decode-rate sampler (video-lag hold trigger).
+    // Counted before thinning/lag-drop: skipped
+    // non-reference pictures never reach here, so
+    // kept-frame PTS advance is the real rate.
+    [_lock lock];
+    if (!_hasLastDecodedPTS || pts > _lastDecodedPTS) {
+        _lastDecodedPTS = pts;
+        _hasLastDecodedPTS = YES;
+    }
+    [_lock unlock];
     if (frame->format == AV_PIX_FMT_VIDEOTOOLBOX && frame->data[3]) {
         _hardwareDecoded = YES;
         // Zero-copy: the decoder's NV12 IOSurface as-is.
@@ -3248,11 +3738,13 @@ static int PBVRDepthForOSType(OSType type) {
     return buffer;
 }
 
-/// Hand the coalesced PCM to the node. Called when
-/// ~85ms has accumulated, and by the demux loop
-/// whenever it is about to sleep (caught up / EOF)
-/// so a partial buffer is never held back while
-/// the node drains toward underrun. Demux thread.
+/// Move the coalesced PCM into the deferred queue
+/// and drain what the scheduled-ahead cap allows.
+/// Called when ~85ms has accumulated, and by the
+/// demux loop whenever it is about to sleep
+/// (caught up / EOF) so a partial buffer is never
+/// held back while the node drains toward
+/// underrun. Demux thread.
 - (void)flushPendingAudio {
     if (!_pcmPending || _pcmPendingFrames <= 0 || !_node) {
         _pcmPending = nil;
@@ -3260,13 +3752,80 @@ static int PBVRDepthForOSType(OSType type) {
         return;
     }
     _pcmPending.frameLength = _pcmPendingFrames;
+    PBVRPCMBox *box = [PBVRPCMBox new];
+    box.buffer = _pcmPending;
+    box.frames = _pcmPendingFrames;
+    box.generation = atomic_load(&_generation);
     [_lock lock];
-    _scheduledFrames += _pcmPendingFrames;
+    // Pending samples were end-PTS accounted as
+    // they were appended (silence included); the
+    // box ends where the timeline currently ends.
+    box.endPTS = _hasScheduledAudioEndPTS
+        ? _scheduledAudioEndPTS
+        : [self currentTime]
+            + (double)_pcmPendingFrames / 48000.0;
+    [_pcmDeferred addObject:box];
+    _deferredAudioFrames += box.frames;
     [_lock unlock];
-    [_node scheduleBuffer:_pcmPending
-        completionHandler:nil];
     _pcmPending = nil;
     _pcmPendingFrames = 0;
+    [self drainDeferredAudio];
+}
+
+/// Hand deferred PCM to the node under the hard
+/// scheduled-ahead cap, enforced HERE in the
+/// scheduling path — not only at the demux loop
+/// head, which one packet emitting many audio
+/// frames (or gap-silence insertion) bypasses
+/// entirely. Anything past the cap stays deferred
+/// (counted in the end-PTS cushion, so demux
+/// backpressure still sees it) and drains as the
+/// clock advances: demux loop turns plus each
+/// buffer's completion handler, so a network
+/// stall blocking av_read_frame cannot strand
+/// the cushion behind a draining node. Any
+/// thread; queue/accounting under _lock, the
+/// scheduleBuffer call itself outside it.
+- (void)drainDeferredAudio {
+    if (!_node || atomic_load(&_abort)) return;
+    while (YES) {
+        double clock = [self currentTime];
+        [_lock lock];
+        PBVRPCMBox *box = _pcmDeferred.firstObject;
+        if (!box) {
+            [_lock unlock];
+            return;
+        }
+        if (box.generation != atomic_load(&_generation)) {
+            // Pre-seek PCM that outlived the seek
+            // clear (completion-handler race).
+            [_pcmDeferred removeObjectAtIndex:0];
+            _deferredAudioFrames -= box.frames;
+            [_lock unlock];
+            continue;
+        }
+        double nodeAhead = _hasNodeScheduledEndPTS
+            ? _nodeScheduledEndPTS - clock : 0;
+        double chunkDuration =
+            (double)box.frames / 48000.0;
+        if (![PBVRFFmpegPlayer
+                shouldScheduleAudioWithNodeAhead:nodeAhead
+                                   chunkDuration:chunkDuration]) {
+            [_lock unlock];
+            return;
+        }
+        [_pcmDeferred removeObjectAtIndex:0];
+        _deferredAudioFrames -= box.frames;
+        _scheduledFrames += box.frames;
+        _nodeScheduledEndPTS = box.endPTS;
+        _hasNodeScheduledEndPTS = YES;
+        [_lock unlock];
+        __weak typeof(self) weakSelf = self;
+        [_node scheduleBuffer:box.buffer
+            completionHandler:^{
+                [weakSelf drainDeferredAudio];
+            }];
+    }
 }
 
 /// Build/rebuild the resampler from the decoded
@@ -3363,7 +3922,9 @@ static int PBVRDepthForOSType(OSType type) {
         // jump by the whole session length).
         double clock = [self currentTime];
         _hasAudioClock = NO;
-        _audioHolding = NO;
+        [self setAudioHoldReasons:PBVRAudioHoldReasonNone
+                           atWall:[NSDate
+                               timeIntervalSinceReferenceDate]];
         _clockBasePTS = clock;
         _pausedClock = clock;
         _wallStart = [NSDate timeIntervalSinceReferenceDate];
@@ -3386,13 +3947,22 @@ static int PBVRDepthForOSType(OSType type) {
     return YES;
 }
 
-/// Schedule silence (timestamp-gap filler) through
-/// the same coalescing buffer/accounting as PCM,
-/// so the sample-count clock stays aligned with
-/// content PTS across a discontinuity. Demux thread.
-- (void)scheduleSilenceFrames:(long long)frames {
+/// Schedule silence (timestamp-gap filler / seek
+/// pad) through the same coalescing buffer and
+/// end-PTS accounting as PCM, so the clock stays
+/// aligned with content PTS across a
+/// discontinuity and pending silence counts
+/// toward the cushion and the scheduling cap
+/// from the moment it is appended — gap silence
+/// used to schedule with no cap and no accounting
+/// until flush. endingAtPTS is the timeline PTS
+/// just past the silence (the next audio frame's
+/// start). Demux thread.
+- (void)scheduleSilenceFrames:(long long)frames
+                endingAtPTS:(double)endingAtPTS {
     const int capacity = 8192;
-    while (frames > 0 && _node) {
+    long long remaining = frames;
+    while (remaining > 0 && _node) {
         if (!_pcmPending) {
             _pcmPending = [[AVAudioPCMBuffer alloc]
                 initWithPCMFormat:_audioFormat
@@ -3404,7 +3974,7 @@ static int PBVRDepthForOSType(OSType type) {
                 return;
             }
         }
-        int chunk = (int)MIN(frames,
+        int chunk = (int)MIN(remaining,
             (long long)(capacity - _pcmPendingFrames));
         memset(_pcmPending.floatChannelData[0]
                    + _pcmPendingFrames,
@@ -3413,7 +3983,9 @@ static int PBVRDepthForOSType(OSType type) {
                    + _pcmPendingFrames,
                0, chunk * sizeof(float));
         _pcmPendingFrames += chunk;
-        frames -= chunk;
+        remaining -= chunk;
+        [self noteAudioAppendedEndingAtPTS:
+            endingAtPTS - (double)remaining / 48000.0];
         if (_pcmPendingFrames >= 4096)
             [self flushPendingAudio];
     }
@@ -3454,23 +4026,26 @@ static int PBVRDepthForOSType(OSType type) {
         // scheduled frames, so the clock starts
         // 0.2s before this sample — VT decode
         // head start, no clipped first samples,
-        // A/V sync unchanged.
+        // A/V sync unchanged. End-PTS accounted
+        // as pending silence ending at framePTS.
         _seekAudioPadPending = NO;
-        [self scheduleSilenceFrames:9600]; // 0.2s @48k
+        [self scheduleSilenceFrames:9600
+                      endingAtPTS:framePTS]; // 0.2s @48k
     }
     if (hasPTS && _audioAnchorPending) {
         [_lock lock];
-        long long scheduled = _scheduledFrames;
+        long long scheduled = _scheduledFrames
+            + _deferredAudioFrames;
         [_lock unlock];
         // If the node already rendered silence past
         // the scheduled count (first audio arrived
-        // late, gate released on demuxAhead), anchor
-        // against the rendered position or the clock
-        // stays offset by that silence forever.
-        // Scheduled/pending are 48k PCM frames; the
-        // rendered position is seconds at the player
-        // time's own rate — compare in seconds, not
-        // raw sample counts.
+        // late, gate escaped), anchor against the
+        // rendered position or the clock stays
+        // offset by that silence forever.
+        // Scheduled/deferred/pending are 48k PCM
+        // frames; the rendered position is seconds
+        // at the player time's own rate — compare
+        // in seconds, not raw sample counts.
         double timelineSeconds = MAX(
             (double)(scheduled + _pcmPendingFrames)
                 / 48000.0,
@@ -3489,21 +4064,46 @@ static int PBVRDepthForOSType(OSType type) {
             // dropped packets): concatenated PCM
             // would pull every later sample — and
             // the clock — gap-seconds ahead of the
-            // video. Fill with silence instead.
+            // video. Fill with silence instead,
+            // end-PTS accounted and cap-deferred
+            // like any other PCM.
             NSLog(@"[PBVR] audio PTS gap %.2fs at "
                   @"%.2f, inserting silence",
                   gap, framePTS);
             [self scheduleSilenceFrames:
-                (long long)llround(gap * 48000.0)];
+                (long long)llround(gap * 48000.0)
+                          endingAtPTS:framePTS +
+                              _audioTimelineOffset];
         } else if (gap < -0.25 || gap > 3.0) {
             // Backward/huge jump without a seek:
-            // accept the new timeline position for
-            // gap purposes; do not drop audio
-            // waiting for PTS to catch up.
+            // accept the new position for gap
+            // purposes; do not drop audio waiting
+            // for PTS to catch up. The audio
+            // timeline rebases onto the queued end
+            // (offset below), so the jump does not
+            // inflate the cushion accounting by
+            // seconds of content that is not PCM.
+            [_lock lock];
+            double queuedEnd = _hasScheduledAudioEndPTS
+                ? _scheduledAudioEndPTS : framePTS;
+            [_lock unlock];
+            _audioTimelineOffset = queuedEnd - framePTS;
             NSLog(@"[PBVR] audio PTS jump %.2fs at "
                   @"%.2f (expected %.2f)",
                   gap, framePTS, _nextAudioPTS);
         }
+    }
+    // This frame's start on the audio timeline
+    // (source PTS + discontinuity offset; no-PTS
+    // frames continue from the queued end).
+    double timelineStartPTS;
+    if (hasPTS) {
+        timelineStartPTS = framePTS + _audioTimelineOffset;
+    } else {
+        [_lock lock];
+        timelineStartPTS = _hasScheduledAudioEndPTS
+            ? _scheduledAudioEndPTS : [self currentTime];
+        [_lock unlock];
     }
     if (hasPTS)
         _nextAudioPTS = framePTS
@@ -3524,8 +4124,11 @@ static int PBVRDepthForOSType(OSType type) {
     // for a resampler-delay burst on top.
     const int capacity = 8192;
     if (outSamples > capacity) {
-        // Oversized single frame: flush, then the
-        // direct path below at exact size.
+        // Oversized single frame: flush, convert at
+        // exact size, then through the same
+        // deferred queue + cap as coalesced PCM —
+        // the old direct scheduleBuffer here had
+        // no ahead cap at all.
         [self flushPendingAudio];
         AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc]
             initWithPCMFormat:_audioFormat
@@ -3543,8 +4146,19 @@ static int PBVRDepthForOSType(OSType type) {
         }
         if (got == 0) return; // held in delay line
         pcm.frameLength = got;
-        [_lock lock]; _scheduledFrames += got; [_lock unlock];
-        [_node scheduleBuffer:pcm completionHandler:nil];
+        double endPTS = timelineStartPTS
+            + (double)got / 48000.0;
+        [self noteAudioAppendedEndingAtPTS:endPTS];
+        PBVRPCMBox *box = [PBVRPCMBox new];
+        box.buffer = pcm;
+        box.frames = got;
+        box.endPTS = endPTS;
+        box.generation = atomic_load(&_generation);
+        [_lock lock];
+        [_pcmDeferred addObject:box];
+        _deferredAudioFrames += got;
+        [_lock unlock];
+        [self drainDeferredAudio];
         return;
     }
     if (_pcmPending &&
@@ -3575,6 +4189,11 @@ static int PBVRDepthForOSType(OSType type) {
     }
     if (got == 0) return; // held in delay line
     _pcmPendingFrames += got;
+    // Pending PCM counts toward the cushion/cap
+    // now, not at flush: end PTS of what was
+    // just appended on the audio timeline.
+    [self noteAudioAppendedEndingAtPTS:
+        timelineStartPTS + (double)got / 48000.0];
     if (_pcmPendingFrames >= 4096)
         [self flushPendingAudio];
 }
@@ -3751,6 +4370,12 @@ static int PBVRDepthForOSType(OSType type) {
     [_packetLock unlock];
     _pcmPending = nil;
     _pcmPendingFrames = 0;
+    [_lock lock];
+    [_pcmDeferred removeAllObjects];
+    _deferredAudioFrames = 0;
+    _hasScheduledAudioEndPTS = NO;
+    _hasNodeScheduledEndPTS = NO;
+    [_lock unlock];
     if (_transfer) { CFRelease(_transfer); _transfer = NULL; }
     if (_scalePool) { CFRelease(_scalePool); _scalePool = NULL; }
     if (_vctx) avcodec_free_context(&_vctx);

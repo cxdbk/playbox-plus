@@ -91,7 +91,19 @@ enum SigningDiagnostics {
 
     /// application-identifier 形状：<team>.<bundle
     /// id>，team 本身不含点，bundle id 含点，所以
-    /// 只切第一个点。
+    /// 只切第一个点。返回点后的后缀（本应等于
+    /// bundle id）；无点/后缀为空返回 nil。
+    static func applicationIdentifierSuffix(
+        _ applicationIdentifier: String?
+    ) -> String? {
+        guard let appID = applicationIdentifier,
+              let dot = appID.firstIndex(of: ".")
+        else { return nil }
+        let suffix = String(
+            appID[appID.index(after: dot)...])
+        return suffix.isEmpty ? nil : suffix
+    }
+
     static func verdict(
         bundleID: String,
         applicationIdentifier: String?,
@@ -103,9 +115,9 @@ enum SigningDiagnostics {
         guard let appID = applicationIdentifier,
               !appID.isEmpty
         else { return .missing }
-        guard let dot = appID.firstIndex(of: ".")
+        guard let suffix =
+            applicationIdentifierSuffix(appID)
         else { return .suffixMismatch }
-        let suffix = String(appID[appID.index(after: dot)...])
         if suffix == bundleID { return .ok }
         if suffix == "*" { return .wildcard }
         if suffix.hasSuffix(".*") {
@@ -145,14 +157,46 @@ enum SigningDiagnostics {
                 + "授权。重签时不要剥离/清空权限，"
                 + "或换保留描述文件身份的签名方式。"
         case .suffixMismatch:
+            // 确切解法二选一，后缀从当场身份算出，
+            // 不让用户自己对着 app-id 猜哪段是后缀。
+            // ①把 bundle id 改成 app-id 后缀；
+            // ②不改 bundle id，导入随包提供的
+            // PlayBoxPlus-cert.entitlements（后缀=
+            // 原 bundle id）+「开启文件访问」。
+            // 「修复文件导入」真机选它点挂载闪退，
+            // 明确不要选。
+            let suffix = applicationIdentifierSuffix(
+                identity.applicationIdentifier) ?? "?"
+            let certFileNote =
+                identity.bundleID
+                    == "com.blmay.playboxplus"
+                ? "（application-identifier 后缀="
+                    + "com.blmay.playboxplus，与当前 "
+                    + "bundle id 一致）"
+                : "（先把文件里 application-"
+                    + "identifier 后缀改成当前 "
+                    + "bundle id「"
+                    + identity.bundleID + "」）"
             return "判别：application-identifier"
                 + " 后缀与 bundle id 不一致（bundle="
                 + identity.bundleID + "，app-id="
                 + (identity.applicationIdentifier ?? "?")
-                + "），多半是签名时改了 bundle id"
-                + "或保留了旧身份。重签时不要改 "
-                + "bundle id，或让签名工具同步改写"
-                + " entitlements 后缀。"
+                + "），系统不发原地授权，App 内改"
+                + "不了签名。确切解法二选一，重签"
+                + "重装后再挂载：①在签名软件里把 "
+                + "bundle id 改成 app-id 后缀「"
+                + suffix + "」再签（改 bundle id "
+                + "等于一个新 App，旧数据不跟随，"
+                + "要留的先备份）；②不改 bundle id："
+                + "在签名软件里导入我们提供的 "
+                + "PlayBoxPlus-cert.entitlements"
+                + certFileNote
+                + "，并选「开启文件访问」、不要选"
+                + "「修复文件导入」（真机选它点挂载"
+                + "闪退）。改完重装先看日志 signing "
+                + "diag 的 verdict=ok 再挂载；仍是 "
+                + "suffix-mismatch 说明签名软件没按"
+                + "所选方式改写身份，改走①。"
         case .wildcard:
             return "判别：描述文件是通配 App ID（"
                 + (identity.applicationIdentifier ?? "?")

@@ -394,14 +394,102 @@ def should_vend_ahead(queued_pts, clock, current_pts,
     return (has_current and queued_pts > clock
             and clock - current_pts > 0.5)
 
-def should_hold_audio(ahead, holding, eof, demux_ahead, rate):
+def audio_ahead(end_pts, clock, has_end):
+    # End-PTS accounting (node + deferred +
+    # pending, silence included) minus clock;
+    # never cumulative frames vs a movable base.
+    return end_pts - clock if has_end else 0
+
+def should_schedule_audio(node_ahead, chunk_duration):
+    # Scheduling-path cap: chunk must fit under
+    # 2s node-ahead, except one oversized chunk
+    # into a dry queue.
+    if chunk_duration <= 0:
+        return False
+    if node_ahead + chunk_duration <= 2.0:
+        return True
+    return node_ahead <= 0.05 and chunk_duration > 2.0
+
+def should_hold_prebuffer(ahead, holding, eof,
+                          demux_ahead, held, rate):
     if eof:
         return False
-    if demux_ahead > 2.0:
-        return False
     if holding:
-        return ahead < 0.75 * min(2.0, max(1.0, rate))
+        if ahead >= 0.75 * min(2.0, max(1.0, rate)):
+            return False
+        # Sustained silent-stretch escape only;
+        # demux-ahead alone (local file: ms) never
+        # releases the gate.
+        if (held >= 1.5 and demux_ahead > 2.0
+                and demux_ahead - ahead > 1.5):
+            return False
+        return True
     return ahead <= 0.05
+
+def should_hold_pre_output(has_output, ahead, held,
+                           escaped, eof, rate):
+    if has_output or escaped or eof:
+        return False
+    if ahead < 0.75 * min(2.0, max(1.0, rate)):
+        return False
+    return held < 4.0
+
+def should_hold_video_lag(frontier_lag, has_frontier,
+                          display_lag, has_display,
+                          decode_rate, has_rate,
+                          playback_rate, holding,
+                          eof, held):
+    if eof or (not has_frontier and not has_display):
+        return False
+    lag = frontier_lag if has_frontier else display_lag
+    rate = max(0.1, playback_rate)
+    if holding:
+        if held >= 4.0:
+            return False
+        if lag <= 0.15 and (not has_display
+                            or display_lag <= 0.35):
+            return False
+        if has_rate and decode_rate >= rate and lag <= 0.5:
+            return False
+        return True
+    if lag > 1.0:
+        return True
+    if (has_display and display_lag > 1.0
+            and (not has_frontier or frontier_lag > 0.35)):
+        return True
+    return (lag > 0.35 and has_rate
+            and decode_rate < 0.85 * rate)
+
+def clock_freeze_action(frozen, reasons, demux_ahead,
+                        has_audio_clock, playing):
+    # reasons: set of "prebuffer"/"preOutput"/
+    # "videoLag". Intentional freeze never breaks.
+    if not playing or not has_audio_clock:
+        return 0
+    if reasons & {"preOutput", "videoLag"}:
+        return 0
+    if "prebuffer" in reasons:
+        if demux_ahead <= 0.5:
+            return 0
+        if frozen >= 4.0:
+            return 2
+        if frozen >= 2.5:
+            return 1
+        return 0
+    if frozen >= 3.0:
+        return 2
+    if frozen >= 1.5:
+        return 1
+    return 0
+
+def should_backpressure_pre_output(demux_pts, anchor_pts,
+                                   has_output, escaped):
+    # Single-condition span bound, 2.5 content
+    # seconds; hold-timeout escape lifts it.
+    if has_output or escaped or anchor_pts < 0 \
+            or demux_pts < 0:
+        return False
+    return demux_pts - anchor_pts > 2.5
 
 
 def test_vr_ff_policy():
@@ -431,22 +519,130 @@ def test_vr_ff_policy():
           str(kept_count(59.94, 30, rate=2)))
     check("VR thinning seek-back keeps frame",
           not should_drop(5, 100, 30, 1))
-    # VR audio rebuffer gate (1.8.232 卡变声): hold the
-    # node until a 0.75s cushion, re-hold near dry,
-    # never at EOF or when demux is far past the clock.
+    # VR audio hold gates by reason (1.8.247 local
+    # 3840: hw=true, present 3fps, decoded 8,
+    # dropped 92, audioAhead 7.13s at t=0): the
+    # clock was never held before the first frame,
+    # demuxAhead>2 released the gate instantly on
+    # a local file, ahead accounting drifted with
+    # clock-base re-anchors, the 2s cap only sat at
+    # the demux loop head, and the freeze breaker
+    #打掉 the intentional hold at 2.5/4s.
     check("VR audio prebuffer holds",
-          should_hold_audio(0, True, False, 0, 1)
-          and should_hold_audio(0.74, True, False, 0.8, 1)
-          and not should_hold_audio(0.75, True, False, 0.8, 1))
+          should_hold_prebuffer(0, True, False, 0, 0, 1)
+          and should_hold_prebuffer(0.74, True, False,
+                                    0.8, 0, 1)
+          and not should_hold_prebuffer(0.75, True,
+                                        False, 0.8, 0, 1))
     check("VR audio rebuffer hysteresis",
-          not should_hold_audio(0.2, False, False, 0.3, 1)
-          and should_hold_audio(0.05, False, False, 0.1, 1))
-    check("VR audio gate EOF/demux-ahead escape",
-          not should_hold_audio(0, True, True, 0, 1)
-          and not should_hold_audio(0, True, False, 2.5, 1))
+          not should_hold_prebuffer(0.2, False, False,
+                                    0.3, 0, 1)
+          and should_hold_prebuffer(0.05, False, False,
+                                    0.1, 0, 1))
+    check("VR prebuffer demux-ahead no instant escape",
+          not should_hold_prebuffer(0, True, True, 0, 0, 1)
+          and should_hold_prebuffer(0, True, False,
+                                    2.5, 0, 1)
+          and should_hold_prebuffer(0.5, True, False,
+                                    2.5, 1.4, 1)
+          and not should_hold_prebuffer(0, True, False,
+                                        2.5, 1.5, 1)
+          and not should_hold_prebuffer(0.5, True, False,
+                                        2.5, 2, 1)
+          and should_hold_prebuffer(0.5, True, False,
+                                    2.0, 5, 1))
     check("VR audio gate 2x cushion",
-          should_hold_audio(1.0, True, False, 1.2, 2)
-          and not should_hold_audio(1.5, True, False, 1.7, 2))
+          should_hold_prebuffer(1.0, True, False,
+                                1.2, 0, 2)
+          and not should_hold_prebuffer(1.5, True, False,
+                                        1.7, 0, 2))
+    check("VR pre-output hold + timeout escape",
+          not should_hold_pre_output(False, 0.74, 0,
+                                     False, False, 1)
+          and should_hold_pre_output(False, 0.75, 0,
+                                     False, False, 1)
+          and should_hold_pre_output(False, 2, 3.9,
+                                     False, False, 1)
+          and not should_hold_pre_output(False, 2, 4,
+                                         False, False, 1)
+          and not should_hold_pre_output(False, 2, 0,
+                                         True, False, 1)
+          and not should_hold_pre_output(True, 2, 0,
+                                         False, False, 1)
+          and not should_hold_pre_output(False, 2, 0,
+                                         False, True, 1))
+    check("VR video-lag frontier+decode-rate hold",
+          should_hold_video_lag(0.8, True, 0, True,
+                                0.27, True, 1,
+                                False, False, 0)
+          and not should_hold_video_lag(0.8, True, 0, True,
+                                        1.0, True, 1,
+                                        False, False, 0)
+          and should_hold_video_lag(1.2, True, 0, True,
+                                    1.2, True, 1,
+                                    False, False, 0)
+          and not should_hold_video_lag(0.35, True, 0, True,
+                                        0, True, 1,
+                                        False, False, 0)
+          and should_hold_video_lag(0, False, 1.2, True,
+                                    0.27, True, 1,
+                                    False, False, 0)
+          and should_hold_video_lag(0.2, True, 0.2, True,
+                                    0.27, True, 1,
+                                    True, False, 1)
+          and not should_hold_video_lag(0.15, True, 0.3, True,
+                                        0.27, True, 1,
+                                        True, False, 1)
+          and not should_hold_video_lag(0.5, True, 0, True,
+                                        1.0, True, 1,
+                                        True, False, 1)
+          and not should_hold_video_lag(2, True, 0, True,
+                                        0, True, 1,
+                                        True, False, 4)
+          and not should_hold_video_lag(2, True, 0, True,
+                                        0, True, 1,
+                                        False, True, 0))
+    check("VR audio ahead end-PTS accounting",
+          audio_ahead(102, 100, True) == 2
+          and audio_ahead(102, 100, False) == 0
+          and audio_ahead(99, 100, True) == -1)
+    check("VR schedule-path ahead cap",
+          should_schedule_audio(1.9, 0.085)
+          and should_schedule_audio(0, 0.085)
+          and should_schedule_audio(-0.5, 0.085)
+          and not should_schedule_audio(1.95, 0.085)
+          and not should_schedule_audio(2, 0.021)
+          and not should_schedule_audio(7.13, 0.021)
+          and should_schedule_audio(0, 3)
+          and not should_schedule_audio(0.5, 3)
+          and not should_schedule_audio(0, 0))
+    check("VR clock freeze breaker by hold reason",
+          clock_freeze_action(10, {"preOutput"}, 5,
+                              True, True) == 0
+          and clock_freeze_action(10, {"videoLag"}, 5,
+                                  True, True) == 0
+          and clock_freeze_action(
+              10, {"prebuffer", "videoLag"}, 5,
+              True, True) == 0
+          and clock_freeze_action(10, {"prebuffer"}, 0.5,
+                                  True, True) == 0
+          and clock_freeze_action(2.5, {"prebuffer"}, 2,
+                                  True, True) == 1
+          and clock_freeze_action(4, {"prebuffer"}, 2,
+                                  True, True) == 2
+          and clock_freeze_action(1.5, set(), 0,
+                                  True, True) == 1
+          and clock_freeze_action(3, set(), 0,
+                                  True, True) == 2)
+    check("VR pre-output span single condition",
+          should_backpressure_pre_output(2.6, 0,
+                                         False, False)
+          and not should_backpressure_pre_output(
+              2.5, 0, False, False)
+          and not should_backpressure_pre_output(
+              19.5, 0, False, True)
+          and not should_backpressure_pre_output(
+              19.5, 0, True, False))
     # 周期卡 policy (2026-12-31 log): stable
     # 27-30fps at frontier lag 0.83 / syncLag
     # 0.5-0.8 must not resync or downgrade; the
@@ -522,6 +718,37 @@ def test_vr_ff_policy():
           "shouldBackpressurePreOutputWithDemuxPTS" in vr_m
           and "(_hasAudioClock && audioAhead > 2.0)" in vr_m
           and "(_hasVideoOutput && _hasAudioClock" not in vr_m)
+    # 1.8.247 local-3840 wiring: hold reasons split
+    # (breaker never breaks an intentional freeze),
+    # end-PTS accounting incl. pending silence, cap
+    # in the scheduling path (deferred drain), span
+    # bound single-condition, frontier+decode-rate
+    # video-lag trigger, decode pacing pre-output.
+    check("VR hold reasons split + breaker wiring",
+          "PBVRAudioHoldReasonPreOutput" in vr_m
+          and "PBVRAudioHoldReasonVideoLag" in vr_m
+          and "holdReasons:_audioHoldReasons" in vr_m
+          and "shouldHoldAudioWithAhead" not in vr_m
+          and "demuxAhead > 2.0) return NO" not in vr_m)
+    check("VR audio end-PTS accounting + deferred cap",
+          "_scheduledAudioEndPTS" in vr_m
+          and "_pcmDeferred" in vr_m
+          and "drainDeferredAudio" in vr_m
+          and "shouldScheduleAudioWithNodeAhead" in vr_m
+          and "noteAudioAppendedEndingAtPTS" in vr_m
+          and "endingAtPTS:framePTS" in vr_m
+          and "(clock - _clockBasePTS) : 999" not in vr_m)
+    check("VR span bound single condition wiring",
+          "holdEscaped:_preOutputHoldEscaped" in vr_m
+          and "packetBytes:" not in vr_m
+          and "packetBytes > 8LL" not in vr_m)
+    check("VR video-lag frontier+rate wiring",
+          "_decodeFrontierPTS" in vr_m
+          and "_lastDecodedPTS" in vr_m
+          and "updateDecodeRateAtWall" in vr_m
+          and "shouldHoldForVideoLagWithFrontierLag" in vr_m)
+    check("VR decode pacing pre-output",
+          "if (_hasVideoOutput && playing &&" not in vr_m)
     check("VR stale picture vends far-future frame",
           "clock - currentPTS > 0.5" in vr_m
           and "queuedPTS - clock > 3.0" not in vr_m)
@@ -727,6 +954,50 @@ def test_source_regressions():
           and "copy-folder-import" in mount
           and "FolderCopyImport" in mount_store
           and "signing diag" in signing_diag)
+    # suffix-mismatch exact fix + copy-folder
+    # presentation crash: guidance must name the
+    # computed app-id suffix route and the cert
+    # entitlements file + 开启文件访问 (never
+    # 修复文件导入, device crash on mount tap);
+    # the cert entitlements file is Xcode-variable
+    # form, identity keys only; copy-folder must
+    # close the fallback dialog + delay, and the
+    # presenter must wait/retry while the top VC
+    # is an alert / dismissing / transitioning
+    # instead of presenting from the dialog.
+    cert_ents = plistlib.loads(
+        (root / "Packaging"
+         / "PlayBoxPlus-cert.entitlements")
+        .read_bytes())
+    check("cert-sign suffix-mismatch exact fix",
+          cert_ents.get("application-identifier")
+              == "$(AppIdentifierPrefix)"
+                 "com.blmay.playboxplus"
+          and cert_ents.get(
+              "com.apple.developer.team-identifier")
+              == "$(TeamIdentifierPrefix)"
+          and "com.apple.security.application-groups"
+              not in cert_ents
+          and "keychain-access-groups" not in cert_ents
+          and "get-task-allow" not in cert_ents
+          and "applicationIdentifierSuffix"
+              in signing_diag
+          and "PlayBoxPlus-cert.entitlements"
+              in signing_diag
+          and "开启文件访问" in signing_diag
+          and "不要选" in signing_diag
+          and "修复文件导入" in signing_diag
+          and (root / "docs" / "CERT-SIGN-MOUNT.md")
+              .exists())
+    check("copy-folder present waits out dialog",
+          "presentationBlocker" in file_import
+          and "alert-top" in file_import
+          and "top-being-dismissed" in file_import
+          and "maxPresentationAttempts" in file_import
+          and "picker present waiting" in file_import
+          and "showMountFallback = false" in mount
+          and "presentCopyFolderPicker" in mount
+          and "450_000_000" in mount)
     # 2026-12-30 batch: JavDB magnet fallback paths,
     # detail play button, JaponX free-only.
     magnet = (root / "App/Sources/MagnetSources.swift").read_text()
@@ -861,9 +1132,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.247 (261)",
-          'MARKETING_VERSION: "1.8.247"' in project
-          and 'CURRENT_PROJECT_VERSION: "261"' in project)
+    check("version 1.8.248 (262)",
+          'MARKETING_VERSION: "1.8.248"' in project
+          and 'CURRENT_PROJECT_VERSION: "262"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

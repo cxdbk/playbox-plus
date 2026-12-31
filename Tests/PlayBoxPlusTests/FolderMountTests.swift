@@ -387,6 +387,88 @@ final class FolderMountTests: XCTestCase {
             D.guidance(for: troll).contains("正常"))
     }
 
+    /// suffix-mismatch 指导必须给确切二选一：
+    /// bundle id 改成从身份算出的 app-id 后缀，
+    /// 或导入 PlayBoxPlus-cert.entitlements +
+    /// 「开启文件访问」、不要「修复文件导入」。
+    func testSuffixMismatchGuidanceExactFix() {
+        typealias D = SigningDiagnostics
+        let identity = D.Identity(
+            bundleID: "com.blmay.playboxplus",
+            applicationIdentifier:
+                "ABCDE12345.com.XyZ123.aBcD",
+            teamIdentifier: "ABCDE12345",
+            keychainGroups: [], appGroups: [],
+            provisionPresent: true,
+            provisionAppID:
+                "ABCDE12345.com.XyZ123.aBcD",
+            provisionTeam: "ABCDE12345",
+            entitlementsReadable: true)
+        XCTAssertEqual(identity.verdict,
+                       .suffixMismatch)
+        XCTAssertEqual(
+            D.applicationIdentifierSuffix(
+                identity.applicationIdentifier),
+            "com.XyZ123.aBcD")
+        XCTAssertNil(
+            D.applicationIdentifierSuffix(nil))
+        XCTAssertNil(
+            D.applicationIdentifierSuffix("nodot"))
+        XCTAssertNil(
+            D.applicationIdentifierSuffix("TEAM."))
+        let guidance = D.guidance(for: identity)
+        XCTAssertTrue(
+            guidance.contains("com.XyZ123.aBcD"))
+        XCTAssertTrue(guidance.contains(
+            "PlayBoxPlus-cert.entitlements"))
+        XCTAssertTrue(
+            guidance.contains("开启文件访问"))
+        XCTAssertTrue(guidance.contains(
+            "不要选「修复文件导入」"))
+        XCTAssertTrue(
+            guidance.contains("verdict=ok"))
+    }
+
+    /// 拷贝兜底呈现闪退防线：top 是弹窗/正在
+    /// 关闭/转场/无 window 时绝不呈现（等待
+    /// 重试），稳定 top 才放行。
+    func testPresentationBlocker() {
+        typealias P = DocumentPickerPresenter
+        func blocker(
+            alert: Bool = false, picker: Bool = false,
+            dismissed: Bool = false,
+            presented: Bool = false,
+            transitioning: Bool = false,
+            window: Bool = true
+        ) -> String? {
+            P.presentationBlocker(
+                isAlert: alert,
+                isDocumentPicker: picker,
+                isBeingDismissed: dismissed,
+                isBeingPresented: presented,
+                hasTransitionCoordinator:
+                    transitioning,
+                hasWindow: window)
+        }
+        XCTAssertNil(blocker())
+        XCTAssertEqual(blocker(alert: true),
+                       "alert-top")
+        XCTAssertEqual(blocker(picker: true),
+                       "document-picker-already-top")
+        XCTAssertEqual(blocker(dismissed: true),
+                       "top-being-dismissed")
+        XCTAssertEqual(blocker(presented: true),
+                       "top-being-presented")
+        XCTAssertEqual(blocker(transitioning: true),
+                       "top-transitioning")
+        XCTAssertEqual(blocker(window: false),
+                       "top-no-window")
+        XCTAssertGreaterThan(
+            P.maxPresentationAttempts, 0)
+        XCTAssertGreaterThan(
+            P.presentationRetryDelay, 0)
+    }
+
     /// 描述文件解析：CMS 包里截 XML plist 段，
     /// 取 app-id/team；垃圾数据返回 nil 不崩。
     func testProvisionPlistParsing() {

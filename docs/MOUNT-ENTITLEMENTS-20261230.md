@@ -129,3 +129,15 @@ verdict；挂载被拒应弹兜底弹窗，拷贝文件夹后视频在
 「已下载文件」可播。若 verdict=ok 仍 cancelled，嫌疑
 转隐私开关/文件夹位置。多次 launched 本身不判故障，
 对照每行 diag 身份是否一致。
+
+补充（suffix-mismatch 实锤后）：确切解法二选一——签名
+软件里把 bundle id 改成 app-id 后缀，或导入
+`Packaging/PlayBoxPlus-cert.entitlements` 并选「开启
+文件访问」、不要选「修复文件导入」（真机选它点挂载
+闪退）。详见 `docs/CERT-SIGN-MOUNT.md`。另修拷贝文件
+夹兜底呈现闪退：兜底弹窗里点拷贝此前零延迟从正在
+关闭的 confirmationDialog 上呈现 picker，呈现后约
+1 秒 app 重启；现拷贝先关弹窗+延迟 450ms，
+`DocumentPickerPresenter` 呈现前若 top 是
+UIAlertController/正在 dismiss/转场中则等待重试
+（24×0.2s），超时可见失败，绝不从弹窗上呈现。

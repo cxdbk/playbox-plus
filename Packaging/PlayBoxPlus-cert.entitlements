@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  For certificate signers (lssign / ESign / Feather
+  and similar) that accept a custom entitlements
+  file import. NOT used by CI packaging: the IPA
+  itself is fake-signed with
+  Packaging/PlayBoxPlus.entitlements (ldid,
+  PLAYBOX001 prefix) for TrollStore.
+
+  Why: a certificate install whose
+  application-identifier suffix != bundle id
+  (SigningDiagnostics verdict=suffix-mismatch, e.g.
+  bundle=com.blmay.playboxplus but
+  appID=<team>.com.<random>.<random>) is refused
+  the document picker's in-place (asCopy=false)
+  folder grant: tapping Open returns cancelled.
+  Importing this file while signing rewrites the
+  identity so the suffix equals the bundle id
+  again. Pair it with the signer's
+  "开启文件访问" (file access) option; do NOT use
+  "修复文件导入" (fix file import) - on device
+  that option crashes when tapping mount.
+
+  Format: Xcode-style variables, the form Xcode
+  itself writes into .entitlements templates and
+  the form variable-expanding signers accept:
+  $(AppIdentifierPrefix) expands to "<team>." and
+  $(TeamIdentifierPrefix) to the team id, giving
+  application-identifier =
+  <team>.com.blmay.playboxplus (suffix == bundle
+  id) and team-identifier = <team>.
+
+  Caveat: a signer that does NOT expand Xcode
+  variables would embed the literal "$(...)"
+  strings, which is a broken identity. If the
+  app's signing diag log shows a literal
+  $(AppIdentifierPrefix) after install, edit this
+  file first: replace $(AppIdentifierPrefix) with
+  "<your team id>." and $(TeamIdentifierPrefix)
+  with your team id, then re-sign. Verify in the
+  log: signing diag verdict=ok before mounting.
+
+  Identity keys only, same slimming as the
+  TrollStore file: no app-group / keychain group
+  (unused in code; a profile that does not
+  provision them only adds install conflicts),
+  no get-task-allow, no iCloud/aps. There is no
+  "folder permission" entitlement; the in-place
+  grant needs a matching application identity.
+  See docs/CERT-SIGN-MOUNT.md.
+-->
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>$(AppIdentifierPrefix)com.blmay.playboxplus</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>$(TeamIdentifierPrefix)</string>
+</dict>
+</plist>

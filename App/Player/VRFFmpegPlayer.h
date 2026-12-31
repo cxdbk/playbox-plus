@@ -37,6 +37,31 @@ NS_ASSUME_NONNULL_BEGIN
 /// VT submission is the only way the kept frames'
 /// PTS can advance in realtime. See decodeLoop /
 /// shouldSkipNonRefWithLag:.
+///
+/// Why the audio node is paused (master clock
+/// frozen). Reasons are independent bits, not one
+/// shared flag: the clock-freeze breaker must
+/// never "repair" an intentional pre-output /
+/// video-lag freeze (it restarted the node at
+/// 2.5s and fell back to wall clock at 4s, so a
+/// 3840 local file's clock ran away to
+/// audioAhead=7.13s at t=0 while decode managed
+/// 8 frames and dropped 92 — 1.8.247 log), and
+/// each reason releases on its own condition.
+typedef NS_OPTIONS(NSInteger, PBVRAudioHoldReason) {
+    PBVRAudioHoldReasonNone = 0,
+    /// PCM cushion below the prebuffer threshold.
+    PBVRAudioHoldReasonPrebuffer = 1 << 0,
+    /// Cushion ready but no frame vended yet:
+    /// hold the clock at the start PTS until the
+    /// first frame lands (4s timeout escape).
+    PBVRAudioHoldReasonPreOutput = 1 << 1,
+    /// Decode frontier trailing the clock faster
+    /// than decode can close: freeze until the
+    /// frontier catches up (4s escape + cooldown).
+    PBVRAudioHoldReasonVideoLag = 1 << 2,
+};
+
 @interface PBVRFFmpegPlayer : NSObject
 
 @property (nonatomic, readonly) double currentTime;
@@ -85,6 +110,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// audio clock (the cushion against decode/network
 /// jitter; ~0.25s here was the VR音频卡顿 while the
 /// picture repeated its last frame and looked fine).
+/// Accounting is scheduled-end-PTS minus clock,
+/// where the end PTS covers node-scheduled PCM,
+/// deferred PCM and the coalescing pending buffer
+/// (silence included) — never cumulative scheduled
+/// frames minus a re-anchored clock base, which
+/// drifted虚高/negative whenever the base moved.
 @property (nonatomic, readonly) double audioAheadSeconds;
 /// Compressed video packets queued between demux
 /// and the video decode thread, in bytes.
@@ -207,20 +238,23 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)shouldBackpressureDemuxPTS:(double)demuxPTS
                              clock:(double)clock
                     hasVideoOutput:(BOOL)hasVideoOutput;
-/// Pre-output content-span bound: before the first
-/// frame, demux may not run more than 4 content
-/// seconds past the first packet of this load/seek
-/// once >8MiB of video packets are already queued
-/// for the decode thread. The byte condition keeps
-/// a sparse-audio head (no video packet yet, queue
-/// empty) demuxing until the first video packet
-/// exists; once packets are queued the decode
-/// thread owns first-frame latency and demux
-/// racing further only piles up PCM/packets.
+/// Pre-output content-span bound, single
+/// condition: before the first frame, demux may
+/// not run more than 2.5 content seconds past
+/// the first packet of this load/seek. The old
+/// form also required >8MiB of queued video
+/// packets, which a local 3840 file only reached
+/// after demux had already raced seconds ahead
+/// of a frozen t=0 clock (1.8.247 log). The one
+/// escape is the pre-output hold timeout: a
+/// sparse head (audio only for >2.5s, no video
+/// packet yet) must keep demuxing to reach the
+/// first video packet once the hold has timed
+/// out and the clock is running again.
 + (BOOL)shouldBackpressurePreOutputWithDemuxPTS:(double)demuxPTS
                                      anchorPTS:(double)anchorPTS
-                                   packetBytes:(long long)packetBytes
-                                hasVideoOutput:(BOOL)hasVideoOutput;
+                                hasVideoOutput:(BOOL)hasVideoOutput
+                                   holdEscaped:(BOOL)holdEscaped;
 /// Container start_time offset: stream PTS are
 /// absolute (TS/HLS often start at 3600s+), while
 /// startAt/clock/UI positions are relative. Every
@@ -295,24 +329,99 @@ NS_ASSUME_NONNULL_BEGIN
                  lastKeptPTS:(double)lastKeptPTS
                   presentFPS:(double)presentFPS
                         rate:(double)rate;
-/// Audio prebuffer/rebuffer gate (hysteresis): hold
-/// the player node paused until ~0.75 content-seconds
-/// of PCM are scheduled, and re-hold when the cushion
-/// drains to ~0.05s. AVAudioPlayerNode's timeline
-/// keeps advancing through silence when its queue
-/// underruns, so playing into an empty queue both
-/// gaps the audio and permanently offsets the master
-/// clock from the audio content. Holding freezes
-/// playerTime while demux rebuilds the cushion.
-/// Never hold at demux EOF (play the tail out) or
-/// when demux is already >2s past the clock with no
-/// audio scheduled for that window (silent stretch /
-/// audio track ended: freezing would deadlock).
-+ (BOOL)shouldHoldAudioWithAhead:(double)audioAhead
-                         holding:(BOOL)holding
-                             eof:(BOOL)eof
-                      demuxAhead:(double)demuxAhead
-                            rate:(double)rate;
+/// Audio-ahead accounting: end PTS of everything
+/// scheduled/pending (silence included) minus the
+/// clock. No scheduled audio yet reads 0, not a
+/// cumulative-frame count against a clock base
+/// that re-anchoring (engine restart, seek
+/// landing, first-frame anchor) can move under
+/// the count and make the cushion虚高 or negative.
++ (double)audioAheadWithScheduledEndPTS:(double)endPTS
+                                  clock:(double)clock
+                        hasScheduledEnd:(BOOL)hasEnd;
+/// Hard cap on PCM handed to the player node,
+/// enforced in the scheduling path itself
+/// (deferred queue drain), not only at the demux
+/// loop head: one packet can emit many audio
+/// frames and gap-silence insertion schedules
+/// without passing the loop head, which is how
+/// ahead reached 7.13s under a nominal 2s bound.
+/// A single chunk larger than the cap may still
+/// schedule into a dry queue, or it would defer
+/// forever.
++ (double)maxScheduledAudioAheadSeconds;
++ (BOOL)shouldScheduleAudioWithNodeAhead:(double)nodeAhead
+                           chunkDuration:(double)chunkDuration;
+/// Prebuffer/rebuffer gate (hysteresis): hold the
+/// player node paused until ~0.75 content-seconds
+/// of PCM are scheduled, and re-hold when the
+/// cushion drains to ~0.05s. AVAudioPlayerNode's
+/// timeline keeps advancing through silence when
+/// its queue underruns, so playing into an empty
+/// queue both gaps the audio and permanently
+/// offsets the master clock from the audio
+/// content. Holding freezes playerTime while
+/// demux rebuilds the cushion. Never hold at
+/// demux EOF (play the tail out). Demux running
+/// >2s past the clock no longer releases the
+/// gate by itself — a local file demuxes that
+/// far in milliseconds, so the escape was虚设
+/// exactly where the clock needed holding; it
+/// only escapes a sustained hold (>=1.5s) whose
+/// demuxed window extends >1.5s past the
+/// scheduled audio end (silent stretch / audio
+/// track ended: no cushion can form, freezing
+/// would deadlock).
++ (BOOL)shouldHoldPrebufferWithAhead:(double)audioAhead
+                             holding:(BOOL)holding
+                                 eof:(BOOL)eof
+                          demuxAhead:(double)demuxAhead
+                         heldSeconds:(double)heldSeconds
+                                rate:(double)rate;
+/// Pre-output gate: once the cushion is ready
+/// but no frame has vended yet, keep the clock
+/// frozen at the start PTS so decode gets a
+/// head start instead of chasing a running
+/// clock (the old video-lag hold was gated on
+/// hasVideoOutput, so before the first frame
+/// nothing froze the clock at all). Releases on
+/// the first frame, at EOF, or after a 4s
+/// timeout escape (latched by the caller) so a
+/// dead/slow first frame cannot freeze playback
+/// forever. Below the cushion threshold the
+/// prebuffer reason owns the hold and this
+/// reason's timer has not started.
++ (BOOL)shouldHoldPreOutputWithHasVideoOutput:(BOOL)hasVideoOutput
+                                   audioAhead:(double)audioAhead
+                                  heldSeconds:(double)heldSeconds
+                                      escaped:(BOOL)escaped
+                                          eof:(BOOL)eof
+                                         rate:(double)rate;
+/// Video-lag gate: freeze the clock while the
+/// decode frontier trails it and decode PTS
+/// progress (content seconds per wall second)
+/// cannot close the gap at the playback rate.
+/// Triggering on displayed-frame lag alone
+/// never fired under vend-ahead (the jumped-to
+/// frame pins syncLag near 0 while the frontier
+/// still trails), so the frontier is primary
+/// and display lag is only a fallback / release
+/// check. Enter at frontier lag >0.35s with
+/// decode rate <0.85x playback, or >1.0s
+/// regardless of rate; release at lag <=0.15s,
+/// or <=0.5s once decode runs at/above playback
+/// rate, or after a 4s escape (caller adds a
+/// cooldown so escape does not flap).
++ (BOOL)shouldHoldForVideoLagWithFrontierLag:(double)frontierLag
+                                 hasFrontier:(BOOL)hasFrontier
+                                  displayLag:(double)displayLag
+                                  hasDisplay:(BOOL)hasDisplay
+                                  decodeRate:(double)decodeRate
+                               hasDecodeRate:(BOOL)hasDecodeRate
+                                playbackRate:(double)playbackRate
+                                     holding:(BOOL)holding
+                                         eof:(BOOL)eof
+                                 heldSeconds:(double)heldSeconds;
 /// Master-clock base anchored on the first audio
 /// frame after load/seek: that frame's PTS minus the
 /// PCM already scheduled ahead of it. Anchoring on
@@ -415,20 +524,23 @@ NS_ASSUME_NONNULL_BEGIN
 /// Clock-freeze circuit breaker verdict:
 /// 0 = none, 1 = restart node/engine,
 /// 2 = wall-clock fallback (rebased at the
-/// frozen PTS). Not holding: frozen >=1.5s
-/// restarts, >=3s falls back (the old >5s
-/// fallback left a t=0-frozen clock pacing
-/// decode to a halt at ~1GB footprint until
-/// jetsam). Holding (prebuffer gate): the
-/// freeze is intentional while the cushion
-/// builds, so only break when demux is
-/// already >1.5s past the clock — content is
-/// available yet no cushion formed, i.e. the
-/// audio path is dead, not the network —
-/// sustained >=4s. Network starvation
-/// (demux not ahead) never breaks.
+/// frozen PTS). An intentional freeze
+/// (pre-output / video-lag hold) NEVER breaks:
+/// restarting the node at 2.5s and falling back
+/// to wall clock at 4s is what打掉 the deliberate
+/// clock hold and let audio run away from a
+/// collapsing decode. Prebuffer-only freeze:
+/// break only when content is demuxed past the
+/// clock yet no cushion formed (dead audio
+/// path, not network starvation — demux not
+/// ahead never breaks). No hold at all: the
+/// node should be playing, so a frozen clock
+/// is a dead node — restart at 1.5s, fall back
+/// at 3s (the old >5s fallback left a t=0-frozen
+/// clock pacing decode to a halt at ~1GB
+/// footprint until jetsam).
 + (int)clockFreezeActionWithFrozenSeconds:(double)frozen
-                                  holding:(BOOL)holding
+                              holdReasons:(PBVRAudioHoldReason)reasons
                                demuxAhead:(double)demuxAhead
                             hasAudioClock:(BOOL)hasAudioClock
                                   playing:(BOOL)playing;

@@ -592,6 +592,50 @@ final class DocumentPickerPresenter: NSObject,
     private var presentedAt: Date?
     private var context = "import"
     private var asCopy = true
+    /// Invalidates pending presentation retries
+    /// when a request finishes or a new one starts,
+    /// so a stale retry can never present a picker
+    /// nobody is waiting for.
+    private var presentationGeneration = 0
+
+    /// Presentation retry budget: the fallback
+    /// confirmationDialog (UIAlertController) is
+    /// still dismissing when its button action runs,
+    /// and presenting the picker from that alert —
+    /// or from a VC mid-transition — is the
+    /// copy-folder crash shape (picker presented,
+    /// app restarted ~1s later). Wait for a stable
+    /// top VC instead: 24 × 0.2s ≈ 4.8s, then fail
+    /// visibly. Never present into a dismissal.
+    static let maxPresentationAttempts = 24
+    static let presentationRetryDelay: TimeInterval = 0.2
+
+    /// Why the current top VC must not present yet,
+    /// or nil when it is stable. Pure, unit-tested.
+    static func presentationBlocker(
+        isAlert: Bool,
+        isDocumentPicker: Bool,
+        isBeingDismissed: Bool,
+        isBeingPresented: Bool,
+        hasTransitionCoordinator: Bool,
+        hasWindow: Bool
+    ) -> String? {
+        if isDocumentPicker {
+            return "document-picker-already-top"
+        }
+        if isAlert { return "alert-top" }
+        if isBeingDismissed {
+            return "top-being-dismissed"
+        }
+        if isBeingPresented {
+            return "top-being-presented"
+        }
+        if hasTransitionCoordinator {
+            return "top-transitioning"
+        }
+        if !hasWindow { return "top-no-window" }
+        return nil
+    }
 
     private var openSeconds: Int {
         guard let presentedAt else { return 0 }
@@ -617,6 +661,7 @@ final class DocumentPickerPresenter: NSObject,
         if self.completion != nil,
            presentedPicker == nil {
             self.completion = nil
+            presentationGeneration += 1
         }
         guard self.completion == nil else {
             completion(.failed(
@@ -647,35 +692,108 @@ final class DocumentPickerPresenter: NSObject,
             + types.map(\.identifier)
                 .joined(separator: ","),
             category: "files")
-        guard let top = Self.topViewController(),
-              !(top is UIDocumentPickerViewController)
-        else {
-            self.completion = nil
-            AppLog.log(
-                "\(context) picker present failed: "
-                + "no top view controller "
-                + "channel=uikit-document-picker "
-                + "asCopy=\(request.asCopy)",
-                category: "files", level: .warning)
-            completion(.failed(
-                "文件选择器没能打开，请回到本页再点一次。"))
+        presentedPicker = picker
+        presentedAt = nil
+        presentationGeneration += 1
+        let generation = presentationGeneration
+        // Async first attempt: callers run inside
+        // SwiftUI button actions (menu / fallback
+        // confirmationDialog) whose dismissal has
+        // not even started in this runloop turn.
+        DispatchQueue.main.async { [weak self] in
+            self?.attemptPresent(
+                picker, generation: generation,
+                attempt: 0)
+        }
+    }
+
+    /// Present only from a stable top VC. If the
+    /// top is the fallback dialog's UIAlertController
+    /// (still up or dismissing), another picker, a
+    /// VC mid-transition, or off-window, wait and
+    /// retry with a freshly resolved top VC; after
+    /// the budget, fail visibly instead of crashing
+    /// or silently doing nothing.
+    private func attemptPresent(
+        _ picker: UIDocumentPickerViewController,
+        generation: Int, attempt: Int
+    ) {
+        guard completion != nil,
+              presentedPicker === picker,
+              generation == presentationGeneration,
+              picker.presentingViewController == nil
+        else { return }
+        guard let top = Self.topViewController() else {
+            retryOrFailPresentation(
+                picker, generation: generation,
+                attempt: attempt, blocker: "no-top")
             return
         }
-        presentedPicker = picker
+        let blocker = Self.presentationBlocker(
+            isAlert: top is UIAlertController,
+            isDocumentPicker:
+                top is UIDocumentPickerViewController,
+            isBeingDismissed: top.isBeingDismissed
+                || (top.presentedViewController?
+                    .isBeingDismissed ?? false),
+            isBeingPresented: top.isBeingPresented,
+            hasTransitionCoordinator:
+                top.transitionCoordinator != nil,
+            hasWindow: top.viewIfLoaded?.window != nil)
+        if let blocker {
+            retryOrFailPresentation(
+                picker, generation: generation,
+                attempt: attempt, blocker: blocker)
+            return
+        }
         presentedAt = Date()
-        DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  self.presentedPicker === picker,
-                  picker.presentingViewController == nil
-            else { return }
-            top.present(picker, animated: true) {
-                AppLog.log(
-                    "\(self.context) picker presented "
-                    + "channel=uikit-document-picker "
-                    + "asCopy=\(self.asCopy) "
-                    + "top=\(type(of: top))",
-                    category: "files")
-            }
+        top.present(picker, animated: true) {
+            AppLog.log(
+                "\(self.context) picker presented "
+                + "channel=uikit-document-picker "
+                + "asCopy=\(self.asCopy) "
+                + "top=\(type(of: top)) "
+                + "attempt=\(attempt)",
+                category: "files")
+        }
+    }
+
+    private func retryOrFailPresentation(
+        _ picker: UIDocumentPickerViewController,
+        generation: Int, attempt: Int,
+        blocker: String
+    ) {
+        guard attempt < Self.maxPresentationAttempts
+        else {
+            AppLog.log(
+                "\(context) picker present failed: "
+                + "blocker=\(blocker) "
+                + "attempts=\(attempt) "
+                + "channel=uikit-document-picker "
+                + "asCopy=\(asCopy)",
+                category: "files", level: .warning)
+            finish(.failed(
+                "文件选择器没能打开（界面正忙，"
+                + blocker
+                + "），请回到本页再点一次。"))
+            return
+        }
+        if attempt == 0 || attempt % 5 == 0 {
+            AppLog.log(
+                "\(context) picker present waiting "
+                + "blocker=\(blocker) "
+                + "attempt=\(attempt) "
+                + "channel=uikit-document-picker "
+                + "asCopy=\(asCopy)",
+                category: "files")
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now()
+                + Self.presentationRetryDelay
+        ) { [weak self] in
+            self?.attemptPresent(
+                picker, generation: generation,
+                attempt: attempt + 1)
         }
     }
 
@@ -684,6 +802,7 @@ final class DocumentPickerPresenter: NSObject,
         completion = nil
         presentedPicker = nil
         presentedAt = nil
+        presentationGeneration += 1
         done?(result)
     }
 

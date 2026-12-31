@@ -849,46 +849,54 @@ final class VRFFmpegPolicyTests: XCTestCase {
                 7.5, clock: 5, hasVideoOutput: true))
     }
 
-    // 2026-12-31 local 8K: pre-output demux raced
-    // to audioAhead=19.52s / pktQueue=63MB before
-    // the first frame, then froze. Content-span
-    // bound applies pre-output once video packets
-    // are queued; sparse-audio head (empty packet
-    // queue) keeps demuxing to the first packet.
+    // 2026-12-31 local files: pre-output demux
+    // raced to audioAhead=19.52s / pktQueue=63MB
+    // (8K) and ahead=7.13s at t=0 (3840, 1.8.247)
+    // before the first frame. Span bound is a
+    // single condition at 2.5 content seconds —
+    // no packet-byte co-condition that only trips
+    // after demux already raced ahead. The
+    // pre-output hold timeout escape lifts it so
+    // a sparse audio-only head can still demux
+    // to the first video packet.
     func testPreOutputDemuxSpanBound() {
         typealias P = PBVRFFmpegPlayer
-        let heavy: Int64 = 9 * 1024 * 1024
+        XCTAssertTrue(
+            P.shouldBackpressurePreOutput(
+                withDemuxPTS: 2.6, anchorPTS: 0,
+                hasVideoOutput: false,
+                holdEscaped: false))
         XCTAssertTrue(
             P.shouldBackpressurePreOutput(
                 withDemuxPTS: 19.5, anchorPTS: 0,
-                packetBytes: heavy,
-                hasVideoOutput: false))
-        // Within the 4s span: keep demuxing.
+                hasVideoOutput: false,
+                holdEscaped: false))
+        // Within the 2.5s span: keep demuxing.
         XCTAssertFalse(
             P.shouldBackpressurePreOutput(
-                withDemuxPTS: 3.9, anchorPTS: 0,
-                packetBytes: heavy,
-                hasVideoOutput: false))
-        // No video packet queued yet (sparse head):
-        // never gate the search for first frame.
+                withDemuxPTS: 2.5, anchorPTS: 0,
+                hasVideoOutput: false,
+                holdEscaped: false))
+        // Hold timeout escape: sparse head keeps
+        // demuxing to the first video packet.
         XCTAssertFalse(
             P.shouldBackpressurePreOutput(
                 withDemuxPTS: 19.5, anchorPTS: 0,
-                packetBytes: 0,
-                hasVideoOutput: false))
+                hasVideoOutput: false,
+                holdEscaped: true))
         // After first frame the normal clock bound
         // owns pacing; span bound is inert.
         XCTAssertFalse(
             P.shouldBackpressurePreOutput(
                 withDemuxPTS: 19.5, anchorPTS: 0,
-                packetBytes: heavy,
-                hasVideoOutput: true))
+                hasVideoOutput: true,
+                holdEscaped: false))
         // No packet seen yet.
         XCTAssertFalse(
             P.shouldBackpressurePreOutput(
                 withDemuxPTS: -1, anchorPTS: -1,
-                packetBytes: heavy,
-                hasVideoOutput: false))
+                hasVideoOutput: false,
+                holdEscaped: false))
     }
 
     func testNormalizedPTSStartTimeOffset() {
@@ -1024,43 +1032,262 @@ final class VRFFmpegPolicyTests: XCTestCase {
     func testAudioRebufferGateHysteresis() {
         typealias P = PBVRFFmpegPlayer
         // Prebuffer: hold until 0.75s scheduled.
-        XCTAssertTrue(P.shouldHoldAudio(
+        XCTAssertTrue(P.shouldHoldPrebuffer(
             withAhead: 0, holding: true, eof: false,
-            demuxAhead: 0, rate: 1))
-        XCTAssertTrue(P.shouldHoldAudio(
+            demuxAhead: 0, heldSeconds: 0, rate: 1))
+        XCTAssertTrue(P.shouldHoldPrebuffer(
             withAhead: 0.74, holding: true, eof: false,
-            demuxAhead: 0.8, rate: 1))
-        XCTAssertFalse(P.shouldHoldAudio(
+            demuxAhead: 0.8, heldSeconds: 0, rate: 1))
+        XCTAssertFalse(P.shouldHoldPrebuffer(
             withAhead: 0.75, holding: true, eof: false,
-            demuxAhead: 0.8, rate: 1))
+            demuxAhead: 0.8, heldSeconds: 0, rate: 1))
         // Playing with cushion: no hold; re-hold only
         // as the queue is about to run dry.
-        XCTAssertFalse(P.shouldHoldAudio(
+        XCTAssertFalse(P.shouldHoldPrebuffer(
             withAhead: 1.5, holding: false, eof: false,
-            demuxAhead: 2, rate: 1))
-        XCTAssertFalse(P.shouldHoldAudio(
+            demuxAhead: 2, heldSeconds: 0, rate: 1))
+        XCTAssertFalse(P.shouldHoldPrebuffer(
             withAhead: 0.2, holding: false, eof: false,
-            demuxAhead: 0.3, rate: 1))
-        XCTAssertTrue(P.shouldHoldAudio(
+            demuxAhead: 0.3, heldSeconds: 0, rate: 1))
+        XCTAssertTrue(P.shouldHoldPrebuffer(
             withAhead: 0.05, holding: false, eof: false,
-            demuxAhead: 0.1, rate: 1))
+            demuxAhead: 0.1, heldSeconds: 0, rate: 1))
         // EOF: play the tail out, never hold.
-        XCTAssertFalse(P.shouldHoldAudio(
+        XCTAssertFalse(P.shouldHoldPrebuffer(
             withAhead: 0, holding: true, eof: true,
-            demuxAhead: 0, rate: 1))
-        // Demux >2s past clock with nothing scheduled:
-        // silent stretch / audio ended — holding would
-        // deadlock the clock.
-        XCTAssertFalse(P.shouldHoldAudio(
+            demuxAhead: 0, heldSeconds: 0, rate: 1))
+        // Demux >2s past clock alone never releases:
+        // a local file demuxes that far in
+        // milliseconds (1.8.247 ahead=7.13s at t=0),
+        // so the old unconditional escape was虚设
+        // exactly where holding mattered.
+        XCTAssertTrue(P.shouldHoldPrebuffer(
             withAhead: 0, holding: true, eof: false,
-            demuxAhead: 2.5, rate: 1))
+            demuxAhead: 2.5, heldSeconds: 0, rate: 1))
+        XCTAssertTrue(P.shouldHoldPrebuffer(
+            withAhead: 0.5, holding: true, eof: false,
+            demuxAhead: 2.5, heldSeconds: 1.4, rate: 1))
+        // Sustained hold whose demuxed window extends
+        // >1.5s past the scheduled audio end: silent
+        // stretch / audio ended, no cushion can form.
+        XCTAssertFalse(P.shouldHoldPrebuffer(
+            withAhead: 0, holding: true, eof: false,
+            demuxAhead: 2.5, heldSeconds: 1.5, rate: 1))
+        XCTAssertFalse(P.shouldHoldPrebuffer(
+            withAhead: 0.5, holding: true, eof: false,
+            demuxAhead: 2.5, heldSeconds: 2, rate: 1))
+        // Demuxed window still contains the audio
+        // end (gap <=1.5s): keep holding for it.
+        XCTAssertTrue(P.shouldHoldPrebuffer(
+            withAhead: 0.5, holding: true, eof: false,
+            demuxAhead: 2.0, heldSeconds: 5, rate: 1))
         // 2x rate needs double content cushion.
-        XCTAssertTrue(P.shouldHoldAudio(
+        XCTAssertTrue(P.shouldHoldPrebuffer(
             withAhead: 1.0, holding: true, eof: false,
-            demuxAhead: 1.2, rate: 2))
-        XCTAssertFalse(P.shouldHoldAudio(
+            demuxAhead: 1.2, heldSeconds: 0, rate: 2))
+        XCTAssertFalse(P.shouldHoldPrebuffer(
             withAhead: 1.5, holding: true, eof: false,
-            demuxAhead: 1.7, rate: 2))
+            demuxAhead: 1.7, heldSeconds: 0, rate: 2))
+    }
+
+    /// Pre-output gate: cushion ready but no frame
+    /// vended yet keeps the clock frozen (the old
+    /// display-lag hold was gated on hasVideoOutput
+    /// and never fired before the first frame);
+    /// 4s timeout escape, latched by the caller.
+    func testPreOutputHoldGate() {
+        typealias P = PBVRFFmpegPlayer
+        // Cushion not ready: prebuffer owns the hold,
+        // pre-output timer has not started.
+        XCTAssertFalse(P.shouldHoldPreOutput(
+            withHasVideoOutput: false, audioAhead: 0.74,
+            heldSeconds: 0, escaped: false, eof: false,
+            rate: 1))
+        // Cushion ready, no frame: hold.
+        XCTAssertTrue(P.shouldHoldPreOutput(
+            withHasVideoOutput: false, audioAhead: 0.75,
+            heldSeconds: 0, escaped: false, eof: false,
+            rate: 1))
+        XCTAssertTrue(P.shouldHoldPreOutput(
+            withHasVideoOutput: false, audioAhead: 2,
+            heldSeconds: 3.9, escaped: false, eof: false,
+            rate: 1))
+        // Timeout escape at 4s; latched escape and
+        // first frame / EOF all release.
+        XCTAssertFalse(P.shouldHoldPreOutput(
+            withHasVideoOutput: false, audioAhead: 2,
+            heldSeconds: 4, escaped: false, eof: false,
+            rate: 1))
+        XCTAssertFalse(P.shouldHoldPreOutput(
+            withHasVideoOutput: false, audioAhead: 2,
+            heldSeconds: 0, escaped: true, eof: false,
+            rate: 1))
+        XCTAssertFalse(P.shouldHoldPreOutput(
+            withHasVideoOutput: true, audioAhead: 2,
+            heldSeconds: 0, escaped: false, eof: false,
+            rate: 1))
+        XCTAssertFalse(P.shouldHoldPreOutput(
+            withHasVideoOutput: false, audioAhead: 2,
+            heldSeconds: 0, escaped: false, eof: true,
+            rate: 1))
+        // 2x rate: cushion threshold doubles.
+        XCTAssertFalse(P.shouldHoldPreOutput(
+            withHasVideoOutput: false, audioAhead: 1.0,
+            heldSeconds: 0, escaped: false, eof: false,
+            rate: 2))
+        XCTAssertTrue(P.shouldHoldPreOutput(
+            withHasVideoOutput: false, audioAhead: 1.5,
+            heldSeconds: 0, escaped: false, eof: false,
+            rate: 2))
+    }
+
+    /// Video-lag gate: frontier lag + decode PTS
+    /// rate, not display lag alone (vend-ahead pins
+    /// syncLag ~0 while the frontier trails).
+    func testVideoLagHoldGate() {
+        typealias P = PBVRFFmpegPlayer
+        func hold(frontierLag: Double = 0,
+                  hasFrontier: Bool = true,
+                  displayLag: Double = 0,
+                  hasDisplay: Bool = true,
+                  decodeRate: Double = 0,
+                  hasDecodeRate: Bool = true,
+                  playbackRate: Double = 1,
+                  holding: Bool = false,
+                  eof: Bool = false,
+                  heldSeconds: Double = 0) -> Bool {
+            P.shouldHoldForVideoLag(
+                withFrontierLag: frontierLag,
+                hasFrontier: hasFrontier,
+                displayLag: displayLag,
+                hasDisplay: hasDisplay,
+                decodeRate: decodeRate,
+                hasDecodeRate: hasDecodeRate,
+                playbackRate: playbackRate,
+                holding: holding, eof: eof,
+                heldSeconds: heldSeconds)
+        }
+        // 3840 collapse shape: frontier trailing,
+        // decode PTS progress far below realtime,
+        // displayed frame fresh (vend-ahead).
+        XCTAssertTrue(hold(frontierLag: 0.8,
+                           displayLag: 0,
+                           decodeRate: 0.27))
+        // Frontier trailing but decode closing at
+        // realtime: clock correction territory.
+        XCTAssertFalse(hold(frontierLag: 0.8,
+                            decodeRate: 1.0))
+        XCTAssertFalse(hold(frontierLag: 0.8,
+                            decodeRate: 0.9))
+        // Lag past 1s holds regardless of rate.
+        XCTAssertTrue(hold(frontierLag: 1.2,
+                           decodeRate: 1.2))
+        // Small lag never holds; unknown rate only
+        // holds past the 1s bound.
+        XCTAssertFalse(hold(frontierLag: 0.35,
+                            decodeRate: 0))
+        XCTAssertFalse(hold(frontierLag: 0.8,
+                            hasDecodeRate: false))
+        XCTAssertTrue(hold(frontierLag: 1.2,
+                           hasDecodeRate: false))
+        // No frontier yet: display lag fallback.
+        XCTAssertTrue(hold(hasFrontier: false,
+                           displayLag: 1.2,
+                           decodeRate: 0.27))
+        XCTAssertFalse(hold(hasFrontier: false,
+                            hasDisplay: false,
+                            decodeRate: 0))
+        // Holding: hysteresis release at lag<=0.15,
+        // not at the 0.35 entry threshold.
+        XCTAssertTrue(hold(frontierLag: 0.2,
+                           displayLag: 0.2,
+                           decodeRate: 0.27,
+                           holding: true,
+                           heldSeconds: 1))
+        XCTAssertFalse(hold(frontierLag: 0.15,
+                            displayLag: 0.3,
+                            decodeRate: 0.27,
+                            holding: true,
+                            heldSeconds: 1))
+        // Decode back at playback rate releases
+        // early at lag<=0.5.
+        XCTAssertFalse(hold(frontierLag: 0.5,
+                            decodeRate: 1.0,
+                            holding: true,
+                            heldSeconds: 1))
+        XCTAssertTrue(hold(frontierLag: 0.6,
+                           decodeRate: 1.0,
+                           holding: true,
+                           heldSeconds: 1))
+        // 4s escape; EOF always releases.
+        XCTAssertFalse(hold(frontierLag: 2,
+                            decodeRate: 0,
+                            holding: true,
+                            heldSeconds: 4))
+        XCTAssertFalse(hold(frontierLag: 2,
+                            decodeRate: 0,
+                            eof: true))
+        // 2x playback needs 2x decode progress.
+        XCTAssertTrue(hold(frontierLag: 0.8,
+                           decodeRate: 1.2,
+                           playbackRate: 2))
+        XCTAssertFalse(hold(frontierLag: 0.8,
+                            decodeRate: 1.8,
+                            playbackRate: 2))
+    }
+
+    /// Ahead accounting is scheduled-end-PTS minus
+    /// clock (pending/deferred/silence included in
+    /// the end), independent of any clock-base
+    /// re-anchoring; the scheduling cap is enforced
+    /// per chunk in the scheduling path.
+    func testAudioAheadAccountingAndScheduleCap() {
+        typealias P = PBVRFFmpegPlayer
+        XCTAssertEqual(
+            P.audioAhead(withScheduledEndPTS: 102,
+                         clock: 100,
+                         hasScheduledEnd: true),
+            2, accuracy: 1e-9)
+        XCTAssertEqual(
+            P.audioAhead(withScheduledEndPTS: 102,
+                         clock: 100,
+                         hasScheduledEnd: false),
+            0, accuracy: 1e-9)
+        // Clock ran past the scheduled end (underrun
+        // silence): negative is the real figure the
+        // rebuffer gate keys on.
+        XCTAssertEqual(
+            P.audioAhead(withScheduledEndPTS: 99,
+                         clock: 100,
+                         hasScheduledEnd: true),
+            -1, accuracy: 1e-9)
+        XCTAssertEqual(
+            P.maxScheduledAudioAheadSeconds(), 2,
+            accuracy: 1e-9)
+        // Chunk fits under the cap: schedule.
+        XCTAssertTrue(P.shouldScheduleAudio(
+            withNodeAhead: 1.9, chunkDuration: 0.085))
+        XCTAssertTrue(P.shouldScheduleAudio(
+            withNodeAhead: 0, chunkDuration: 0.085))
+        XCTAssertTrue(P.shouldScheduleAudio(
+            withNodeAhead: -0.5, chunkDuration: 0.085))
+        // Chunk would cross the cap: defer, however
+        // it arrived (burst frame, gap silence).
+        XCTAssertFalse(P.shouldScheduleAudio(
+            withNodeAhead: 1.95, chunkDuration: 0.085))
+        XCTAssertFalse(P.shouldScheduleAudio(
+            withNodeAhead: 2, chunkDuration: 0.021))
+        XCTAssertFalse(P.shouldScheduleAudio(
+            withNodeAhead: 7.13, chunkDuration: 0.021))
+        // One oversized chunk into a dry queue
+        // schedules, or it would defer forever;
+        // into a cushioned queue it still defers.
+        XCTAssertTrue(P.shouldScheduleAudio(
+            withNodeAhead: 0, chunkDuration: 3))
+        XCTAssertFalse(P.shouldScheduleAudio(
+            withNodeAhead: 0.5, chunkDuration: 3))
+        XCTAssertFalse(P.shouldScheduleAudio(
+            withNodeAhead: 0, chunkDuration: 0))
     }
 
     func testAudioClockAnchor() {
@@ -1331,41 +1558,70 @@ final class VRFFmpegPolicyTests: XCTestCase {
             footprintMB: 850))
     }
 
-    /// Clock-freeze breaker: restart at 1.5s,
-    /// wall-clock at 3s; holding breaks only
-    /// when content is demuxed past the clock.
+    /// Clock-freeze breaker by hold reason: an
+    /// intentional pre-output / video-lag freeze
+    /// never breaks (restart at 2.5s / wall-clock
+    /// at 4s打掉 the deliberate hold — 1.8.247
+    /// ahead=7.13s at t=0); prebuffer breaks only
+    /// with content demuxed past the clock; an
+    /// unheld frozen clock is a dead node.
     func testClockFreezeBreaker() {
         typealias P = PBVRFFmpegPlayer
+        // No hold: dead node restart / fallback.
         XCTAssertEqual(P.clockFreezeAction(
-            withFrozenSeconds: 1.0, holding: false,
+            withFrozenSeconds: 1.0, holdReasons: [],
             demuxAhead: 0, hasAudioClock: true,
             playing: true), 0)
         XCTAssertEqual(P.clockFreezeAction(
-            withFrozenSeconds: 1.5, holding: false,
+            withFrozenSeconds: 1.5, holdReasons: [],
             demuxAhead: 0, hasAudioClock: true,
             playing: true), 1)
         XCTAssertEqual(P.clockFreezeAction(
-            withFrozenSeconds: 3.0, holding: false,
+            withFrozenSeconds: 3.0, holdReasons: [],
             demuxAhead: 0, hasAudioClock: true,
             playing: true), 2)
+        // Intentional freezes never break, however
+        // long or however far demux has run.
         XCTAssertEqual(P.clockFreezeAction(
-            withFrozenSeconds: 10, holding: true,
+            withFrozenSeconds: 10,
+            holdReasons: [.preOutput],
+            demuxAhead: 5, hasAudioClock: true,
+            playing: true), 0)
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 10,
+            holdReasons: [.videoLag],
+            demuxAhead: 5, hasAudioClock: true,
+            playing: true), 0)
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 10,
+            holdReasons: [.prebuffer, .videoLag],
+            demuxAhead: 5, hasAudioClock: true,
+            playing: true), 0)
+        // Prebuffer only: network starvation (demux
+        // not ahead) never breaks.
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 10,
+            holdReasons: [.prebuffer],
             demuxAhead: 0.5, hasAudioClock: true,
-            playing: true), 2)
+            playing: true), 0)
+        // Prebuffer with content demuxed past the
+        // clock but no cushion: dead audio path.
         XCTAssertEqual(P.clockFreezeAction(
-            withFrozenSeconds: 2.5, holding: true,
+            withFrozenSeconds: 2.5,
+            holdReasons: [.prebuffer],
             demuxAhead: 2.0, hasAudioClock: true,
             playing: true), 1)
         XCTAssertEqual(P.clockFreezeAction(
-            withFrozenSeconds: 4.0, holding: true,
+            withFrozenSeconds: 4.0,
+            holdReasons: [.prebuffer],
             demuxAhead: 2.0, hasAudioClock: true,
             playing: true), 2)
         XCTAssertEqual(P.clockFreezeAction(
-            withFrozenSeconds: 10, holding: false,
+            withFrozenSeconds: 10, holdReasons: [],
             demuxAhead: 2.0, hasAudioClock: false,
             playing: true), 0)
         XCTAssertEqual(P.clockFreezeAction(
-            withFrozenSeconds: 10, holding: false,
+            withFrozenSeconds: 10, holdReasons: [],
             demuxAhead: 2.0, hasAudioClock: true,
             playing: false), 0)
     }

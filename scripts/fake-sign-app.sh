@@ -34,6 +34,12 @@ with open(sys.argv[1], "rb") as f:
     print(plistlib.load(f)["CFBundleExecutable"])
 PY
 )
+BUNDLE_ID=$(python3 - "$APP_PATH/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    print(plistlib.load(f)["CFBundleIdentifier"])
+PY
+)
 EXE_PATH="$APP_PATH/$EXE_NAME"
 test -f "$EXE_PATH"
 
@@ -47,7 +53,7 @@ DUMPED=$(ldid -e "$EXE_PATH")
 echo "Embedded entitlements:"
 echo "$DUMPED"
 echo "$DUMPED" | grep -q \
-  "PLAYBOX001.com.blmay.playboxplus" || {
+  "PLAYBOX001.$BUNDLE_ID" || {
   echo "ERROR: application-identifier missing from" \
        "fake-signed binary; refusing to package" >&2
   exit 1

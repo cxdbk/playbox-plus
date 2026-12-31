@@ -90,13 +90,48 @@ if [ -d "$APP_PATH/Frameworks" ]; then
     FW_NAME=$(basename "$FW" .framework)
     FW_BIN="$FW/$FW_NAME"
     [ -f "$FW_BIN" ] || continue
-    if vtool -show-build "$FW_BIN" 2>/dev/null \
-        | grep -q "minos 100"; then
-      echo "Patching $FW_NAME minos 100.0 -> 16.0"
-      vtool -set-build-version ios 16.0 17.0 \
-        -replace -output "$FW_BIN.tmp" "$FW_BIN"
-      mv "$FW_BIN.tmp" "$FW_BIN"
-      ldid -S "$FW_BIN"
+    # Patch LC_BUILD_VERSION minos in place with
+    # python (vtool refuses some fat MPVKit
+    # binaries; CI319 packaging exit 1).
+    if python3 - "$FW_BIN" <<'PYEOF'
+import struct, sys
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+offsets = [0]
+if data[:4] == bytes.fromhex("cafebabe"):
+    n, = struct.unpack(">I", data[4:8])
+    offsets = []
+    for i in range(n):
+        o, = struct.unpack(">I", data[16 + i * 20:20 + i * 20])
+        offsets.append(o)
+patched = False
+for off0 in offsets:
+    if len(data) < off0 + 32:
+        continue
+    magic, = struct.unpack("<I", data[off0:off0 + 4])
+    if magic != 0xfeedfacf:
+        continue
+    ncmds, = struct.unpack("<I", data[off0 + 16:off0 + 20])
+    off = off0 + 32
+    for _ in range(min(ncmds, 300)):
+        if off + 8 > len(data):
+            break
+        cmd, size = struct.unpack("<II", data[off:off + 8])
+        if size < 8:
+            break
+        if cmd == 0x32 and off + 16 <= len(data):
+            minos, = struct.unpack("<I", data[off + 12:off + 16])
+            if (minos >> 16) > 16:
+                struct.pack_into("<I", data, off + 12, 16 << 16)
+                patched = True
+        off += size
+if patched:
+    open(p, "wb").write(data)
+    print("patched")
+PYEOF
+    then
+      echo "Patched $FW_NAME minos -> 16.0 (if needed)"
+      ldid -S "$FW_BIN" || echo "::warning::ldid re-sign $FW_NAME failed"
     fi
     if [ -f "$FW/Info.plist" ]; then
       python3 - "$FW/Info.plist" <<'PY'

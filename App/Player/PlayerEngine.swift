@@ -2103,8 +2103,7 @@ final class VLCBackend: NSObject, PlayerBackend,
     }
     var isPlaying: Bool { player.isPlaying }
     var isBuffering: Bool {
-        player.state == .opening || player.state == .buffering
-            || player.state == .nothingSpecial
+        player.state == .opening || player.state == .nothingSpecial
     }
     var bufferedFraction: Double { 0 }
     private var lastReadBytes: Int = 0

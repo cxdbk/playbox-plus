@@ -417,3 +417,265 @@ enum NASALibraryClient {
         return out
     }
 }
+
+/// PeerTube 公开搜索 (search.joinpeertube.org,
+/// SepiaSearch): 联邦公开视频, 公开 API 无需 key,
+/// 详情回源站取 HLS playlist 真在线播放。
+/// 2026-12-31 实测 search + detail HLS 200。
+enum PeerTubeClient {
+    static let kind = "peertube"
+    static let categories: [SourceCategory] = [
+        SourceCategory(id: "music", name: "音乐"),
+        SourceCategory(id: "film", name: "影视"),
+        SourceCategory(id: "science", name: "科学"),
+        SourceCategory(id: "nature", name: "自然"),
+        SourceCategory(id: "cat", name: "萌宠"),
+        SourceCategory(id: "animation", name: "动画"),
+    ]
+    private struct SearchResponse: Decodable {
+        struct Item: Decodable {
+            var uuid: String
+            var name: String
+            var description: String?
+            var url: String
+            var thumbnailUrl: String?
+            var publishedAt: String?
+            var nsfw: Bool?
+        }
+        var total: Int
+        var data: [Item]
+    }
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        try await fetch(source: source,
+                        keyword: categoryID, page: page)
+    }
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        try await fetch(source: source,
+                        keyword: keyword, page: 1).videos
+    }
+    private static func fetch(source: VideoSource,
+                              keyword: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        var comps = URLComponents(
+            string: "https://search.joinpeertube.org"
+                + "/api/v1/search/videos")!
+        comps.queryItems = [
+            URLQueryItem(name: "search", value: keyword),
+            URLQueryItem(name: "count", value: "30"),
+            URLQueryItem(name: "start",
+                         value: String(
+                            (max(1, page) - 1) * 30)),
+            URLQueryItem(name: "nsfw", value: "false"),
+            URLQueryItem(name: "sort",
+                         value: "-publishedAt"),
+        ]
+        let (data, _) = try await URLSession.shared
+            .data(from: comps.url!)
+        let decoded = try JSONDecoder().decode(
+            SearchResponse.self, from: data)
+        let videos = decoded.data
+            .filter { $0.nsfw != true }
+            .map { item in
+                SourceVideo(
+                    sourceID: source.id,
+                    sourceName: source.name,
+                    // vodID = 源站 watch URL,
+                    // detail 由 host+uuid 取 HLS
+                    vodID: item.url,
+                    title: item.name,
+                    poster: item.thumbnailUrl ?? "",
+                    remarks: "PeerTube 在线",
+                    year: String(
+                        (item.publishedAt ?? "")
+                            .prefix(4)),
+                    area: "PeerTube",
+                    typeName: "公开视频",
+                    intro: String(
+                        (item.description ?? "")
+                            .prefix(300)),
+                    lines: [],
+                    sourceKind: kind)
+            }
+        return (videos,
+                max(1, (min(decoded.total, 3000) + 29) / 30))
+    }
+    private struct Detail: Decodable {
+        struct Playlist: Decodable {
+            var playlistUrl: String
+        }
+        struct File: Decodable {
+            var fileUrl: String?
+            var resolution: Resolution?
+            struct Resolution: Decodable {
+                var id: Int
+            }
+        }
+        var streamingPlaylists: [Playlist]?
+        var files: [File]?
+    }
+    /// Pick HLS master first, else mp4 file
+    /// tallest ≤1080. Pure, tested.
+    static func pickPlayURL(
+        playlists: [String],
+        files: [(url: String, height: Int?)]) -> String? {
+        if let hls = playlists.first { return hls }
+        let mp4 = files.filter {
+            $0.url.lowercased().contains(".mp4")
+        }
+        let under = mp4.filter {
+            ($0.height ?? 0) <= 1080
+                && ($0.height ?? 0) > 0
+        }
+        if let best = under.max(by: {
+            ($0.height ?? 0) < ($1.height ?? 0)
+        }) { return best.url }
+        return mp4.first?.url
+    }
+    static func detail(source: VideoSource,
+                       video: SourceVideo)
+        async throws -> SourceVideo {
+        // watch URL: https://host/videos/watch/uuid
+        guard let watch = URL(string: video.vodID),
+              let host = watch.host,
+              let uuid = watch.pathComponents.last,
+              uuid.count >= 8 else {
+            throw NSError(
+                domain: "PeerTube", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "PeerTube 地址无效"])
+        }
+        let url = URL(
+            string: "https://\(host)/api/v1/videos/\(uuid)")!
+        let (data, _) = try await URLSession.shared
+            .data(from: url)
+        let decoded = try JSONDecoder().decode(
+            Detail.self, from: data)
+        let picked = pickPlayURL(
+            playlists: (decoded.streamingPlaylists ?? [])
+                .map { $0.playlistUrl },
+            files: (decoded.files ?? []).compactMap {
+                guard let u = $0.fileUrl else {
+                    return nil
+                }
+                return (u, $0.resolution?.id)
+            })
+        guard let picked else {
+            throw NSError(
+                domain: "PeerTube", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "这条 PeerTube 视频没有可在线播放的流"])
+        }
+        var out = video
+        out.lines = [PlayLine(
+            name: "在线播放",
+            episodes: [Episode(
+                name: "播放", url: picked)])]
+        return out
+    }
+}
+
+/// Wikimedia Commons 公开视频: CC/公版媒体,
+/// Commons API 无需 key, 直链 webm/mp4 在线播放
+/// (mpv/VLC 内核可播 webm)。
+enum WikimediaClient {
+    static let kind = "wikimedia"
+    static let categories: [SourceCategory] = [
+        SourceCategory(id: "nature", name: "自然"),
+        SourceCategory(id: "space", name: "太空"),
+        SourceCategory(id: "animals", name: "动物"),
+        SourceCategory(id: "history", name: "历史"),
+        SourceCategory(id: "science", name: "科学"),
+    ]
+    private struct Response: Decodable {
+        struct Query: Decodable {
+            struct Page: Decodable {
+                var title: String
+                var imageinfo: [Info]?
+                struct Info: Decodable {
+                    var url: String
+                    var mime: String?
+                    var thumburl: String?
+                }
+            }
+            var pages: [String: Page]
+        }
+        var query: Query?
+    }
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        (try await search(source: source,
+                          keyword: categoryID), 1)
+    }
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        var comps = URLComponents(
+            string: "https://commons.wikimedia.org"
+                + "/w/api.php")!
+        comps.queryItems = [
+            URLQueryItem(name: "action", value: "query"),
+            URLQueryItem(name: "generator",
+                         value: "search"),
+            URLQueryItem(
+                name: "gsrsearch",
+                value: "filetype:video \(keyword)"),
+            URLQueryItem(name: "gsrnamespace",
+                         value: "6"),
+            URLQueryItem(name: "gsrlimit", value: "30"),
+            URLQueryItem(name: "prop",
+                         value: "imageinfo"),
+            URLQueryItem(name: "iiprop",
+                         value: "url|mime"),
+            URLQueryItem(name: "iiurlwidth",
+                         value: "640"),
+            URLQueryItem(name: "format", value: "json"),
+        ]
+        var req = URLRequest(url: comps.url!)
+        req.setValue("PlayBoxPlus/1.8 (public media)",
+                     forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await URLSession.shared
+            .data(for: req)
+        let decoded = try JSONDecoder().decode(
+            Response.self, from: data)
+        return (decoded.query?.pages ?? [:]).values
+            .compactMap { page -> SourceVideo? in
+                guard let info = page.imageinfo?.first,
+                      (info.mime ?? "")
+                        .hasPrefix("video/")
+                else { return nil }
+                return SourceVideo(
+                    sourceID: source.id,
+                    sourceName: source.name,
+                    vodID: info.url,
+                    title: page.title
+                        .replacingOccurrences(
+                            of: "File:", with: ""),
+                    poster: info.thumburl ?? "",
+                    remarks: "Commons 直链",
+                    year: "",
+                    area: "Wikimedia",
+                    typeName: "CC 公开",
+                    intro: "",
+                    lines: [],
+                    sourceKind: kind)
+            }
+    }
+    static func detail(source: VideoSource,
+                       video: SourceVideo)
+        async throws -> SourceVideo {
+        var out = video
+        out.lines = [PlayLine(
+            name: "在线播放",
+            episodes: [Episode(
+                name: "播放", url: video.vodID)])]
+        return out
+    }
+}

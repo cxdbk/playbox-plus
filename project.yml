@@ -35,11 +35,11 @@ targets:
     # points Xcode at the real file instead.
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus
+        PRODUCT_BUNDLE_IDENTIFIER: com.ZaRcBZ.gnOp
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.8.255"
-        CURRENT_PROJECT_VERSION: "269"
+        MARKETING_VERSION: "1.8.256"
+        CURRENT_PROJECT_VERSION: "270"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -115,7 +115,7 @@ targets:
       - target: PlayBoxPlus
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.ZaRcBZ.gnOp.tests
         SWIFT_VERSION: "5.9"
         # XCTestCase subclasses are not Sendable; Xcode 26's default
         # MainActor isolation + complete strict concurrency turns the
@@ -136,7 +136,7 @@ targets:
       - target: PlayBoxPlus
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.blmay.playboxplus.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: com.ZaRcBZ.gnOp.uitests
         SWIFT_VERSION: "5.9"
         SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
         SWIFT_STRICT_CONCURRENCY: minimal

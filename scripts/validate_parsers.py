@@ -923,7 +923,7 @@ def test_source_regressions():
     ]
     check("mount identity entitlements fake-signed",
           ents.get("application-identifier")
-              == "PLAYBOX001.com.blmay.playboxplus"
+              == "PLAYBOX001.com.ZaRcBZ.gnOp"
           and ents.get("com.apple.developer.team-identifier")
               == "PLAYBOX001"
           # Slimmed to identity only: fake app-group /
@@ -933,7 +933,7 @@ def test_source_regressions():
               not in ents
           and "keychain-access-groups" not in ents
           and "ldid -S" in fake_sign
-          and "PLAYBOX001.com.blmay.playboxplus" in fake_sign
+          and "PLAYBOX001.$BUNDLE_ID" in fake_sign
           and all("fake-sign-app.sh" in c for c in ci_paths)
           and "cancelIsRefusedGrant" in file_import
           and "shouldShowFileExtensions" not in file_import)
@@ -1144,9 +1144,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.252 (266)",
-          'MARKETING_VERSION: "1.8.252"' in project
-          and 'CURRENT_PROJECT_VERSION: "266"' in project)
+    check("version 1.8.256 (270)",
+          'MARKETING_VERSION: "1.8.256"' in project
+          and 'CURRENT_PROJECT_VERSION: "270"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

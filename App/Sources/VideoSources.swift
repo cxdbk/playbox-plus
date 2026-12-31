@@ -628,6 +628,21 @@ final class VideoSourceStore: ObservableObject {
                     seeded.insert(preset, at: idx)
                 }
             }
+            for kind in ["peertube", "wikimedia"]
+            where !UserDefaults.standard.bool(
+                forKey: "pb-\(kind)-v1256") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-\(kind)-v1256")
+                if let preset = Self.presets.first(
+                    where: { $0.kind == kind }),
+                   !seeded.contains(where: {
+                       $0.kind == kind
+                   }) {
+                    seeded.insert(
+                        preset,
+                        at: min(2, seeded.count))
+                }
+            }
             // Final tombstone sweep: no seed block
             // above (or added later with a fresh flag)
             // may resurrect a user-deleted source.
@@ -685,6 +700,18 @@ final class VideoSourceStore: ObservableObject {
             enabled: true, preset: true,
             kind: "nasalibrary",
             note: "NASA 公开影像库，mp4 直链在线播放"),
+        VideoSource(
+            name: "PeerTube 公开",
+            apiBase: "https://search.joinpeertube.org",
+            enabled: true, preset: true,
+            kind: "peertube",
+            note: "PeerTube 联邦公开视频，HLS 在线播放"),
+        VideoSource(
+            name: "Wikimedia 视频",
+            apiBase: "https://commons.wikimedia.org",
+            enabled: true, preset: true,
+            kind: "wikimedia",
+            note: "Wikimedia Commons CC/公版视频直链"),
         // Huangguo (v1.8.51, not Hongguo): official
         // site JSON API live-checked 2026-12-26 —
         // category list, search and detail episodes
@@ -1051,6 +1078,12 @@ final class VideoSourceStore: ObservableObject {
         if source.kind == "nasalibrary" {
             return NASALibraryClient.categories
         }
+        if source.kind == "peertube" {
+            return PeerTubeClient.categories
+        }
+        if source.kind == "wikimedia" {
+            return WikimediaClient.categories
+        }
         if source.kind == "huangguo" {
             return HuangguoClient.categories
         }
@@ -1102,6 +1135,16 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "nasalibrary" {
             return try await NASALibraryClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
+        if source.kind == "peertube" {
+            return try await PeerTubeClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
+        if source.kind == "wikimedia" {
+            return try await WikimediaClient.list(
                 source: source, categoryID: categoryID,
                 page: page)
         }
@@ -1178,6 +1221,14 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "nasalibrary" {
             return try await NASALibraryClient
+                .detail(source: source, video: video)
+        }
+        if source.kind == "peertube" {
+            return try await PeerTubeClient
+                .detail(source: source, video: video)
+        }
+        if source.kind == "wikimedia" {
+            return try await WikimediaClient
                 .detail(source: source, video: video)
         }
         if source.kind == "huangguo" {
@@ -1551,6 +1602,12 @@ enum SourceClients {
                 .search(source: source, keyword: keyword)
         case "nasalibrary":
             return try await NASALibraryClient
+                .search(source: source, keyword: keyword)
+        case "peertube":
+            return try await PeerTubeClient
+                .search(source: source, keyword: keyword)
+        case "wikimedia":
+            return try await WikimediaClient
                 .search(source: source, keyword: keyword)
         case "js", "py":
             return try await SpiderSources.search(

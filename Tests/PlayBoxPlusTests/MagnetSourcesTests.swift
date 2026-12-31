@@ -809,5 +809,7 @@ final class MagnetSourcesTests: XCTestCase {
         // NASA 影像 both preset and enabled.
         XCTAssertTrue(kinds.contains("publicarchive"))
         XCTAssertTrue(kinds.contains("nasalibrary"))
+        XCTAssertTrue(kinds.contains("peertube"))
+        XCTAssertTrue(kinds.contains("wikimedia"))
     }
 }

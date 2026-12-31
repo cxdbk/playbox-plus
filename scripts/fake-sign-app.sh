@@ -75,3 +75,84 @@ if nm -u "$EXE_PATH" 2>/dev/null | grep -q \
   exit 1
 fi
 echo "iOS 16 runtime symbol gate OK"
+
+# Gate+fix: MPVKit frameworks ship LC_BUILD_VERSION
+# minos=100.0 (placeholder). iOS 27 tolerates it,
+# iPadOS 16.4.1 dyld refuses to load them and the
+# app dies pre-main under TrollStore (iPad闪退
+# while iPhone runs). Patch every embedded
+# framework to minos 16.0, fix its Info.plist
+# MinimumOSVersion, re-fake-sign it, then verify
+# no Mach-O in the bundle requires >16.0.
+if [ -d "$APP_PATH/Frameworks" ]; then
+  for FW in "$APP_PATH"/Frameworks/*.framework; do
+    [ -d "$FW" ] || continue
+    FW_NAME=$(basename "$FW" .framework)
+    FW_BIN="$FW/$FW_NAME"
+    [ -f "$FW_BIN" ] || continue
+    if vtool -show-build "$FW_BIN" 2>/dev/null \
+        | grep -q "minos 100"; then
+      echo "Patching $FW_NAME minos 100.0 -> 16.0"
+      vtool -set-build-version ios 16.0 17.0 \
+        -replace -output "$FW_BIN.tmp" "$FW_BIN"
+      mv "$FW_BIN.tmp" "$FW_BIN"
+      ldid -S "$FW_BIN"
+    fi
+    if [ -f "$FW/Info.plist" ]; then
+      python3 - "$FW/Info.plist" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    d = plistlib.load(f)
+if str(d.get("MinimumOSVersion", "")) == "100.0":
+    d["MinimumOSVersion"] = "16.0"
+    with open(p, "wb") as f:
+        plistlib.dump(d, f)
+PY
+    fi
+  done
+fi
+python3 - "$APP_PATH" <<'PY'
+import os, struct, sys
+base = sys.argv[1]
+bad = []
+paths = []
+for root, _dirs, files in os.walk(base):
+    for name in files:
+        paths.append(os.path.join(root, name))
+for p in paths:
+    try:
+        with open(p, "rb") as f:
+            d = f.read(65536)
+    except OSError:
+        continue
+    off0 = 0
+    if d[:4] == bytes.fromhex("cafebabe"):
+        if len(d) < 20:
+            continue
+        off0, = struct.unpack(">I", d[16:20])
+    if len(d) < off0 + 32:
+        continue
+    magic, = struct.unpack("<I", d[off0:off0 + 4])
+    if magic != 0xfeedfacf:
+        continue
+    ncmds, = struct.unpack("<I", d[off0 + 16:off0 + 20])
+    off = off0 + 32
+    for _ in range(min(ncmds, 300)):
+        if off + 8 > len(d):
+            break
+        cmd, size = struct.unpack("<II", d[off:off + 8])
+        if size < 8:
+            break
+        if cmd == 0x32 and off + 16 <= len(d):
+            minos, = struct.unpack("<I", d[off + 12:off + 16])
+            if (minos >> 16) > 16:
+                bad.append((p, minos >> 16))
+        off += size
+if bad:
+    for p, v in bad:
+        print(f"ERROR: {p} requires iOS {v}.0 > 16.0",
+              file=sys.stderr)
+    sys.exit(1)
+print("Mach-O minos gate OK: all <= iOS 16.0")
+PY

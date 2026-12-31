@@ -1259,8 +1259,9 @@ struct SourceDetailView: View {
 
     private func searchOnlineStream(
         force: Bool = false) async {
-        guard isMagnetPlaySource,
-              let code = magnetCode,
+        guard let code = magnetCode
+                ?? (video.title.isEmpty
+                    ? nil : video.title),
               onlineEpisode == nil,
               force || !onlineSearched,
               !searchingOnline else { return }
@@ -1273,8 +1274,12 @@ struct SourceDetailView: View {
         let streamSources = VideoSourceStore.shared
             .sources.filter {
                 $0.enabled
-                    && ["jable", "japonx", "maccms"]
+                    && ["jable", "japonx", "maccms",
+                        "huangguo", "publicarchive",
+                        "peertube", "wikimedia",
+                        "nasalibrary"]
                         .contains($0.kind)
+                    && $0.id != video.sourceID
             }
         AppLog.log(
             "online play search code=\(code) "
@@ -1292,6 +1297,10 @@ struct SourceDetailView: View {
                     CodeMagnetClient.codeKey(
                         $0.title + " " + $0.intro)
                         .contains(wanted)
+                    || $0.title.localizedCaseInsensitiveContains(
+                        video.title)
+                    || video.title.localizedCaseInsensitiveContains(
+                        $0.title)
                 }) else { continue }
                 var detailed = hit
                 if PlaybackQuality.bestEpisode(
@@ -1524,6 +1533,11 @@ struct SourceDetailView: View {
                     magnetPlayButton
                 } else {
                     streamPlayButton
+                    // 不能播的详情页也按片名/番号
+                    // 跨源找在线播放链 (2026-12-31)
+                    if bestStreamEpisode == nil {
+                        onlinePlayButton
+                    }
                 }
                 ForEach(video.lines) { line in
                     VStack(alignment: .leading, spacing: 8) {

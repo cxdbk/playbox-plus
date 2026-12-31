@@ -1030,6 +1030,7 @@ struct PlayerView: View {
                     }
                     scrubPreview = nil
                     dragAnchor = nil
+                    vrViewpoint.isDragging = false
                     // Keep the level HUD briefly after release so
                     // the final percent is readable (and testable;
                     // longer under --uitest-player, see flashHUD).
@@ -1109,6 +1110,7 @@ struct PlayerView: View {
                 dx: dx, dy: dy,
                 viewHeight: viewSize.height,
                 fovDegrees: vrViewpoint.fovDegrees)
+            vrViewpoint.isDragging = true
             vrViewpoint.yaw = look.yaw
             vrViewpoint.pitch = look.pitch
         case .scrub:
@@ -2706,6 +2708,7 @@ final class VRViewpoint {
     var yaw: Double = 0
     var pitch: Double = 0
     var fovDegrees: Double = VRMath.defaultFOV
+    var isDragging = false
     func reset() {
         yaw = 0
         pitch = 0
@@ -3479,6 +3482,14 @@ private struct PanoramaView: UIViewRepresentable {
             let now = CACurrentMediaTime()
             if key == lastPresentedKey,
                now - lastPresentAt < 0.5 {
+                return
+            }
+            // Swipe freeze guard: while dragging,
+            // cap presents to ~20fps so the 8K
+            // fragment pass cannot saturate GPU /
+            // block main on drawable vending.
+            if viewpoint.isDragging,
+               now - lastPresentAt < 0.05 {
                 return
             }
             guard let drawable = view.currentDrawable,

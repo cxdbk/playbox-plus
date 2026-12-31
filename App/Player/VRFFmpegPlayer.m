@@ -2112,6 +2112,9 @@ static int PBVRInterrupt(void *opaque) {
         if ([u.scheme isEqualToString:@"file"])
             av_dict_set(&opts, "buffer_size",
                         "1048576", 0);
+        else if ([u.scheme hasPrefix:@"http"])
+            av_dict_set(&opts, "buffer_size",
+                        "262144", 0);
         av_dict_set(&opts, "analyzeduration",
                     "3000000", 0);
         // Ladder budget inside the 22s first-frame
@@ -2848,7 +2851,7 @@ static int PBVRInterrupt(void *opaque) {
                 // is coalesced instead of holding <85ms
                 // back while sleeping.
                 [self flushPendingAudio];
-                [NSThread sleepForTimeInterval:0.005];
+                [NSThread sleepForTimeInterval:0.01];
                 continue;
             }
         }
@@ -3053,7 +3056,7 @@ static int PBVRInterrupt(void *opaque) {
                  [PBVRFFmpegPlayer
                      decodeAheadToleranceWithAheadMode:
                          aheadMode])) {
-            [NSThread sleepForTimeInterval:0.001];
+            [NSThread sleepForTimeInterval:0.004];
             continue;
         }
         if (!playing && _hasVideoOutput &&

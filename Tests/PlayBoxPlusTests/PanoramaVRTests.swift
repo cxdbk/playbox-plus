@@ -1644,12 +1644,9 @@ final class VRFFmpegPolicyTests: XCTestCase {
     /// landing is abandoned.
     func testSeekDiscardWallClockCap() {
         typealias P = PBVRFFmpegPlayer
-        XCTAssertFalse(P.shouldAbandonSeekDiscard(
-            armedAt: 100, now: 100.5))
-        XCTAssertTrue(P.shouldAbandonSeekDiscard(
-            armedAt: 100, now: 101))
-        XCTAssertFalse(P.shouldAbandonSeekDiscard(
-            armedAt: 0, now: 9999))
+        XCTAssertFalse(P.shouldAbandonSeekDiscardArmedAt(100, now: 100.5))
+        XCTAssertTrue(P.shouldAbandonSeekDiscardArmedAt(100, now: 101))
+        XCTAssertFalse(P.shouldAbandonSeekDiscardArmedAt(0, now: 9999))
     }
 
     /// 周期卡 regression (2026-12-31 log): stable

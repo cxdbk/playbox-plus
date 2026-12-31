@@ -1480,6 +1480,7 @@ final class AVBackend: NSObject, PlayerBackend,
     private(set) var errorText: String?
     var pipController: AVPictureInPictureController?
     private var aspect: PlayerAspect = .fit
+    private var pendingRate: Float = 1
     private let relayouts = DelayedRelayout()
     /// Lazily attached on first panorama use so normal
     /// playback pays nothing for the VR frame tap.
@@ -1662,6 +1663,7 @@ final class AVBackend: NSObject, PlayerBackend,
             .playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         player.play()
+        if pendingRate != 1 { player.rate = pendingRate }
         if AVPictureInPictureController.isPictureInPictureSupported() {
             pipController = AVPictureInPictureController(
                 playerLayer: layerView.playerLayer)
@@ -1735,6 +1737,7 @@ final class AVBackend: NSObject, PlayerBackend,
                      toleranceAfter: tolerance)
     }
     func setRate(_ rate: Float) {
+        pendingRate = rate
         if isPlaying || rate != 1 { player?.rate = rate }
     }
     func setAspect(_ aspect: PlayerAspect) {
@@ -2100,7 +2103,8 @@ final class VLCBackend: NSObject, PlayerBackend,
     }
     var isPlaying: Bool { player.isPlaying }
     var isBuffering: Bool {
-        player.state == .opening || player.state == .nothingSpecial
+        player.state == .opening || player.state == .buffering
+            || player.state == .nothingSpecial
     }
     var bufferedFraction: Double { 0 }
     private var lastReadBytes: Int = 0

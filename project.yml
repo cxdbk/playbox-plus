@@ -38,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.ZaRcBZ.gnOp
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.8.271"
-        CURRENT_PROJECT_VERSION: "285"
+        MARKETING_VERSION: "1.8.272"
+        CURRENT_PROJECT_VERSION: "286"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -77,8 +77,13 @@ targets:
         # static archive members are pulled (and cascade to
         # their sibling members) instead of the dynamic
         # library satisfying them first.
+        # VLCKit weak-linked: it is a prebuilt SDK 26.2
+        # binary loaded at launch; if dyld cannot load
+        # it on iPadOS 16.4.1 the app must still open
+        # (VLC kernel falls back to mpv, see
+        # PlayerEngine.makeBackend).
         OTHER_LDFLAGS: >-
-          $(inherited) -lc++
+          $(inherited) -lc++ -weak_framework VLCKit
           -Wl,-u,_pl_tex_create
           -Wl,-u,_avcodec_send_frame
           -Wl,-u,_avformat_open_input

@@ -76,6 +76,57 @@ if nm -u "$EXE_PATH" 2>/dev/null | grep -q \
 fi
 echo "iOS 16 runtime symbol gate OK"
 
+# Strip embedded MPVKit stub frameworks: MPVKit is
+# statically linked into the main executable (the
+# only @rpath load command is VLCKit), so the tiny
+# stub .framework bundles Xcode embeds are never
+# loaded. They only add TrollStore signing / dyld
+# validation surface on iPadOS 16.4.1 (launch
+# flash-crash while iPhone iOS 27 runs). Remove
+# every embedded framework except VLCKit, and fail
+# packaging if the main executable ever gains
+# another @rpath load that would need one.
+if [ -d "$APP_PATH/Frameworks" ]; then
+  for FW in "$APP_PATH"/Frameworks/*.framework; do
+    [ -d "$FW" ] || continue
+    FW_NAME=$(basename "$FW" .framework)
+    if [ "$FW_NAME" != "VLCKit" ]; then
+      echo "Stripping unloaded stub framework $FW_NAME"
+      rm -rf "$FW"
+    fi
+  done
+fi
+python3 - "$EXE_PATH" <<'PY'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+ncmds, = struct.unpack("<I", d[16:20])
+off = 32
+rpath_loads = []
+weak_vlc = False
+for _ in range(min(ncmds, 300)):
+    cmd, size = struct.unpack("<II", d[off:off + 8])
+    if size < 8:
+        break
+    if cmd in (0xc, 0x80000018, 0x18):
+        noff, = struct.unpack("<I", d[off + 8:off + 12])
+        name = d[off + noff:off + size].split(b"\0")[0].decode()
+        if name.startswith("@rpath/"):
+            rpath_loads.append(name)
+            if "VLCKit" in name and cmd == 0x80000018:
+                weak_vlc = True
+    off += size
+print("@rpath loads:", rpath_loads, "weak VLCKit:", weak_vlc)
+others = [n for n in rpath_loads if "VLCKit" not in n]
+if others:
+    print(f"ERROR: unexpected @rpath loads {others}; "
+          "stub stripping would break launch",
+          file=sys.stderr)
+    sys.exit(1)
+if not weak_vlc:
+    print("::warning::VLCKit is not weak-linked; "
+          "iPadOS 16 dyld failure would kill launch")
+PY
+
 # Gate+fix: MPVKit frameworks ship LC_BUILD_VERSION
 # minos=100.0 (placeholder). iOS 27 tolerates it,
 # iPadOS 16.4.1 dyld refuses to load them and the

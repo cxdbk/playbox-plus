@@ -539,7 +539,19 @@ final class PlayerController: ObservableObject {
             return VRBackend()
         }
         switch kernel {
-        case .vlc: return VLCBackend(panoramaTap: panoramaMode)
+        case .vlc:
+            // VLCKit is weak-linked (prebuilt SDK 26.2
+            // binary): on a system where dyld could not
+            // load it, its classes are absent and
+            // instantiating VLCBackend would crash.
+            // Fall back to mpv instead of dying.
+            if NSClassFromString("VLCMediaPlayer") == nil {
+                AppLog.log(
+                    "VLCKit unavailable, falling back to mpv",
+                    category: "player")
+                return MPVBackend(panoramaTap: panoramaMode)
+            }
+            return VLCBackend(panoramaTap: panoramaMode)
         case .mpv: return MPVBackend(panoramaTap: panoramaMode)
         default: return AVBackend()
         }

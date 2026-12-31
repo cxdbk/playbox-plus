@@ -497,22 +497,19 @@ final class FolderMountTests: XCTestCase {
             .parseProvisionPlist(Data([1, 2, 3])))
     }
 
-    /// 原地 picker 身份预检：ok/unreadable 放行，
-    /// missing/suffixMismatch/wildcard 拦截。
-    /// 主入口与兜底入口共用同一判别，兜底不许
-    /// 绕过预检弹 picker 撞墙闪退。
-    func testInPlacePickerIdentityPreflight() {
+    /// 回归（1.8.250 真机）：点挂载必须先弹
+    /// 系统选择器，任何签名 verdict 都不许
+    /// 预检拦截；选完被拒再处理。
+    func testInPlacePickerNeverPreflightBlocked() {
         typealias D = SigningDiagnostics
-        XCTAssertTrue(D.canPresentInPlacePicker(
-            verdict: .ok))
-        XCTAssertTrue(D.canPresentInPlacePicker(
-            verdict: .unreadable))
-        XCTAssertFalse(D.canPresentInPlacePicker(
-            verdict: .missing))
-        XCTAssertFalse(D.canPresentInPlacePicker(
-            verdict: .suffixMismatch))
-        XCTAssertFalse(D.canPresentInPlacePicker(
-            verdict: .wildcard))
+        for verdict in [D.Verdict.ok, .unreadable,
+                        .missing, .suffixMismatch,
+                        .wildcard] {
+            XCTAssertTrue(
+                D.shouldPresentInPlacePicker(
+                    verdict: verdict),
+                "verdict \(verdict) must still present picker")
+        }
     }
 
     /// 兜底 picker 形状：选文件原地挂载

@@ -34,17 +34,10 @@ struct MountedFoldersSection<Route: Hashable>: View {
     @State private var removeTarget: MountedFolder?
     @State private var showRemoveConfirm = false
     /// 原地授权被拒后的兜底弹窗（选文件原地
-    /// 挂载；身份预检不过时改走文件管理导入
-    /// 拷贝视频）。
+    /// 挂载 / 文件管理导入拷贝视频）。
     @State private var showMountFallback = false
     @State private var fallbackReason = ""
     @State private var fallbackGuidance = ""
-    /// 兜底弹窗打开当场身份预检是否已判定原地
-    /// picker 不能弹：能弹才给「选视频原地
-    /// 挂载」，不能弹只给文件管理导入（拷贝
-    /// 视频，asCopy=true 不需原地授权），不给
-    /// 点了必被拒/闪退的死选项。
-    @State private var fallbackIdentityBlocked = false
     @Binding var toast: PBToast?
     let mountedRoute: (MountedFolder) -> Route
     /// Copy-import landed files in Downloads: the
@@ -158,47 +151,36 @@ struct MountedFoldersSection<Route: Hashable>: View {
         } message: {
             Text("将移除「\(removeTarget?.name ?? "")」的挂载授权，文件夹和里面的文件不会被删除，之后可重新挂载。")
         }
-        // 原地授权被拒兜底：不只报失败，给能走
-        // 的路。身份预检不过时原地 picker 必被
-        // 拒/闪退，不给「选视频原地挂载」死选项，
-        // 改给文件管理导入拷贝视频（占空间、
-        // 不是挂载）；预检能过才给原地兜底。
+        // 原地授权被拒兜底：只在用户已选完、
+        // 系统明确拒绝后才弹。绝不预检拦截：
+        // 点挂载必须先弹系统选择器（1.8.250
+        // 预检把选择器拦死，真机直接弹失败）。
         .confirmationDialog(
             "没挂载上，换个方式？",
             isPresented: $showMountFallback,
             titleVisibility: .visible
         ) {
-            if fallbackIdentityBlocked {
-                Button("文件管理导入视频（拷贝，占空间）") {
-                    showMountFallback = false
-                    Task { @MainActor in
-                        try? await Task.sleep(
-                            nanoseconds: 350_000_000)
-                        copyImportVideos()
-                    }
-                }
-                .accessibilityIdentifier(
-                    "mount-fallback-copy-import")
-            } else {
-                Button("选视频原地挂载（不占空间）") {
-                    mountFilesFallback()
-                }
-                .accessibilityIdentifier("mount-fallback-files")
+            Button("选视频原地挂载（不占空间）") {
+                mountFilesFallback()
             }
+            .accessibilityIdentifier("mount-fallback-files")
+            Button("文件管理导入视频（拷贝，占空间）") {
+                showMountFallback = false
+                Task { @MainActor in
+                    try? await Task.sleep(
+                        nanoseconds: 350_000_000)
+                    copyImportVideos()
+                }
+            }
+            .accessibilityIdentifier(
+                "mount-fallback-copy-import")
             Button("取消", role: .cancel) {}
         } message: {
             Text(fallbackReason + fallbackGuidance
-                + (fallbackIdentityBlocked
-                   ? "当前签名身份下原地挂载（文件夹"
-                     + "和选视频都一样）弹选择器只会"
-                     + "被系统拒绝、甚至闪退，所以不"
-                     + "再弹。可先用「文件管理导入」"
-                     + "把视频拷贝进来播放（占一份"
-                     + "空间，不是挂载），或按上面"
-                     + "判别重签后再挂载。"
-                   : "「选视频原地挂载」多选视频逐个"
-                     + "挂载，不占空间，文件夹授权被"
-                     + "拒时文件授权有时能过。"))
+                + "「选视频原地挂载」多选视频逐个"
+                + "挂载，不占空间；也可以用「文件"
+                + "管理导入」把视频拷贝进来播放"
+                + "（占一份空间，不是挂载）。")
         }
     }
 
@@ -219,28 +201,11 @@ struct MountedFoldersSection<Route: Hashable>: View {
             + "channel=uikit-document-picker "
             + "types=public.folder asCopy=false",
             category: "files")
-        let identity = SigningDiagnostics
+        // 签名诊断只记日志，绝不拦截：无论
+        // verdict 如何都先弹系统选择器，用户
+        // 选完系统给不给授权再处理结果。
+        _ = SigningDiagnostics
             .logSummary(context: "mount-present")
-        // 身份后缀与 bundle id 不一致时系统必拒
-        // 原地授权：不选「修复文件导入」点「打开」
-        // 没反应，选了它 LCSign 改坏导入通道点
-        // 挂载闪退。两种都别再弹 picker 撞墙：
-        // 直接弹判别弹窗（确切原因+解法），
-        // 不闪退、不装死。身份正常（巨魔/对齐
-        // 证书）才弹 picker 真挂载。
-        if !SigningDiagnostics
-            .canPresentInPlacePicker(
-                verdict: identity.verdict) {
-            PBHaptics.warning()
-            presentMountFallback(
-                reason: "当前安装的签名身份与 "
-                    + "bundle id 不一致，系统不会发"
-                    + "原地文件夹授权，弹选择器也只会"
-                    + "点「打开」没反应（选签名软件"
-                    + "「修复文件导入」还会闪退），"
-                    + "所以先不弹选择器。")
-            return
-        }
         Task { @MainActor in
             try? await Task.sleep(
                 nanoseconds: 350_000_000)
@@ -388,9 +353,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
     private func presentMountFallback(reason: String) {
         let identity = SigningDiagnostics.logSummary(
             context: "mount-fallback")
-        fallbackIdentityBlocked = !SigningDiagnostics
-            .canPresentInPlacePicker(
-                verdict: identity.verdict)
         fallbackReason = reason
         fallbackGuidance = SigningDiagnostics
             .guidance(for: identity)
@@ -403,41 +365,16 @@ struct MountedFoldersSection<Route: Hashable>: View {
     }
 
     /// 兜底一：多选视频原地挂载（asCopy=false，
-    /// 不占空间）。逐个走 mounts.add 单文件挂载；
-    /// 同样被拒则再弹兜底说明。与主入口同一道
-    /// 身份预检：verdict 不过绝不弹 picker
-    /// （必被拒，「修复文件导入」改坏通道时还
-    /// 会闪退），改弹判别弹窗走文件管理导入。
-    /// 弹窗已按预检隐藏本选项，这里再守一道，
-    /// 防任何调用路径绕过预检撞墙。
+    /// 不占空间）。同样先弹系统选择器，选完
+    /// 再处理，不做身份预检拦截。
     private func mountFilesFallback() {
         // Close the fallback dialog first; the
         // picker must not present from its
         // UIAlertController while it dismisses
         // (presenter also waits/retries on that).
         showMountFallback = false
-        let identity = SigningDiagnostics
+        _ = SigningDiagnostics
             .logSummary(context: "mount-files-present")
-        if !SigningDiagnostics
-            .canPresentInPlacePicker(
-                verdict: identity.verdict) {
-            PBHaptics.warning()
-            AppLog.log(
-                "mount-files fallback blocked by "
-                + "identity preflight verdict="
-                + identity.verdict.rawValue
-                + " (picker not presented)",
-                category: "files", level: .warning)
-            presentMountFallback(
-                reason: "当前安装的签名身份与 "
-                    + "bundle id 不一致，选视频原地"
-                    + "挂载和挂载文件夹一样，系统不"
-                    + "会发原地授权，弹选择器只会点"
-                    + "「打开」没反应（选签名软件"
-                    + "「修复文件导入」还会闪退），"
-                    + "所以先不弹选择器。")
-            return
-        }
         AppLog.log(
             "mount-files fallback presenting "
             + "asCopy=false multiple=true",

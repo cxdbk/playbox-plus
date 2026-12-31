@@ -954,13 +954,17 @@ def test_source_regressions():
           and "copy-folder-import" not in mount
           and "FolderCopyImport" not in mount_store
           and "PBRunCatchingException" in file_import
-          # Identity preflight guards BOTH in-place
-          # entries (folder mount + mount-files
-          # fallback) plus the fallback dialog state;
-          # fallback alone unguarded crashed on
-          # cert-sign with broken import channel.
-          and "canPresentInPlacePicker" in signing_diag
-          and mount.count("canPresentInPlacePicker") >= 3
+          # 1.8.251 regression: NO identity
+          # preflight intercept. Tap mount must
+          # present the system picker first for
+          # every verdict; refusal is handled
+          # only after the user picks.
+          and "canPresentInPlacePicker" not in signing_diag
+          and "canPresentInPlacePicker" not in mount
+          and "fallbackIdentityBlocked" not in mount
+          and "shouldPresentInPlacePicker" in signing_diag
+          and "request: .mount" in mount
+          and "request: .mountFiles" in mount
           and "mount-fallback-copy-import" in mount
           and "signing diag" in signing_diag)
     # suffix-mismatch exact fix + copy-folder
@@ -1140,9 +1144,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.250 (264)",
-          'MARKETING_VERSION: "1.8.250"' in project
-          and 'CURRENT_PROJECT_VERSION: "264"' in project)
+    check("version 1.8.251 (265)",
+          'MARKETING_VERSION: "1.8.251"' in project
+          and 'CURRENT_PROJECT_VERSION: "265"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

@@ -130,19 +130,17 @@ enum SigningDiagnostics {
         return .suffixMismatch
     }
 
-    /// 原地授权 picker（挂载文件夹 / 选视频原地
-    /// 挂载，asCopy=false）能否弹出：身份形状
-    /// 正常（ok）才弹；读不到（unreadable）无法
-    /// 判别、照常试（picker 呈现本身有异常守卫）。
-    /// missing / suffixMismatch / wildcard 时
-    /// 系统必拒原地授权，且「修复文件导入」改坏
-    /// 导入通道时弹 picker 会闪退——所有原地
-    /// 入口（主入口与兜底入口）都必须先过本
-    /// 预检，不许只守主入口、兜底撞墙。
-    static func canPresentInPlacePicker(
+    /// 原地 picker 呈现策略：永远先弹系统
+    /// 选择器。签名诊断只记日志、被拒后给
+    /// 判别话，绝不预检拦截（1.8.250 预检
+    /// 导致点挂载直接弹失败、选择器不弹，
+    /// 真机否决）。用户选完后系统拒绝再走
+    /// 兜底弹窗处理。
+    static func shouldPresentInPlacePicker(
         verdict: Verdict
     ) -> Bool {
-        verdict == .ok || verdict == .unreadable
+        _ = verdict
+        return true
     }
 
     /// 按 verdict 给用户的一句判别话（挂载被拒
@@ -181,9 +179,7 @@ enum SigningDiagnostics {
             // LCSign 没有「使用证书 Bundle ID」
             // 选项，描述文件 App ID 是随机后缀；
             // 它的「修复文件导入」改坏导入通道，
-            // 此前选它点挂载闪退——现在 App 预检
-            // 身份不一致就不弹 picker，只弹本
-            // 判别，不闪退。别人软件不用改包名
+            // 此前选它点挂载闪退。别人软件不用改包名
             // 是因为它们的文件导入是拷贝导入
             // (asCopy=true，不需原地授权)；原地
             // 挂载 (asCopy=false) 任何 App 在

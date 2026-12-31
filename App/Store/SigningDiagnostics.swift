@@ -319,36 +319,37 @@ enum SigningDiagnostics {
     ) -> Identity {
         let identity = current()
         let verdict = identity.verdict
-        AppLog.log(
-            "signing diag[\(context)] "
-            + "bundle=\(identity.bundleID) "
-            + "appID="
-            + (identity.applicationIdentifier
-               ?? (identity.entitlementsReadable
-                   ? "missing" : "unreadable"))
-            + " team="
-            + (identity.teamIdentifier ?? "missing")
-            + " keychainGroups="
+        var parts: [String] = []
+        parts.append("signing diag[\(context)]")
+        parts.append("bundle=\(identity.bundleID)")
+        parts.append("appID=" + (identity.applicationIdentifier
+            ?? (identity.entitlementsReadable
+                ? "missing" : "unreadable")))
+        parts.append("team="
+            + (identity.teamIdentifier ?? "missing"))
+        parts.append("keychainGroups="
             + (identity.keychainGroups.isEmpty
                ? "none"
                : identity.keychainGroups
-                   .joined(separator: ","))
-            + " appGroups="
+                   .joined(separator: ",")))
+        parts.append("appGroups="
             + (identity.appGroups.isEmpty
                ? "none"
                : identity.appGroups
-                   .joined(separator: ","))
-            + " provision="
+                   .joined(separator: ",")))
+        parts.append("provision="
             + (identity.provisionPresent
-               ? "present" : "absent")
-            + " provisionAppID="
-            + (identity.provisionAppID ?? "none")
-            + " provisionTeam="
-            + (identity.provisionTeam ?? "none")
-            + " verdict=\(verdict.rawValue)"
-            + (identity.fakeEntitlementsPreserved
-               ? " fakeEntitlementsPreserved=true"
-               : ""),
+               ? "present" : "absent"))
+        parts.append("provisionAppID="
+            + (identity.provisionAppID ?? "none"))
+        parts.append("provisionTeam="
+            + (identity.provisionTeam ?? "none"))
+        parts.append("verdict=\(verdict.rawValue)")
+        if identity.fakeEntitlementsPreserved {
+            parts.append("fakeEntitlementsPreserved=true")
+        }
+        AppLog.log(
+            parts.joined(separator: " "),
             category: "files",
             level: verdict == .ok ? .info : .warning)
         return identity

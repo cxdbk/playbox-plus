@@ -170,10 +170,13 @@ struct ContentView: View {
             // .active, so check here too (changeCount
             // gate keeps this read-free unless the
             // clipboard changed while we were gone).
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 1.5) {
-                ClipboardMagnet
-                    .checkOnForeground(store: store)
+            if !PBLaunchGuard.safeMode {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 2.0) {
+                    PBLaunchGuard.stage("clipboard")
+                    ClipboardMagnet
+                        .checkOnForeground(store: store)
+                }
             }
         }
         .onChange(of: systemScheme) { scheme in
@@ -225,9 +228,13 @@ struct ContentView: View {
     // MARK: - Compact (iPhone / narrow split-screen)
 
     private var tabShell: some View {
-        TabView(selection: $selectedTab) {
-            ForEach(sections) { section in
-                sectionView(section.id)
+        // Only the selected section is built.
+        // TabView instantiated every tab at launch
+        // (已下载/挂载 store, sources, me), all on
+        // the iPadOS 16 launch path; dock + section
+        // is enough, stacks restore via PBNavRestore.
+        ZStack {
+            sectionView(selectedTab)
                     // Reserve room so page content scrolls clear
                     // of the floating island instead of hiding
                     // under it. Per-section, not on the TabView:
@@ -243,9 +250,6 @@ struct ContentView: View {
                         Color.clear.frame(height: 86)
                             .allowsHitTesting(false)
                     }
-                    .toolbar(.hidden, for: .tabBar)
-                    .tag(section.id)
-            }
         }
         .overlay(alignment: .bottom) { floatingTabBar.zIndex(999) }
     }

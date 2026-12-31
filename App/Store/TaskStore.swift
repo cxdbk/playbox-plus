@@ -112,9 +112,17 @@ final class TaskStore: ObservableObject {
         PBLog.info("TaskStore init uitest=\(Self.isUITest)")
         guard !Self.isUITest else { return }
         load()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            self?.bootstrap()
+        // Safe mode (previous launch died <6s): no
+        // auto bootstrap; user actions bootstrap on
+        // demand. Normal launch: 3.5s, clear of the
+        // other deferred jobs.
+        if !PBLaunchGuard.safeMode {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(
+                    nanoseconds: 3_500_000_000)
+                PBLaunchGuard.stage("bootstrap")
+                self?.bootstrap()
+            }
         }
     }
 

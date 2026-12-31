@@ -1,6 +1,57 @@
 import SwiftUI
 import UIKit
 
+/// Launch crash-loop guard (iPadOS 16 TrollStore:
+/// 1.8.272 opens, dies ~3s in — the deferred launch
+/// jobs land at 1.0/1.5/2.0/2.5s, so the killer is
+/// one of them, but without a device crash log it
+/// cannot be pinned to one). Persist a stage marker
+/// synchronously at launch; surviving 6s marks the
+/// launch stable. If the previous launch never
+/// reached stable, this launch is safe mode: every
+/// deferred job (bootstrap auto-restart, mount
+/// resolve, admin fetch, clipboard, legacy download
+/// reconnect, inbox scan) is skipped, 首页 alone
+/// renders, and manual actions still work (they call
+/// bootstrap/bind on demand). First launch of a new
+/// build may still flash once; the next opens.
+enum PBLaunchGuard {
+    private static let stageKey = "pb-launch-stage-v1"
+    private(set) static var safeMode = false
+    private static var began = false
+
+    static func begin() {
+        guard !began else { return }
+        began = true
+        let d = UserDefaults.standard
+        let prev = d.string(forKey: stageKey)
+        safeMode = prev != nil && prev != "stable"
+            && !TaskStore.isUITest
+        d.set("launching", forKey: stageKey)
+        d.synchronize()
+        AppLog.log(
+            "launch guard prev=\(prev ?? "none") "
+            + "safeMode=\(safeMode)",
+            category: "app",
+            level: safeMode ? .warning : .info)
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 6.0) {
+            d.set("stable", forKey: stageKey)
+            d.synchronize()
+            AppLog.log("launch guard stable",
+                       category: "app")
+        }
+    }
+
+    /// Stage marker before each deferred job, so a
+    /// device log export names the last job started
+    /// before a crash.
+    static func stage(_ name: String) {
+        AppLog.log("launch stage: \(name)",
+                   category: "app")
+    }
+}
+
 /// Orientation policy (v1.8.19): iPhone app pages are portrait
 /// only; the player may auto-rotate with the device
 /// (allButUpsideDown) and the fullscreen button pins a target
@@ -97,6 +148,7 @@ final class PlayBoxAppDelegate: NSObject, UIApplicationDelegate {
             [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         AppLog.log("app launched", category: "app")
+        PBLaunchGuard.begin()
         // Defer every non-essential launch job past the
         // first frame: background-download reconnect and
         // the SecTask (private dlsym) signing diagnostic
@@ -104,14 +156,18 @@ final class PlayBoxAppDelegate: NSObject, UIApplicationDelegate {
         // on iPadOS 16.4.1 TrollStore the app died
         // white-screen before any UI. Neither is needed
         // to show 首页.
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + 2.5) {
-            _ = PBRunCatchingException {
-                CloudFileDownloader.reconnectPending()
-            }
-            _ = PBRunCatchingException {
-                _ = SigningDiagnostics.logSummary(
-                    context: "launch")
+        // No SecTask signing diagnostic at launch
+        // any more (private dlsym; mount page/refusal
+        // logs it on demand). Legacy reconnect is
+        // pushed to 8s and skipped in safe mode.
+        if !PBLaunchGuard.safeMode {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 8.0) {
+                PBLaunchGuard.stage("reconnectPending")
+                _ = PBRunCatchingException {
+                    CloudFileDownloader
+                        .reconnectPending()
+                }
             }
         }
         return true
@@ -236,12 +292,22 @@ struct PlayBoxPlusApp: App {
                     // admin-backend fetch are deferred so
                     // launch on iPadOS 16 cannot die in
                     // them before 首页 renders.
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 1.0) {
-                        FileImportCoordinator.shared
-                            .bind(store)
-                        themeStore.applyWindowOverride()
-                        AdminBackend.shared.start()
+                    if !PBLaunchGuard.safeMode {
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 1.0) {
+                            PBLaunchGuard.stage(
+                                "importBind+theme")
+                            FileImportCoordinator.shared
+                                .bind(store)
+                            themeStore
+                                .applyWindowOverride()
+                        }
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 4.0) {
+                            PBLaunchGuard.stage(
+                                "adminStart")
+                            AdminBackend.shared.start()
+                        }
                     }
                     if !injectedUITestMagnet,
                        ProcessInfo.processInfo.arguments
@@ -257,7 +323,8 @@ struct PlayBoxPlusApp: App {
                             url, source: "onOpenURL")
                 }
                 .onChange(of: scenePhase) { phase in
-                    if phase == .active {
+                    if phase == .active,
+                       !PBLaunchGuard.safeMode {
                         FileImportCoordinator.shared
                             .importInboxIfNeeded()
                     }

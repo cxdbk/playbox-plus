@@ -1437,14 +1437,14 @@ final class VRFFmpegPolicyTests: XCTestCase {
             c = P.clockCorrection(
                 forLag: 0.55, currentCorrection: c)
         }
-        XCTAssertEqual(c, 0.97, accuracy: 0.002)
-        // Extreme lag floors at 0.94.
+        XCTAssertEqual(c, 0.957, accuracy: 0.002)
+        // Extreme lag floors at 0.90 (3840 resync fix).
         c = 1.0
         for _ in 0..<60 {
             c = P.clockCorrection(
                 forLag: 3, currentCorrection: c)
         }
-        XCTAssertEqual(c, 0.94, accuracy: 1e-9)
+        XCTAssertEqual(c, 0.90, accuracy: 1e-9)
         // Lag cleared / picture ahead: releases
         // back to exactly 1, never above.
         for _ in 0..<60 {

@@ -284,7 +284,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
         AppLog.log("copy-import presenting", category: "files")
         DocumentPickerPresenter.shared.present(
             types: [.movie, .video, .audiovisualContent,
-                    .audio, .data],
+                    .audio],
             allowsMultipleSelection: true
         ) { result in
             switch result {

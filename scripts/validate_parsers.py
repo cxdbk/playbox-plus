@@ -954,7 +954,7 @@ def test_source_regressions():
           and "copy-folder-import" not in mount
           and "FolderCopyImport" not in mount_store
           and "PBRunCatchingException" in file_import
-          # 1.8.251 regression: NO identity
+          # 1.8.252 regression: NO identity
           # preflight intercept. Tap mount must
           # present the system picker first for
           # every verdict; refusal is handled
@@ -1144,9 +1144,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.251 (265)",
-          'MARKETING_VERSION: "1.8.251"' in project
-          and 'CURRENT_PROJECT_VERSION: "265"' in project)
+    check("version 1.8.252 (266)",
+          'MARKETING_VERSION: "1.8.252"' in project
+          and 'CURRENT_PROJECT_VERSION: "266"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0

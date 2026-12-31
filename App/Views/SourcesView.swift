@@ -2150,7 +2150,7 @@ final class ConfigFilePickerPresenter: NSObject,
         }
         self.completion = completion
         let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: [.json, .text, .data],
+            forOpeningContentTypes: [.json, .text],
             asCopy: true)
         picker.delegate = self
         picker.allowsMultipleSelection = false
@@ -2807,8 +2807,7 @@ struct SubtitleSheetView: View {
                                 UTType(filenameExtension: "ass")
                                     ?? .data,
                                 UTType(filenameExtension: "vtt")
-                                    ?? .data,
-                                .data,
+                                    ?? .text,
                             ]) { result in
                             switch result {
                             case .picked(let urls):

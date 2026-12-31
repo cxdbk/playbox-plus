@@ -93,14 +93,18 @@ final class PlayBoxAppDelegate: NSObject, UIApplicationDelegate {
         // outlived the app: reconnect so finished files
         // land / stale records prune. New downloads are
         // foreground (.default) — see CloudFileDownloader.
-        CloudFileDownloader.reconnectPending()
+        _ = PBRunCatchingException {
+            CloudFileDownloader.reconnectPending()
+        }
         AppLog.log("app launched", category: "app")
         // 签名身份一行日志（巨魔/证书签、app-id
         // 后缀是否等于 bundle id）：挂载被拒时
         // 导出日志即可判别，不必复现。多次
         // launched 的日志也能对照身份是否变化。
-        SigningDiagnostics.logSummary(
-            context: "launch")
+        _ = PBRunCatchingException {
+            _ = SigningDiagnostics.logSummary(
+                context: "launch")
+        }
         return true
     }
 

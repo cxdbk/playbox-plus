@@ -659,9 +659,24 @@ final class DocumentPickerPresenter: NSObject,
         }
         self.completion = completion
         context = request.context
+        // 系统硬规则：含 public.folder 的选择器
+        // 必须 asCopy=false，否则 init 直接抛
+        // "Folder import is not supported. Use
+        // asCopy: false"（真机截图）。任何调用方
+        // 传错都在这里纠正，挂载永远原地授权。
+        var request = request
+        if request.typeIdentifiers.contains(
+            UTType.folder.identifier),
+           request.asCopy {
+            AppLog.log(
+                "\(context) picker asCopy forced "
+                + "false (folder type present)",
+                category: "files", level: .warning)
+            request.asCopy = false
+        }
         asCopy = request.asCopy
         let fallback: [UTType] = request.asCopy
-            ? [.data] : [.folder]
+            ? [.movie] : [.folder]
         let types = DocumentPickerTypes.sanitized(
             request.types, fallback: fallback,
             context: request.context)

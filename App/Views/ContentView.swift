@@ -27,8 +27,11 @@ struct ContentView: View {
     // while the user is in another app, relaunch lands
     // back on the same tab (and each tab restores its
     // own stack, see NavigationRestoration.swift).
-    @SceneStorage("pb-selected-tab-v1")
-    private var selectedTab = 0
+    // 冷启动回首页：不用 SceneStorage 恢复旧
+    // tab（恢复到已下载页时首帧就建本地文件/
+    // 挂载恢复，iPad 巨魔启动闪退嫌疑路径；
+    // 且用户要求退出再打开在首页）。
+    @State private var selectedTab = 0
     /// Process-lifetime, not @State: a recreated shell
     /// (size-class / split switch) must not re-validate
     /// against a possibly stale durable mirror and yank

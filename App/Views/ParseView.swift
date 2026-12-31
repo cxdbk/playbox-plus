@@ -259,7 +259,9 @@ struct ParseSectionView: View {
                     DocumentPickerPresenter.shared.present(
                         types: [
                             UTType(filenameExtension: "torrent")
-                                ?? .data
+                                ?? UTType(
+                                    "com.blmay.playboxplus.torrent")
+                                ?? .item
                         ]) { result in
                         switch result {
                         case .picked(let urls):

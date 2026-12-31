@@ -135,7 +135,24 @@ final class MountedFolderStore: ObservableObject {
 
     private init() {
         load()
-        resolveAll()
+        // 书签恢复延后到首帧后：旧安装的失效
+        // 书签在启动同步恢复可能抛系统异常/
+        // 卡主线程（iPad 巨魔启动闪退嫌疑）。
+        // 异常拦下记日志，挂载行保留可移除。
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: 300_000_000)
+            guard let self else { return }
+            if let raised = PBRunCatchingException({
+                self.resolveAll()
+            }) {
+                AppLog.log(
+                    "mount resolveAll raised: "
+                    + raised,
+                    category: "files",
+                    level: .warning)
+            }
+        }
     }
 
     // MARK: - Add / remove

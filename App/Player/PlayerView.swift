@@ -84,6 +84,8 @@ struct PlayerView: View {
     @State private var controlsVisible = true
     @State private var locked = false
     @State private var scrubPreview: Double?
+    @State private var scrubPreviewImage: UIImage?
+    @State private var scrubPreviewBucket = -1
     @State private var hudText: String?
     @State private var hudGeneration = 0
     @State private var hideGeneration = 0
@@ -403,7 +405,26 @@ struct PlayerView: View {
                 seekRipple(seekFlash)
             }
             if let preview = scrubPreview {
-                hud("\(timeText(preview)) / \(timeText(controller.duration))")
+                VStack(spacing: 6) {
+                    if let scrubPreviewImage {
+                        Image(uiImage: scrubPreviewImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 160, height: 90)
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: 8))
+                    }
+                    Text("\(timeText(preview)) / \(timeText(controller.duration))")
+                        .font(.subheadline.bold()
+                            .monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+                .padding(8)
+                .background(.ultraThinMaterial,
+                            in: RoundedRectangle(
+                                cornerRadius: 12))
+                .allowsHitTesting(false)
+                .accessibilityIdentifier("player-scrub-preview")
             } else if let hudText {
                 hud(hudText)
             }
@@ -625,6 +646,7 @@ struct PlayerView: View {
             }
             if !isRegular { OrientationLock.playerEntered() }
             if let url {
+                DiskPrecache.prefetchHead(url)
                 controller.start(url: url, headers: headers,
                                  title: displayTitle,
                                  preference: preference)
@@ -841,9 +863,9 @@ struct PlayerView: View {
         Group {
             Button("") { if !locked { togglePlayWithHUD() } }
                 .keyboardShortcut(.space, modifiers: [])
-            Button("") { if !locked { seekFlashHUD(by: -10) } }
+            Button("") { if !locked { seekFlashHUD(by: -SeekStepSettings.seconds) } }
                 .keyboardShortcut(.leftArrow, modifiers: [])
-            Button("") { if !locked { seekFlashHUD(by: 10) } }
+            Button("") { if !locked { seekFlashHUD(by: SeekStepSettings.seconds) } }
                 .keyboardShortcut(.rightArrow, modifiers: [])
             Button("") { adjustVolume(by: 0.05) }
                 .keyboardShortcut(.upArrow, modifiers: [])
@@ -888,9 +910,9 @@ struct PlayerView: View {
                 }
                 let width = UIScreen.main.bounds.width
                 if x < width / 3 {
-                    seekFlashHUD(by: -10)
+                    seekFlashHUD(by: -SeekStepSettings.seconds)
                 } else if x > width * 2 / 3 {
-                    seekFlashHUD(by: 10)
+                    seekFlashHUD(by: SeekStepSettings.seconds)
                 } else {
                     togglePlayWithHUD()
                 }
@@ -1118,6 +1140,7 @@ struct PlayerView: View {
             let delta = Double(dx / width) * 120
             scrubPreview = min(max(anchor.startTime + delta, 0),
                                controller.duration)
+            updateScrubPreviewImage()
         case .brightness:
             // Full-height swipe ≈ full brightness range.
             let level = min(max(
@@ -1159,10 +1182,22 @@ struct PlayerView: View {
         VolumeSliderHost.setVolume(level)
     }
 
+    private func updateScrubPreviewImage() {
+        guard let preview = scrubPreview, let url
+        else { return }
+        let bucket = Int(preview / 5)
+        guard bucket != scrubPreviewBucket else { return }
+        scrubPreviewBucket = bucket
+        DiskPrecache.previewImage(
+            url: url, at: preview) { img in
+            if let img { scrubPreviewImage = img }
+        }
+    }
+
     private func seekFlashHUD(by delta: Double) {
         controller.seek(by: delta)
         seekFlash = SeekFlash(forward: delta > 0)
-        flashHUD(delta > 0 ? "+10 秒" : "-10 秒")
+        flashHUD(delta > 0 ? "+\(Int(delta)) 秒" : "\(Int(delta)) 秒")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
             withAnimation(.easeOut(duration: 0.2)) { seekFlash = nil }
         }
@@ -1380,6 +1415,7 @@ struct PlayerView: View {
                             value.location.x / width, 0), 1)
                         if scrubPreview == nil { PBHaptics.tap() }
                         scrubPreview = fraction * controller.duration
+                        updateScrubPreviewImage()
                     }
                     .onEnded { _ in
                         if let preview = scrubPreview {

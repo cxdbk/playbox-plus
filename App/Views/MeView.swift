@@ -17,6 +17,7 @@ struct MeView: View {
     @State private var vpnMode: VPNCompatMode = VPNCompatMode.stored
     @State private var networkEnv: NetworkEnvironment = NetworkEnvironment.current()
     @State private var uploadLimit: UploadLimitMode = UploadLimitMode.stored
+    @State private var seekStep: Double = SeekStepSettings.seconds
     @ObservedObject private var networkMonitor = NetworkMonitor.shared
     @ObservedObject private var themeStore = PBThemeStore.shared
     @State private var toast: PBToast?
@@ -55,6 +56,23 @@ struct MeView: View {
                         }
                     }
                     .accessibilityIdentifier("me-favorites")
+                }
+
+                meSection(id: "playback", title: "播放",
+                          rowCount: 1) {
+                    Picker("快进/快退秒数",
+                           selection: $seekStep) {
+                        ForEach(SeekStepSettings.options,
+                                id: \.self) { v in
+                            Text("\(Int(v)) 秒").tag(v)
+                        }
+                    }
+                    .accessibilityIdentifier("me-seek-step")
+                    .onChange(of: seekStep) { v in
+                        SeekStepSettings.seconds = v
+                        PBHaptics.tap()
+                        toast = .ok("快进/快退：\(Int(v)) 秒，已生效")
+                    }
                 }
 
                 povSection

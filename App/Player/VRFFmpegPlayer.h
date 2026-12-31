@@ -554,6 +554,12 @@ typedef NS_OPTIONS(NSInteger, PBVRAudioHoldReason) {
 /// the target. target <= 0 = no discard armed.
 + (BOOL)shouldDiscardPreSeekFrameWithPTS:(double)pts
                                   target:(double)target;
+/// Discard wall-clock cap (0.8s): past it the
+/// exact seek landing is abandoned and the
+/// latest decoded frame shows, so a long-GOP
+/// forward drag cannot freeze the pipeline.
++ (BOOL)shouldAbandonSeekDiscardArmedAt:(double)armedAt
+                                    now:(double)now;
 /// Latest frame due at the audio clock (NV12, IOSurface when
 /// hardware decoded). Main thread, non-blocking.
 - (nullable CVPixelBufferRef)nextPanoramaFrame CF_RETURNS_RETAINED;

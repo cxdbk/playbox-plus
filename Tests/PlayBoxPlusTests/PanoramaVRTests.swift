@@ -1638,6 +1638,20 @@ final class VRFFmpegPolicyTests: XCTestCase {
             withPTS: 5, target: -1))
     }
 
+    /// 1.8.258 拖进度条卡死: discard decode of a
+    /// long GOP remainder froze the pipeline for
+    /// seconds; past the 0.8s cap the exact
+    /// landing is abandoned.
+    func testSeekDiscardWallClockCap() {
+        typealias P = PBVRFFmpegPlayer
+        XCTAssertFalse(P.shouldAbandonSeekDiscard(
+            armedAt: 100, now: 100.5))
+        XCTAssertTrue(P.shouldAbandonSeekDiscard(
+            armedAt: 100, now: 101))
+        XCTAssertFalse(P.shouldAbandonSeekDiscard(
+            armedAt: 0, now: 9999))
+    }
+
     /// 周期卡 regression (2026-12-31 log): stable
     /// 27-30fps at frontier lag ~0.83 must never
     /// resync; only sustained unbounded desync

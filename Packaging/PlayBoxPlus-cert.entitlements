@@ -11,7 +11,7 @@
   Why: a certificate install whose
   application-identifier suffix != bundle id
   (SigningDiagnostics verdict=suffix-mismatch, e.g.
-  bundle=com.blmay.playboxplus but
+  bundle=com.ZaRcBZ.gnOp but
   appID=<team>.com.<random>.<random>) is refused
   the document picker's in-place (asCopy=false)
   folder grant: tapping Open returns cancelled.
@@ -28,7 +28,7 @@
   $(AppIdentifierPrefix) expands to "<team>." and
   $(TeamIdentifierPrefix) to the team id, giving
   application-identifier =
-  <team>.com.blmay.playboxplus (suffix == bundle
+  <team>.com.ZaRcBZ.gnOp (suffix == bundle
   id) and team-identifier = <team>.
 
   Caveat: a signer that does NOT expand Xcode
@@ -53,7 +53,7 @@
 <plist version="1.0">
 <dict>
 	<key>application-identifier</key>
-	<string>$(AppIdentifierPrefix)com.blmay.playboxplus</string>
+	<string>$(AppIdentifierPrefix)com.ZaRcBZ.gnOp</string>
 	<key>com.apple.developer.team-identifier</key>
 	<string>$(TeamIdentifierPrefix)</string>
 </dict>

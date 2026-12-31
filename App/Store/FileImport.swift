@@ -679,8 +679,8 @@ final class DocumentPickerPresenter: NSObject,
                 + (createError ?? "unknown")
                 + " (signer file-import fix?)",
                 category: "files", level: .warning)
-            let done = completion
-            completion = nil
+            let done = self.completion
+            self.completion = nil
             done?(.failed(
                 "文件选择器打不开（系统抛异常："
                 + (createError ?? "未知")

@@ -141,7 +141,7 @@ final class MountedFolderStore: ObservableObject {
         // 异常拦下记日志，挂载行保留可移除。
         Task { @MainActor [weak self] in
             try? await Task.sleep(
-                nanoseconds: 300_000_000)
+                nanoseconds: 2_000_000_000)
             guard let self else { return }
             if let raised = PBRunCatchingException({
                 self.resolveAll()

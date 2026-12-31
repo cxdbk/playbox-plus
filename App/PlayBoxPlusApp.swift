@@ -46,6 +46,8 @@ enum OrientationLock {
     /// is still landscape.
     static func restorePortrait() {
         playerActive = false
+        guard UIDevice.current.userInterfaceIdiom != .pad
+        else { return }
         pin(.portrait)
         let gen = generation
         for delay in [0.0, 0.35, 0.8, 1.5] {
@@ -61,6 +63,11 @@ enum OrientationLock {
     /// Re-assert portrait outside the player (tab pages
     /// call this on appear as a safety net).
     static func enforcePortrait() {
+        // iPad is never pinned (supported orientations
+        // .all); requesting portrait geometry on iPad
+        // at launch fights the split/tab shell.
+        guard UIDevice.current.userInterfaceIdiom != .pad
+        else { return }
         guard !playerActive else { return }
         if mask != .portrait { pin(.portrait) }
         requestPortrait()
@@ -89,21 +96,23 @@ final class PlayBoxAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions:
             [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        // Legacy (<=1.8.240) background downloads that
-        // outlived the app: reconnect so finished files
-        // land / stale records prune. New downloads are
-        // foreground (.default) — see CloudFileDownloader.
-        _ = PBRunCatchingException {
-            CloudFileDownloader.reconnectPending()
-        }
         AppLog.log("app launched", category: "app")
-        // 签名身份一行日志（巨魔/证书签、app-id
-        // 后缀是否等于 bundle id）：挂载被拒时
-        // 导出日志即可判别，不必复现。多次
-        // launched 的日志也能对照身份是否变化。
-        _ = PBRunCatchingException {
-            _ = SigningDiagnostics.logSummary(
-                context: "launch")
+        // Defer every non-essential launch job past the
+        // first frame: background-download reconnect and
+        // the SecTask (private dlsym) signing diagnostic
+        // both ran synchronously in didFinishLaunching;
+        // on iPadOS 16.4.1 TrollStore the app died
+        // white-screen before any UI. Neither is needed
+        // to show 首页.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 2.5) {
+            _ = PBRunCatchingException {
+                CloudFileDownloader.reconnectPending()
+            }
+            _ = PBRunCatchingException {
+                _ = SigningDiagnostics.logSummary(
+                    context: "launch")
+            }
         }
         return true
     }
@@ -222,14 +231,18 @@ struct PlayBoxPlusApp: App {
                     themeStore.style == .system
                         ? nil : .dark)
                 .onAppear {
-                    // 文件导入协调器绑定 + Inbox 兜底
-                    // 扫描（分享文件系统拷贝进
-                    // Documents/Inbox，回调丢了也不丢）。
-                    FileImportCoordinator.shared.bind(store)
-                    themeStore.applyWindowOverride()
-                    // 后台热更新：启动拉源配置合并 +
-                    // 未读公告（失败静默，UI 测试跳过）。
-                    AdminBackend.shared.start()
+                    // First frame first: import bind/inbox
+                    // scan, theme window override and the
+                    // admin-backend fetch are deferred so
+                    // launch on iPadOS 16 cannot die in
+                    // them before 首页 renders.
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 1.0) {
+                        FileImportCoordinator.shared
+                            .bind(store)
+                        themeStore.applyWindowOverride()
+                        AdminBackend.shared.start()
+                    }
                     if !injectedUITestMagnet,
                        ProcessInfo.processInfo.arguments
                            .contains("--uitest-magnet") {

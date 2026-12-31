@@ -93,6 +93,13 @@ if [ -d "$APP_PATH/Frameworks" ]; then
     # Patch LC_BUILD_VERSION minos in place with
     # python (vtool refuses some fat MPVKit
     # binaries; CI319 packaging exit 1).
+    # Only re-sign a framework whose minos was
+    # actually patched. The old script ldid-signed
+    # EVERY framework (python exited 0 either way),
+    # including VLCKit, whose shipped binary has no
+    # LC_CODE_SIGNATURE; adding one changed the
+    # exact binary that launched fine on iPadOS 16
+    # in every earlier build.
     if python3 - "$FW_BIN" <<'PYEOF'
 import struct, sys
 p = sys.argv[1]
@@ -128,9 +135,11 @@ for off0 in offsets:
 if patched:
     open(p, "wb").write(data)
     print("patched")
+    sys.exit(0)
+sys.exit(3)
 PYEOF
     then
-      echo "Patched $FW_NAME minos -> 16.0 (if needed)"
+      echo "Patched $FW_NAME minos -> 16.0"
       ldid -S "$FW_BIN" || echo "::warning::ldid re-sign $FW_NAME failed"
     fi
     if [ -f "$FW/Info.plist" ]; then

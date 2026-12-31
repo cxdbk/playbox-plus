@@ -79,8 +79,21 @@ struct ContentView: View {
             // device report: fullscreen tap rotated the whole
             // app and the video exited). iPhone always tabs;
             // iPad split-screen narrow still falls back to tabs.
+            // iPadOS 16 NavigationSplitView (balanced +
+            // columnVisibility .all + sidebar List) is
+            // the iPad-only launch path that white-screen
+            // crashes under TrollStore on 16.4.1 while
+            // iPhone (tab shell) and iOS 17+ iPad run.
+            // iOS 16 iPad gets the same dock shell as
+            // iPhone; split view returns on iOS 17+.
             if UIDevice.current.userInterfaceIdiom == .pad,
-               sizeClass == .regular {
+               sizeClass == .regular,
+               ProcessInfo.processInfo
+                   .isOperatingSystemAtLeast(
+                       OperatingSystemVersion(
+                           majorVersion: 17,
+                           minorVersion: 0,
+                           patchVersion: 0)) {
                 splitShell
             } else {
                 tabShell
@@ -157,7 +170,11 @@ struct ContentView: View {
             // .active, so check here too (changeCount
             // gate keeps this read-free unless the
             // clipboard changed while we were gone).
-            ClipboardMagnet.checkOnForeground(store: store)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 1.5) {
+                ClipboardMagnet
+                    .checkOnForeground(store: store)
+            }
         }
         .onChange(of: systemScheme) { scheme in
             if themeStore.style == .system {

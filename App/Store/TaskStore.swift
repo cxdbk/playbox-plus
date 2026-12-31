@@ -106,7 +106,9 @@ final class TaskStore: ObservableObject {
         // loads persisted tasks; engine wiring, cloud polling
         // and resumable-task restart happen in bootstrap(),
         // after the UI is up.
-        ensureDownloadsDirectory()
+        // Downloads-dir probe/repair (file moves) is
+        // deferred to bootstrap(): it ran in init,
+        // before the first frame, on every launch.
         PBLog.info("TaskStore init uitest=\(Self.isUITest)")
         guard !Self.isUITest else { return }
         load()
@@ -124,6 +126,7 @@ final class TaskStore: ObservableObject {
         guard !Self.isUITest, !bootstrapped else { return }
         PBLog.info("bootstrap: engine wiring + resumable restart")
         bootstrapped = true
+        ensureDownloadsDirectory()
         startCloudPolling()
         if let bitTorrent = engines.bitTorrent as? LibtorrentEngineAdapter {
             bitTorrent.onProgress = { [weak self] progress in

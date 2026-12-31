@@ -146,7 +146,11 @@ final class PBThemeStore: ObservableObject {
                 // activation.
                 window.rootViewController?.view
                     .setNeedsLayout()
-                window.layoutIfNeeded()
+                // No layoutIfNeeded here: forcing a
+                // synchronous layout pass inside a
+                // SwiftUI update (onAppear / theme
+                // switch) can recurse into the view
+                // graph and crash on iPadOS 16.
             }
         }
         if style == .system {

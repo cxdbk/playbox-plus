@@ -130,6 +130,21 @@ enum SigningDiagnostics {
         return .suffixMismatch
     }
 
+    /// 原地授权 picker（挂载文件夹 / 选视频原地
+    /// 挂载，asCopy=false）能否弹出：身份形状
+    /// 正常（ok）才弹；读不到（unreadable）无法
+    /// 判别、照常试（picker 呈现本身有异常守卫）。
+    /// missing / suffixMismatch / wildcard 时
+    /// 系统必拒原地授权，且「修复文件导入」改坏
+    /// 导入通道时弹 picker 会闪退——所有原地
+    /// 入口（主入口与兜底入口）都必须先过本
+    /// 预检，不许只守主入口、兜底撞墙。
+    static func canPresentInPlacePicker(
+        verdict: Verdict
+    ) -> Bool {
+        verdict == .ok || verdict == .unreadable
+    }
+
     /// 按 verdict 给用户的一句判别话（挂载被拒
     /// 弹窗/提示用），不猜测超出证据的原因。
     static func guidance(for identity: Identity) -> String {

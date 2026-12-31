@@ -7,10 +7,25 @@ import UniformTypeIdentifiers
 /// import a .torrent file, preview name/size/hash/files/
 /// trackers, pick files, then cloud/local download or stream.
 struct ParseSectionView: View {
+    /// 收藏磁链在线播放 sheet passes the link directly:
+    /// pendingParseText is also consumed by 首页's resident
+    /// ParseSectionView (TabView keeps it alive), so the
+    /// sheet could open empty. Explicit text cannot race.
+    var initialText: String = ""
+    /// Sheet host dismisses itself when an action leaves
+    /// for another tab （任务）; 首页 passes nil.
+    var onLeave: (() -> Void)? = nil
     @EnvironmentObject private var store: TaskStore
     @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var text = ""
+    @State private var text: String
+
+    init(initialText: String = "",
+         onLeave: (() -> Void)? = nil) {
+        self.initialText = initialText
+        self.onLeave = onLeave
+        _text = State(initialValue: initialText)
+    }
     @State private var torrentPreview: (name: String, data: Data, meta: TorrentMetainfo)?
     @State private var selectedIndexes: Set<Int> = []
     @State private var errorMessage: String?
@@ -22,6 +37,11 @@ struct ParseSectionView: View {
     private var storedLoginProvider = ""
     @State private var pendingProvider: CloudProvider?
     @State private var toast: PBToast?
+
+    private func leave(to tab: Int) {
+        onLeave?()
+        store.requestedTab = tab
+    }
 
     private var trimmed: String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -557,7 +577,7 @@ struct ParseSectionView: View {
                     infoHash: infoHash, totalSize: totalSize,
                     trackers: trackers, files: files)
                 PBHaptics.success()
-                store.requestedTab = 2
+                leave(to: 2)
             } catch {
                 PBHaptics.warning()
                 errorMessage = error.localizedDescription
@@ -724,11 +744,11 @@ struct ParseSectionView: View {
                     } catch {
                         PBHaptics.warning()
                         errorMessage = "边下边播准备失败：\(error.localizedDescription)（任务已开始下载，可到任务页继续）"
-                        store.requestedTab = 2
+                        leave(to: 2)
                     }
                 }
             } else {
-                store.requestedTab = 2
+                leave(to: 2)
             }
         } catch {
             PBHaptics.warning()

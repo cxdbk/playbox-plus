@@ -33,6 +33,24 @@ final class NavigationRestorationTests: XCTestCase {
         XCTAssertEqual(PBNavRestore.validatedTab(-1), 0)
     }
 
+    func testColdLaunchSuppressesRestore() {
+        // 退出再打开回首页: cold launch never restores
+        // tab/stack/sheet from storage.
+        XCTAssertFalse(PBNavRestore
+            .shouldRestoreFromStorage(
+                coldLaunch: true, uiTest: false))
+        XCTAssertFalse(PBNavRestore
+            .shouldRestoreFromStorage(
+                coldLaunch: false, uiTest: true))
+        XCTAssertTrue(PBNavRestore
+            .shouldRestoreFromStorage(
+                coldLaunch: false, uiTest: false))
+        XCTAssertTrue(PBNavRestore
+            .coldLaunchSuppressesRestore)
+        // 已下载 is a dock section (id 5).
+        XCTAssertEqual(PBNavRestore.validatedTab(5), 5)
+    }
+
     func testEmptyPathEncodesToEmptyAndDecodesToNil() {
         XCTAssertEqual(
             PBNavRestore.encodePath([HomeRoute]()), "")

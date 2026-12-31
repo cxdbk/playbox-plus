@@ -395,6 +395,8 @@ struct SourcesView: View {
         case "ltx": return "number.square.fill"
         case "javdb": return "magnet"
         case "one", "txapi": return "key.fill"
+        case "publicarchive": return "building.columns.fill"
+        case "nasalibrary": return "globe.americas.fill"
         default: return "server.rack"
         }
     }
@@ -3280,6 +3282,18 @@ struct PosterImage: View {
         .clipped()
         .task(id: video.poster + video.posterFallback
               + (previewFirst ? "|preview" : "|cover")) {
+            // Cache hit first (120Hz scroll): building
+            // the candidate chain for an already-decoded
+            // cover is wasted main-actor work per cell.
+            for url in Self.imageURLs(
+                video: video,
+                previewFirst: previewFirst) {
+                if let cached = Self.cache.object(
+                    forKey: url.absoluteString as NSString) {
+                    image = cached
+                    return
+                }
+            }
             // Cover host unreachable / hotlink-blocked
             // on some nodes (LTX device report): try
             // the source referer, the cover owner's
@@ -3325,21 +3339,12 @@ struct PosterImage: View {
                         viaProxy: false, original: url))
                 }
             }
-            // Fast path + shared gate: identical covers
-            // in flight merge into one load, at most 6
-            // cover loads run at once across grids, and
-            // a cover that just failed is not retried
-            // (full candidate chain incl. the proxy) on
-            // every scroll pass — see CoverLoadGate.
-            for url in Self.imageURLs(
-                video: video,
-                previewFirst: previewFirst) {
-                if let cached = Self.cache.object(
-                    forKey: url.absoluteString as NSString) {
-                    image = cached
-                    return
-                }
-            }
+            // Shared gate: identical covers in flight
+            // merge into one load, at most 6 cover loads
+            // run at once across grids, and a cover that
+            // just failed is not retried (full candidate
+            // chain incl. the proxy) on every scroll
+            // pass — see CoverLoadGate.
             let gateKey = "poster|" + video.poster + "|"
                 + video.posterFallback
                 + (previewFirst ? "|preview" : "|cover")

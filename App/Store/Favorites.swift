@@ -266,7 +266,6 @@ struct FavoritesView<Route: Hashable>: View {
         self.sourceRoute = sourceRoute
     }
 
-    @EnvironmentObject private var taskStore: TaskStore
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var favorites = FavoritesStore.shared
     // Theme-dependent row fill: observe the store so a
@@ -310,10 +309,12 @@ struct FavoritesView<Route: Hashable>: View {
         // 收藏磁链点开是在线播放界面 (2026-12-31):
         // parse preview + 云播/本地流 actions in a
         // sheet here, not a jump back to 首页.
-        .sheet(item: $onlineItem) { _ in
+        .sheet(item: $onlineItem) { item in
             NavigationStack {
                 ScrollView {
-                    ParseSectionView()
+                    ParseSectionView(
+                        initialText: item.link ?? "",
+                        onLeave: { onlineItem = nil })
                         .padding(16)
                 }
                 .pbGlassBackground()
@@ -509,12 +510,11 @@ struct FavoritesView<Route: Hashable>: View {
 
     /// Open the 在线播放界面 for this link: the
     /// parse section (preview + cloud/local stream
-    /// play) in a sheet, link pre-filled via
-    /// pendingParseText which ParseSectionView
-    /// consumes on appear.
+    /// play) in a sheet, link passed explicitly
+    /// (pendingParseText races 首页's resident parse
+    /// section, which can consume it first).
     private func openLink(_ item: FavoriteItem) {
-        guard let link = item.link else { return }
-        taskStore.pendingParseText = link
+        guard item.link != nil else { return }
         onlineItem = item
     }
 

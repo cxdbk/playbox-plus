@@ -84,6 +84,22 @@ struct GuangYaCrumb: Identifiable, Hashable, Codable {
 enum PBNavRestore {
     static var isUITest: Bool { TaskStore.isUITest }
 
+    /// 退出再打开回首页 (user 2026-12-31): a cold launch
+    /// lands on 首页 root — no tab, stack or sheet is
+    /// restored from SceneStorage/UserDefaults. In-session
+    /// survival is untouched: backgrounding with the
+    /// process alive keeps everything, and the in-memory
+    /// PBNavPathCache still hands paths back across iPad
+    /// section switches within this launch. Only the
+    /// cross-launch restore is suppressed.
+    static let coldLaunchSuppressesRestore = true
+
+    static func shouldRestoreFromStorage(
+        coldLaunch: Bool = coldLaunchSuppressesRestore,
+        uiTest: Bool = isUITest) -> Bool {
+        !coldLaunch && !uiTest
+    }
+
     /// Storage keys, shared by @SceneStorage and the
     /// UserDefaults durable mirror so both layers hold
     /// the same value under the same name.
@@ -404,7 +420,8 @@ struct PBNavPathRestore<Route: Codable & Equatable>:
                     PBNavPathCache.encodedByKey[$0]
                 }
                 let candidate = cached
-                    ?? (PBNavRestore.isUITest
+                    ?? (!PBNavRestore
+                            .shouldRestoreFromStorage()
                         ? ""
                         : PBNavRestore.restoreCandidate(
                             sceneValue: stored,
@@ -522,7 +539,8 @@ struct PBPresentedRestore: ViewModifier {
                 let cached = PBNavPathCache
                     .presentedByKey[storageKey]
                 let shouldRestore = cached
-                    ?? (!PBNavRestore.isUITest
+                    ?? (PBNavRestore
+                            .shouldRestoreFromStorage()
                         && (stored
                             || PBNavRestore.durableValue(
                                 forKey: storageKey)
@@ -582,7 +600,8 @@ struct PBPresentedItemRestore: ViewModifier {
                 guard !didRestore else { return }
                 didRestore = true
                 guard item == nil,
-                      !PBNavRestore.isUITest
+                      PBNavRestore
+                        .shouldRestoreFromStorage()
                 else { return }
                 let raw = stored.isEmpty
                     ? PBNavRestore.durableValue(

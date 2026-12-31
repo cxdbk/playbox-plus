@@ -552,6 +552,41 @@ final class ForegroundDownloadTests: XCTestCase {
             CloudFileDownloader
                 .safeFileName("movie.mp4ltx"),
             "movie.mp4")
+        // Longer / CJK junk tails also cut; a dotted
+        // tail with its own extension stays.
+        XCTAssertEqual(n("movie.mp4.backup2024"),
+                       "movie.mp4")
+        XCTAssertEqual(n("movie.mp4云解析"), "movie.mp4")
+        XCTAssertEqual(n("movie.mp4.1080p.mkv"),
+                       "movie.mp4.1080p.mkv")
+        XCTAssertEqual(n("movie.MP4LTX"), "movie.MP4")
+    }
+
+    func testNASALibraryPickURL() {
+        let pick = NASALibraryClient.pickURL
+        XCTAssertEqual(pick([
+            "https://x/a~orig.mp4",
+            "https://x/a~medium.mp4",
+            "https://x/a~large.mp4",
+            "https://x/a.srt",
+        ]), "https://x/a~large.mp4")
+        XCTAssertEqual(pick([
+            "https://x/a~orig.mp4",
+            "https://x/a~small.mp4",
+        ]), "https://x/a~small.mp4")
+        XCTAssertEqual(pick(["https://x/a.mp4"]),
+                       "https://x/a.mp4")
+        XCTAssertNil(pick(["https://x/a.mov"]))
+        XCTAssertEqual(
+            NASALibraryClient.encodedURLString(
+                "http://x/a b~large.mp4"),
+            "https://x/a%20b~large.mp4")
+        // Archive categories grew: 默片/经典电视.
+        XCTAssertTrue(PublicArchiveClient.categories
+            .contains { $0.id == "silent" })
+        XCTAssertTrue(PublicArchiveClient.query(
+            for: "classictv")
+            .contains("classic_tv"))
     }
 
     func testPublicArchivePickFile() {

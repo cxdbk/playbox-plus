@@ -113,7 +113,7 @@ final class ReverseSourceTests: XCTestCase {
         XCTAssertEqual(VideoSourceStore.presets
             .filter { $0.enabled && !$0.apiBase.isEmpty }
             .map { $0.name },
-            ["公版直链", "黄果", "采集源2", "Jable",
+            ["公版直链", "NASA 影像", "黄果", "采集源2", "Jable",
              "JaponX", "LTX", "JavDB"])
         // Dead slots deleted v1.8.67; Perverzija removed
         // 2026-12-28. 2026-12-29 full-chain audit:

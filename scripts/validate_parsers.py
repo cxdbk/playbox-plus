@@ -954,6 +954,14 @@ def test_source_regressions():
           and "copy-folder-import" not in mount
           and "FolderCopyImport" not in mount_store
           and "PBRunCatchingException" in file_import
+          # Identity preflight guards BOTH in-place
+          # entries (folder mount + mount-files
+          # fallback) plus the fallback dialog state;
+          # fallback alone unguarded crashed on
+          # cert-sign with broken import channel.
+          and "canPresentInPlacePicker" in signing_diag
+          and mount.count("canPresentInPlacePicker") >= 3
+          and "mount-fallback-copy-import" in mount
           and "signing diag" in signing_diag)
     # suffix-mismatch exact fix + copy-folder
     # presentation crash: guidance must name the
@@ -1132,9 +1140,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.249 (263)",
-          'MARKETING_VERSION: "1.8.249"' in project
-          and 'CURRENT_PROJECT_VERSION: "263"' in project)
+    check("version 1.8.250 (264)",
+          'MARKETING_VERSION: "1.8.250"' in project
+          and 'CURRENT_PROJECT_VERSION: "264"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0
@@ -1398,6 +1406,53 @@ def test_mpv_normal_playback():
           and "syncLag > 1.6" in backend)
 
 
+def test_next_batch_250():
+    """1.8.250 NEXT-BATCH 七项: 120Hz/底栏直达/公开源/
+    收藏在线播/重开回首页/已下载底栏/异常后缀。"""
+    root = Path(__file__).resolve().parent.parent
+    def read(rel): return (root / rel).read_text()
+    theme = read("App/Views/Theme.swift")
+    content = read("App/Views/ContentView.swift")
+    sources = read("App/Sources/VideoSources.swift")
+    archive = read("App/Sources/PublicArchiveSource.swift")
+    fav = read("App/Store/Favorites.swift")
+    parse = read("App/Views/ParseView.swift")
+    nav = read("App/Views/NavigationRestoration.swift")
+    cloud = read("App/Cloud/CloudModels.swift")
+    plist = plistlib.loads(
+        (root / "App/Info.plist").read_bytes())
+    check("120Hz plist + no per-card blur",
+          plist.get("CADisableMinimumFrameDurationOnPhone")
+          is True
+          and "glass ? themeStore.rowFill" in theme
+          and "radius: glass ? 8" in theme)
+    check("dock highest priority direct + pop root",
+          ".highPriorityGesture" in content
+          and "tx.disablesAnimations = true" in content
+          and content.count("pbPopToRoot") >= 3)
+    check("downloads in dock, cold launch home",
+          'Section(id: 5, title: "已下载"' in content
+          and "selectedTab = 0" in content
+          and "coldLaunchSuppressesRestore" in nav
+          and "shouldRestoreFromStorage" in nav)
+    check("legal public sources preset+seeded",
+          'kind: "publicarchive"' in sources
+          and 'kind: "nasalibrary"' in sources
+          and "pb-nasalibrary-v1250" in sources
+          and "images-api.nasa.gov" in archive
+          and "collection:silent_films" in archive
+          and "collection:classic_tv" in archive)
+    check("favorite magnet opens online play sheet",
+          'navigationTitle("在线播放")' in fav
+          and "initialText: item.link" in fav
+          and "pendingParseText = link" not in fav
+          and "initialText" in parse
+          and "onLeave" in parse)
+    check("abnormal suffix rename",
+          "normalizedMediaFileName" in cloud
+          and "tailHasDot" in cloud)
+
+
 def main():
     test_md4()
     test_magnet()
@@ -1409,6 +1464,7 @@ def main():
     test_senplayer_safe_items()
     test_mpv_tap_and_download_landing()
     test_mpv_normal_playback()
+    test_next_batch_250()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED: {FAILURES}")
         return 1

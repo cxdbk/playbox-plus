@@ -346,7 +346,7 @@ struct ContentView: View {
         .accessibilityLabel(section.title)
         .accessibilityAddTraits(
             selected ? [.isButton, .isSelected] : [.isButton])
-        .animation(.spring(response: 0.38, dampingFraction: 0.55),
+        .animation(.spring(response: 0.28, dampingFraction: 0.82),
                    value: selectedTab)
         .animation(.easeOut(duration: 0.12), value: pressed)
     }
@@ -368,12 +368,22 @@ struct ContentView: View {
                 SwiftUI.Section {
                     ForEach(sections) { section in
                         Button {
-                            if selectedTab == section.id {
-                                NotificationCenter.default.post(
-                                    name: .pbPopToRoot,
-                                    object: section.id)
-                            } else {
+                            // 底栏最高优先级、点击直达
+                            // (2026-12-31): switch AND pop
+                            // the target section to its
+                            // root, same as the iPhone dock
+                            // — not only on a re-tap. Post
+                            // after the switch so the newly
+                            // shown section receives it.
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
                                 selectedTab = section.id
+                            }
+                            DispatchQueue.main.async {
+                                NotificationCenter.default
+                                    .post(name: .pbPopToRoot,
+                                          object: section.id)
                             }
                         } label: {
                             Label(section.title,

@@ -30,11 +30,14 @@ import UIKit
 /// across themes (values change, branches don't), so content
 /// identity/state inside a card survives the switch.
 ///
-/// Performance rule: real Material blur only on static surfaces
-/// (cards, bars, toast, player chrome). Scrolling list/grid rows
-/// use a translucent fill + hairline stroke approximation
-/// (pbGlassRow / listRowBackground tokens) — a blur per row is
-/// what makes glass UIs stutter.
+/// Performance rule (120Hz, user 2026-12-31 界面帧率低):
+/// NO per-card Material blur anywhere in scrolling content —
+/// pbCard sits inside scroll views, so its old
+/// ultraThinMaterial + radius-22 shadow re-blurred every card
+/// every frame and capped the UI well under ProMotion.
+/// Cards/rows use translucent fill + sheen + hairline stroke
+/// (same clear-glass read over PBGlassBackground); real blur
+/// stays only on one-off chrome (toast, player bars, dock).
 
 enum PBThemeStyle: String, CaseIterable, Identifiable {
     case glass
@@ -405,10 +408,9 @@ struct PBGlassBackground: View {
                          opacity: themeStore.isLight ? 0.18 : 0.16,
                          center: CGPoint(x: w * 0.92, y: h * 0.38),
                          radius: r * 0.70)
-                    glow(PBTheme.accent,
-                         opacity: themeStore.isLight ? 0.16 : 0.15,
-                         center: CGPoint(x: w * 0.10, y: h * 0.72),
-                         radius: r * 0.70)
+                    // Two glows total (was four fullscreen
+                    // radial gradients = 4x overdraw on every
+                    // page, stacked pages included; 120Hz).
                     glow(PBTheme.accentSecondary,
                          opacity: themeStore.isLight ? 0.20 : 0.17,
                          center: CGPoint(x: w * 0.85, y: h * 0.98),
@@ -601,13 +603,14 @@ private struct PBGlassSurfaceModifier: ViewModifier {
                 : min(cornerRadius, 14),
             style: .continuous)
         return content
-            // Liquid Glass (v1.8.19): ultraThin blur so the
-            // background glow refracts through, a specular
-            // sheen across the top edge, a finer brighter
-            // rim, and a softer wider shadow.
+            // Clear glass without blur (120Hz): translucent
+            // fill lets the background glow show through, a
+            // specular sheen across the top edge, a finer
+            // brighter rim. Fill is a plain Color — the GPU
+            // composites it in the same pass as the scroll.
             .background(
-                glass ? AnyShapeStyle(.ultraThinMaterial)
-                    : AnyShapeStyle(PBTheme.card),
+                glass ? themeStore.rowFill
+                    : PBTheme.card,
                 in: shape)
             .overlay(
                 shape
@@ -634,8 +637,10 @@ private struct PBGlassSurfaceModifier: ViewModifier {
                             lineWidth: 0.5)
                     .padding(1)
                     .allowsHitTesting(false))
+            // Small shadow only: a radius-22 shadow forces an
+            // offscreen pass per card while scrolling.
             .shadow(color: glass ? PBTheme.glassShadow : .clear,
-                    radius: glass ? 22 : 0, y: glass ? 10 : 0)
+                    radius: glass ? 8 : 0, y: glass ? 4 : 0)
     }
 }
 

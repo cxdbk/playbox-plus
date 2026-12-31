@@ -805,5 +805,9 @@ final class MagnetSourcesTests: XCTestCase {
         let kinds = VideoSourceStore.presets.map(\.kind)
         XCTAssertTrue(kinds.contains("ltx"))
         XCTAssertTrue(kinds.contains("javdb"))
+        // 合法公开在线源 (2026-12-31): 公版直链 +
+        // NASA 影像 both preset and enabled.
+        XCTAssertTrue(kinds.contains("publicarchive"))
+        XCTAssertTrue(kinds.contains("nasalibrary"))
     }
 }

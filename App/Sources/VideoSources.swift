@@ -611,6 +611,23 @@ final class VideoSourceStore: ObservableObject {
                     seeded.insert(preset, at: 0)
                 }
             }
+            if !UserDefaults.standard.bool(
+                forKey: "pb-nasalibrary-v1250") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-nasalibrary-v1250")
+                if let preset = Self.presets.first(
+                    where: {
+                        $0.kind == "nasalibrary"
+                    }),
+                   !seeded.contains(where: {
+                       $0.kind == "nasalibrary"
+                   }) {
+                    let idx = seeded.firstIndex(where: {
+                        $0.kind == "publicarchive"
+                    }).map { $0 + 1 } ?? 0
+                    seeded.insert(preset, at: idx)
+                }
+            }
             // Final tombstone sweep: no seed block
             // above (or added later with a fresh flag)
             // may resurrect a user-deleted source.
@@ -660,6 +677,14 @@ final class VideoSourceStore: ObservableObject {
             kind: "publicarchive",
             note: "Internet Archive 公版/CC 馆藏，"
                 + "直链在线播放（1080p 内优先）"),
+        // NASA 影像库 (2026-12-31): 政府公开影像,
+        // images-api 公开 API, mp4 直链真在线播放。
+        VideoSource(
+            name: "NASA 影像",
+            apiBase: "https://images-api.nasa.gov",
+            enabled: true, preset: true,
+            kind: "nasalibrary",
+            note: "NASA 公开影像库，mp4 直链在线播放"),
         // Huangguo (v1.8.51, not Hongguo): official
         // site JSON API live-checked 2026-12-26 —
         // category list, search and detail episodes
@@ -1023,6 +1048,9 @@ final class VideoSourceStore: ObservableObject {
         if source.kind == "publicarchive" {
             return PublicArchiveClient.categories
         }
+        if source.kind == "nasalibrary" {
+            return NASALibraryClient.categories
+        }
         if source.kind == "huangguo" {
             return HuangguoClient.categories
         }
@@ -1069,6 +1097,11 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "publicarchive" {
             return try await PublicArchiveClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
+        if source.kind == "nasalibrary" {
+            return try await NASALibraryClient.list(
                 source: source, categoryID: categoryID,
                 page: page)
         }
@@ -1141,6 +1174,10 @@ final class VideoSourceStore: ObservableObject {
         }
         if source.kind == "publicarchive" {
             return try await PublicArchiveClient
+                .detail(source: source, video: video)
+        }
+        if source.kind == "nasalibrary" {
+            return try await NASALibraryClient
                 .detail(source: source, video: video)
         }
         if source.kind == "huangguo" {
@@ -1511,6 +1548,9 @@ enum SourceClients {
         switch source.kind {
         case "publicarchive":
             return try await PublicArchiveClient
+                .search(source: source, keyword: keyword)
+        case "nasalibrary":
+            return try await NASALibraryClient
                 .search(source: source, keyword: keyword)
         case "js", "py":
             return try await SpiderSources.search(

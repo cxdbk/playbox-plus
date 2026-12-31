@@ -20,6 +20,10 @@ enum PublicArchiveClient {
                        name: "经典公版电影"),
         SourceCategory(id: "animation",
                        name: "公版动画"),
+        SourceCategory(id: "silent",
+                       name: "默片经典"),
+        SourceCategory(id: "classictv",
+                       name: "经典电视"),
     ]
 
     static func query(for categoryID: String)
@@ -36,6 +40,12 @@ enum PublicArchiveClient {
                 + " AND mediatype:movies"
         case "animation":
             return "collection:animationandcartoons"
+                + " AND mediatype:movies"
+        case "silent":
+            return "collection:silent_films"
+                + " AND mediatype:movies"
+        case "classictv":
+            return "collection:classic_tv"
                 + " AND mediatype:movies"
         default:
             return "collection:blenderopenmovies"
@@ -101,7 +111,9 @@ enum PublicArchiveClient {
             + " OR collection:feature_films"
             + " OR collection:blenderopenmovies"
             + " OR collection:nasa"
-            + " OR collection:animationandcartoons)"
+            + " OR collection:animationandcartoons"
+            + " OR collection:silent_films"
+            + " OR collection:classic_tv)"
         return try await fetch(source: source,
                                query: q, page: 1).videos
     }
@@ -222,6 +234,186 @@ enum PublicArchiveClient {
                 name: "播放",
                 url: "https://archive.org/download/"
                     + "\(video.vodID)/\(encoded)")])]
+        return out
+    }
+}
+
+/// NASA 影像库 (images.nasa.gov): 美国政府公开影像,
+/// images-api.nasa.gov 公开 API 无需 key, 详情取
+/// collection.json 里的 mp4 直链 (优先 ~large,
+/// 约 1080p 档, 真播放 1080 够), 点开真在线播放。
+/// 2026-12-31 实测 search + collection.json 200。
+enum NASALibraryClient {
+    static let kind = "nasalibrary"
+
+    static let categories: [SourceCategory] = [
+        SourceCategory(id: "apollo", name: "阿波罗登月"),
+        SourceCategory(id: "iss", name: "空间站"),
+        SourceCategory(id: "mars", name: "火星"),
+        SourceCategory(id: "earth", name: "地球"),
+        SourceCategory(id: "launch", name: "发射"),
+        SourceCategory(id: "hubble", name: "哈勃"),
+    ]
+
+    private struct SearchResponse: Decodable {
+        struct Collection: Decodable {
+            struct Item: Decodable {
+                struct Datum: Decodable {
+                    var nasa_id: String
+                    var title: String?
+                    var description: String?
+                    var date_created: String?
+                }
+                struct Link: Decodable {
+                    var href: String
+                    var render: String?
+                }
+                var href: String
+                var data: [Datum]
+                var links: [Link]?
+            }
+            struct Metadata: Decodable {
+                var total_hits: Int
+            }
+            var items: [Item]
+            var metadata: Metadata
+        }
+        var collection: Collection
+    }
+
+    static func list(source: VideoSource,
+                     categoryID: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        try await fetch(source: source,
+                        keyword: categoryID, page: page)
+    }
+
+    static func search(source: VideoSource,
+                       keyword: String) async throws
+        -> [SourceVideo] {
+        try await fetch(source: source,
+                        keyword: keyword, page: 1).videos
+    }
+
+    private static func fetch(source: VideoSource,
+                              keyword: String, page: Int)
+        async throws
+        -> (videos: [SourceVideo], pageCount: Int) {
+        var comps = URLComponents(
+            string: "https://images-api.nasa.gov"
+                + "/search")!
+        comps.queryItems = [
+            URLQueryItem(name: "q", value: keyword),
+            URLQueryItem(name: "media_type",
+                         value: "video"),
+            URLQueryItem(name: "page_size", value: "30"),
+            URLQueryItem(name: "page",
+                         value: String(max(1, page))),
+        ]
+        let (data, _) = try await URLSession.shared
+            .data(from: comps.url!)
+        let decoded = try JSONDecoder().decode(
+            SearchResponse.self, from: data)
+        let videos = decoded.collection.items
+            .compactMap { item -> SourceVideo? in
+                guard let datum = item.data.first
+                else { return nil }
+                // Asset hrefs carry literal spaces;
+                // URL(string:) would reject them.
+                let poster = Self.encodedURLString(
+                    item.links?.first {
+                        $0.render == "image"
+                    }?.href ?? "")
+                return SourceVideo(
+                    sourceID: source.id,
+                    sourceName: source.name,
+                    // vodID carries the asset-list URL:
+                    // detail fetches it directly, so a
+                    // favorited item still plays after
+                    // the source row changes.
+                    vodID: Self.encodedURLString(
+                        item.href),
+                    title: datum.title ?? datum.nasa_id,
+                    poster: poster,
+                    remarks: "NASA 直链",
+                    year: String(
+                        (datum.date_created ?? "")
+                            .prefix(4)),
+                    area: "NASA",
+                    typeName: "公开影像",
+                    intro: String(
+                        (datum.description ?? "")
+                            .prefix(300)),
+                    lines: [],
+                    sourceKind: kind)
+            }
+        let total = decoded.collection.metadata
+            .total_hits
+        return (videos, max(1, (total + 29) / 30))
+    }
+
+    /// Pick the playable rendition: mp4 only, prefer
+    /// ~large (≈1080p) then ~medium/~small, orig last
+    /// (can be far over 1080p / huge). Pure, tested.
+    static func pickURL(_ urls: [String]) -> String? {
+        let mp4 = urls.filter {
+            $0.lowercased().hasSuffix(".mp4")
+        }
+        for marker in ["~large.mp4", "~medium.mp4",
+                       "~small.mp4", "~mobile.mp4",
+                       "~preview.mp4", "~orig.mp4"] {
+            if let hit = mp4.first(where: {
+                $0.lowercased().hasSuffix(marker)
+            }) { return hit }
+        }
+        return mp4.first
+    }
+
+    /// https + percent-encode (spaces etc.), keeping
+    /// existing % escapes intact. Pure, tested via
+    /// pickURL neighbours.
+    static func encodedURLString(
+        _ raw: String) -> String {
+        var text = raw
+        if text.hasPrefix("http://") {
+            text = "https://" + text.dropFirst(7)
+        }
+        return text.addingPercentEncoding(
+            withAllowedCharacters:
+                CharacterSet.urlQueryAllowed
+                    .union(CharacterSet(
+                        charactersIn: "/%")))
+            ?? text
+    }
+
+    static func detail(source: VideoSource,
+                       video: SourceVideo)
+        async throws -> SourceVideo {
+        guard let listURL = URL(
+            string: encodedURLString(video.vodID))
+        else {
+            throw NSError(
+                domain: "NASALibrary", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "NASA 资源地址无效"])
+        }
+        let (data, _) = try await URLSession.shared
+            .data(from: listURL)
+        let urls = try JSONDecoder().decode(
+            [String].self, from: data)
+        guard let picked = pickURL(urls) else {
+            throw NSError(
+                domain: "NASALibrary", code: -1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "这条 NASA 影像没有可直链播放的 mp4"])
+        }
+        let encoded = encodedURLString(picked)
+        var out = video
+        out.lines = [PlayLine(
+            name: "在线播放",
+            episodes: [Episode(
+                name: "播放", url: encoded)])]
         return out
     }
 }

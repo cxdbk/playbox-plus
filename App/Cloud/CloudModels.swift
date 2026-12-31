@@ -281,11 +281,18 @@ enum CloudFileDownloader {
                 return name
             }
             // Junk glued after the media extension
-            // (ltx etc.): cut it off. Only when the
-            // junk is short and word-like, so a
-            // legit dotted release name whose real
-            // extension comes later is untouched.
-            if tailCore.count <= 8,
+            // (ltx etc.): cut it off. Word-like tail
+            // (letters/digits, incl. CJK) with no dot
+            // of its own: a legit dotted release name
+            // whose real extension comes later
+            // ("movie.mp4.1080p.mkv") has dots in the
+            // tail and stays untouched, as does a
+            // tail that is itself a known extension
+            // (handled above).
+            let tailHasDot = tail.dropFirst()
+                .contains(".")
+            if !tailHasDot,
+               tailCore.count <= 16,
                tailCore.allSatisfy({
                    $0.isLetter || $0.isNumber
                }) {

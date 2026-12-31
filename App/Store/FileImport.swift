@@ -789,7 +789,13 @@ final class DocumentPickerPresenter: NSObject,
         presentedAt = Date()
         var presentError: String?
         presentError = PBRunCatchingException {
-            top.present(picker, animated: true) {
+            // iPadOS 16 folder picker present
+            // crashed with animation; present
+            // unanimated on iPad.
+            top.present(
+                picker,
+                animated: UIDevice.current
+                    .userInterfaceIdiom != .pad) {
             AppLog.log(
                 "\(self.context) picker presented "
                 + "channel=uikit-document-picker "

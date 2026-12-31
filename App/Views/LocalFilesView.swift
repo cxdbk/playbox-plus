@@ -157,6 +157,12 @@ struct LocalFilesView<Route: Hashable>: View {
                 if let menuTarget { playURL = menuTarget }
                 menuTarget = nil
             }
+            if let menuTarget {
+                ShareLink(item: menuTarget) {
+                    Label("分享", systemImage: "square.and.arrow.up")
+                }
+                .accessibilityIdentifier("local-share-menu")
+            }
             if let menuTarget,
                VideoTrimLogic.isTrimmable(
                    fileExtension: menuTarget.pathExtension) {
@@ -297,6 +303,18 @@ struct LocalFilesView<Route: Hashable>: View {
                     .accessibilityLabel("剪辑视频")
                     .accessibilityIdentifier(
                         "local-trim-\(url.lastPathComponent)")
+                }
+                if !selecting {
+                    ShareLink(item: url) {
+                        Image(systemName: "square.and.arrow.up")
+                            .foregroundStyle(PBTheme.accent)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pbPlain)
+                    .accessibilityLabel("分享文件")
+                    .accessibilityIdentifier(
+                        "local-share-\(url.lastPathComponent)")
                 }
                 if !selecting {
                     Button {

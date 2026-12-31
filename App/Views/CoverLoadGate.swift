@@ -8,9 +8,17 @@ import UIKit
 /// own, and the table is capped so a long session cannot
 /// grow it without bound.
 struct CoverNegativeCache {
-    var ttl: TimeInterval = 120
-    var limit = 512
+    var ttl: TimeInterval
+    var limit: Int
     private var failures: [String: Date] = [:]
+
+    // Explicit init: the private `failures` table
+    // makes the memberwise initializer private, so
+    // tests/callers could not pass ttl/limit.
+    init(ttl: TimeInterval = 120, limit: Int = 512) {
+        self.ttl = ttl
+        self.limit = limit
+    }
 
     var count: Int { failures.count }
 

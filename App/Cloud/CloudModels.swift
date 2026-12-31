@@ -1003,8 +1003,10 @@ enum DownloadLanding {
             // retry the real destination once. Only on
             // 513: other failures (disk full mid-copy)
             // must not re-run an expensive copy.
-            if (primaryError as NSError).code
-                == NSFileWriteNoPermissionError,
+            if ((primaryError as NSError).code
+                == NSFileWriteNoPermissionError
+                || !FileManager.default
+                    .isWritableFile(atPath: parent.path)),
                FileManager.default.isReadableFile(
                 atPath: tmp.path),
                prepareDestinationDirectory(parent) {

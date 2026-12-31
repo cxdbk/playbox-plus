@@ -446,8 +446,15 @@ struct ContentView: View {
 /// LocalFilesView （挂载文件夹 + 已下载文件 +
 /// 播放记录） as its own dock section, with its
 /// own navigation stack / mounted-folder route.
-private enum DownloadedRoute: Hashable {
-    case mountedFolder(UUID)
+// NOT a single-case enum: Xcode 27's Swift emits a
+// strong import of swift_initEnumMetadataSingleCase
+// for single-case enum metadata, which the iOS 16
+// Swift runtime does not export — dyld killed the
+// app pre-main on iPad (iOS 16.4.1 white-screen
+// flash, 1.8.251/252) while iOS 27 phone/simulator
+// ran fine. A struct route has no enum metadata.
+private struct DownloadedRoute: Hashable {
+    let mountedFolderID: UUID
 }
 
 private struct DownloadedTabView: View {
@@ -459,18 +466,18 @@ private struct DownloadedTabView: View {
         NavigationStack(path: $path) {
             LocalFilesView<DownloadedRoute>(
                 mountedRoute: {
-                    .mountedFolder($0.id)
+                    DownloadedRoute(
+                        mountedFolderID: $0.id)
                 })
             .navigationDestination(
                 for: DownloadedRoute.self
             ) { route in
-                switch route {
-                case .mountedFolder(let id):
-                    if let folder = mounts.folders
-                        .first(where: { $0.id == id }) {
-                        MountedFolderDetailView(
-                            folder: folder)
-                    }
+                if let folder = mounts.folders
+                    .first(where: {
+                        $0.id == route.mountedFolderID
+                    }) {
+                    MountedFolderDetailView(
+                        folder: folder)
                 }
             }
         }

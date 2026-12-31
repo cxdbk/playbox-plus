@@ -1298,8 +1298,24 @@ struct PlayerView: View {
     }
 
     private var bottomBar: some View {
-            VStack(spacing: 10) {
-                progressBar
+            // SenPlayer-style layout: thin progress
+            // flanked by current/total time, then a
+            // single icon row (play, episodes, spacer,
+            // rate/aspect/fullscreen) over a bottom
+            // gradient. Layout replicated, no assets.
+            VStack(spacing: 6) {
+                HStack(spacing: 10) {
+                    Text(timeText(
+                        scrubPreview
+                        ?? controller.currentTime))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.92))
+                        .accessibilityIdentifier("player-time")
+                    progressBar
+                    Text(timeText(controller.duration))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.7))
+                }
                 // Compact episode mode adds prev/next buttons;
                 // without tighter spacing the time label was
                 // squeezed into a vertical one-char-per-line
@@ -1347,16 +1363,6 @@ struct PlayerView: View {
                         .accessibilityIdentifier(
                             "player-next-episode")
                     }
-                    Text("\(timeText(scrubPreview ?? controller.currentTime)) / \(timeText(controller.duration))")
-                        .font((!isRegular && episodes.count > 1
-                               ? Font.caption : Font.subheadline)
-                            .monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.92))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .fixedSize(horizontal: true,
-                                   vertical: false)
-                        .accessibilityIdentifier("player-time")
                     Spacer(minLength: 4)
                     rateMenu
                     aspectButton

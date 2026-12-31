@@ -1017,6 +1017,11 @@ struct SourceDetailView: View {
     @State private var fetchingPlay = false
     /// 自动取链还没完就点了播放：取完自动弹选择.
     @State private var pendingPlayChoice = false
+    /// 跨源在线播放（磁链源详情按番号搜流源）。
+    @State private var onlineEpisode: Episode?
+    @State private var onlineSourceName = ""
+    @State private var searchingOnline = false
+    @State private var onlineSearched = false
 
     init(video: SourceVideo) {
         _video = State(initialValue: video)
@@ -1213,6 +1218,126 @@ struct SourceDetailView: View {
         return "播放"
     }
 
+    /// 真在线播放（2026-12-31 用户：视频源要
+    /// 有在线播放，不是只有取链）：JavDB/LTX
+    /// 本身无流，按番号并行搜已启用流源
+    /// （Jable/JaponX免费/采集源2），精确匹配
+    /// 才展示，点按解析成 http 流进播放器；
+    /// 没命中如实显示，取链按钮仍在下方。
+    private var onlinePlayButton: some View {
+        Button {
+            if let onlineEpisode {
+                playing = onlineEpisode
+            } else if !searchingOnline {
+                Task { await searchOnlineStream(force: true) }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                if searchingOnline {
+                    ProgressView().controlSize(.small)
+                }
+                Label(
+                    onlineEpisode != nil
+                        ? "在线播放 · \(onlineSourceName)"
+                        : searchingOnline
+                            ? "在线播放（搜流源中…）"
+                            : onlineSearched
+                                ? "在线播放（流源没这部，点按重试）"
+                                : "在线播放",
+                    systemImage: "play.tv.fill")
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.pbProminent())
+        .disabled(searchingOnline)
+        .accessibilityIdentifier("source-play-online")
+        .accessibilityLabel("在线播放")
+    }
+
+    private func searchOnlineStream(
+        force: Bool = false) async {
+        guard isMagnetPlaySource,
+              let code = magnetCode,
+              onlineEpisode == nil,
+              force || !onlineSearched,
+              !searchingOnline else { return }
+        searchingOnline = true
+        defer {
+            searchingOnline = false
+            onlineSearched = true
+        }
+        let wanted = CodeMagnetClient.codeKey(code)
+        let streamSources = VideoSourceStore.shared
+            .sources.filter {
+                $0.enabled
+                    && ["jable", "japonx", "maccms"]
+                        .contains($0.kind)
+            }
+        AppLog.log(
+            "online play search code=\(code) "
+            + "sources=\(streamSources.map(\.name))",
+            category: "sources")
+        // Sequential by priority (Jable first):
+        // each search is one user-tapped title.
+        for source in streamSources.sorted(by: {
+            $0.kind == "jable" && $1.kind != "jable"
+        }) {
+            do {
+                let hits = try await SourceClients
+                    .search(source: source, keyword: code)
+                guard let hit = hits.first(where: {
+                    CodeMagnetClient.codeKey(
+                        $0.title + " " + $0.intro)
+                        .contains(wanted)
+                }) else { continue }
+                var detailed = hit
+                if PlaybackQuality.bestEpisode(
+                    lines: detailed.lines) == nil {
+                    detailed = try await VideoSourceStore
+                        .shared.detail(for: hit)
+                }
+                guard let episode = PlaybackQuality
+                    .bestEpisode(lines: detailed.lines)
+                else { continue }
+                let streamURL: URL
+                if episode.url.hasPrefix("http") {
+                    guard let u = URL(string: episode.url)
+                    else { continue }
+                    streamURL = u
+                } else if episode.url
+                    .hasPrefix("htmlpage://") {
+                    streamURL = try await JableClient
+                        .resolveStream(page: String(
+                            episode.url.dropFirst(11)))
+                } else if episode.url
+                    .hasPrefix("japonx://") {
+                    streamURL = try await JaponXClient
+                        .resolve(source: source,
+                                 placeholder: episode.url)
+                } else {
+                    continue
+                }
+                onlineEpisode = Episode(
+                    name: episode.name,
+                    url: streamURL.absoluteString)
+                onlineSourceName = source.name
+                AppLog.log(
+                    "online play hit code=\(code) "
+                    + "source=\(source.name)",
+                    category: "sources")
+                return
+            } catch {
+                AppLog.log(
+                    "online play miss code=\(code) "
+                    + "source=\(source.name): "
+                    + error.localizedDescription,
+                    category: "sources",
+                    level: .warning)
+            }
+        }
+    }
+
     private func playMagnet() {
         guard !fetchingPlay else { return }
         let existing = MagnetFetchPriority.bestLink(
@@ -1220,10 +1345,10 @@ struct SourceDetailView: View {
         // Already holding LTX ed2k: play it, no
         // refetch (each LTX copy can count
         // against the account's daily quota).
-        if let existing,
-           POVMagnet.isEd2kLink(
-               MagnetLinkEpisodes.rawLink(
-                   existing.url)) {
+        if let existing {
+            // 已有完整磁链/ed2k 直接弹云播选择，
+            // 不再忽略重跑整轮取链（2026-12-31
+            // 详情已取到3条点播放却报失败）。
             cloudChoice = existing
             return
         }
@@ -1393,6 +1518,7 @@ struct SourceDetailView: View {
                 // failed/empty detail load (tap
                 // retries), never absent.
                 if isMagnetPlaySource {
+                    onlinePlayButton
                     magnetPlayButton
                 } else {
                     streamPlayButton
@@ -1503,7 +1629,10 @@ struct SourceDetailView: View {
         }
         .pbToast($toast)
         .pbGlassBackground()
-        .task { await loadTokenDetail() }
+        .task {
+            await loadTokenDetail()
+            await searchOnlineStream()
+        }
         .navigationTitle(video.title)
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog(

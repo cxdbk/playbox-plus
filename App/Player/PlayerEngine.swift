@@ -731,18 +731,33 @@ final class PlayerController: ObservableObject {
         // decoding 8K first and switching into a
         // second VT decoder at ~1GB footprint.
         if url.isFileURL {
-            let probed = Self.probeLocalWidth(
+            var probed = Self.probeLocalWidth(
                 url: url, title: title)
+            // Probe missed (HEVC Main10/FileProvider
+            // AVAsset empty): a >1.5GB local video
+            // is almost certainly 6K/8K VR — route
+            // straight to the pipeline instead of
+            // mpv decoding 8K first at ~900MB then
+            // switching into a second decoder
+            // (2026-12-31 mounted VR freeze).
+            if probed < Self.flatPipelineMinWidth {
+                let size = (try? url.resourceValues(
+                    forKeys: [.fileSizeKey]))?
+                    .fileSize ?? 0
+                if size > 1_500_000_000 {
+                    probed = 7680
+                }
+            }
             if probed > 0 {
                 knownSourceWidth = probed
-                AppLog.log(
-                    "local width probe: \(probed) "
-                    + "directVRPipeline="
-                    + "\(probed >= Self.flatPipelineMinWidth) "
-                    + "footprint="
-                    + "\(VRBackend.footprintMB())MB",
-                    category: "player")
             }
+            AppLog.log(
+                "local width probe: \(probed) "
+                + "directVRPipeline="
+                + "\(probed >= Self.flatPipelineMinWidth) "
+                + "footprint="
+                + "\(VRBackend.footprintMB())MB",
+                category: "player")
         }
         PlayHistory.record(url: url, title: title,
                            position: savedPosition(for: url))
@@ -871,23 +886,36 @@ final class PlayerController: ObservableObject {
             // footprint. Wait 0.35s after an early
             // release before load; the switching
             // card covers the gap.
-            let loadDelay: TimeInterval =
-                releasedEarly ? 0.35 : 0
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + loadDelay) {
-                [weak self] in
-                guard let self, self.incomingBackend === created
+            // Footprint-gated barrier: poll until
+            // the outgoing decoder's surfaces are
+            // actually freed (<700MB) or 2s pass —
+            // a fixed 0.35s loaded VR at 979MB
+            // while mpv teardown was still running
+            // (2026-12-31).
+            func loadWhenReleased(_ waited: Double) {
+                guard self.incomingBackend === created
                 else { return }
+                if releasedEarly,
+                   VRBackend.footprintMB() > 700,
+                   waited < 2.0 {
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.2) {
+                        loadWhenReleased(waited + 0.2)
+                    }
+                    return
+                }
                 if releasedEarly {
                     AppLog.log(
                         "kernel switch load after "
                         + "release barrier footprint="
-                        + "\(VRBackend.footprintMB())MB",
+                        + "\(VRBackend.footprintMB())MB "
+                        + "waited=\(waited)s",
                         category: "player")
                 }
                 created.load(url: url, headers: self.headers,
                              startAt: startAt)
             }
+            loadWhenReleased(0)
         }
     }
 

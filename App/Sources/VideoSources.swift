@@ -1345,7 +1345,9 @@ enum MacCMSClient {
         return groups.enumerated().compactMap { index, group in
             let episodes = group.components(separatedBy: "#")
                 .compactMap { part -> Episode? in
-                    let pieces = part.components(separatedBy: "$")
+                    let pieces = part.split(
+                        separator: "$", maxSplits: 1)
+                        .map(String.init)
                     guard pieces.count >= 2,
                           pieces[1].hasPrefix("http")
                     else { return nil }

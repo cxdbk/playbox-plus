@@ -865,12 +865,15 @@ static const NSUInteger kPBVRQueueCap = 2;
                                   playing:(BOOL)playing {
     if (!playing || !hasAudioClock) return 0;
     if (holding) {
-        // Intentional freeze while the cushion
-        // builds; break only when content is
-        // already demuxed past the clock yet no
-        // cushion formed (dead audio path).
-        return (frozen >= 4.0 && demuxAhead > 1.5)
-            ? 2 : 0;
+        // Cushion should form in <1s; holding
+        // >2.5s with content demuxed is a dead
+        // audio path (2026-12-31 t=0 freeze,
+        // audioAhead pinned at 2.0). Restart
+        // node first, wall-clock at 4s.
+        if (frozen >= 4.0) return 2;
+        if (frozen >= 2.5 && demuxAhead > 0.5)
+            return 1;
+        return 0;
     }
     if (frozen >= 3.0) return 2;
     if (frozen >= 1.5) return 1;
@@ -949,7 +952,10 @@ static const NSUInteger kPBVRQueueCap = 2;
 /// it and the rebuffer gate is not holding.
 - (void)restartAudioEngineIfNeeded:(NSString *)why {
     if (!_engine || atomic_load(&_abort)) return;
-    if (_engine.isRunning) return;
+    // Node can stall while engine reports
+    // running; a true stop+start is the only
+    // recovery (2026-12-31 freeze).
+    if (_engine.isRunning) [_engine stop];
     double clockBefore = [self currentTime];
     double baseBefore = _clockBasePTS;
     [self configureAudioSession:why];
@@ -1741,6 +1747,12 @@ static int PBVRInterrupt(void *opaque) {
         // TS/HLS headers; fps comes from
         // avg/r_frame_rate + codecpar fallbacks.
         av_dict_set(&opts, "probesize", "2097152", 0);
+        // Mounted local file (FileProvider IPC):
+        // 1MiB reads instead of small round-trips,
+        // seek lands faster.
+        if ([u.scheme isEqualToString:@"file"])
+            av_dict_set(&opts, "buffer_size",
+                        "1048576", 0);
         av_dict_set(&opts, "analyzeduration",
                     "3000000", 0);
         // Ladder budget inside the 22s first-frame
@@ -1935,8 +1947,16 @@ static int PBVRInterrupt(void *opaque) {
     // clip the first samples. Backward/initial
     // seeks show the landing frame as poster.
     double clockBeforeSeek = [self currentTime];
+    // Discard-to-target only for short hops:
+    // 8K long-GOP discard at frozen decode
+    // rates took tens of seconds (拖动加载
+    // 不动). Long seeks land on the keyframe
+    // and show it immediately (mpv keyframes
+    // tradeoff), clock rebases on landing.
     _seekDiscardUntilPTS =
-        seconds > clockBeforeSeek + 1.0 ? seconds : -1;
+        (seconds > clockBeforeSeek + 1.0
+         && seconds - clockBeforeSeek <= 30.0)
+        ? seconds : -1;
     _seekAudioPadPending = YES;
     int64_t ts = (int64_t)((seconds + _startTimeOffset)
                            * AV_TIME_BASE);

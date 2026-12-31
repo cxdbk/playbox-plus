@@ -426,6 +426,8 @@ final class AdminBackend: ObservableObject {
             return "huangguo"
         case "jable":
             return "jable"
+        case "japonx":
+            return "japonx"
         case "ltx", "jasna-ltx", "jasnaltx":
             return "ltx"
         case "javdb":

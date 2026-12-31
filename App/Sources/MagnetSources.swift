@@ -748,6 +748,8 @@ enum LTXClient {
                 let magnets = try await JavDBClient
                     .magnets(fromDetailURL: pageURL)
                 if !magnets.isEmpty {
+                    JavDBClient.rememberMagnets(
+                        code: code, episodes: magnets)
                     result.lines = [PlayLine(
                         name: "磁链（JavDB）",
                         episodes: magnets)]
@@ -1102,7 +1104,7 @@ enum LTXClient {
             stringValue($0["code"])
                 .caseInsensitiveCompare(code)
                 == .orderedSame
-        } ?? data.items.first
+        }
     }
 
     /// Recursive search for a dict that looks like an
@@ -1180,7 +1182,7 @@ enum LTXClient {
                 MagnetLinkEpisodes.episode(
                     name: label, link: link),
             ])]
-        } else if !javdbURL.isEmpty {
+        } else if JavDBClient.isDetailURLString(javdbURL) {
             lines = [PlayLine(name: "磁链", episodes: [
                 Episode(name: "取磁链（JavDB）",
                         url: "javdbpage://" + javdbURL),
@@ -2794,6 +2796,14 @@ enum JavDBClient {
                 path: path, source: source,
                 preferredHost: preferredHost)
             if !magnets.isEmpty {
+                if let code = CodeMagnetClient
+                    .normalizedCode(from: video.intro)
+                    ?? CodeMagnetClient
+                        .normalizedCode(
+                            from: video.title) {
+                    rememberMagnets(
+                        code: code, episodes: magnets)
+                }
                 result.lines = [PlayLine(
                     name: "磁链", episodes: magnets)]
                 return result
@@ -2812,8 +2822,7 @@ enum JavDBClient {
                     .normalizedCode(from: video.title)
             guard let code else { throw error }
             do {
-                let fallback = try await CodeMagnetClient
-                    .magnets(byCode: code)
+                let fallback = try await magnetsByCode(code)
                 result.lines = [PlayLine(
                     name: "磁链（备用源）",
                     episodes: fallback)]
@@ -2837,8 +2846,20 @@ enum JavDBClient {
     /// The linked host is tried after the custom domain
     /// (candidateHosts order) unless it is not a known
     /// mirror, in which case it goes first.
+    static func isDetailURLString(_ raw: String) -> Bool {
+        guard let url = URL(string: raw) else { return false }
+        return url.path.range(
+            of: "^/v/[A-Za-z0-9_-]+$",
+            options: .regularExpression) != nil
+    }
+
     static func magnets(fromDetailURL url: URL)
         async throws -> [Episode] {
+        guard isDetailURLString(url.absoluteString) else {
+            throw NSError(domain: "JavDB", code: -4,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "JavDB 详情地址无效，已跳过坏路径"])
+        }
         var path = url.path.isEmpty ? "/" : url.path
         if let query = url.query, !query.isEmpty {
             path += "?" + query
@@ -2882,6 +2903,13 @@ enum JavDBClient {
             return entry
         }
 
+        func remember(key: String,
+                      episodes: [Episode]) {
+            if !episodes.isEmpty {
+                cache[key] = episodes
+            }
+        }
+
         func finish(key: String, token: UUID,
                     episodes: [Episode]?) {
             if inFlight[key]?.0 == token {
@@ -2907,6 +2935,33 @@ enum JavDBClient {
     /// (2026-12-30 取不到磁链报告）。LTX ed2k
     /// 优先在 UI 层 (POVMagnet.fetchLink) 与本
     /// 函数并行，这里是其他路。
+    /// Detail auto-load already fetched magnets:
+    /// share them so 播放/复制命中缓存零重跑
+    /// (2026-12-31 count=3 却报取链失败).
+    static func rememberMagnets(
+        code: String, episodes: [Episode]) {
+        let key = code.uppercased().filter {
+            $0.isLetter || $0.isNumber
+        }
+        guard !key.isEmpty, !episodes.isEmpty
+        else { return }
+        Task {
+            await MagnetsByCodeCoordinator.shared
+                .remember(key: key, episodes: episodes)
+        }
+        if let best = episodes.first(where: {
+            MagnetLinkEpisodes
+                .isCompleteDownloadLink($0.url)
+        }) {
+            Task { @MainActor in
+                POVMagnet.remember(
+                    code: code,
+                    link: MagnetLinkEpisodes
+                        .rawLink(best.url))
+            }
+        }
+    }
+
     static func magnetsByCode(
         _ code: String) async throws -> [Episode] {
         let key = code.uppercased().filter {

@@ -1351,7 +1351,11 @@ final class VRFFmpegPolicyTests: XCTestCase {
         XCTAssertEqual(P.clockFreezeAction(
             withFrozenSeconds: 10, holding: true,
             demuxAhead: 0.5, hasAudioClock: true,
-            playing: true), 0)
+            playing: true), 2)
+        XCTAssertEqual(P.clockFreezeAction(
+            withFrozenSeconds: 2.5, holding: true,
+            demuxAhead: 2.0, hasAudioClock: true,
+            playing: true), 1)
         XCTAssertEqual(P.clockFreezeAction(
             withFrozenSeconds: 4.0, holding: true,
             demuxAhead: 2.0, hasAudioClock: true,

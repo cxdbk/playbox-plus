@@ -330,7 +330,7 @@ final class SmokeUITests: XCTestCase {
                         .exists,
                       "empty preview placeholder should exist")
         if UIDevice.current.userInterfaceIdiom != .pad {
-            let xs = ["tab-0", "tab-2", "tab-4", "tab-3"].map {
+            let xs = ["tab-0", "tab-2", "tab-5", "tab-4", "tab-3"].map {
                 element(app, $0).frame.minX
             }
             XCTAssertTrue(zip(xs, xs.dropFirst()).allSatisfy { $0 < $1 },

@@ -516,21 +516,10 @@ struct DocumentPickerRequest: Equatable {
         allowsMultipleSelection: false,
         context: "mount")
 
-    /// 拷贝文件夹兜底：[.folder] asCopy=true，
-    /// 系统把整个文件夹拷进 tmp，媒体文件再按
-    /// 相对结构移进 Downloads（FolderCopyImport）。
-    /// 原地授权被拒（证书签身份不符）时保证能播，
-    /// 明确是拷贝不是挂载。
-    static let copyFolder = DocumentPickerRequest(
-        typeIdentifiers: [UTType.folder.identifier],
-        asCopy: true,
-        allowsMultipleSelection: false,
-        context: "copy-folder")
-
     /// 选文件原地挂载兜底：多选媒体 asCopy=false，
     /// 逐个单文件挂载。文件夹授权被拒时文件授权
     /// 有时能过（不占空间）；同样被拒则回落到
-    /// 拷贝文件夹。类型只用已声明的系统类型，
+    /// 类型只用已声明的系统类型，
     /// 动态类型会被 sanitized 丢弃。
     static let mountFiles = DocumentPickerRequest(
         typeIdentifiers: [
@@ -569,7 +558,7 @@ final class DocumentPickerPresenter: NSObject,
         /// asCopy=false 点「打开」后按 cancelled
         /// 返回 = 系统拒绝原地授权（非用户取消）。
         /// 单独成 case，挂载页据此弹兜底（选文件
-        /// 原地挂载 / 拷贝文件夹），而不是只弹一
+        /// 原地挂载），而不是只弹一
         /// 句失败；其他调用方按 failed 文案处理。
         case refusedGrant(openSeconds: Int)
 
@@ -603,7 +592,7 @@ final class DocumentPickerPresenter: NSObject,
     /// still dismissing when its button action runs,
     /// and presenting the picker from that alert —
     /// or from a VC mid-transition — is the
-    /// copy-folder crash shape (picker presented,
+    /// fallback-dialog crash shape (picker presented,
     /// app restarted ~1s later). Wait for a stable
     /// top VC instead: 24 × 0.2s ≈ 4.8s, then fail
     /// visibly. Never present into a dismissal.
@@ -676,9 +665,30 @@ final class DocumentPickerPresenter: NSObject,
         let types = DocumentPickerTypes.sanitized(
             request.types, fallback: fallback,
             context: request.context)
-        let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: types,
-            asCopy: request.asCopy)
+        var createdPicker:
+            UIDocumentPickerViewController?
+        let createError = PBRunCatchingException {
+            createdPicker =
+                UIDocumentPickerViewController(
+                    forOpeningContentTypes: types,
+                    asCopy: request.asCopy)
+        }
+        guard let picker = createdPicker else {
+            AppLog.log(
+                "\(context) picker creation raised: "
+                + (createError ?? "unknown")
+                + " (signer file-import fix?)",
+                category: "files", level: .warning)
+            let done = completion
+            completion = nil
+            done?(.failed(
+                "文件选择器打不开（系统抛异常："
+                + (createError ?? "未知")
+                + "）。多半是签名软件「修复文件导入」"
+                + "改坏了文件导入通道；关掉它重签，"
+                + "或改用巨魔安装，挂载即可用。"))
+            return
+        }
         picker.delegate = self
         picker.allowsMultipleSelection =
             request.allowsMultipleSelection
@@ -747,7 +757,9 @@ final class DocumentPickerPresenter: NSObject,
             return
         }
         presentedAt = Date()
-        top.present(picker, animated: true) {
+        var presentError: String?
+        presentError = PBRunCatchingException {
+            top.present(picker, animated: true) {
             AppLog.log(
                 "\(self.context) picker presented "
                 + "channel=uikit-document-picker "
@@ -755,6 +767,20 @@ final class DocumentPickerPresenter: NSObject,
                 + "top=\(type(of: top)) "
                 + "attempt=\(attempt)",
                 category: "files")
+            }
+        }
+        if let presentError {
+            AppLog.log(
+                "\(context) picker present raised: "
+                + presentError
+                + " (signer file-import fix?)",
+                category: "files", level: .warning)
+            finish(.failed(
+                "文件选择器打不开（系统抛异常："
+                + presentError
+                + "）。多半是签名软件「修复文件导入」"
+                + "改坏了文件导入通道；关掉它重签，"
+                + "或改用巨魔安装，挂载即可用。"))
         }
     }
 

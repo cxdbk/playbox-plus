@@ -49,3 +49,39 @@ application-identifier 后缀不等于 bundle id，系统不发原地
 `Packaging/PlayBoxPlus.entitlements` 是 CI 给巨魔的 ldid
 假签名文件，不要拿它给证书签导入（假前缀 PLAYBOX001 与
 证书 team 不符）。
+
+## 2026-12-31 补充：LCSign「修复文件导入」闪退与别人软件对比
+
+日志实锤：bundle=`com.blmay.playboxplus`，
+appID=`AR2TVW6FS2.com.ZaRcBZ.gnOp`，
+verdict=suffix-mismatch。是包名（bundle id）
+与证书描述文件 App ID 后缀不一致的问题，
+不是挂载代码问题：LCSign 没有「使用证书
+Bundle ID」选项，描述文件 App ID 是随机后缀
+`com.ZaRcBZ.gnOp`，它签任何 App 都不把
+bundle id 改成这个后缀。
+
+为什么别人软件不用改包名「修复文件导入」
+就能导入：它们的文件导入是拷贝导入
+（asCopy=true，系统把文件拷进沙盒），不需要
+原地授权，身份不一致也能过；PlayBox+ 的
+挂载是原地授权（asCopy=false，不拷贝），
+系统只把这种授权发给身份对齐的 App，
+任何 App（含 SenPlayer）身份不一致时都会
+被拒。SenPlayer 能挂是因为巨魔/App Store
+安装时 application-identifier 后缀本来就
+等于它的 bundle id。LCSign 的「修复文件
+导入」改写文件导入通道，选它点挂载闪退、
+不选点「打开」没反应，两种都是身份没对齐。
+
+1.8.249 起 App 内处理：点挂载先预检签名
+身份，不一致就不弹选择器撞墙，直接弹判别
+弹窗给确切原因与解法（不闪退、不装死）；
+选择器创建/呈现/挂载处理另有 NSException
+拦截兜底。要真挂载仍须二选一对齐身份：
+①签名软件里把 bundle id 改成 app-id 后缀
+再签（新 App，旧数据不跟随）；②导入
+PlayBoxPlus-cert.entitlements +「开启文件
+访问」（不要选「修复文件导入」）。或巨魔
+安装，身份本来对齐。拷贝文件夹功能已按
+用户要求删除，兜底只剩选视频原地挂载。

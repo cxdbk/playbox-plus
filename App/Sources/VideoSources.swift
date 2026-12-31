@@ -597,6 +597,20 @@ final class VideoSourceStore: ObservableObject {
                     seeded.append(preset)
                 }
             }
+            if !UserDefaults.standard.bool(
+                forKey: "pb-publicarchive-v1249") {
+                UserDefaults.standard.set(
+                    true, forKey: "pb-publicarchive-v1249")
+                if let preset = Self.presets.first(
+                    where: {
+                        $0.kind == "publicarchive"
+                    }),
+                   !seeded.contains(where: {
+                       $0.kind == "publicarchive"
+                   }) {
+                    seeded.insert(preset, at: 0)
+                }
+            }
             // Final tombstone sweep: no seed block
             // above (or added later with a fresh flag)
             // may resurrect a user-deleted source.
@@ -635,6 +649,17 @@ final class VideoSourceStore: ObservableObject {
     /// Candidates that failed verification (dead host,
     /// non-JSON, search unsupported/ignored) are excluded.
     nonisolated static let presets: [VideoSource] = [
+        // 公版直链 (2026-12-31): Internet Archive
+        // 公版/CC 馆藏, 直链 mp4 真在线播放
+        // (优先 ≤1080p), API 实测 200。置顶保证
+        // 打开视频源就有能播的。
+        VideoSource(
+            name: "公版直链",
+            apiBase: "https://archive.org",
+            enabled: true, preset: true,
+            kind: "publicarchive",
+            note: "Internet Archive 公版/CC 馆藏，"
+                + "直链在线播放（1080p 内优先）"),
         // Huangguo (v1.8.51, not Hongguo): official
         // site JSON API live-checked 2026-12-26 —
         // category list, search and detail episodes
@@ -995,6 +1020,9 @@ final class VideoSourceStore: ObservableObject {
         if Self.isTokenKind(source.kind) {
             return await TokenAPIClient.categories(source: source)
         }
+        if source.kind == "publicarchive" {
+            return PublicArchiveClient.categories
+        }
         if source.kind == "huangguo" {
             return HuangguoClient.categories
         }
@@ -1036,6 +1064,11 @@ final class VideoSourceStore: ObservableObject {
         }
         if Self.isTokenKind(source.kind) {
             return try await TokenAPIClient.list(
+                source: source, categoryID: categoryID,
+                page: page)
+        }
+        if source.kind == "publicarchive" {
+            return try await PublicArchiveClient.list(
                 source: source, categoryID: categoryID,
                 page: page)
         }
@@ -1105,6 +1138,10 @@ final class VideoSourceStore: ObservableObject {
         if Self.isTokenKind(source.kind) {
             return try await TokenAPIClient.detail(
                 source: source, video: video)
+        }
+        if source.kind == "publicarchive" {
+            return try await PublicArchiveClient
+                .detail(source: source, video: video)
         }
         if source.kind == "huangguo" {
             return try await HuangguoClient.detail(
@@ -1472,6 +1509,9 @@ enum SourceClients {
                        keyword: String) async throws
         -> [SourceVideo] {
         switch source.kind {
+        case "publicarchive":
+            return try await PublicArchiveClient
+                .search(source: source, keyword: keyword)
         case "js", "py":
             return try await SpiderSources.search(
                 source: source, keyword: keyword)

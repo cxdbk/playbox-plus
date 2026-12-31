@@ -532,4 +532,37 @@ final class ForegroundDownloadTests: XCTestCase {
         grace.end()
         grace.end()
     }
+
+    func testAbnormalSuffixAutoRename() {
+        let n = CloudFileDownloader
+            .normalizedMediaFileName
+        XCTAssertEqual(n("movie.mp4ltx"), "movie.mp4")
+        XCTAssertEqual(n("movie.mp4.ltx"), "movie.mp4")
+        XCTAssertEqual(n("movie.mp4_ltx"), "movie.mp4")
+        XCTAssertEqual(n("a.mkvabc"), "a.mkv")
+        // 正常不管
+        XCTAssertEqual(n("movie.mp4"), "movie.mp4")
+        XCTAssertEqual(n("movie.2024.1080p.mp4"),
+                       "movie.2024.1080p.mp4")
+        XCTAssertEqual(n("movie.mp4.srt"),
+                       "movie.mp4.srt")
+        XCTAssertEqual(n("archive.tar.gz"),
+                       "archive.tar.gz")
+        XCTAssertEqual(
+            CloudFileDownloader
+                .safeFileName("movie.mp4ltx"),
+            "movie.mp4")
+    }
+
+    func testPublicArchivePickFile() {
+        let pick = PublicArchiveClient.pickFileName
+        XCTAssertEqual(pick([
+            ("a_720.mp4", 720), ("a_1080.mp4", 1080),
+            ("a_2160.mp4", 2160), ("a.mkv", 1080),
+        ]), "a_1080.mp4")
+        XCTAssertEqual(pick([
+            ("a_2160.mp4", 2160), ("a_1440.mp4", 1440),
+        ]), "a_1440.mp4")
+        XCTAssertNil(pick([("a.mkv", 1080)]))
+    }
 }

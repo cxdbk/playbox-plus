@@ -497,146 +497,14 @@ final class FolderMountTests: XCTestCase {
             .parseProvisionPlist(Data([1, 2, 3])))
     }
 
-    /// 兜底 picker 形状：拷贝文件夹 asCopy=true，
-    /// 选文件原地挂载 asCopy=false 多选。
+    /// 兜底 picker 形状：选文件原地挂载
+    /// asCopy=false 多选（拷贝文件夹已删除）。
     func testFallbackPickerRequestShapes() {
-        let copy = DocumentPickerRequest.copyFolder
-        XCTAssertEqual(copy.typeIdentifiers,
-                       ["public.folder"])
-        XCTAssertTrue(copy.asCopy)
-        XCTAssertFalse(copy.allowsMultipleSelection)
         let files = DocumentPickerRequest.mountFiles
         XCTAssertFalse(files.asCopy)
         XCTAssertTrue(files.allowsMultipleSelection)
         XCTAssertTrue(files.typeIdentifiers
             .contains("public.movie"))
-    }
-
-    /// 拷贝兜底落点：保留相对结构、不写出目标外、
-    /// 目标文件夹不重名、空间判定留余量。
-    func testFolderCopyDestinationLogic() throws {
-        let fm = FileManager.default
-        let parent = fm.temporaryDirectory
-            .appendingPathComponent(
-                "pb-copy-dest-\(UUID().uuidString)",
-                isDirectory: true)
-        try fm.createDirectory(
-            at: parent, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: parent) }
-        let first = FolderCopyImport
-            .uniqueDestinationDirectory(
-                name: "Films", in: parent)
-        XCTAssertEqual(first.lastPathComponent, "Films")
-        try fm.createDirectory(
-            at: first, withIntermediateDirectories: true)
-        XCTAssertEqual(
-            FolderCopyImport.uniqueDestinationDirectory(
-                name: "Films", in: parent)
-                .lastPathComponent,
-            "Films-1")
-        XCTAssertEqual(
-            FolderCopyImport.uniqueDestinationDirectory(
-                name: "", in: parent).lastPathComponent,
-            "文件夹拷贝")
-        let source = URL(
-            fileURLWithPath: "/tmp/src/Films")
-        XCTAssertEqual(
-            FolderCopyImport.destinationURL(
-                for: source.appendingPathComponent(
-                    "sub/a.mp4"),
-                sourceRoot: source,
-                destinationRoot: first).path,
-            first.appendingPathComponent("sub/a.mp4")
-                .path)
-        // 源根外文件退回文件名，不逃逸。
-        XCTAssertEqual(
-            FolderCopyImport.destinationURL(
-                for: URL(fileURLWithPath: "/etc/a.mp4"),
-                sourceRoot: source,
-                destinationRoot: first).path,
-            first.appendingPathComponent("a.mp4").path)
-        XCTAssertTrue(FolderCopyImport.hasEnoughSpace(
-            needed: 100, available: nil))
-        XCTAssertFalse(FolderCopyImport.hasEnoughSpace(
-            needed: 1_000_000_000,
-            available: 1_000_000_000))
-        XCTAssertTrue(FolderCopyImport.hasEnoughSpace(
-            needed: 1_000_000,
-            available: 1_000_000_000))
-    }
-
-    /// 拷贝兜底集成：只拷媒体、保留子目录、
-    /// 非媒体跳过、计数/字节正确；无媒体抛错。
-    func testFolderCopyImportIntegration() throws {
-        let fm = FileManager.default
-        let root = fm.temporaryDirectory
-            .appendingPathComponent(
-                "pb-copy-src-\(UUID().uuidString)",
-                isDirectory: true)
-        let downloads = fm.temporaryDirectory
-            .appendingPathComponent(
-                "pb-copy-dl-\(UUID().uuidString)",
-                isDirectory: true)
-        let sub = root.appendingPathComponent(
-            "sub", isDirectory: true)
-        try fm.createDirectory(
-            at: sub, withIntermediateDirectories: true)
-        try fm.createDirectory(
-            at: downloads,
-            withIntermediateDirectories: true)
-        defer {
-            try? fm.removeItem(at: root)
-            try? fm.removeItem(at: downloads)
-        }
-        try Data(repeating: 1, count: 100).write(
-            to: root.appendingPathComponent("a.mp4"))
-        try Data(repeating: 2, count: 200).write(
-            to: sub.appendingPathComponent("b.mkv"))
-        try Data(repeating: 3, count: 50).write(
-            to: root.appendingPathComponent("note.txt"))
-        var progressPercents: [Int] = []
-        let result = try FolderCopyImport
-            .copyMediaFiles(
-                from: root, intoDownloads: downloads,
-                move: false
-            ) { _, _, percent in
-                progressPercents.append(percent)
-            }
-        XCTAssertEqual(result.copied, 2)
-        XCTAssertEqual(result.skipped, 0)
-        XCTAssertEqual(result.bytes, 300)
-        XCTAssertEqual(
-            result.destination.lastPathComponent,
-            root.lastPathComponent)
-        XCTAssertTrue(fm.fileExists(atPath: result
-            .destination.appendingPathComponent("a.mp4")
-            .path))
-        XCTAssertTrue(fm.fileExists(atPath: result
-            .destination
-            .appendingPathComponent("sub/b.mkv").path))
-        XCTAssertFalse(fm.fileExists(atPath: result
-            .destination.appendingPathComponent(
-                "note.txt").path))
-        XCTAssertEqual(progressPercents.last, 100)
-        // 源文件 copy 模式保留。
-        XCTAssertTrue(fm.fileExists(atPath: root
-            .appendingPathComponent("a.mp4").path))
-
-        let empty = fm.temporaryDirectory
-            .appendingPathComponent(
-                "pb-copy-empty-\(UUID().uuidString)",
-                isDirectory: true)
-        try fm.createDirectory(
-            at: empty, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: empty) }
-        XCTAssertThrowsError(
-            try FolderCopyImport.copyMediaFiles(
-                from: empty, intoDownloads: downloads,
-                move: false)) {
-            XCTAssertEqual(
-                $0 as? FolderCopyImport.CopyError,
-                .noMediaFiles)
-        }
     }
 
     /// 被拒判别办法含证书签说法与拷贝兜底，
@@ -646,7 +514,7 @@ final class FolderMountTests: XCTestCase {
             .failureGuidance
         XCTAssertTrue(guidance.contains("证书签"))
         XCTAssertTrue(guidance.contains("bundle id"))
-        XCTAssertTrue(guidance.contains("拷贝文件夹"))
+        XCTAssertFalse(guidance.contains("拷贝文件夹"))
         XCTAssertTrue(guidance.contains("signing"))
     }
 }

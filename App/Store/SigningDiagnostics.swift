@@ -32,7 +32,7 @@ import Darwin
 /// （SecTask 私有符号 dlsym，取不到记 unreadable）、
 /// embedded.mobileprovision（证书签才有，巨魔没有）。
 /// 结论写 AppLog（category "files"），挂载被拒时
-/// 界面按 verdict 给针对性说法并弹拷贝兜底。
+/// 界面按 verdict 给针对性说法并弹兜底。
 enum SigningDiagnostics {
 
     enum Verdict: String, Equatable {
@@ -163,8 +163,18 @@ enum SigningDiagnostics {
             // ②不改 bundle id，导入随包提供的
             // PlayBoxPlus-cert.entitlements（后缀=
             // 原 bundle id）+「开启文件访问」。
-            // 「修复文件导入」真机选它点挂载闪退，
-            // 明确不要选。
+            // LCSign 没有「使用证书 Bundle ID」
+            // 选项，描述文件 App ID 是随机后缀；
+            // 它的「修复文件导入」改坏导入通道，
+            // 此前选它点挂载闪退——现在 App 预检
+            // 身份不一致就不弹 picker，只弹本
+            // 判别，不闪退。别人软件不用改包名
+            // 是因为它们的文件导入是拷贝导入
+            // (asCopy=true，不需原地授权)；原地
+            // 挂载 (asCopy=false) 任何 App 在
+            // 身份不一致时都会被系统拒绝，
+            // SenPlayer 能挂是巨魔/App Store
+            // 身份本来就对齐。
             let suffix = applicationIdentifierSuffix(
                 identity.applicationIdentifier) ?? "?"
             let certFileNote =

@@ -246,8 +246,59 @@ enum CloudFileDownloader {
     /// from the local list, and >255 UTF-8 bytes makes
     /// moveItem fail ENAMETOOLONG at 100% (long cloud
     /// release names hit all three). Extension kept.
+    /// 云解析异常后缀自动重命名 (2026-12-31):
+    /// "movie.mp4ltx" / "movie.mp4.ltx" /
+    /// "movie.mp4_ltx" -> "movie.mp4" so the
+    /// landed file lists and plays on tap.
+    /// Normal names untouched: a real media
+    /// extension at the very end, or a second
+    /// known extension (.srt/.mkv...), stays.
+    static func normalizedMediaFileName(
+        _ name: String
+    ) -> String {
+        let media = ["mp4", "mkv", "mov", "m4v",
+                     "avi", "ts", "webm", "flv",
+                     "wmv", "mpg", "mpeg", "rmvb",
+                     "mp3", "m4a", "flac", "aac",
+                     "ogg", "wav"]
+        let knownTail = Set(media + [
+            "srt", "ass", "vtt", "jpg", "png",
+            "nfo", "txt", "torrent", "part",
+            "download", "tmp", "crdownload"])
+        let lower = name.lowercased()
+        for ext in media {
+            let marker = "." + ext
+            guard let range = lower.range(
+                of: marker) else { continue }
+            let tail = String(
+                lower[range.upperBound...])
+            if tail.isEmpty { return name }
+            let tailCore = tail.trimmingCharacters(
+                in: CharacterSet(
+                    charactersIn: "._- "))
+            if tailCore.isEmpty
+                || knownTail.contains(tailCore) {
+                return name
+            }
+            // Junk glued after the media extension
+            // (ltx etc.): cut it off. Only when the
+            // junk is short and word-like, so a
+            // legit dotted release name whose real
+            // extension comes later is untouched.
+            if tailCore.count <= 8,
+               tailCore.allSatisfy({
+                   $0.isLetter || $0.isNumber
+               }) {
+                return String(
+                    name[..<range.upperBound])
+            }
+            return name
+        }
+        return name
+    }
+
     static func safeFileName(_ name: String) -> String {
-        var cleaned = name
+        var cleaned = normalizedMediaFileName(name)
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
             .replacingOccurrences(of: "\0", with: "_")

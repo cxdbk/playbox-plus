@@ -149,7 +149,7 @@ enum PBNavRestore {
     /// Id 1 was the removed 解析 tab; anything else
     /// (stale stored value) falls back to 首页.
     static func validatedTab(_ raw: Int) -> Int {
-        [0, 2, 4, 3].contains(raw) ? raw : 0
+        [0, 2, 5, 4, 3].contains(raw) ? raw : 0
     }
 
     /// Empty path encodes to "" so pop-to-root clears

@@ -18,10 +18,8 @@
 // 证书签（lssign/Feather 等）身份不符时原地
 // 授权必被拒（cancelled openSeconds=11 真机
 // 日志），App 内修不了签名：被拒后弹兜底——
-// 选文件原地挂载（不占空间，有时能过）/ 拷贝
-// 整个文件夹（asCopy=true，保证能播，占空间、
-// 不是挂载）；签名判别见 SigningDiagnostics，
-// 菜单亦可直接「拷贝文件夹导入」。
+// 选文件原地挂载（不占空间，有时能过）；
+// 签名判别见 SigningDiagnostics，
 // 文件夹内文件页右上角可切换列表 / 封面网格
 // 展示（选择持久化，封面为视频缩略图，异步
 // 生成 + 内存缓存，见 MountedVideoThumbnailer）。
@@ -40,7 +38,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
     @State private var showMountFallback = false
     @State private var fallbackReason = ""
     @State private var fallbackGuidance = ""
-    @State private var copyingFolder = false
     @Binding var toast: PBToast?
     let mountedRoute: (MountedFolder) -> Route
     /// Copy-import landed files in Downloads: the
@@ -123,19 +120,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
                           systemImage: "folder.badge.plus")
                 }
                 .accessibilityIdentifier("mount-folder-pick")
-                Button {
-                    PBHaptics.tap()
-                    AppLog.log(
-                        "mount menu: 拷贝文件夹导入 tapped",
-                        category: "files")
-                    // copyFolderImport itself delays
-                    // past the menu/dialog dismissal.
-                    copyFolderImport()
-                } label: {
-                    Label("拷贝文件夹导入",
-                          systemImage: "folder.badge.gearshape")
-                }
-                .accessibilityIdentifier("copy-folder-import")
             } label: {
                 Label("添加", systemImage: "ellipsis.circle")
                     .font(.subheadline)
@@ -178,21 +162,12 @@ struct MountedFoldersSection<Route: Hashable>: View {
                 mountFilesFallback()
             }
             .accessibilityIdentifier("mount-fallback-files")
-            Button("拷贝整个文件夹到本地（占空间）") {
-                copyFolderImport()
-            }
-            .accessibilityIdentifier(
-                "mount-fallback-copy-folder")
             Button("取消", role: .cancel) {}
         } message: {
             Text(fallbackReason + fallbackGuidance
                 + "「选视频原地挂载」多选视频逐个挂载，"
-                + "文件夹授权被拒时文件授权有时能过；"
-                + "「拷贝整个文件夹」把文件夹里的视频"
-                + "按原结构拷进已下载文件，保证能播，"
-                + "但占一份空间（选取时系统还会先拷"
-                + "一份，峰值约两倍）、原文件夹增删"
-                + "不跟随，不是挂载。")
+                + "不占空间，文件夹授权被拒时文件授权"
+                + "有时能过。")
         }
     }
 
@@ -213,8 +188,27 @@ struct MountedFoldersSection<Route: Hashable>: View {
             + "channel=uikit-document-picker "
             + "types=public.folder asCopy=false",
             category: "files")
-        SigningDiagnostics.logSummary(
-            context: "mount-present")
+        let identity = SigningDiagnostics
+            .logSummary(context: "mount-present")
+        // 身份后缀与 bundle id 不一致时系统必拒
+        // 原地授权：不选「修复文件导入」点「打开」
+        // 没反应，选了它 LCSign 改坏导入通道点
+        // 挂载闪退。两种都别再弹 picker 撞墙：
+        // 直接弹判别弹窗（确切原因+解法），
+        // 不闪退、不装死。身份正常（巨魔/对齐
+        // 证书）才弹 picker 真挂载。
+        if identity.verdict != .ok
+            && identity.verdict != .unreadable {
+            PBHaptics.warning()
+            presentMountFallback(
+                reason: "当前安装的签名身份与 "
+                    + "bundle id 不一致，系统不会发"
+                    + "原地文件夹授权，弹选择器也只会"
+                    + "点「打开」没反应（选签名软件"
+                    + "「修复文件导入」还会闪退），"
+                    + "所以先不弹选择器。")
+            return
+        }
         Task { @MainActor in
             try? await Task.sleep(
                 nanoseconds: 350_000_000)
@@ -249,7 +243,19 @@ struct MountedFoldersSection<Route: Hashable>: View {
                                 .failureGuidance)
                         return
                     }
-                    if let error = mounts.add(url: url) {
+                    var addError: String?
+                    let raised = PBRunCatchingException {
+                        addError = mounts.add(url: url)
+                    }
+                    if let raised {
+                        PBHaptics.warning()
+                        presentMountFallback(
+                            reason: "挂载处理被系统异常"
+                                + "打断（" + raised
+                                + "），已拦下不闪退。")
+                        return
+                    }
+                    if let error = addError {
                         // 选到了但读不到/Inbox 拷贝：
                         // 同样是原地授权没给，弹兜底。
                         PBHaptics.warning()
@@ -363,8 +369,7 @@ struct MountedFoldersSection<Route: Hashable>: View {
 
     /// 兜底一：多选视频原地挂载（asCopy=false，
     /// 不占空间）。逐个走 mounts.add 单文件挂载；
-    /// 同样被拒则再弹兜底（此时拷贝是唯一保证
-    /// 能播的路）。
+    /// 同样被拒则再弹兜底说明。
     private func mountFilesFallback() {
         // Close the fallback dialog first; the
         // picker must not present from its
@@ -422,117 +427,6 @@ struct MountedFoldersSection<Route: Hashable>: View {
                             reason: "选中的视频都没挂上"
                                 + "（系统没给原地授权）。")
                     }
-                }
-            }
-        }
-    }
-
-    /// 兜底二 / 菜单直达：拷贝整个文件夹
-    /// （[.folder] asCopy=true）。系统先把文件夹
-    /// 拷进 tmp（大文件夹选取阶段就会等），再
-    /// 后台把媒体文件按相对结构移进 Downloads。
-    /// 呈现前先关兜底弹窗并延迟：此前兜底弹窗里
-    /// 点拷贝是零延迟呈现，top VC 还是正在关闭的
-    /// confirmationDialog（UIAlertController），
-    /// picker 呈现后约 1 秒 app 重启。延迟 +
-    /// DocumentPickerPresenter 等稳定 top VC
-    /// 重试，双保险，绝不从弹窗上呈现。
-    private func copyFolderImport() {
-        guard !copyingFolder else {
-            toast = .warn("正在拷贝上一个文件夹，"
-                + "等它完成再拷下一个。")
-            return
-        }
-        showMountFallback = false
-        AppLog.log(
-            "copy-folder presenting asCopy=true "
-            + "(delayed past dialog dismissal)",
-            category: "files")
-        Task { @MainActor in
-            try? await Task.sleep(
-                nanoseconds: 450_000_000)
-            guard !copyingFolder else { return }
-            presentCopyFolderPicker()
-        }
-    }
-
-    private func presentCopyFolderPicker() {
-        DocumentPickerPresenter.shared.present(
-            request: .copyFolder
-        ) { result in
-            switch result {
-            case .cancelled:
-                AppLog.log("copy-folder cancelled",
-                           category: "files")
-            case .failed(let message):
-                PBHaptics.warning()
-                toast = .warn(message)
-            case .refusedGrant:
-                PBHaptics.warning()
-                toast = .warn(result.refusedGrantMessage)
-            case .picked(let urls):
-                guard let url = urls.first else {
-                    PBHaptics.warning()
-                    toast = .warn("没选到文件夹。")
-                    return
-                }
-                startFolderCopy(source: url)
-            }
-        }
-    }
-
-    private func startFolderCopy(source: URL) {
-        copyingFolder = true
-        store.ensureDownloadsDirectory()
-        let downloads = store.downloadsDirectory
-        let toastBinding = $toast
-        toast = .ok("正在拷贝文件夹「"
-            + source.lastPathComponent
-            + "」到本地（占空间，不是挂载）…")
-        Task.detached(priority: .userInitiated) {
-            let outcome = Result {
-                try FolderCopyImport.copyMediaFiles(
-                    from: source,
-                    intoDownloads: downloads,
-                    move: true
-                ) { done, total, percent in
-                    Task { @MainActor in
-                        toastBinding.wrappedValue = .ok(
-                            "正在拷贝文件夹… "
-                            + "\(done)/\(total)"
-                            + "（\(percent)%）")
-                    }
-                }
-            }
-            await MainActor.run {
-                copyingFolder = false
-                switch outcome {
-                case .success(let copied)
-                    where copied.copied > 0:
-                    PBHaptics.success()
-                    onCopyImported?()
-                    toast = .ok(
-                        "已拷贝 \(copied.copied) 个视频"
-                        + "（\(PBFormat.bytes(copied.bytes))）"
-                        + "到「已下载文件」/"
-                        + copied.destination
-                            .lastPathComponent
-                        + (copied.skipped > 0
-                           ? "，跳过 \(copied.skipped) 个失败文件"
-                           : "")
-                        + "（拷贝占空间，不是挂载）")
-                case .success:
-                    PBHaptics.warning()
-                    toast = .warn(
-                        "没拷贝：文件夹里的文件都拷失败了，"
-                        + "看日志 copy-folder 那几行。")
-                case .failure(let error):
-                    PBHaptics.warning()
-                    toast = .warn(
-                        (error as? LocalizedError)?
-                            .errorDescription
-                        ?? "拷贝文件夹失败："
-                            + error.localizedDescription)
                 }
             }
         }

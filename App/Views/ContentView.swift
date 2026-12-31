@@ -8,7 +8,7 @@ extension Notification.Name {
         Notification.Name("pb-pop-to-root")
 }
 
-/// PlayBox+ shell: 首页 / 任务 / 视频源 / 我的 (dark UI).
+/// PlayBox+ shell: 首页 / 任务 / 已下载 / 视频源 / 我的.
 /// v1.8.58: 解析 tab removed — link parsing lives on 首页
 /// (paste entry + embedded parse section); 视频源 sits
 /// immediately left of 我的.
@@ -53,12 +53,15 @@ struct ContentView: View {
         let systemImage: String
     }
 
-    // Order is the dock order: 首页 / 任务 / 视频源 / 我的.
-    // Ids stay stable (视频源=4, 任务=2, 我的=3); id 1 was
-    // the removed 解析 tab and is intentionally unused.
+    // Order is the dock order:
+    // 首页 / 任务 / 已下载 / 视频源 / 我的.
+    // Ids stay stable (已下载=5, 视频源=4, 任务=2,
+    // 我的=3); id 1 was the removed 解析 tab.
     private let sections = [
         Section(id: 0, title: "首页", systemImage: "house.fill"),
         Section(id: 2, title: "任务", systemImage: "arrow.down.circle.fill"),
+        Section(id: 5, title: "已下载",
+                systemImage: "folder.fill"),
         Section(id: 4, title: "视频源",
                 systemImage: "play.rectangle.on.rectangle.fill"),
         Section(id: 3, title: "我的", systemImage: "person.crop.circle.fill"),
@@ -133,21 +136,13 @@ struct ContentView: View {
                 // 解析 tab). First appear only — a later
                 // onAppear (cover dismissed) must not yank
                 // the user back to 首页.
-                if PBNavRestore.isUITest {
-                    if selectedTab != 0 { selectedTab = 0 }
-                } else {
-                    // Durable mirror first: @SceneStorage
-                    // is lost when the system discards
-                    // the scene, the mirror is not.
-                    let durable = Int(PBNavRestore
-                        .durableValue(
-                            forKey: PBNavRestore.tabKey))
-                    let valid = PBNavRestore
-                        .validatedTab(durable ?? selectedTab)
-                    if valid != selectedTab {
-                        selectedTab = valid
-                    }
-                }
+                // 退出再打开回首页 (user 2026-12-31):
+                // cold launch always lands on 首页,
+                // whatever tab was open when the app
+                // was killed. In-session tab/stack
+                // survival across backgrounding is
+                // unchanged.
+                if selectedTab != 0 { selectedTab = 0 }
             }
             // Safety net: tab shell is portrait-only; if a
             // player exit left the scene landscape, force
@@ -232,7 +227,7 @@ struct ContentView: View {
                     .tag(section.id)
             }
         }
-        .overlay(alignment: .bottom) { floatingTabBar.zIndex(10) }
+        .overlay(alignment: .bottom) { floatingTabBar.zIndex(999) }
     }
 
     /// v1.8.22 磨砂透镜+浮岛底栏 (original implementation):
@@ -257,7 +252,7 @@ struct ContentView: View {
             .padding(6)
             .background { tabBarSurface }
             .contentShape(Capsule(style: .continuous))
-            .gesture(
+            .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         let width = geo.size.width - 12
@@ -273,18 +268,26 @@ struct ContentView: View {
                         if dockPressIndex != index {
                             dockPressIndex = index
                             PBHaptics.tap()
-                            withAnimation(.spring(
-                                response: 0.42,
-                                dampingFraction: 0.72)) {
+                            // 底栏最高优先级、点击直达:
+                            // switch in the same touch
+                            // turn, no spring transaction
+                            // gating the page change
+                            // (lens still springs via
+                            // tabCell's own animation).
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
                                 selectedTab =
                                     sections[index].id
                             }
                         }
                     }
                     .onEnded { _ in
-                        if let index = dockPressIndex,
-                           sections[index].id
-                               == dockStartTab {
+                        // 点击底栏就返回对应界面根页:
+                        // every dock tap pops the target
+                        // section to its root, not only
+                        // a re-tap of the current tab.
+                        if dockPressIndex != nil {
                             NotificationCenter.default.post(
                                 name: .pbPopToRoot,
                                 object: selectedTab)
@@ -304,7 +307,7 @@ struct ContentView: View {
         // background colour shows through, no tint of its own.
         PBLiquidLens(shape: Capsule(style: .continuous),
                      originalFill: PBTheme.card)
-            .shadow(color: PBTheme.glassShadow, radius: 24, y: 10)
+            .shadow(color: PBTheme.glassShadow, radius: 12, y: 6)
     }
 
     private func tabCell(_ section: Section,
@@ -416,10 +419,53 @@ struct ContentView: View {
     @ViewBuilder
     private func sectionView(_ id: Int) -> some View {
         switch id {
+        case 5: DownloadedTabView()
         case 4: SourcesView()
         case 2: TaskListView()
         case 3: MeView()
         default: HomeView()
+        }
+    }
+}
+
+
+/// 已下载底栏页 (user 2026-12-31): the same
+/// LocalFilesView （挂载文件夹 + 已下载文件 +
+/// 播放记录） as its own dock section, with its
+/// own navigation stack / mounted-folder route.
+private enum DownloadedRoute: Hashable {
+    case mountedFolder(UUID)
+}
+
+private struct DownloadedTabView: View {
+    @State private var path: [DownloadedRoute] = []
+    @ObservedObject private var mounts =
+        MountedFolderStore.shared
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            LocalFilesView<DownloadedRoute>(
+                mountedRoute: {
+                    .mountedFolder($0.id)
+                })
+            .navigationDestination(
+                for: DownloadedRoute.self
+            ) { route in
+                switch route {
+                case .mountedFolder(let id):
+                    if let folder = mounts.folders
+                        .first(where: { $0.id == id }) {
+                        MountedFolderDetailView(
+                            folder: folder)
+                    }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default
+            .publisher(for: .pbPopToRoot)) { note in
+            if (note.object as? Int) == 5 {
+                path = []
+            }
         }
     }
 }

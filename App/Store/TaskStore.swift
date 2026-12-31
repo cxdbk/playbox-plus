@@ -544,8 +544,44 @@ final class TaskStore: ObservableObject {
         // appear in 本地文件 (下载完存不回本地).
         let mediaExtensions =
             MountedFolderStore.mediaExtensions
+        // 云解析异常后缀存量自愈: a landed
+        // "movie.mp4ltx" never listed (extension
+        // ltx); rename it to movie.mp4 on scan so
+        // 已下载点开即播. Normal names untouched.
+        var renamed: [URL: URL] = [:]
+        if let scan = fileManager.enumerator(
+            at: downloadsDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]) {
+            for case let url as URL in scan {
+                let fixed = CloudFileDownloader
+                    .normalizedMediaFileName(
+                        url.lastPathComponent)
+                guard fixed != url.lastPathComponent
+                else { continue }
+                let dest = FileImportCoordinator
+                    .uniqueDestination(
+                        for: fixed,
+                        in: url.deletingLastPathComponent())
+                if (try? fileManager.moveItem(
+                    at: url, to: dest)) != nil {
+                    renamed[url.standardizedFileURL]
+                        = dest
+                    AppLog.log(
+                        "local file suffix fixed: "
+                        + url.lastPathComponent
+                        + " -> " + dest.lastPathComponent,
+                        category: "files")
+                }
+            }
+        }
         return enumerator.compactMap { item in
-            guard let url = item as? URL,
+            guard let raw = item as? URL else {
+                return nil
+            }
+            let url = renamed[raw.standardizedFileURL]
+                ?? raw
+            guard
                   mediaExtensions.contains(url.pathExtension.lowercased()),
                   !unfinished.contains(url.standardizedFileURL.path)
             else { return nil }

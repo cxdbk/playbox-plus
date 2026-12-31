@@ -275,6 +275,7 @@ struct FavoritesView<Route: Hashable>: View {
     @State private var toast: PBToast?
     @State private var playing: FavoritePlayback?
     @State private var resolvingID: String?
+    @State private var onlineItem: FavoriteItem?
 
     private var sourceItems: [FavoriteItem] {
         favorites.items.filter { $0.kind == .source }
@@ -305,6 +306,28 @@ struct FavoritesView<Route: Hashable>: View {
         }
         .fullScreenCover(item: $playing) { playback in
             makePlayer(playback)
+        }
+        // 收藏磁链点开是在线播放界面 (2026-12-31):
+        // parse preview + 云播/本地流 actions in a
+        // sheet here, not a jump back to 首页.
+        .sheet(item: $onlineItem) { _ in
+            NavigationStack {
+                ScrollView {
+                    ParseSectionView()
+                        .padding(16)
+                }
+                .pbGlassBackground()
+                .navigationTitle("在线播放")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(
+                        placement: .cancellationAction) {
+                        Button("关闭") {
+                            onlineItem = nil
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -384,7 +407,7 @@ struct FavoritesView<Route: Hashable>: View {
         Button {
             openLink(item)
         } label: {
-            rowLabel(item, trailing: "arrow.up.right.circle")
+            rowLabel(item, trailing: "play.circle.fill")
         }
         .buttonStyle(.pbPlain)
         .accessibilityIdentifier("favorite-row-\(item.id)")
@@ -484,13 +507,15 @@ struct FavoritesView<Route: Hashable>: View {
         toast = .ok("已删除收藏")
     }
 
-    /// Reopen the link in the 首页 parse preview (cloud /
-    /// local download / stream actions live there).
+    /// Open the 在线播放界面 for this link: the
+    /// parse section (preview + cloud/local stream
+    /// play) in a sheet, link pre-filled via
+    /// pendingParseText which ParseSectionView
+    /// consumes on appear.
     private func openLink(_ item: FavoriteItem) {
         guard let link = item.link else { return }
         taskStore.pendingParseText = link
-        taskStore.requestedTab = 0
-        dismiss()
+        onlineItem = item
     }
 
     private func playEpisode(_ item: FavoriteItem) {

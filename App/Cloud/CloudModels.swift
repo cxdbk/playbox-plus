@@ -1464,6 +1464,17 @@ enum DownloadLanding {
             // failure here is the parent, not this dir.
             return false
         }
+        // Read-only permissions on our own sandbox
+        // directory: restoring owner write is the
+        // whole repair, no rename dance needed
+        // (rename-aside proved unreliable in CI).
+        try? fm.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: dir.path)
+        if fm.isWritableFile(atPath: dir.path),
+           probeWritable(dir) {
+            return true
+        }
         let parent = dir.deletingLastPathComponent()
         var aside = parent.appendingPathComponent(
             dir.lastPathComponent + "-旧文件夹-"

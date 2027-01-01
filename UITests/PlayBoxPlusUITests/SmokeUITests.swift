@@ -373,17 +373,21 @@ final class SmokeUITests: XCTestCase {
         // Kernel menu proves the triple-kernel UI is present.
         // Controls stay visible under --uitest-player (no auto-hide).
         XCTAssertTrue(
-            element(app, "player-kernel-menu")
+            element(app, "player-more-menu")
                 .waitForExistence(timeout: 10),
-            "player kernel menu should be visible")
+            "player more menu should be visible")
+        XCTAssertTrue(
+            element(app, "player-vr-toggle")
+                .waitForExistence(timeout: 5),
+            "panorama button should be top-right")
 
         // v1.8.19 net-speed capsule top-left; v1.8.65 it is
         // not resident — shown/hidden with the controls
         // (controls stay visible under --uitest-player).
         XCTAssertTrue(
-            element(app, "player-netspeed")
+            element(app, "player-video-info")
                 .waitForExistence(timeout: 5),
-            "net speed capsule should exist")
+            "video info should exist")
 
         // v1.5.1: player buttons must visibly react.
         let playPause = element(app, "player-play-pause")
@@ -406,6 +410,7 @@ final class SmokeUITests: XCTestCase {
             "play/pause tap should flash a HUD")
         playPause.tap()
 
+        element(app, "player-more-menu").tap()
         element(app, "player-kernel-menu").tap()
         XCTAssertTrue(element(app, "player-kernel-notes")
             .waitForExistence(timeout: 3),
@@ -440,6 +445,7 @@ final class SmokeUITests: XCTestCase {
                        "switching indicator clears after swap")
         screenshot(app, "23b-player-vlc-picture")
         // Back to system kernel for the rest of the flow.
+        element(app, "player-more-menu").tap()
         element(app, "player-kernel-menu").tap()
         if let system = hittableMenuItem(app, "player-kernel-system") {
             system.tap()
@@ -465,6 +471,7 @@ final class SmokeUITests: XCTestCase {
         // never a frozen/black player with no controls. The
         // simulator cannot prove device MoltenVK playback, so
         // assert the kernel took over and back stays reachable.
+        element(app, "player-more-menu").tap()
         element(app, "player-kernel-menu").tap()
         let mpv = hittableMenuItem(app, "player-kernel-mpv")
         XCTAssertNotNil(mpv, "kernel menu mpv item should be hittable")
@@ -477,6 +484,7 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(element(app, "player-back").exists,
                       "back reachable after mpv switch")
         screenshot(app, "23-player-mpv")
+        element(app, "player-more-menu").tap()
         element(app, "player-kernel-menu").tap()
         if let systemAgain = hittableMenuItem(
             app, "player-kernel-system") {
@@ -505,6 +513,7 @@ final class SmokeUITests: XCTestCase {
             object: element(app, "player-switching"))
         _ = XCTWaiter().wait(for: [switchingGone], timeout: 15)
         screenshot(app, "07-rate-before")
+        element(app, "player-more-menu").tap()
         let rate = element(app, "player-rate-menu")
         XCTAssertTrue(rate.waitForExistence(timeout: 15),
                       "rate menu should exist")
@@ -600,7 +609,7 @@ final class SmokeUITests: XCTestCase {
                     dx: unlock.frame.midX / app.frame.width,
                     dy: unlock.frame.midY / app.frame.height)).tap()
             }
-            unlockedOK = element(app, "player-kernel-menu")
+            unlockedOK = element(app, "player-more-menu")
                 .waitForExistence(timeout: 3)
                 && !unlock.exists
             if !unlockedOK {
@@ -706,6 +715,7 @@ final class SmokeUITests: XCTestCase {
         }
         screenshot(app, "22-player-fullscreen-x4")
 
+        element(app, "player-more-menu").tap()
         let aspect = element(app, "player-aspect")
         XCTAssertTrue(aspect.waitForExistence(timeout: 5),
                       "aspect button should exist")
@@ -724,6 +734,8 @@ final class SmokeUITests: XCTestCase {
             aspectLabels.count, 2,
             "aspect cycle should visit 适应 and 填充裁剪 only")
         screenshot(app, "17-player-aspect")
+        app.coordinate(withNormalizedOffset:
+            CGVector(dx: 0.08, dy: 0.5)).tap()
 
         // Left-half vertical drag = brightness HUD.
         let leftStart = app.coordinate(
@@ -1080,7 +1092,7 @@ final class SmokeUITests: XCTestCase {
             "back button should exist during loading stage")
         screenshot(app, "23-cloud-play-loading")
         XCTAssertTrue(
-            element(app, "player-kernel-menu")
+            element(app, "player-more-menu")
                 .waitForExistence(timeout: 25),
             "player should open after mock URL fetch")
         screenshot(app, "14-cloud-play")

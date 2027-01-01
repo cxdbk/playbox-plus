@@ -1,5 +1,6 @@
 import Combine
 import AVFoundation
+import AVKit
 import CoreVideo
 import MediaPlayer
 import Metal
@@ -29,7 +30,7 @@ import UIKit
 /// embedded MPVolumeView, and the bars only cover their own
 /// strips so the middle of the screen always receives gestures.
 private enum PlayerPanel: Equatable {
-    case kernel, rate, more
+    case kernel, rate, more, timer, episodes
 }
 
 struct PlayerView: View {
@@ -83,6 +84,8 @@ struct PlayerView: View {
     @State private var preference = PlayerKernel.stored
     @State private var controlsVisible = true
     @State private var locked = false
+    @State private var sleepWork: DispatchWorkItem?
+    @State private var sleepMinutes = 0
     @State private var scrubPreview: Double?
     @State private var scrubPreviewImage: UIImage?
     @State private var scrubPreviewBucket = -1
@@ -500,16 +503,6 @@ struct PlayerView: View {
         }
         // v1.8.65: net speed is not resident — it shows and
         // hides together with the controls (tap screen).
-        .overlay(alignment: .topLeading) {
-            if !locked, controlsVisible {
-                VStack(alignment: .leading, spacing: 6) {
-                    netSpeedCapsule
-                    videoInfoCapsule
-                }
-                .padding(.leading, barPadding)
-                .padding(.top, isRegular ? 76 : 64)
-            }
-        }
         .overlay(alignment: .bottom) {
             // Keep the bottom bar on a kernel error too
             // (CI #121): hiding it removed rate/aspect/
@@ -581,8 +574,8 @@ struct PlayerView: View {
         // gesture layer rejecting touches in the lock zone
         // (see GestureLayer.lockZoneActive) makes the tap
         // land on the button itself.
-        .overlay(alignment: .leading) {
-            if controlsVisible || locked {
+        .overlay(alignment: .bottomLeading) {
+            if locked {
                 glassButton(
                     systemImage: locked ? "lock.fill" : "lock.open",
                     size: 48) {
@@ -601,6 +594,7 @@ struct PlayerView: View {
                 .accessibilityIdentifier(
                     locked ? "player-unlock" : "player-lock")
                 .padding(.leading, barPadding)
+                .padding(.bottom, isRegular ? 22 : 12)
                 .allowsHitTesting(true)
             }
         }
@@ -1229,6 +1223,31 @@ struct PlayerView: View {
         DiskPrecache.cancelPreview()
     }
 
+    private func setSleepTimer(_ minutes: Int) {
+        sleepWork?.cancel()
+        sleepWork = nil
+        sleepMinutes = minutes
+        openPanel = nil
+        if minutes > 0 {
+            let work = DispatchWorkItem {
+                if controller.isPlaying {
+                    controller.togglePlay()
+                }
+                sleepMinutes = 0
+                flashHUD("定时关闭：已暂停")
+            }
+            sleepWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now()
+                    + Double(minutes) * 60,
+                execute: work)
+            flashHUD("\(minutes) 分钟后暂停")
+        } else {
+            flashHUD("定时已关闭")
+        }
+        scheduleHideControls()
+    }
+
     private func seekFlashHUD(by delta: Double) {
         controller.seek(by: delta)
         seekFlash = SeekFlash(forward: delta > 0)
@@ -1303,42 +1322,131 @@ struct PlayerView: View {
         return "0 KB/s"
     }
 
+    /// SenPlayer-style top bar (user screenshot
+    /// 2027-01-01): left close / AirPlay / rotate,
+    /// centre file name, right panorama / PiP /
+    /// screenshot / sleep timer. Plain white icons
+    /// with shadow, no glass circles.
     private var topBar: some View {
-            HStack(spacing: 12) {
-                glassButton(systemImage: "chevron.left", size: 40) {
-                    dismiss()
+            HStack(spacing: isRegular ? 26 : 18) {
+                senIcon("xmark", label: "返回",
+                        id: "player-back") { dismiss() }
+                AirPlayButton()
+                    .frame(width: 26, height: 26)
+                    .accessibilityLabel("投屏")
+                    .accessibilityIdentifier("player-airplay")
+                senIcon("arrow.triangle.2.circlepath",
+                        label: "旋转屏幕",
+                        id: "player-fullscreen") {
+                    toggleFullscreen()
                 }
-                .accessibilityLabel("返回")
-                .accessibilityIdentifier("player-back")
+                Spacer(minLength: 8)
                 Text(displayTitle)
-                    .font(isRegular ? .title3.bold() : .headline)
+                    .font(.subheadline)
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    .truncationMode(.tail)
-                    .shadow(color: .black.opacity(0.5), radius: 4, y: 1)
+                    .truncationMode(.middle)
+                    .shadow(color: .black.opacity(0.5),
+                            radius: 4, y: 1)
                 Spacer(minLength: 8)
-                kernelMenu
-                moreMenu
+                senIcon(vrEnabled ? "view.3d" : "eyeglasses",
+                        label: vrEnabled ? "退出全景" : "全景模式",
+                        id: "player-vr-toggle") { toggleVR() }
+                senIcon("pip.enter", label: "画中画",
+                        id: "player-pip") { startPiP() }
+                senIcon("camera", label: "截图",
+                        id: "player-screenshot") {
+                    takeScreenshot()
+                }
+                senIcon(sleepMinutes > 0
+                        ? "timer.circle.fill" : "timer",
+                        label: "定时关闭",
+                        id: "player-sleep-timer") {
+                    openPanel = openPanel == .timer
+                        ? nil : .timer
+                }
             }
             .padding(.horizontal, barPadding)
             .padding(.top, isRegular ? 16 : 8)
             .padding(.bottom, 14)
-            .pbContentWidth(PBLayout.playerBar)
             .background(
                 LinearGradient(
-                    colors: [.black.opacity(0.65), .clear],
+                    colors: [.black.opacity(0.45), .clear],
                     startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea(edges: .top))
         .transition(.opacity)
     }
 
+    private func senIcon(
+        _ systemImage: String, label: String, id: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: isRegular ? 22 : 19,
+                              weight: .regular))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.5),
+                        radius: 4, y: 1)
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.pbPlain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(id)
+    }
+
+    /// SenPlayer-style bottom (user screenshot
+    /// 2027-01-01): stream info left + track /
+    /// subtitle / danmaku / more right; thin
+    /// progress flanked by times; lock left,
+    /// prev / seek-back / play / seek-forward /
+    /// next centre, episode list right.
     private var bottomBar: some View {
-            // SenPlayer-style layout: thin progress
-            // flanked by current/total time, then a
-            // single icon row (play, episodes, spacer,
-            // rate/aspect/fullscreen) over a bottom
-            // gradient. Layout replicated, no assets.
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
+                HStack(spacing: isRegular ? 26 : 18) {
+                    Text(controller.videoInfo?.senLabel
+                         ?? "HW")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.92))
+                        .shadow(color: .black.opacity(0.5),
+                                radius: 4, y: 1)
+                        .lineLimit(1)
+                        .accessibilityIdentifier(
+                            "player-video-info")
+                    Spacer(minLength: 8)
+                    senIcon("waveform", label: "音轨",
+                            id: "player-audio-tracks") {
+                        openPanel = .more
+                    }
+                    senIcon("list.bullet.rectangle",
+                            label: "字幕",
+                            id: "player-subtitles") {
+                        showSubtitles = true
+                    }
+                    Button {
+                        showDanmaku = true
+                    } label: {
+                        Text("D")
+                            .font(.system(size: 15,
+                                          weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 26, height: 26)
+                            .overlay(Circle().stroke(
+                                .white.opacity(0.9),
+                                lineWidth: 1.4))
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pbPlain)
+                    .accessibilityLabel("弹幕")
+                    .accessibilityIdentifier("player-danmaku")
+                    senIcon("ellipsis.circle", label: "更多",
+                            id: "player-more-menu") {
+                        openPanel = openPanel == .more
+                            ? nil : .more
+                    }
+                }
                 HStack(spacing: 10) {
                     Text(timeText(
                         scrubPreview
@@ -1349,69 +1457,83 @@ struct PlayerView: View {
                     progressBar
                     Text(timeText(controller.duration))
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(.white.opacity(0.85))
                 }
-                // Compact episode mode adds prev/next buttons;
-                // without tighter spacing the time label was
-                // squeezed into a vertical one-char-per-line
-                // column (run #95 screenshot 38-episode-player,
-                // also present in delivered 1.8.54).
-                HStack(spacing: isRegular ? 22
-                       : (episodes.count > 1 ? 8 : 10)) {
-                    Button { togglePlayWithHUD() } label: {
-                        Image(systemName: controller.isPlaying
-                              ? "pause.fill" : "play.fill")
-                            .font(.system(size: isRegular ? 30 : 24,
-                                          weight: .semibold))
-                            .frame(width: isRegular ? 44 : 40,
-                                   height: 40)
-                            .contentShape(Rectangle())
+                HStack(spacing: 0) {
+                    senIcon("lock.open", label: "锁屏",
+                            id: "player-lock") {
+                        locked = true
+                        controlsVisible = false
+                        flashHUD("已锁屏，点左下锁图标解锁")
                     }
-                    .accessibilityLabel(controller.isPlaying
-                                        ? "暂停" : "播放")
-                    .accessibilityIdentifier("player-play-pause")
-                    if episodes.count > 1 {
-                        Button {
-                            switchEpisode(to: episodeIndex - 1)
-                        } label: {
-                            Image(systemName:
-                                "backward.end.fill")
-                                .frame(width: 30, height: 40)
-                                .contentShape(Rectangle())
+                    Spacer()
+                    HStack(spacing: isRegular ? 44 : 30) {
+                        senIcon("backward.end.fill",
+                                label: "上一集",
+                                id: "player-prev-episode") {
+                            if hasPrevEpisode {
+                                switchEpisode(
+                                    to: episodeIndex - 1)
+                            }
                         }
-                        .disabled(!hasPrevEpisode)
                         .opacity(hasPrevEpisode ? 1 : 0.35)
-                        .accessibilityLabel("上一集")
-                        .accessibilityIdentifier(
-                            "player-prev-episode")
-                        Button {
-                            switchEpisode(to: episodeIndex + 1)
-                        } label: {
+                        senIcon("arrow.counterclockwise",
+                                label: "快退",
+                                id: "player-seek-back") {
+                            seekFlashHUD(
+                                by: -SeekStepSettings.seconds)
+                        }
+                        Button { togglePlayWithHUD() } label: {
                             Image(systemName:
-                                "forward.end.fill")
-                                .frame(width: 30, height: 40)
+                                controller.isPlaying
+                                ? "pause.fill" : "play.fill")
+                                .font(.system(
+                                    size: isRegular ? 30 : 26,
+                                    weight: .semibold))
+                                .foregroundStyle(.white)
+                                .shadow(
+                                    color: .black.opacity(0.5),
+                                    radius: 4, y: 1)
+                                .frame(width: 44, height: 40)
                                 .contentShape(Rectangle())
                         }
-                        .disabled(!hasNextEpisode)
-                        .opacity(hasNextEpisode ? 1 : 0.35)
-                        .accessibilityLabel("下一集")
+                        .buttonStyle(.pbPlain)
+                        .accessibilityLabel(
+                            controller.isPlaying
+                            ? "暂停" : "播放")
                         .accessibilityIdentifier(
-                            "player-next-episode")
+                            "player-play-pause")
+                        senIcon("arrow.clockwise",
+                                label: "快进",
+                                id: "player-seek-forward") {
+                            seekFlashHUD(
+                                by: SeekStepSettings.seconds)
+                        }
+                        senIcon("forward.end.fill",
+                                label: "下一集",
+                                id: "player-next-episode") {
+                            if hasNextEpisode {
+                                switchEpisode(
+                                    to: episodeIndex + 1)
+                            }
+                        }
+                        .opacity(hasNextEpisode ? 1 : 0.35)
                     }
-                    Spacer(minLength: 4)
-                    rateMenu
-                    aspectButton
-                    fullscreenButton
+                    Spacer()
+                    senIcon("list.bullet", label: "选集列表",
+                            id: "player-episode-list") {
+                        openPanel = openPanel == .episodes
+                            ? nil : .episodes
+                    }
                 }
                 .foregroundStyle(.white)
             }
             .padding(.horizontal, barPadding)
             .padding(.top, 18)
             .padding(.bottom, isRegular ? 22 : 12)
-            .pbContentWidth(PBLayout.playerBar)
             .background(
                 LinearGradient(
-                    colors: [.clear, .black.opacity(0.7)],
+                    colors: [.clear, .black.opacity(0.45)],
                     startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea(edges: .bottom))
         .transition(.opacity)
@@ -1429,23 +1551,23 @@ struct PlayerView: View {
             let scrubbing = scrubPreview != nil
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(.white.opacity(0.28))
-                    .frame(height: scrubbing ? 6 : 4)
+                    .fill(.white.opacity(0.35))
+                    .frame(height: scrubbing ? 5 : 3)
                 Capsule()
-                    .fill(.white.opacity(0.45))
+                    .fill(.white.opacity(0.5))
                     .frame(width: width * controller.bufferedFraction,
-                           height: scrubbing ? 6 : 4)
+                           height: scrubbing ? 5 : 3)
                 Capsule()
-                    .fill(PBTheme.accent)
+                    .fill(.white)
                     .frame(width: width * played,
-                           height: scrubbing ? 6 : 4)
+                           height: scrubbing ? 5 : 3)
                 Circle()
                     .fill(.white)
-                    .frame(width: scrubbing ? 18 : 13,
-                           height: scrubbing ? 18 : 13)
+                    .frame(width: scrubbing ? 16 : 0,
+                           height: scrubbing ? 16 : 0)
                     .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
                     .offset(x: width * played
-                            - (scrubbing ? 9 : 6.5))
+                            - (scrubbing ? 8 : 0))
             }
             .frame(height: 24)
             .contentShape(Rectangle())
@@ -1868,7 +1990,58 @@ struct PlayerView: View {
                             highlighted:
                                 panelHighlight == index)
                     }
+                case .timer:
+                    ForEach([0, 15, 30, 45, 60, 90],
+                            id: \.self) { minutes in
+                        panelItem(
+                            minutes == 0 ? "关闭定时"
+                                : "\(minutes) 分钟后暂停",
+                            icon: sleepMinutes == minutes
+                                ? "checkmark" : "timer",
+                            identifier:
+                                "player-sleep-\(minutes)") {
+                            setSleepTimer(minutes)
+                        }
+                    }
+                case .episodes:
+                    if episodes.isEmpty {
+                        Text("无选集")
+                            .font(.caption)
+                            .foregroundStyle(
+                                .white.opacity(0.65))
+                            .padding(14)
+                    }
+                    ForEach(Array(episodes.enumerated()),
+                            id: \.offset) { index, ep in
+                        panelItem(
+                            ep.name.isEmpty
+                                ? "第\(index + 1)集" : ep.name,
+                            icon: index == episodeIndex
+                                ? "checkmark" : "play.circle",
+                            identifier:
+                                "player-episode-\(index)") {
+                            switchEpisode(to: index)
+                            openPanel = nil
+                        }
+                    }
                 case .more:
+                    panelItem("倍速 \(String(format: "%g", controller.rate))x",
+                              icon: "speedometer",
+                              identifier: "player-rate-menu") {
+                        openPanel = .rate
+                    }
+                    panelItem("画面比例：\(controller.aspect.label)",
+                              icon: "aspectratio",
+                              identifier: "player-aspect") {
+                        controller.setAspect(
+                            controller.aspect.next)
+                        flashHUD("画面比例：\(controller.aspect.label)")
+                    }
+                    panelItem("内核：\(controller.kernel.label)",
+                              icon: "cpu",
+                              identifier: "player-kernel-menu") {
+                        openPanel = .kernel
+                    }
                     panelItem("截图", icon: "camera",
                               identifier: "player-screenshot") {
                         takeScreenshot()
@@ -1945,9 +2118,13 @@ struct PlayerView: View {
             rows = PlayerKernel.allCases.count
         case .rate:
             rows = 7
+        case .timer:
+            rows = 6
+        case .episodes:
+            rows = max(1, episodes.count)
         case .more:
             // screenshot + VR toggle + subtitles + danmaku
-            var count = 4
+            var count = 7
             if vrEnabled { count += 3 } // layout+quality+reset
             if controller.kernel == .system { count += 1 }
             let audio = cachedAudioTracks.count
@@ -2921,6 +3098,20 @@ private struct SeekFlash: Equatable {
 /// Hosts the MPVolumeView in the hierarchy (invisible) so its
 /// slider actually drives the system volume, and suppresses the
 /// system volume HUD while present.
+/// SenPlayer-style AirPlay route picker,
+/// white icon over video.
+private struct AirPlayButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = .white
+        view.activeTintColor = .white
+        view.backgroundColor = .clear
+        return view
+    }
+    func updateUIView(_ view: AVRoutePickerView,
+                      context: Context) {}
+}
+
 private struct VolumeSliderHost: UIViewRepresentable {
     private static weak var slider: UISlider?
 

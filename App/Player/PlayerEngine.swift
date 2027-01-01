@@ -15,6 +15,22 @@ import VLCKit
 enum PlayerKernel: String, CaseIterable, Identifiable {
     case auto, system, vlc, mpv
     var id: String { rawValue }
+    /// SenPlayer bottom-left format:
+    /// HW  H264  720p  24FPS  7424kbps
+    var senLabel: String {
+        var parts = ["HW"]
+        if let codec, !codec.isEmpty {
+            parts.append(codec.uppercased())
+        }
+        if height > 0 { parts.append("\(height)p") }
+        if frameRate > 0 {
+            parts.append("\(Int(frameRate.rounded()))FPS")
+        }
+        if bitrate >= 1_000 {
+            parts.append("\(Int(bitrate / 1_000))kbps")
+        }
+        return parts.joined(separator: "  ")
+    }
     var label: String {
         switch self {
         case .auto: return "自动"
@@ -67,6 +83,22 @@ enum PlayerKernel: String, CaseIterable, Identifiable {
 enum PlayerAspect: String, CaseIterable, Identifiable {
     case fit, fill
     var id: String { rawValue }
+    /// SenPlayer bottom-left format:
+    /// HW  H264  720p  24FPS  7424kbps
+    var senLabel: String {
+        var parts = ["HW"]
+        if let codec, !codec.isEmpty {
+            parts.append(codec.uppercased())
+        }
+        if height > 0 { parts.append("\(height)p") }
+        if frameRate > 0 {
+            parts.append("\(Int(frameRate.rounded()))FPS")
+        }
+        if bitrate >= 1_000 {
+            parts.append("\(Int(bitrate / 1_000))kbps")
+        }
+        return parts.joined(separator: "  ")
+    }
     var label: String {
         switch self {
         case .fit: return "适应"
@@ -140,6 +172,22 @@ struct VideoStreamInfo: Equatable {
 
     var size: CGSize {
         CGSize(width: width, height: height)
+    }
+    /// SenPlayer bottom-left format:
+    /// HW  H264  720p  24FPS  7424kbps
+    var senLabel: String {
+        var parts = ["HW"]
+        if let codec, !codec.isEmpty {
+            parts.append(codec.uppercased())
+        }
+        if height > 0 { parts.append("\(height)p") }
+        if frameRate > 0 {
+            parts.append("\(Int(frameRate.rounded()))FPS")
+        }
+        if bitrate >= 1_000 {
+            parts.append("\(Int(bitrate / 1_000))kbps")
+        }
+        return parts.joined(separator: "  ")
     }
     var label: String {
         var parts: [String] = []

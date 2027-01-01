@@ -310,7 +310,8 @@ struct PlayerView: View {
                 aspect: controller.aspect,
                 isPlaying: controller.isPlaying,
                 captureSuspended:
-                    controller.isSwitchingKernel,
+                    controller.isSwitchingKernel
+                    || controller.isBuffering,
                 frameState: vrFrameState,
                 onFrameState: { state in
                     handleVRFrameState(state)
@@ -3518,34 +3519,40 @@ private struct PanoramaView: UIViewRepresentable {
         func configure(from parent: PanoramaView,
                        view: MTKView) {
             if backendID != ObjectIdentifier(parent.backend) {
-                // Kernel switch: drop the old kernel's
-                // texture and failure verdict.
+                // Backend swap (kernel switch / 1.8.283
+                // drag-seek pipeline rebuild): keep the
+                // last presented frame on screen until
+                // the new backend vends its first frame.
+                // Clearing the texture here presented a
+                // transparent layer over the black
+                // blankView for the whole rebuild load —
+                // and if that load outlasted the
+                // first-frame deadline the capture was
+                // marked failed and never retried, so
+                // the picture stayed black after drag
+                // (1.8.283 device: 拖动不卡了但是黑屏）.
+                // textureBufferID is cleared so the new
+                // backend's first buffer always builds a
+                // fresh texture; the retained old frame
+                // is replaced then.
                 backend = parent.backend
                 backendID = ObjectIdentifier(parent.backend)
-                texture = nil
-                textureUV = nil
-                isNV12 = false
-                colorConversion = nil
                 frameSequence = 0
                 textureBufferID = nil
                 textureOSType = 0
-                lastFrameOSType = 0
                 diagPresents = 0
                 diagSince = 0
                 appliedTier = 0
                 appliedTierBackendID = nil
-                retainedCVTexture = nil
-                retainedUVTexture = nil
-                retainedPixelBuffer = nil
                 textureCacheByBuffer = [:]
                 textureCacheOrder = []
                 textureCacheBytes = 0
                 if let textureCache {
                     CVMetalTextureCacheFlush(textureCache, 0)
                 }
-                // Force one present of the transparent
-                // layer so the old kernel's last frame
-                // cannot linger under the new backend.
+                // Force one present of the retained
+                // last frame under the new backend
+                // (see above: no black gap on rebuild).
                 presentGeneration += 1
                 failed = false
                 hasBeenLive = false
@@ -3738,9 +3745,13 @@ private struct PanoramaView: UIViewRepresentable {
                   view.drawableSize.height > 1,
                   let queue, let pipeline
             else { return }
-            if !failed {
-                acquireFrame()
-            }
+            // Always try to acquire, even after a
+            // capture-failure verdict: a slow pipeline
+            // rebuild (drag seek) can vend its first
+            // frame after the deadline, and skipping
+            // acquire once failed made that black
+            // screen permanent (1.8.283).
+            acquireFrame()
             // Identical frame + viewpoint + drawable as
             // the last present: the layer already shows
             // exactly this. Skipping avoids acquiring a
@@ -3982,7 +3993,14 @@ private struct PanoramaView: UIViewRepresentable {
                 // and no switch is in flight (a paused /
                 // buffering / switching start owes no frame
                 // yet; the layer is transparent meanwhile).
-                if isPlaying, !captureSuspended {
+                // Only a backend that already has decoded
+                // output but vends no frame is a capture
+                // failure. A rebuilding pipeline still
+                // loading (hasVideoOutput false) owes no
+                // frame yet — failing it at 5s and never
+                // retrying was the post-drag black screen.
+                if isPlaying, !captureSuspended,
+                   backend.hasVideoOutput {
                     let now = CACurrentMediaTime()
                     if let since = waitingSince {
                         if now - since
@@ -4009,6 +4027,17 @@ private struct PanoramaView: UIViewRepresentable {
                     provider.panoramaPixelBuffer(),
                   device != nil, let textureCache
             else { return }
+            if failed {
+                // Frame arrived after the deadline
+                // (slow rebuild): the verdict is void,
+                // present normally from here.
+                failed = false
+                waitingSince = nil
+                AppLog.log(
+                    "VR panorama frame after capture "
+                    + "deadline, recovering picture",
+                    category: "player")
+            }
             let sequence = (backend as? VRBackend)?
                 .frameSequence ?? 0
             let bufferOSType =

@@ -1140,6 +1140,14 @@ final class PlayerController: ObservableObject {
         preparedKernel = nil
         backend = created
         backendPanoramaMode = panoramaMode
+        AppLog.log(
+            "activate backend="
+            + String(describing: type(of: created))
+            + " kernel=\(kernel.label) "
+            + "panorama=\(panoramaMode) "
+            + "sourceWidth=\(knownSourceWidth) "
+            + "startAt=\(Int(startAt))s",
+            category: "player")
         created.setAspect(aspect)
         created.setRate(rate)
         if let url {
@@ -1256,7 +1264,16 @@ final class PlayerController: ObservableObject {
         if newInfo != videoInfo { videoInfo = newInfo }
         if let width = newInfo?.width, width > 0,
            width != knownSourceWidth {
-            knownSourceWidth = width
+            // Monotonic: the local probe may route a
+            // file to the VR pipeline on a >=6144 hint
+            // while the decoded frame is narrower
+            // (7680 probe, 2026x1080 frame in the
+            // 1.8.282 log). Writing the narrower width
+            // back made the 1.8.283 drag-seek rebuild
+            // create a kernel VO instead of the VR
+            // pipeline that was presenting — black
+            // after drag. Routing width only grows.
+            knownSourceWidth = max(knownSourceWidth, width)
             AppLog.log(
                 "source width known: \(width)x"
                 + "\(newInfo?.height ?? 0) "

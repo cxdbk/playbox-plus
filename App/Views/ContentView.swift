@@ -44,12 +44,6 @@ struct ContentView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @Namespace private var tabLens
     @State private var dockPressIndex: Int?
-    /// Tab selected when the dock gesture began. Pop-to-root
-    /// only on a re-tap of that tab: onChanged switches
-    /// selectedTab live, so comparing at onEnded popped the
-    /// stack of every tab the user switched TO (二级界面
-    /// survives tab switch, CI #127).
-    @State private var dockStartTab: Int?
     private struct Section: Identifiable {
         let id: Int
         let title: String
@@ -286,9 +280,6 @@ struct ContentView: View {
                             max(Int((value.location.x - 6)
                                     / slot), 0),
                             sections.count - 1)
-                        if dockPressIndex == nil {
-                            dockStartTab = selectedTab
-                        }
                         if dockPressIndex != index {
                             dockPressIndex = index
                             PBHaptics.tap()
@@ -317,7 +308,6 @@ struct ContentView: View {
                                 object: selectedTab)
                         }
                         dockPressIndex = nil
-                        dockStartTab = nil
                     })
         }
         .frame(height: 64)

@@ -603,38 +603,44 @@ final class PlayerController: ObservableObject {
     /// after first frame twice (jetsam shape);
     /// mpv's teardown is also async, so starting it
     /// before the VR load lets it free during the
-    /// ~2.5s open instead of after the swap. VLC
-    /// as the outgoing kernel stays resident (its
-    /// footprint was safe and the last frame stays
-    /// up); the switching card covers the gap here.
+    /// ~2.5s open instead of after the swap. The
+    /// switching card covers the gap here.
+    ///
+    /// Pressure arms (1.8.287 P0-1) release early on
+    /// ANY switch, whatever the kernel pair: past
+    /// 550MB footprint (lowered from the old
+    /// VR-entry-only 700MB — width may still be
+    /// unknown on network entry while the outgoing
+    /// kernel already holds large surfaces, and
+    /// 1008MB was the frozen-clock jetsam shape),
+    /// under 300MB of jetsam headroom left
+    /// (os_proc_available_memory), or a >=3840-wide
+    /// source (4K decoder surfaces on both sides;
+    /// subsumes the old flat-8K >=6144 and
+    /// incoming-mpv >4096 width arms). Below all
+    /// three, only the VR<->mpv pairs release early
+    /// and e.g. VLC -> VR keeps its last frame up.
+    /// availableMB defaults to Int.max = unknown,
+    /// which never triggers the headroom arm.
     static func shouldReleaseOldBackendEarly(
         incomingIsVRPipeline: Bool,
         oldIsVRPipeline: Bool,
         oldIsMPV: Bool,
         incomingIsMPV: Bool,
         sourceWidth: Int = 0,
-        footprintMB: Int = 0) -> Bool {
+        footprintMB: Int = 0,
+        availableMB: Int = Int.max) -> Bool {
+        if footprintMB > 550 || availableMB < 300
+            || sourceWidth >= 3840 {
+            return true
+        }
         if incomingIsVRPipeline {
-            // Flat 8K entry: outgoing kernel may hold
-            // copy-back frames at footprint 2.6GB;
-            // free it before the pipeline allocates.
-            // Footprint arm: width may still be
-            // unknown (network VR entry) while the
-            // outgoing kernel already holds 8K
-            // surfaces — past ~700MB there is no
-            // headroom for a second VT decoder
-            // (1008MB frozen-clock jetsam shape).
             return oldIsVRPipeline || oldIsMPV
-                || sourceWidth >= flatPipelineMinWidth
-                || footprintMB > 700
         }
         // Leaving VR into mpv is the same peak in
         // reverse: VR surfaces resident while mpv
-        // opens its own decoder. Incoming mpv with
-        // a large (>4096) source likewise frees the
-        // outgoing backend first.
-        return (oldIsVRPipeline && incomingIsMPV)
-            || (incomingIsMPV && sourceWidth > 4096)
+        // opens its own decoder.
+        return oldIsVRPipeline && incomingIsMPV
     }
 
     func setPanoramaMode(_ enabled: Bool) {
@@ -883,7 +889,8 @@ final class PlayerController: ObservableObject {
                 oldIsMPV: self.backend is MPVBackend,
                 incomingIsMPV: resolved == .mpv,
                 sourceWidth: knownSourceWidth,
-                footprintMB: VRBackend.footprintMB()),
+                footprintMB: VRBackend.footprintMB(),
+                availableMB: VRBackend.availableMB()),
                let old = self.backend {
                 releasedEarly = true
                 // Free the outgoing 8K decoder before
@@ -898,7 +905,10 @@ final class PlayerController: ObservableObject {
                 AppLog.log(
                     "kernel switch released old backend "
                     + "early footprint="
-                    + "\(VRBackend.footprintMB())MB",
+                    + "\(VRBackend.footprintMB())MB "
+                    + "available="
+                    + "\(VRBackend.availableMB())MB "
+                    + "sourceWidth=\(knownSourceWidth)",
                     category: "player")
             }
             self.incomingBackend = created

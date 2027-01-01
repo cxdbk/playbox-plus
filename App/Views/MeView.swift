@@ -449,7 +449,7 @@ struct MeView: View {
     }
 
     /// One 我的 group. Groups with more than 3 rows fold
-    /// into a single first-level entry row (title + 条数 +
+    /// into a single first-level entry row (title +
     /// chevron); tapping expands/collapses in place and
     /// the state persists (expandedSectionsRaw). Groups
     /// of 3 or fewer render flat exactly as before.
@@ -475,8 +475,6 @@ struct MeView: View {
                         Text(title)
                             .foregroundStyle(Color.primary)
                         Spacer()
-                        Text("\(rowCount) 条")
-                            .foregroundStyle(.secondary)
                         Image(systemName: expanded
                               ? "chevron.down"
                               : "chevron.right")

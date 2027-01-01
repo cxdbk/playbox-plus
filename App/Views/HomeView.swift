@@ -302,25 +302,6 @@ struct HomeView: View {
             .buttonStyle(.pbPlain)
             .accessibilityIdentifier("home-guangya-drive")
 
-            NavigationLink(value: HomeRoute.localFiles) {
-            HStack {
-                Image(systemName: "film.stack")
-                    .foregroundStyle(PBTheme.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("已下载文件")
-                    Text("本地下载完成的文件 · 播放记录单独分区")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-                .pbCard()
-            }
-            .buttonStyle(.pbPlain)
-            .accessibilityIdentifier("home-local-files")
         }
     }
 }

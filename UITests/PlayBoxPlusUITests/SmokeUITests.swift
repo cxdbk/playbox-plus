@@ -259,7 +259,8 @@ final class SmokeUITests: XCTestCase {
     /// portrait, and the detail navigation title shares the label,
     /// e.g. 解析, so a label tap can hit the title, not the row).
     private func sectionID(_ name: String) -> Int {
-        ["首页": 0, "任务": 2, "视频源": 4, "我的": 3][name] ?? 0
+        ["首页": 0, "任务": 2, "已下载": 5,
+         "视频源": 4, "我的": 3][name] ?? 0
     }
 
     /// Tap a top-level section whether it lives in the iPhone tab
@@ -1214,11 +1215,10 @@ final class SmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--uitest-local-files"]
         app.launch()
-        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
-        let entry = element(app, "home-local-files")
-        scrollUntilHittable(app, entry)
-        XCTAssertTrue(entry.isHittable, "local files entry tappable")
-        entry.tap()
+        // 1.8.287: 首页已下载 row removed (duplicate of
+        // the 已下载 dock section, same LocalFilesView).
+        XCTAssertTrue(tapSection(app, "已下载"),
+                      "downloaded section tappable")
         let rowA = element(app, "local-file-uitest-a.mp4")
         let rowB = element(app, "local-file-uitest-b.mp4")
         let rowC = element(app, "local-file-uitest-c.mp4")
@@ -1347,10 +1347,8 @@ final class SmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--uitest-local-files"]
         app.launch()
-        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
-        let entry = element(app, "home-local-files")
-        scrollUntilHittable(app, entry)
-        entry.tap()
+        XCTAssertTrue(tapSection(app, "已下载"),
+                      "downloaded section tappable")
         XCTAssertTrue(element(app, "mount-folder-add")
             .waitForExistence(timeout: 10),
                       "mount folder button should render")
@@ -1399,10 +1397,8 @@ final class SmokeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--uitest-local-files"]
         app.launch()
-        XCTAssertTrue(tapSection(app, "首页"), "home section tappable")
-        let entry = element(app, "home-local-files")
-        scrollUntilHittable(app, entry)
-        entry.tap()
+        XCTAssertTrue(tapSection(app, "已下载"),
+                      "downloaded section tappable")
         let add = element(app, "mount-folder-add")
         XCTAssertTrue(add.waitForExistence(timeout: 10),
                       "mount add menu should render")

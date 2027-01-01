@@ -136,6 +136,15 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
         guard result == KERN_SUCCESS else { return -1 }
         return Int(info.phys_footprint / 1_048_576)
     }
+    /// Jetsam headroom left for this process, in MB
+    /// (os_proc_available_memory). Feeds the
+    /// early-release pressure arm in
+    /// PlayerController.shouldReleaseOldBackendEarly:
+    /// under 300MB the outgoing backend goes before
+    /// the incoming one allocates, on any switch.
+    static func availableMB() -> Int {
+        Int(os_proc_available_memory() / 1_048_576)
+    }
     var view: UIView { blankView }
     var currentTime: Double { player.currentTime }
     var duration: Double { player.duration }

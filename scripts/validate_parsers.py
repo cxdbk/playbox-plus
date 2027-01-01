@@ -1144,9 +1144,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.273 (287)",
-          'MARKETING_VERSION: "1.8.273"' in project
-          and 'CURRENT_PROJECT_VERSION: "287"' in project)
+    check("version 1.8.289 (303)",
+          'MARKETING_VERSION: "1.8.289"' in project
+          and 'CURRENT_PROJECT_VERSION: "303"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0
@@ -1429,7 +1429,7 @@ def test_next_batch_250():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True
           and "glass ? themeStore.rowFill" in theme
-          and "radius: glass ? 8" in theme)
+          and "radius: glass ? 3" in theme)
     check("dock highest priority direct + pop root",
           ".highPriorityGesture" in content
           and "tx.disablesAnimations = true" in content

@@ -375,16 +375,15 @@ struct PBGlassBackground: View {
 
     var body: some View {
         if themeStore.isGlass {
-            // v1.8.28: glows spread over the WHOLE screen
-            // (top / middle / bottom, radii relative to the
-            // screen size). Before, one 420pt glow sat in the
-            // top-leading corner and the rest was flat
-            // blue-black, so the top looked blurred/transparent
-            // and the lower two thirds a different, darker
-            // surface with a visible seam (device screenshot).
-            // The nav bar no longer paints its own material
-            // either (pbGlassBar hides it), so this background
-            // runs unbroken under the bar to the bottom edge.
+            // One glow only (1.8.287: was three fullscreen
+            // radial gradients = 3x overdraw on every page,
+            // stacked pages included; 120Hz). The single
+            // top glow keeps the glass something to refract
+            // over the base gradient, which now carries the
+            // rest of the screen on its own. The nav bar
+            // paints no material either (pbGlassBar hides
+            // it), so this background runs unbroken under
+            // the bar to the bottom edge.
             GeometryReader { geo in
                 let w = geo.size.width
                 let h = geo.size.height
@@ -407,17 +406,6 @@ struct PBGlassBackground: View {
                     glow(PBTheme.accent,
                          opacity: themeStore.isLight ? 0.22 : 0.20,
                          center: CGPoint(x: w * 0.15, y: h * 0.08),
-                         radius: r * 0.75)
-                    glow(PBTheme.accentSecondary,
-                         opacity: themeStore.isLight ? 0.18 : 0.16,
-                         center: CGPoint(x: w * 0.92, y: h * 0.38),
-                         radius: r * 0.70)
-                    // Two glows total (was four fullscreen
-                    // radial gradients = 4x overdraw on every
-                    // page, stacked pages included; 120Hz).
-                    glow(PBTheme.accentSecondary,
-                         opacity: themeStore.isLight ? 0.20 : 0.17,
-                         center: CGPoint(x: w * 0.85, y: h * 0.98),
                          radius: r * 0.75)
                 }
             }
@@ -624,7 +612,7 @@ private struct PBGlassSurfaceModifier: ViewModifier {
             .overlay(
                 shape
                     .stroke(glass ? PBTheme.glassStroke
-                            : pbClearGradient, lineWidth: 0.6)
+                            : pbClearGradient, lineWidth: 0.5)
                     .allowsHitTesting(false))
             // Inner refraction line, inset 1pt: the second
             // edge light bends through, sells the thickness.
@@ -641,10 +629,12 @@ private struct PBGlassSurfaceModifier: ViewModifier {
                             lineWidth: 0.5)
                     .padding(1)
                     .allowsHitTesting(false))
-            // Small shadow only: a radius-22 shadow forces an
-            // offscreen pass per card while scrolling.
+            // Small shadow only (1.8.287: radius 8 -> 3,
+            // hairline 0.5 stroke above): a big shadow
+            // forces an offscreen pass per card while
+            // scrolling, and pbCard fills scroll views.
             .shadow(color: glass ? PBTheme.glassShadow : .clear,
-                    radius: glass ? 8 : 0, y: glass ? 4 : 0)
+                    radius: glass ? 3 : 0, y: glass ? 1 : 0)
     }
 }
 

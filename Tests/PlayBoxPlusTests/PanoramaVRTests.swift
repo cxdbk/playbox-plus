@@ -1396,13 +1396,21 @@ final class VRFFmpegPolicyTests: XCTestCase {
             incomingIsVRPipeline: false,
             oldIsVRPipeline: false, oldIsMPV: false,
             incomingIsMPV: true, sourceWidth: 5120))
-        XCTAssertFalse(C.shouldReleaseOldBackendEarly(
+        // 3840 exactly trips the >=3840 pressure arm
+        // (1.8.287); 3839 does not.
+        XCTAssertTrue(C.shouldReleaseOldBackendEarly(
             incomingIsVRPipeline: false,
             oldIsVRPipeline: false, oldIsMPV: false,
             incomingIsMPV: true, sourceWidth: 3840))
+        XCTAssertFalse(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: false,
+            oldIsVRPipeline: false, oldIsMPV: false,
+            incomingIsMPV: true, sourceWidth: 3839))
         // Unknown width but footprint already past
-        // 700MB: outgoing kernel holds 8K surfaces,
-        // release before the pipeline allocates.
+        // 550MB (1.8.287, was 700): outgoing kernel
+        // holds large surfaces, release before the
+        // pipeline allocates. 550 exactly does not
+        // trip the arm.
         XCTAssertTrue(C.shouldReleaseOldBackendEarly(
             incomingIsVRPipeline: true,
             oldIsVRPipeline: false, oldIsMPV: false,
@@ -1410,7 +1418,67 @@ final class VRFFmpegPolicyTests: XCTestCase {
         XCTAssertFalse(C.shouldReleaseOldBackendEarly(
             incomingIsVRPipeline: true,
             oldIsVRPipeline: false, oldIsMPV: false,
-            incomingIsMPV: false, footprintMB: 700))
+            incomingIsMPV: false, footprintMB: 550))
+    }
+
+    /// 1.8.287 P0-1 pressure arms: footprint >550MB,
+    /// available <300MB, or source width >=3840 each
+    /// release the old backend early on ANY switch —
+    /// including pairs the kernel matrix keeps resident
+    /// (VLC -> VR, VR -> VLC, plain kernel switches).
+    /// Boundaries are strict: 550 / 300 / 3839 do not
+    /// trip, 551 / 299 / 3840 do. Unknown available
+    /// (default Int.max) never trips.
+    func testReleaseOldBackendEarlyPressureArms() {
+        typealias C = PlayerController
+        // (incomingVR, oldVR, oldMPV, incomingMPV):
+        // every pair, resident-keeping ones included.
+        let pairs: [(Bool, Bool, Bool, Bool)] = [
+            (true, false, false, false),   // VLC -> VR
+            (false, true, false, false),   // VR -> VLC
+            (false, false, true, false),   // mpv -> VLC
+            (false, false, false, true),   // VLC -> mpv
+            (false, false, false, false),  // system -> VLC
+            (true, true, false, false),    // VR -> VR
+        ]
+        for (inVR, oldVR, oldMPV, inMPV) in pairs {
+            XCTAssertTrue(C.shouldReleaseOldBackendEarly(
+                incomingIsVRPipeline: inVR,
+                oldIsVRPipeline: oldVR, oldIsMPV: oldMPV,
+                incomingIsMPV: inMPV, footprintMB: 551),
+                "footprint 551 must release early")
+            XCTAssertTrue(C.shouldReleaseOldBackendEarly(
+                incomingIsVRPipeline: inVR,
+                oldIsVRPipeline: oldVR, oldIsMPV: oldMPV,
+                incomingIsMPV: inMPV, availableMB: 299),
+                "available 299 must release early")
+            XCTAssertTrue(C.shouldReleaseOldBackendEarly(
+                incomingIsVRPipeline: inVR,
+                oldIsVRPipeline: oldVR, oldIsMPV: oldMPV,
+                incomingIsMPV: inMPV, sourceWidth: 3840),
+                "width 3840 must release early")
+        }
+        // Just under every threshold, the resident-
+        // keeping pairs stay resident (old matrix).
+        for (inVR, oldVR, oldMPV, inMPV) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, false),
+        ] {
+            XCTAssertFalse(C.shouldReleaseOldBackendEarly(
+                incomingIsVRPipeline: inVR,
+                oldIsVRPipeline: oldVR, oldIsMPV: oldMPV,
+                incomingIsMPV: inMPV, sourceWidth: 3839,
+                footprintMB: 550, availableMB: 300),
+                "550/300/3839 must not trip any arm")
+        }
+        // A failed footprint sample (-1) and unknown
+        // available never trip on their own.
+        XCTAssertFalse(C.shouldReleaseOldBackendEarly(
+            incomingIsVRPipeline: true,
+            oldIsVRPipeline: false, oldIsMPV: false,
+            incomingIsMPV: false, footprintMB: -1))
     }
 
     /// 8K normal routing: >=6144 uses the pipeline

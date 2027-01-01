@@ -38,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.ZaRcBZ.gnOp
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.8.290"
-        CURRENT_PROJECT_VERSION: "304"
+        MARKETING_VERSION: "1.8.291"
+        CURRENT_PROJECT_VERSION: "305"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -82,7 +82,7 @@ targets:
         # it on iPadOS 16.4.1 the app must still open
         # (VLC kernel falls back to mpv, see
         # PlayerEngine.makeBackend).
-        # -weak_framework VLCKit must come AFTER the -u
+        # VLCKit must come AFTER MPVKit/the -u
         # anchors: placed first (1.8.272), the linker
         # resolved FFmpeg entry points against VLCKit's
         # dynamic copy and dead-stripped MPVKit's static
@@ -104,7 +104,21 @@ targets:
           -Wl,-u,_avfilter_graph_alloc
           -Wl,-u,_avdevice_register_all
           -Wl,-u,_sws_getContext
-          -Wl,-u,_swr_alloc_set_opts2 -Wl,-u,_avcodec_find_decoder -Wl,-u,_av_hwdevice_ctx_create -Wl,-u,_swr_convert -Wl,-u,_av_find_best_stream -weak_framework VLCKit
+          -Wl,-u,_swr_alloc_set_opts2 -Wl,-u,_avcodec_find_decoder -Wl,-u,_av_hwdevice_ctx_create -Wl,-u,_swr_convert -Wl,-u,_av_find_best_stream
+        # Force-load vendored static Libavformat
+        # (MPVKit 1.1.1, LGPL): -u/code anchors were
+        # satisfied by VLCKit's dynamic FFmpeg copy,
+        # so https/tls objects never entered the exe
+        # (packaging gate CI339-341). force_load pulls
+        # every libavformat member incl. http/tls/
+        # gnutls protocol objects; SPM's copy then
+        # contributes nothing (symbols already defined).
+        "OTHER_LDFLAGS[sdk=iphoneos*]": >-
+          $(inherited)
+          -Wl,-force_load,$(SRCROOT)/Vendor/Libavformat.xcframework/ios-arm64/Libavformat.framework/Libavformat
+        "OTHER_LDFLAGS[sdk=iphonesimulator*]": >-
+          $(inherited)
+          -Wl,-force_load,$(SRCROOT)/Vendor/Libavformat.xcframework/ios-arm64_x86_64-simulator/Libavformat.framework/Libavformat
     dependencies:
       # Built by scripts/build-libtorrent-ios.sh (device + simulator
       # slices, libtorrent+OpenSSL merged static library). Run it before
@@ -122,6 +136,7 @@ targets:
         product: MPVKit
       - package: VLCKit
         product: VLCKit
+        weak: true
 
   PlayBoxPlusTests:
     type: bundle.unit-test

@@ -6,3 +6,6 @@ Vendor/
 DerivedData/
 
 .scratch-ipad/
+
+!Vendor/Libavformat.xcframework/
+!Vendor/Libavformat.xcframework/**

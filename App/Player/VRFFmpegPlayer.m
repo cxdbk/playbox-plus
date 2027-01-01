@@ -13,6 +13,27 @@
 #include <errno.h>
 #include <limits.h>
 
+/// Link anchors (1.8.290): -Wl,-u anchors in
+/// project.yml were satisfied by VLCKit's dynamic
+/// FFmpeg copy, so MPVKit's static https/tls
+/// protocol objects were dead-stripped and every
+/// https open failed Protocol not found (packaging
+/// gate CI339/340). A used reference from an app
+/// object makes these undefined at link start;
+/// MPVKit is listed before VLCKit, so the static
+/// archive members win and stay rooted.
+extern const char ff_https_protocol;
+extern const char ff_tls_protocol;
+extern const char ff_http_protocol;
+extern const char ff_tcp_protocol;
+extern const char ff_gnutls_init;
+__attribute__((used))
+static const void *const PBFFmpegProtocolAnchors[] = {
+    &ff_https_protocol, &ff_tls_protocol,
+    &ff_http_protocol, &ff_tcp_protocol,
+    &ff_gnutls_init,
+};
+
 /// Private negotiation hook: get_format learns the
 /// real bit depth from the decoder's format list
 /// (the SPS-derived software formats), which is

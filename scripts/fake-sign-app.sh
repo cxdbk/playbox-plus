@@ -54,7 +54,7 @@ echo "Embedded entitlements:"
 echo "$DUMPED"
 echo "$DUMPED" | grep -q \
   "PLAYBOX001.$BUNDLE_ID" || {
-  echo "ERROR: application-identifier missing from" \
+  echo "::error::ERROR: application-identifier missing from" \
        "fake-signed binary; refusing to package" >&2
   exit 1
 }
@@ -69,7 +69,7 @@ echo "Fake-sign OK: application-identifier embedded"
 # of a single-case enum.
 if nm -u "$EXE_PATH" 2>/dev/null | grep -q \
   "swift_initEnumMetadataSingleCase"; then
-  echo "ERROR: binary strongly imports" \
+  echo "::error::ERROR: binary strongly imports" \
        "swift_initEnumMetadataSingleCase (missing" \
        "on iOS 16); refusing to package" >&2
   exit 1
@@ -84,7 +84,7 @@ echo "iOS 16 runtime symbol gate OK"
 # (no grep -q: pipefail + SIGPIPE false-fails)
 if ! strings "$EXE_PATH" | grep -c \
   "https or dtls protocol not found" >/dev/null; then
-  echo "ERROR: FFmpeg https/tls protocol missing" \
+  echo "::error::ERROR: FFmpeg https/tls protocol missing" \
        "from exe (gnutls dead-stripped); refusing" \
        "to package" >&2
   exit 1

@@ -76,6 +76,20 @@ if nm -u "$EXE_PATH" 2>/dev/null | grep -q \
 fi
 echo "iOS 16 runtime symbol gate OK"
 
+# Gate: static FFmpeg https/tls protocol must be in
+# the exe. 1.8.272 weak-link ordering dead-stripped
+# gnutls + ff_https_protocol; every https VR/mpv open
+# then failed Protocol not found (1.8.284 device log)
+# while local files played. Fail packaging instead.
+if ! strings "$EXE_PATH" | grep -q \
+  "https or dtls protocol not found"; then
+  echo "ERROR: FFmpeg https/tls protocol missing" \
+       "from exe (gnutls dead-stripped); refusing" \
+       "to package" >&2
+  exit 1
+fi
+echo "FFmpeg https protocol gate OK"
+
 # Strip embedded MPVKit stub frameworks: MPVKit is
 # statically linked into the main executable (the
 # only @rpath load command is VLCKit), so the tiny

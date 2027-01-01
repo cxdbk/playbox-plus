@@ -38,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.ZaRcBZ.gnOp
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.8.284"
-        CURRENT_PROJECT_VERSION: "298"
+        MARKETING_VERSION: "1.8.285"
+        CURRENT_PROJECT_VERSION: "299"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -82,8 +82,21 @@ targets:
         # it on iPadOS 16.4.1 the app must still open
         # (VLC kernel falls back to mpv, see
         # PlayerEngine.makeBackend).
+        # -weak_framework VLCKit must come AFTER the -u
+        # anchors: placed first (1.8.272), the linker
+        # resolved FFmpeg entry points against VLCKit's
+        # dynamic copy and dead-stripped MPVKit's static
+        # https/tls protocol objects (gnutls gone from
+        # the exe, 68MB -> 49MB), so every https VR/mpv
+        # open failed Protocol not found (1.8.284 log).
+        # The ff_*_protocol anchors force-pull the
+        # protocol registration objects themselves.
         OTHER_LDFLAGS: >-
-          $(inherited) -lc++ -weak_framework VLCKit
+          $(inherited) -lc++
+          -Wl,-u,_ff_https_protocol
+          -Wl,-u,_ff_tls_protocol
+          -Wl,-u,_ff_http_protocol
+          -Wl,-u,_ff_tcp_protocol
           -Wl,-u,_pl_tex_create
           -Wl,-u,_avcodec_send_frame
           -Wl,-u,_avformat_open_input
@@ -91,7 +104,7 @@ targets:
           -Wl,-u,_avfilter_graph_alloc
           -Wl,-u,_avdevice_register_all
           -Wl,-u,_sws_getContext
-          -Wl,-u,_swr_alloc_set_opts2 -Wl,-u,_avcodec_find_decoder -Wl,-u,_av_hwdevice_ctx_create -Wl,-u,_swr_convert -Wl,-u,_av_find_best_stream
+          -Wl,-u,_swr_alloc_set_opts2 -Wl,-u,_avcodec_find_decoder -Wl,-u,_av_hwdevice_ctx_create -Wl,-u,_swr_convert -Wl,-u,_av_find_best_stream -weak_framework VLCKit
     dependencies:
       # Built by scripts/build-libtorrent-ios.sh (device + simulator
       # slices, libtorrent+OpenSSL merged static library). Run it before

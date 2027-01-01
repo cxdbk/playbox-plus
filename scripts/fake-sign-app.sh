@@ -81,8 +81,9 @@ echo "iOS 16 runtime symbol gate OK"
 # gnutls + ff_https_protocol; every https VR/mpv open
 # then failed Protocol not found (1.8.284 device log)
 # while local files played. Fail packaging instead.
-if ! strings "$EXE_PATH" | grep -q \
-  "https or dtls protocol not found"; then
+# (no grep -q: pipefail + SIGPIPE false-fails)
+if ! strings "$EXE_PATH" | grep -c \
+  "https or dtls protocol not found" >/dev/null; then
   echo "ERROR: FFmpeg https/tls protocol missing" \
        "from exe (gnutls dead-stripped); refusing" \
        "to package" >&2

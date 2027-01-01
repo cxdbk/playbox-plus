@@ -978,3 +978,73 @@ final class DocumentPickerPresenter: NSObject,
         return top
     }
 }
+
+/// UIKit share sheet presenter (1.8.283). SwiftUI
+/// ShareLink silently did nothing on iPad for
+/// mounted (security-scoped, outside-sandbox) files:
+/// no popover anchor in custom overlays/dialogs and
+/// no security-scope access held while the sheet
+/// reads the file. Present UIActivityViewController
+/// directly, anchored for iPad popover, holding
+/// startAccessingSecurityScopedResource until the
+/// sheet completes, and log every step so a failure
+/// is visible in the exported log instead of silent.
+enum FileSharePresenter {
+    static func present(url: URL) {
+        DispatchQueue.main.async {
+            guard let top = topViewController() else {
+                AppLog.log(
+                    "share present failed: no top VC file="
+                    + url.lastPathComponent,
+                    category: "files", level: .warning)
+                return
+            }
+            let scoped = url
+                .startAccessingSecurityScopedResource()
+            let sheet = UIActivityViewController(
+                activityItems: [url],
+                applicationActivities: nil)
+            if let pop = sheet.popoverPresentationController {
+                pop.sourceView = top.view
+                pop.sourceRect = CGRect(
+                    x: top.view.bounds.midX,
+                    y: top.view.bounds.midY,
+                    width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
+            sheet.completionWithItemsHandler = {
+                _, completed, _, error in
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+                AppLog.log(
+                    "share sheet completed="
+                    + "\(completed) error="
+                    + (error?.localizedDescription ?? "none")
+                    + " file=" + url.lastPathComponent,
+                    category: "files")
+            }
+            AppLog.log(
+                "share presenting file="
+                + url.lastPathComponent
+                + " scoped=\(scoped)",
+                category: "files")
+            top.present(sheet, animated: true)
+        }
+    }
+
+    private static func topViewController()
+        -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let window = scenes
+            .flatMap(\.windows)
+            .first { $0.isKeyWindow }
+            ?? scenes.flatMap(\.windows).first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+}

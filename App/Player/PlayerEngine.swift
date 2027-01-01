@@ -498,6 +498,8 @@ final class PlayerController: ObservableObject {
     private var headers: [String: String] = [:]
     private var title = ""
     private var timer: Timer?
+    private var pollCount = 0
+    private var seekRebuildRestorePause = false
     private var triedKernels: Set<PlayerKernel> = []
     private var autoMode = true
     /// Watchdog (v1.5.2): cloud-play freeze report — a signed URL
@@ -1234,7 +1236,23 @@ final class PlayerController: ObservableObject {
         if backend.hasVideoOutput != hasVideoOutput {
             hasVideoOutput = backend.hasVideoOutput
         }
-        let newInfo = backend.videoInfo
+        if seekRebuildRestorePause,
+           backend.hasVideoOutput {
+            seekRebuildRestorePause = false
+            backend.pause()
+            isPlaying = false
+        }
+        // videoInfo is several synchronous backend
+        // property queries (mpv get_property x6 on
+        // the main thread); stream params do not
+        // change mid-playback, so refresh at 0.25Hz
+        // once known instead of every 0.5s poll —
+        // periodic main-thread work read as
+        // 一卡一卡 on mpv/system (1.8.283).
+        pollCount += 1
+        let newInfo = (videoInfo == nil
+                       || pollCount % 8 == 0)
+            ? backend.videoInfo : videoInfo
         if newInfo != videoInfo { videoInfo = newInfo }
         if let width = newInfo?.width, width > 0,
            width != knownSourceWidth {
@@ -1436,6 +1454,30 @@ final class PlayerController: ObservableObject {
             + "backend="
             + String(describing: type(of: backend)),
             category: "player")
+        // 1.8.283: in-place VR seek deadlocks on
+        // device (av_seek_frame ret=0, no landing
+        // packet/frame, watchdog fallback, app
+        // restarted — 1.8.281/282 iPad logs, both
+        // 8K and 2026x1080). The startAt load path
+        // lands reliably in the same logs, so a
+        // drag/fast-forward on the VR pipeline
+        // rebuilds it at the target instead of
+        // seeking in place. activate() tears the
+        // old pipeline down and loads startAt.
+        if backend is VRBackend {
+            let target = max(0, seconds)
+            AppLog.log(
+                "VR seek rebuild pipeline startAt="
+                + "\(Int(target))s",
+                category: "player")
+            noteSeek(to: target)
+            // Pipeline load autoplays; a paused drag
+            // must land paused (poll restores pause
+            // once the landing frame is out).
+            seekRebuildRestorePause = !isPlaying
+            activate(kernel, startAt: target)
+            return
+        }
         backend?.seek(to: max(0, seconds))
         noteSeek(to: seconds)
     }

@@ -158,7 +158,10 @@ struct LocalFilesView<Route: Hashable>: View {
                 menuTarget = nil
             }
             if let menuTarget {
-                ShareLink(item: menuTarget) {
+                Button {
+                    FileSharePresenter.present(
+                        url: menuTarget)
+                } label: {
                     Label("分享", systemImage: "square.and.arrow.up")
                 }
                 .accessibilityIdentifier("local-share-menu")
@@ -305,7 +308,9 @@ struct LocalFilesView<Route: Hashable>: View {
                         "local-trim-\(url.lastPathComponent)")
                 }
                 if !selecting {
-                    ShareLink(item: url) {
+                    Button {
+                        FileSharePresenter.present(url: url)
+                    } label: {
                         Image(systemName: "square.and.arrow.up")
                             .foregroundStyle(PBTheme.accent)
                             .frame(width: 36, height: 36)

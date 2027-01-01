@@ -696,7 +696,9 @@ struct MountedFolderDetailView: View {
                 .accessibilityIdentifier(
                     "mount-video-\(url.lastPathComponent)")
 
-                ShareLink(item: url) {
+                Button {
+                    FileSharePresenter.present(url: url)
+                } label: {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
@@ -793,7 +795,9 @@ struct MountedFolderDetailView: View {
             .accessibilityIdentifier(
                 "mount-video-\(url.lastPathComponent)")
 
-            ShareLink(item: url) {
+            Button {
+                FileSharePresenter.present(url: url)
+            } label: {
                 Image(systemName: "square.and.arrow.up")
                     .foregroundStyle(PBTheme.accent)
                     .frame(width: 36, height: 36)

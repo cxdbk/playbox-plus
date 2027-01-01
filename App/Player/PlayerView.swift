@@ -2047,7 +2047,10 @@ struct PlayerView: View {
                         takeScreenshot()
                     }
                     if let url, url.isFileURL {
-                        ShareLink(item: url) {
+                        Button {
+                            FileSharePresenter.present(
+                                url: url)
+                        } label: {
                             panelRow("分享文件",
                                      icon: "square.and.arrow.up",
                                      identifier: "player-share-file",

@@ -566,7 +566,10 @@ struct LogExportView: View {
         List {
             Section {
                 if let exportURL {
-                    ShareLink(item: exportURL) {
+                    Button {
+                        FileSharePresenter.present(
+                            url: exportURL)
+                    } label: {
                         Label("导出 / 分享日志",
                               systemImage: "square.and.arrow.up")
                     }

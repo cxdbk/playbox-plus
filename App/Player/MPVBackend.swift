@@ -313,8 +313,27 @@ final class MPVBackend: PlayerBackend, PanoramaFrameProviding {
     /// Presented-frame count (see hasVideoOutput).
     var presentedFrames: Int { presentFrameCount }
 
+    private var cachedVideoInfo: VideoStreamInfo?
+    private var cachedVideoInfoAt = Date.distantPast
+
     /// Top-left video parameters for the mpv kernel.
+    /// Cached 5s: six synchronous mpv_get_property
+    /// calls on the main thread per poll was
+    /// periodic main-thread work (一卡一卡).
     var videoInfo: VideoStreamInfo? {
+        if let cachedVideoInfo,
+           Date().timeIntervalSince(cachedVideoInfoAt) < 5 {
+            return cachedVideoInfo
+        }
+        let info = queryVideoInfo()
+        if info != nil {
+            cachedVideoInfo = info
+            cachedVideoInfoAt = Date()
+        }
+        return info
+    }
+
+    private func queryVideoInfo() -> VideoStreamInfo? {
         let width = Int(getDouble("dwidth"))
         let height = Int(getDouble("dheight"))
         guard width > 0, height > 0 else { return nil }

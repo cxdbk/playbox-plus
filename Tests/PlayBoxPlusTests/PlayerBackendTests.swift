@@ -171,3 +171,24 @@ final class MPVNormalPlaybackTests: XCTestCase {
             3)
     }
 }
+
+/// 1.8.279 seek-freeze regression: precache
+/// file names must be stable across launches
+/// (String.hashValue is per-process random;
+/// cache never hit and files piled up).
+final class DiskPrecacheKeyTests: XCTestCase {
+    func testStableKeyDeterministic() {
+        let a = DiskPrecache.stableKey(
+            "https://example.com/v.mp4")
+        let b = DiskPrecache.stableKey(
+            "https://example.com/v.mp4")
+        XCTAssertEqual(a, b)
+        XCTAssertFalse(a.isEmpty)
+    }
+
+    func testStableKeyDiffersPerURL() {
+        XCTAssertNotEqual(
+            DiskPrecache.stableKey("https://a/v.mp4"),
+            DiskPrecache.stableKey("https://b/v.mp4"))
+    }
+}

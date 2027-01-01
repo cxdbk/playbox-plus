@@ -1178,6 +1178,14 @@ final class PlayerController: ObservableObject {
                 ? newTime >= target - 2.5
                 : newTime <= target + 2.5
             if landed || Date() >= pendingSeekDeadline {
+                AppLog.log(
+                    landed
+                    ? "seek landed at=\(Int(newTime))s "
+                        + "target=\(Int(target))s"
+                    : "seek timeout target=\(Int(target))s "
+                        + "clock=\(Int(newTime))s",
+                    category: "player",
+                    level: landed ? .info : .warning)
                 pendingSeekTarget = nil
                 if abs(newTime - currentTime) >= 0.25 {
                     currentTime = newTime
@@ -1406,6 +1414,12 @@ final class PlayerController: ObservableObject {
     }
 
     func seek(to seconds: Double) {
+        AppLog.log(
+            "seek request to=\(Int(seconds))s "
+            + "from=\(Int(currentTime))s "
+            + "backend="
+            + String(describing: type(of: backend)),
+            category: "player")
         backend?.seek(to: max(0, seconds))
         noteSeek(to: seconds)
     }

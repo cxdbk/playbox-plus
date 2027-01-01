@@ -86,6 +86,7 @@ struct PlayerView: View {
     @State private var scrubPreview: Double?
     @State private var scrubPreviewImage: UIImage?
     @State private var scrubPreviewBucket = -1
+    @State private var scrubPreviewWork: DispatchWorkItem?
     @State private var hudText: String?
     @State private var hudGeneration = 0
     @State private var hideGeneration = 0
@@ -420,7 +421,11 @@ struct PlayerView: View {
                         .foregroundStyle(.white)
                 }
                 .padding(8)
-                .background(.ultraThinMaterial,
+                // Plain fill, not material: a blur
+                // pass over playing video every
+                // drag tick is main/GPU work the
+                // scrub does not need.
+                .background(Color.black.opacity(0.55),
                             in: RoundedRectangle(
                                 cornerRadius: 12))
                 .allowsHitTesting(false)
@@ -663,6 +668,7 @@ struct PlayerView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            cancelScrubPreview()
             resolveTask?.cancel()
             resolveTask = nil
             subtitleTask?.cancel()
@@ -1047,6 +1053,7 @@ struct PlayerView: View {
                     return
                 }
                 if ended {
+                    cancelScrubPreview()
                     if let preview = scrubPreview {
                         controller.seek(to: preview)
                     }
@@ -1182,16 +1189,44 @@ struct PlayerView: View {
         VolumeSliderHost.setVolume(level)
     }
 
+    /// Debounced preview: only extract when the
+    /// drag pauses on a bucket for 250ms. The
+    /// 1.8.277 version fired a generator per
+    /// bucket crossed, piling decoders onto the
+    /// playing video until the app froze. VR
+    /// keeps the time-only preview (8K frame
+    /// extraction fights the panorama pipeline).
     private func updateScrubPreviewImage() {
-        guard let preview = scrubPreview, let url
+        guard let preview = scrubPreview, let url,
+              !vrEnabled
         else { return }
         let bucket = Int(preview / 5)
         guard bucket != scrubPreviewBucket else { return }
         scrubPreviewBucket = bucket
-        DiskPrecache.previewImage(
-            url: url, at: preview) { img in
-            if let img { scrubPreviewImage = img }
+        scrubPreviewWork?.cancel()
+        let work = DispatchWorkItem {
+            guard scrubPreview != nil else { return }
+            DiskPrecache.previewImage(
+                url: url, at: preview) { img in
+                if let img, scrubPreview != nil {
+                    scrubPreviewImage = img
+                }
+            }
         }
+        scrubPreviewWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.25, execute: work)
+    }
+
+    /// Scrub ended: kill pending/in-flight
+    /// preview work before the seek so nothing
+    /// competes with seek landing.
+    private func cancelScrubPreview() {
+        scrubPreviewWork?.cancel()
+        scrubPreviewWork = nil
+        scrubPreviewBucket = -1
+        scrubPreviewImage = nil
+        DiskPrecache.cancelPreview()
     }
 
     private func seekFlashHUD(by delta: Double) {
@@ -1424,6 +1459,7 @@ struct PlayerView: View {
                         updateScrubPreviewImage()
                     }
                     .onEnded { _ in
+                        cancelScrubPreview()
                         if let preview = scrubPreview {
                             controller.seek(to: preview)
                         }

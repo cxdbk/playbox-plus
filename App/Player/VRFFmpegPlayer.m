@@ -942,7 +942,7 @@ static const NSUInteger kPBVRQueueCap = 2;
     if (holding) {
         // Release only with a real cushion; at 2x the
         // same content seconds are half the wall time.
-        double release = 0.75 * MIN(2.0, MAX(1.0, rate));
+        double release = 0.35 * MIN(2.0, MAX(1.0, rate));
         if (audioAhead >= release) return NO;
         // Silent-stretch escape, sustained only:
         // demux raced >2s past the clock and the
@@ -973,7 +973,7 @@ static const NSUInteger kPBVRQueueCap = 2;
     if (hasVideoOutput || escaped || eof) return NO;
     // Cushion not ready: prebuffer owns the hold
     // and this reason's timeout has not started.
-    double release = 0.75 * MIN(2.0, MAX(1.0, rate));
+    double release = 0.35 * MIN(2.0, MAX(1.0, rate));
     if (audioAhead < release) return NO;
     // Timeout escape: first frame gets 4s of
     // frozen clock after the cushion is ready;
@@ -2162,7 +2162,8 @@ static int PBVRInterrupt(void *opaque) {
         // 2MiB / 3s still finds tracks in MP4/MKV/
         // TS/HLS headers; fps comes from
         // avg/r_frame_rate + codecpar fallbacks.
-        av_dict_set(&opts, "probesize", "2097152", 0);
+        av_dict_set(&opts, "probesize",
+                    startAt > 1 ? "524288" : "2097152", 0);
         // Mounted local file (FileProvider IPC):
         // 1MiB reads instead of small round-trips,
         // seek lands faster.
@@ -2173,7 +2174,7 @@ static int PBVRInterrupt(void *opaque) {
             av_dict_set(&opts, "buffer_size",
                         "262144", 0);
         av_dict_set(&opts, "analyzeduration",
-                    "3000000", 0);
+                    startAt > 1 ? "1000000" : "3000000", 0);
         // Ladder budget inside the 22s first-frame
         // deadline: 10s full headers (KS default),
         // then 6s + 6s fallbacks. The old 3x15s

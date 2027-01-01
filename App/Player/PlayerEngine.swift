@@ -726,6 +726,7 @@ final class PlayerController: ObservableObject {
 
     func start(url: URL, headers: [String: String], title: String,
                preference: PlayerKernel) {
+        if self.url != url { duration = 0 }
         self.url = url
         self.headers = headers
         self.title = title
@@ -1176,7 +1177,7 @@ final class PlayerController: ObservableObject {
                     + "\(VRBackend.footprintMB())MB",
                     category: "player")
                 DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
+                    deadline: .now() + 0.15) {
                     [weak self] in
                     guard let self,
                           self.backend === created
@@ -1234,7 +1235,12 @@ final class PlayerController: ObservableObject {
             currentTime = newTime
         }
         let newDuration = backend.duration
-        if abs(newDuration - duration) >= 0.25 { duration = newDuration }
+        // Rebuild/kernel-switch backends report 0 until
+        // probed; never overwrite a known total with 0
+        // (drag made total time flash 00:00, 1.8.291).
+        if newDuration > 0, abs(newDuration - duration) >= 0.25 {
+            duration = newDuration
+        }
         if backend.isPlaying != isPlaying { isPlaying = backend.isPlaying }
         if backend.isBuffering != isBuffering {
             isBuffering = backend.isBuffering

@@ -1031,15 +1031,15 @@ final class VRFFmpegPolicyTests: XCTestCase {
     // FLTP is pinned in validate_parsers.py.
     func testAudioRebufferGateHysteresis() {
         typealias P = PBVRFFmpegPlayer
-        // Prebuffer: hold until 0.75s scheduled.
+        // Prebuffer: hold until 0.35s scheduled (fast seek landing).
         XCTAssertTrue(P.shouldHoldPrebuffer(
             withAhead: 0, holding: true, eof: false,
             demuxAhead: 0, heldSeconds: 0, rate: 1))
         XCTAssertTrue(P.shouldHoldPrebuffer(
-            withAhead: 0.74, holding: true, eof: false,
+            withAhead: 0.34, holding: true, eof: false,
             demuxAhead: 0.8, heldSeconds: 0, rate: 1))
         XCTAssertFalse(P.shouldHoldPrebuffer(
-            withAhead: 0.75, holding: true, eof: false,
+            withAhead: 0.35, holding: true, eof: false,
             demuxAhead: 0.8, heldSeconds: 0, rate: 1))
         // Playing with cushion: no hold; re-hold only
         // as the queue is about to run dry.
@@ -1065,7 +1065,7 @@ final class VRFFmpegPolicyTests: XCTestCase {
             withAhead: 0, holding: true, eof: false,
             demuxAhead: 2.5, heldSeconds: 0, rate: 1))
         XCTAssertTrue(P.shouldHoldPrebuffer(
-            withAhead: 0.5, holding: true, eof: false,
+            withAhead: 0.2, holding: true, eof: false,
             demuxAhead: 2.5, heldSeconds: 1.4, rate: 1))
         // Sustained hold whose demuxed window extends
         // >1.5s past the scheduled audio end: silent
@@ -1079,14 +1079,14 @@ final class VRFFmpegPolicyTests: XCTestCase {
         // Demuxed window still contains the audio
         // end (gap <=1.5s): keep holding for it.
         XCTAssertTrue(P.shouldHoldPrebuffer(
-            withAhead: 0.5, holding: true, eof: false,
+            withAhead: 0.2, holding: true, eof: false,
             demuxAhead: 2.0, heldSeconds: 5, rate: 1))
-        // 2x rate needs double content cushion.
+        // 2x rate needs double content cushion (0.7s).
         XCTAssertTrue(P.shouldHoldPrebuffer(
-            withAhead: 1.0, holding: true, eof: false,
+            withAhead: 0.6, holding: true, eof: false,
             demuxAhead: 1.2, heldSeconds: 0, rate: 2))
         XCTAssertFalse(P.shouldHoldPrebuffer(
-            withAhead: 1.5, holding: true, eof: false,
+            withAhead: 0.7, holding: true, eof: false,
             demuxAhead: 1.7, heldSeconds: 0, rate: 2))
     }
 
@@ -1100,12 +1100,12 @@ final class VRFFmpegPolicyTests: XCTestCase {
         // Cushion not ready: prebuffer owns the hold,
         // pre-output timer has not started.
         XCTAssertFalse(P.shouldHoldPreOutput(
-            withHasVideoOutput: false, audioAhead: 0.74,
+            withHasVideoOutput: false, audioAhead: 0.34,
             heldSeconds: 0, escaped: false, eof: false,
             rate: 1))
         // Cushion ready, no frame: hold.
         XCTAssertTrue(P.shouldHoldPreOutput(
-            withHasVideoOutput: false, audioAhead: 0.75,
+            withHasVideoOutput: false, audioAhead: 0.35,
             heldSeconds: 0, escaped: false, eof: false,
             rate: 1))
         XCTAssertTrue(P.shouldHoldPreOutput(

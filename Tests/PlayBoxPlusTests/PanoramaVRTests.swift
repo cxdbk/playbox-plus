@@ -1132,11 +1132,11 @@ final class VRFFmpegPolicyTests: XCTestCase {
             rate: 1))
         // 2x rate: cushion threshold doubles.
         XCTAssertFalse(P.shouldHoldPreOutput(
-            withHasVideoOutput: false, audioAhead: 1.0,
+            withHasVideoOutput: false, audioAhead: 0.6,
             heldSeconds: 0, escaped: false, eof: false,
             rate: 2))
         XCTAssertTrue(P.shouldHoldPreOutput(
-            withHasVideoOutput: false, audioAhead: 1.5,
+            withHasVideoOutput: false, audioAhead: 0.7,
             heldSeconds: 0, escaped: false, eof: false,
             rate: 2))
     }

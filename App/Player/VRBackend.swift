@@ -213,6 +213,25 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
         seekWatchdogSeq = player.currentFrameSequence
         seekWatchdogFired = false
         player.seek(to: seconds)
+        // Independent watchdog: panoramaPixelBuffer may
+        // stop being called when the UI freezes, so the
+        // 6s check there never fired (1.8.281: seek,
+        // no landed, app restarted 34s later). A
+        // background timer falls back at 4s regardless.
+        let seqAtSeek = seekWatchdogSeq
+        DispatchQueue.global(qos: .utility)
+            .asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self,
+                      self.player.currentFrameSequence
+                        == seqAtSeek,
+                      self.player.isPlaying
+                else { return }
+                AppLog.log(
+                    "VR seek watchdog(background): no new "
+                    + "frame 4s after drag, fallback",
+                    category: "player", level: .warning)
+                self.player.failSeekStall()
+            }
     }
     func setRate(_ rate: Float) { player.setRate(rate) }
     /// Presentation tier from PanoramaView (60 for

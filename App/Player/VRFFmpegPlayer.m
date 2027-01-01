@@ -2365,8 +2365,14 @@ static int PBVRInterrupt(void *opaque) {
     // 不动). Long seeks land on the keyframe
     // and show it immediately (mpv keyframes
     // tradeoff), clock rebases on landing.
+    // 1.8.282: wide sources never decode-and-discard.
+    // 8K59.94 discard after a 5s drag froze with no
+    // landing frame and ~988MB footprint until the
+    // app restarted (1.8.281 iPad log). Land on the
+    // keyframe, show it, rebase clock on landing.
     _seekDiscardUntilPTS =
-        (seconds > clockBeforeSeek + 1.0
+        (_videoWidth < 4096
+         && seconds > clockBeforeSeek + 1.0
          && seconds - clockBeforeSeek <= 30.0)
         ? seconds : -1;
     _seekDiscardArmedAt = _seekDiscardUntilPTS > 0
@@ -3597,6 +3603,20 @@ static int PBVRDepthForOSType(OSType type) {
     }
     if (_seekDiscardUntilPTS > 0)
         _seekDiscardUntilPTS = -1; // reached target
+    // Keyframe landing behind the seek target: rebase
+    // the clock to this frame instead of lag-dropping
+    // every frame while waiting to catch the target.
+    [_lock lock];
+    double seekTarget = _seekFrameTarget;
+    [_lock unlock];
+    if (seekTarget >= 0 && pts < seekTarget - 0.35) {
+        _clockBasePTS = pts;
+        _pausedClock = pts;
+        _wallStart = [NSDate timeIntervalSinceReferenceDate];
+        [self noteSeekEvent:[NSString stringWithFormat:
+            @"VR seek clock rebased pts=%.1f target=%.1f",
+            pts, seekTarget]];
+    }
     CVPixelBufferRef buffer = NULL;
     atomic_fetch_add(&_framesDecoded, 1);
     _lastDecodedAt = [NSDate timeIntervalSinceReferenceDate];

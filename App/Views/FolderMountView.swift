@@ -696,6 +696,24 @@ struct MountedFolderDetailView: View {
                 .accessibilityIdentifier(
                     "mount-video-\(url.lastPathComponent)")
 
+                ShareLink(item: url) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            Circle().fill(
+                                Color.black.opacity(0.45)))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.pbPlain)
+                .padding(6)
+                .frame(maxWidth: .infinity,
+                       alignment: .topLeading)
+                .accessibilityLabel("分享文件")
+                .accessibilityIdentifier(
+                    "mount-share-\(url.lastPathComponent)")
+
                 if VideoTrimLogic.isTrimmable(
                     fileExtension: url.pathExtension) {
                     Button {
@@ -775,6 +793,16 @@ struct MountedFolderDetailView: View {
             .accessibilityIdentifier(
                 "mount-video-\(url.lastPathComponent)")
 
+            ShareLink(item: url) {
+                Image(systemName: "square.and.arrow.up")
+                    .foregroundStyle(PBTheme.accent)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.pbPlain)
+            .accessibilityLabel("分享文件")
+            .accessibilityIdentifier(
+                "mount-share-\(url.lastPathComponent)")
             if VideoTrimLogic.isTrimmable(
                 fileExtension: url.pathExtension) {
                 Button {

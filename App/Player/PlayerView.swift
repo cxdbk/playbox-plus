@@ -2046,6 +2046,15 @@ struct PlayerView: View {
                               identifier: "player-screenshot") {
                         takeScreenshot()
                     }
+                    if let url, url.isFileURL {
+                        ShareLink(item: url) {
+                            panelRow("分享文件",
+                                     icon: "square.and.arrow.up",
+                                     identifier: "player-share-file",
+                                     highlighted: false)
+                        }
+                        .buttonStyle(.pbPlain)
+                    }
                     if controller.kernel == .system {
                         panelItem("画中画", icon: "pip.enter",
                                   identifier: "player-pip") {
@@ -2125,6 +2134,7 @@ struct PlayerView: View {
         case .more:
             // screenshot + VR toggle + subtitles + danmaku
             var count = 7
+            if let url, url.isFileURL { count += 1 }
             if vrEnabled { count += 3 } // layout+quality+reset
             if controller.kernel == .system { count += 1 }
             let audio = cachedAudioTracks.count

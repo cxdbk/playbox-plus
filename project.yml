@@ -38,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.ZaRcBZ.gnOp
         PRODUCT_NAME: PlayBoxPlus
         PRODUCT_MODULE_NAME: PlayBoxPlus
-        MARKETING_VERSION: "1.8.286"
-        CURRENT_PROJECT_VERSION: "300"
+        MARKETING_VERSION: "1.8.287"
+        CURRENT_PROJECT_VERSION: "301"
         SWIFT_VERSION: "5.9"
         ENABLE_TESTABILITY: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -92,7 +92,7 @@ targets:
         # The ff_*_protocol anchors force-pull the
         # protocol registration objects themselves.
         OTHER_LDFLAGS: >-
-          $(inherited) -lc++
+          $(inherited) -lc++ -Wl,-all_load
           -Wl,-u,_ff_https_protocol
           -Wl,-u,_ff_tls_protocol
           -Wl,-u,_ff_http_protocol

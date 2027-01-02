@@ -1507,6 +1507,17 @@ struct PlayerView: View {
                 openPanel = nil
                 presentSheet(.danmaku)
             },
+            // 画面适应 outside 更多 (user 2027-01-03):
+            // one tap cycles 适应/填充裁剪 right here.
+            PlayerControl(
+                id: "player-aspect",
+                label: "画面适应：\(controller.aspect.label)",
+                systemImage: "aspectratio") {
+                controller.setAspect(
+                    controller.aspect.next)
+                flashHUD(
+                    "画面比例：\(controller.aspect.label)")
+            },
             PlayerControl(id: "player-more-menu",
                           label: "更多",
                           systemImage: "ellipsis.circle") {

@@ -843,6 +843,7 @@ final class SmokeUITests: XCTestCase {
             "player-pip", "player-screenshot",
             "player-sleep-timer", "player-audio-tracks",
             "player-subtitles", "player-danmaku",
+            "player-aspect",
             "player-more-menu", "player-lock",
             "player-prev-episode", "player-seek-back",
             "player-play-pause", "player-seek-forward",
@@ -862,6 +863,7 @@ final class SmokeUITests: XCTestCase {
         let rowIDs = ["player-audio-tracks",
                       "player-subtitles",
                       "player-danmaku",
+                      "player-aspect",
                       "player-more-menu"]
         let rowFrames = rowIDs.map {
             element(app, $0).frame
@@ -874,7 +876,7 @@ final class SmokeUITests: XCTestCase {
                 + "\(rowIDs[i]): \(rowFrames)")
             XCTAssertGreaterThan(
                 rowFrames[i].midX, rowFrames[i - 1].midX,
-                "bottom-right order 音轨<字幕<弹幕<更多")
+                "bottom-right order 音轨<字幕<弹幕<画面适应<更多")
         }
         // Labels name the action, not a neighbour's.
         XCTAssertEqual(element(app, "player-audio-tracks")
@@ -883,8 +885,21 @@ final class SmokeUITests: XCTestCase {
             .label, "字幕")
         XCTAssertEqual(element(app, "player-danmaku")
             .label, "弹幕")
+        XCTAssertTrue(element(app, "player-aspect")
+            .label.hasPrefix("画面适应"))
         XCTAssertEqual(element(app, "player-more-menu")
             .label, "更多")
+        // 画面适应 cycles in place, no 更多 panel.
+        let aspectBefore = element(app, "player-aspect")
+            .label
+        element(app, "player-aspect").tap()
+        XCTAssertNotEqual(
+            element(app, "player-aspect").label,
+            aspectBefore,
+            "aspect button must cycle 适应/填充裁剪")
+        XCTAssertFalse(
+            element(app, "player-panel-more").exists,
+            "aspect button must not open 更多设置")
         // Single video: prev/next really disabled.
         XCTAssertFalse(element(app, "player-prev-episode")
             .isEnabled)

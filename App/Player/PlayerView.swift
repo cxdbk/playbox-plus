@@ -3712,7 +3712,17 @@ private struct PanoramaView: UIViewRepresentable {
                 appliedTier = tier
                 appliedTierBackendID = backendID
                 appliedQuality = quality
-                view.preferredFramesPerSecond = tier
+                // Pose reprojection: render redraws
+                // the latest decoded frame with the
+                // newest viewpoint at display rate
+                // (60/120), independent of decode
+                // rate; decode thinning below still
+                // follows the tier.
+                let maxFPS = view.window?.screen
+                    .maximumFramesPerSecond ?? 60
+                view.preferredFramesPerSecond =
+                    tier >= 60 ? min(120, max(60, maxFPS))
+                               : tier
                 // Link decode to the presentation tier:
                 // the FF VR pipeline thins post-decode
                 // to match (59fps source, 30/20 tier)

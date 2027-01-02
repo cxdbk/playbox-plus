@@ -384,13 +384,13 @@ final class PanoramaVRTests: XCTestCase {
         // -> 20 stacked on drawable/width sheds.
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
-                                thermalState: .serious), 30)
+                                thermalState: .serious), 60)
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
-                                thermalState: .critical), 20)
+                                thermalState: .critical), 30)
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 29.97,
-                                thermalState: .critical), 20)
+                                thermalState: .critical), 30)
         // Misread/30fps source rate pins 30 — the
         // tier log prints sourceFPS to expose this.
         XCTAssertEqual(
@@ -412,7 +412,7 @@ final class PanoramaVRTests: XCTestCase {
             panoramaPresentTier(sourceFPS: 59.94,
                                 thermalState: .nominal,
                                 quality: .balanced,
-                                sourceWidth: 8192), 30)
+                                sourceWidth: 8192), 60)
         XCTAssertEqual(
             panoramaPresentTier(sourceFPS: 59.94,
                                 thermalState: .nominal,
@@ -1506,13 +1506,17 @@ final class VRFFmpegPolicyTests: XCTestCase {
     }
 
     func testSkipNonRefHysteresis() {
-        // Tier30 on 59.94 always skips.
-        XCTAssertTrue(PBVRFFmpegPlayer.shouldSkipNonRef(
+        // Tier below source alone never skips:
+        // full-rate decode is tried first.
+        XCTAssertFalse(PBVRFFmpegPlayer.shouldSkipNonRef(
             withLag: -1, presentFPS: 30,
             sourceFPS: 59.94, currentlySkipping: false))
-        // Tier60 lagging: engage >0.12.
-        XCTAssertTrue(PBVRFFmpegPlayer.shouldSkipNonRef(
+        // Measured lag engages >0.25.
+        XCTAssertFalse(PBVRFFmpegPlayer.shouldSkipNonRef(
             withLag: 0.2, presentFPS: 60,
+            sourceFPS: 59.94, currentlySkipping: false))
+        XCTAssertTrue(PBVRFFmpegPlayer.shouldSkipNonRef(
+            withLag: 0.4, presentFPS: 60,
             sourceFPS: 59.94, currentlySkipping: false))
         XCTAssertFalse(PBVRFFmpegPlayer.shouldSkipNonRef(
             withLag: 0.05, presentFPS: 60,
@@ -1553,20 +1557,20 @@ final class VRFFmpegPolicyTests: XCTestCase {
         XCTAssertFalse(monitor.record(
             decodedFPS: 20, sourceFPS: 59.94,
             tier: 30, syncLag: 1.2))
-        // Collapse: below 60% of tier with lag
-        // past the resync bound, twice in a row.
+        // Below-tier alone never downgrades
+        // (width cap cannot cut decode cost).
         XCTAssertFalse(monitor.record(
             decodedFPS: 14, sourceFPS: 59.94,
             tier: 30, syncLag: 2.4))
-        XCTAssertTrue(monitor.record(
+        XCTAssertFalse(monitor.record(
             decodedFPS: 16, sourceFPS: 59.94,
             tier: 30, syncLag: 1.9))
-        // Recovery resets strikes.
+        // Collapse below 35% twice downgrades.
         XCTAssertFalse(monitor.record(
-            decodedFPS: 14, sourceFPS: 59.94,
+            decodedFPS: 8, sourceFPS: 59.94,
             tier: 30, syncLag: 2.0))
-        XCTAssertFalse(monitor.record(
-            decodedFPS: 29, sourceFPS: 59.94,
+        XCTAssertTrue(monitor.record(
+            decodedFPS: 9, sourceFPS: 59.94,
             tier: 30, syncLag: 0.2))
         XCTAssertFalse(monitor.record(
             decodedFPS: 14, sourceFPS: 59.94,
@@ -1917,7 +1921,7 @@ final class VRFFmpegPolicyTests: XCTestCase {
             withLag: -0.5))
         XCTAssertEqual(
             P.decodeAheadTolerance(withAheadMode: false),
-            0.25, accuracy: 1e-9)
+            0.40, accuracy: 1e-9)
         XCTAssertEqual(
             P.decodeAheadTolerance(withAheadMode: true),
             3.0, accuracy: 1e-9)

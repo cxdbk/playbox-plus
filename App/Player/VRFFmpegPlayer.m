@@ -742,9 +742,11 @@ static const NSUInteger kPBVRQueueCap = 2;
     // so PTS advanced at 0.4x realtime behind the
     // audio clock (1.8.236: decoded 22-25/s,
     // present 23-28, dropped少, audio ahead).
-    BOOL tierBelowSource = sourceFPS > 0 &&
-        presentFPS > 0 && presentFPS < sourceFPS * 0.75;
-    if (tierBelowSource) return YES;
+    // 1.8.295: tier below source no longer
+    // forces skip. Full-rate decode is tried
+    // first on every tier; only measured lag
+    // engages non-reference dropping.
+    (void)presentFPS; (void)sourceFPS;
     if (skipping) {
         // Hysteresis (1.8.240): release only when
         // frames arrive 0.3s AHEAD of the clock.
@@ -756,7 +758,7 @@ static const NSUInteger kPBVRQueueCap = 2;
         // window, present 2fps).
         return lag > -0.3;
     }
-    return lag > 0.12;
+    return lag > 0.25;
 }
 
 + (BOOL)shouldResyncWithFrontierLag:(double)lag
@@ -830,7 +832,7 @@ static const NSUInteger kPBVRQueueCap = 2;
 }
 
 + (double)decodeAheadToleranceWithAheadMode:(BOOL)aheadMode {
-    return aheadMode ? 3.0 : 0.25;
+    return aheadMode ? 3.0 : 0.40;
 }
 
 - (double)clockCorrection {
@@ -1954,14 +1956,14 @@ static int PBVRInterrupt(void *opaque) {
         // chain is never touched; hysteresis
         // (lag < -0.3) releases it if the source
         // proves sustainable (e.g. 原画 tier60).
-        if (stream->codecpar->width >= 6144) {
-            ctx->skip_frame = AVDISCARD_NONREF;
-            _catchupSkip = YES;
-            _catchupSkipSince =
-                [NSDate timeIntervalSinceReferenceDate];
-        } else {
-            ctx->skip_frame = AVDISCARD_NONE;
-        }
+        // 1.8.295: decode every picture from the
+        // first frame, 8K included. skip_nonref
+        // engages only on measured lag
+        // (handleVideoFrame), so a device that
+        // can sustain full rate is never capped
+        // at reference pictures (~30/s) up front.
+        ctx->skip_frame = AVDISCARD_NONE;
+        _catchupSkip = NO;
         // Low-delay: VT returns frames sooner instead
         // of holding a deep DPB reorder queue that
         // starves the 1-deep presentation queue.
@@ -2345,12 +2347,8 @@ static int PBVRInterrupt(void *opaque) {
     // view reports quality (均衡 default; 原画
     // raises it to 60 when the view binds). Tier60
     // here decoded ~28/s and lag/resync cycled.
-    if (_videoWidth >= 6144 && _frameRate > 40
-        && atomic_load(&_presentFPS) == 60) {
-        atomic_store(&_presentFPS, 30);
-        NSLog(@"[PBVR] 8K source default tier30 "
-              @"skipNonRef=%d", _catchupSkip);
-    }
+    // 1.8.295: 8K >40fps keeps the 60 tier the
+    // view set; no width-based default shed.
     // Budget estimate + tier choice BEFORE decoding.
     [self computeBudgetForWidth:_videoWidth
                          height:_videoHeight];
@@ -3181,7 +3179,7 @@ static int PBVRInterrupt(void *opaque) {
                  [PBVRFFmpegPlayer
                      decodeAheadToleranceWithAheadMode:
                          aheadMode])) {
-            [NSThread sleepForTimeInterval:0.004];
+            [NSThread sleepForTimeInterval:0.001];
             continue;
         }
         if (!playing && _hasVideoOutput &&

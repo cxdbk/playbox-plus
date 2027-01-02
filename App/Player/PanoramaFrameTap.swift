@@ -360,15 +360,23 @@ func panoramaPresentTier(
     thermalState: ProcessInfo.ThermalState,
     quality: VRQuality = .balanced,
     sourceWidth: Int = 0) -> Int {
-    var cap = quality.presentCap
-    if quality == .balanced, sourceWidth >= 6144,
-       sourceFPS > 40 {
-        cap = min(cap, 30)
-    }
-    let base = min(cap, sourceFPS > 40 ? 60 : 30)
+    // 1.8.295: no artificial 30 cap for 8K in
+    // 均衡 and no serious-thermal shed. The old
+    // caps pinned render+decode at 30 before the
+    // hardware was ever asked for full rate
+    // (VR Player on the same iPad runs visibly
+    // faster); lag-based skip_nonref below is
+    // the only fallback, engaged by measured
+    // lag, not by width. Render redraws the
+    // latest frame at display rate (pose
+    // reprojection), so turning stays smooth
+    // even when decode lands below source rate.
+    // Only critical thermal sheds, to 30.
+    _ = sourceWidth
+    let base = min(quality.presentCap,
+                   sourceFPS > 40 ? 60 : 30)
     switch thermalState {
-    case .critical: return min(base, 20)
-    case .serious: return min(base, 30)
+    case .critical: return min(base, 30)
     default: return base
     }
 }

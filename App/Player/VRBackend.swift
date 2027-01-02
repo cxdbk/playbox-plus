@@ -60,9 +60,12 @@ struct VRDecodeWindowMonitor {
         // small precisely because the audio clock
         // froze with it (t=0 shape) — requiring
         // lag > 1.6 there never downgrades.
-        if decodedFPS < expected * 0.35
-            || (decodedFPS < expected * 0.60
-                && syncLag > 1.6) {
+        // 1.8.295: width cap never cuts VT decode
+        // cost, it only breaks zero-copy, so a
+        // merely-below-tier rate (28/s at tier60)
+        // must not downgrade. Collapse only.
+        _ = syncLag
+        if decodedFPS < expected * 0.35 {
             strikes += 1
         } else {
             strikes = 0

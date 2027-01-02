@@ -17,8 +17,19 @@ import UIKit
 /// below 35% regardless of lag (decoded collapse;
 /// lag reads small when the clock froze with the
 /// picture) — auto-downgrade one width tier (cap
-/// 4096, then 3072). A first window already past
-/// 850MB footprint caps 4096 immediately.
+/// 4096, then 3072). Footprint alone never
+/// downgrades: 1.8.293 device log shows every
+/// pipeline rebuild's first window at 878-950MB
+/// (normal 8K P010 residency, ~3.1GB available)
+/// with healthy decoded 23-27/s and syncLag ~0,
+/// and the old first-window >850MB rule capped
+/// 4096 every time — post-decode transfer then
+/// RAISED footprint to ~1000MB, syncLag to
+/// 0.32-0.41s, clockCorr to ~0.97 and dropped
+/// up: the downgrade was the judder. Width cap
+/// does not reduce VT decode cost at all; it
+/// only breaks zero-copy. Memory pressure has
+/// its own warning path.
 /// Decoded ~28/s at tier30 on a 59.94 source with
 /// 0.5-0.8s lag is stable降帧 success (skip_nonref
 /// + clock correction), not a downgrade trigger:
@@ -41,17 +52,8 @@ struct VRDecodeWindowMonitor {
             sourceFPS > 0 ? sourceFPS : Double(tier),
             tier > 0 ? Double(tier) : sourceFPS)
         guard expected > 0 else { return false }
-        let firstWindow = windowsSeen == 0
         windowsSeen += 1
-        // First window already past 850MB: the
-        // pipeline started beside a resident 8K
-        // decoder (1008MB frozen-clock jetsam).
-        // Cap 4096 immediately instead of waiting
-        // two collapse windows at peak footprint;
-        // applyAutoDowngrade's first step is 4096.
-        if firstWindow, footprintMB > 850 {
-            return true
-        }
+        _ = footprintMB // logged by caller; see above
         // Decoded collapse strikes regardless of
         // syncLag: below 35% of tier the picture
         // is effectively frozen, and lag can read
@@ -250,6 +252,22 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
     /// Sequence of the frame last vended (recycled
     /// buffer objects are indistinguishable by identity).
     var frameSequence: Int64 { player.currentFrameSequence }
+    /// Diag logs from panoramaPixelBuffer run on
+    /// the MTKView draw (main) thread; AppLog
+    /// appends to file synchronously, so a 2s/5s
+    /// diag write is a fixed-interval hitch in
+    /// the present path. Serial utility queue
+    /// keeps diag order; first-frame/seek logs
+    /// stay synchronous anchors.
+    private static let diagLogQueue = DispatchQueue(
+        label: "playbox.vr.diaglog", qos: .utility)
+    private func logDiag(_ message: String,
+                         level: AppLogLevel = .info) {
+        Self.diagLogQueue.async {
+            AppLog.log(message, category: "player",
+                       level: level)
+        }
+    }
     func setPresentationFPS(_ fps: Int) {
         player.setPresentationFPS(Int32(fps))
     }
@@ -283,12 +301,12 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
         let resyncs = player.resyncCount
         if resyncs != seenResyncCount {
             seenResyncCount = resyncs
-            AppLog.log(
+            logDiag(
                 (player.lastResyncEvent
                     ?? "VR resync event")
                 + " resyncs=\(resyncs) "
                 + "footprint=\(Self.footprintMB())MB",
-                category: "player", level: .warning)
+                level: .warning)
         }
         // Clock-freeze circuit breaker events
         // (restart / wall-clock fallback) likewise
@@ -298,41 +316,39 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
         let freezes = player.clockFreezeCount
         if freezes != seenClockFreezeCount {
             seenClockFreezeCount = freezes
-            AppLog.log(
+            logDiag(
                 (player.lastClockFreezeEvent
                     ?? "VR clock freeze event")
                 + " freezes=\(freezes) "
                 + "footprint=\(Self.footprintMB())MB",
-                category: "player", level: .warning)
+                level: .warning)
         }
         let seekEvents = player.seekEventCount
         if seekEvents != seenSeekEventCount {
             seenSeekEventCount = seekEvents
-            AppLog.log(
+            logDiag(
                 (player.lastSeekEvent ?? "VR seek event")
-                + " footprint=\(Self.footprintMB())MB",
-                category: "player")
+                + " footprint=\(Self.footprintMB())MB")
         }
         if let at = seekWatchdogAt, !seekWatchdogFired {
             if player.currentFrameSequence
                 != seekWatchdogSeq {
                 seekWatchdogAt = nil
-                AppLog.log(
+                logDiag(
                     "VR seek landed, new frame seq="
                     + "\(player.currentFrameSequence) "
                     + "after "
                     + String(format: "%.2f",
                              Date().timeIntervalSince(at))
-                    + "s",
-                    category: "player")
+                    + "s")
             } else if player.isPlaying,
                       Date().timeIntervalSince(at) > 6 {
                 seekWatchdogFired = true
                 seekWatchdogAt = nil
-                AppLog.log(
+                logDiag(
                     "VR seek watchdog: no new frame "
                     + "6s after drag, fallback",
-                    category: "player", level: .warning)
+                    level: .warning)
                 player.failSeekStall()
             }
         }
@@ -397,7 +413,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 ? player.currentTime - framePTS : -1
             let decodedFPS = Double(decoded - lastDecoded)
                 / dt
-            AppLog.log(
+            logDiag(
                 "VR pipeline fps decoded="
                 + "\(Int(Double(decoded - lastDecoded) / dt)) "
                 + "dropped=\(player.framesDropped) "
@@ -415,8 +431,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 + "\(String(format: "%.2f", player.audioAheadSeconds))s "
                 + "audioUnderruns=\(player.audioUnderruns) "
                 + "pktQueue=\(player.videoPacketQueueBytes / 1024)KB "
-                + "footprint=\(Self.footprintMB())MB",
-                category: "player")
+                + "footprint=\(Self.footprintMB())MB")
             lastFrameLogAt = now
             lastDecoded = decoded
             let footprint = Self.footprintMB()
@@ -427,14 +442,14 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
                 syncLag: syncLag,
                 footprintMB: footprint) {
                 let cap = player.applyAutoDowngrade()
-                AppLog.log(
+                logDiag(
                     "VR auto downgrade: decoded="
                     + "\(Int(decodedFPS))/s "
                     + "syncLag="
                     + "\(String(format: "%.2f", syncLag))s "
                     + "cap=\(cap) "
                     + "footprint=\(footprint)MB",
-                    category: "player", level: .warning)
+                    level: .warning)
             }
         }
         // Quality-tier notice (budget estimate / thermal
@@ -443,8 +458,7 @@ final class VRBackend: PlayerBackend, PanoramaFrameProviding {
         if let notice = player.qualityNotice,
            notice != lastQualityNotice {
             lastQualityNotice = notice
-            AppLog.log("VR pipeline quality: \(notice)",
-                       category: "player")
+            logDiag("VR pipeline quality: \(notice)")
         }
         return frame
     }

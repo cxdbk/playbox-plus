@@ -471,6 +471,24 @@ func panoramaTapInterval(
                min(renderCost * 1.5, 0.1))
 }
 
+/// Minimum seconds between presents while the
+/// viewpoint is being dragged. The old fixed
+/// 0.05s swipe guard sat ABOVE the tier30 draw
+/// tick (33ms): presents landed on alternate
+/// ticks, so turning the head ran at an uneven
+/// ~15fps while the picture itself presented
+/// 23-26 — 转头抽, distinct from decode judder.
+/// Cap only above the tier rate (a 120Hz display
+/// link must not present faster than the tier):
+/// 0.9/tier is just under one tick at every
+/// tier, so no tick is ever skipped by this
+/// guard; drawable timeout remains the GPU
+/// backpressure. Pure, unit-tested.
+func panoramaDragPresentInterval(tier: Int)
+    -> TimeInterval {
+    tier > 0 ? 0.9 / Double(tier) : 0
+}
+
 /// Metal drawable size for the panorama layer: bounds ×
 /// native scale, capped by total pixels so the fragment
 /// shader (atan2/asin per pixel) never runs at full iPad

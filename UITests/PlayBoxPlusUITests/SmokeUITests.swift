@@ -412,7 +412,7 @@ final class SmokeUITests: XCTestCase {
         playPause.tap()
 
         element(app, "player-more-menu").tap()
-        element(app, "player-kernel-menu").tap()
+        element(app, "player-more-kernel").tap()
         XCTAssertTrue(element(app, "player-kernel-notes")
             .waitForExistence(timeout: 3),
             "kernel menu should explain each kernel's strength")
@@ -427,7 +427,7 @@ final class SmokeUITests: XCTestCase {
                       "UI responsive during kernel switch")
         XCTAssertTrue(
             hudExists(app, containing: "内核：VLC", timeout: 3)
-                || element(app, "player-kernel-menu").label.contains("VLC"),
+                || element(app, "player-more-kernel").label.contains("VLC"),
             "kernel switch should show feedback")
         // VLC first-open must produce picture, not audio-only
         // black screen (v1.8.28 device report; controls/HUD
@@ -447,7 +447,7 @@ final class SmokeUITests: XCTestCase {
         screenshot(app, "23b-player-vlc-picture")
         // Back to system kernel for the rest of the flow.
         element(app, "player-more-menu").tap()
-        element(app, "player-kernel-menu").tap()
+        element(app, "player-more-kernel").tap()
         if let system = hittableMenuItem(app, "player-kernel-system") {
             system.tap()
         } else {
@@ -473,20 +473,20 @@ final class SmokeUITests: XCTestCase {
         // simulator cannot prove device MoltenVK playback, so
         // assert the kernel took over and back stays reachable.
         element(app, "player-more-menu").tap()
-        element(app, "player-kernel-menu").tap()
+        element(app, "player-more-kernel").tap()
         let mpv = hittableMenuItem(app, "player-kernel-mpv")
         XCTAssertNotNil(mpv, "kernel menu mpv item should be hittable")
         mpv?.tap()
         Thread.sleep(forTimeInterval: 2)
         XCTAssertTrue(
-            element(app, "player-kernel-menu").label.contains("mpv")
+            element(app, "player-more-kernel").label.contains("mpv")
                 || hudExists(app, containing: "内核：mpv", timeout: 3),
             "mpv switch should show feedback")
         XCTAssertTrue(element(app, "player-back").exists,
                       "back reachable after mpv switch")
         screenshot(app, "23-player-mpv")
         element(app, "player-more-menu").tap()
-        element(app, "player-kernel-menu").tap()
+        element(app, "player-more-kernel").tap()
         if let systemAgain = hittableMenuItem(
             app, "player-kernel-system") {
             systemAgain.tap()
@@ -515,7 +515,7 @@ final class SmokeUITests: XCTestCase {
         _ = XCTWaiter().wait(for: [switchingGone], timeout: 15)
         screenshot(app, "07-rate-before")
         element(app, "player-more-menu").tap()
-        let rate = element(app, "player-rate-menu")
+        let rate = element(app, "player-more-rate")
         XCTAssertTrue(rate.waitForExistence(timeout: 15),
                       "rate menu should exist")
         rate.tap()
@@ -528,7 +528,7 @@ final class SmokeUITests: XCTestCase {
                       "rate change should show feedback")
 
         element(app, "player-more-menu").tap()
-        XCTAssertNotNil(hittableMenuItem(app, "player-screenshot"),
+        XCTAssertNotNil(hittableMenuItem(app, "player-more-screenshot"),
                         "more menu should list screenshot")
         // CI #120: closing the more panel with a centre tap
         // is not safe — the panel card is 240pt wide pinned
@@ -546,13 +546,13 @@ final class SmokeUITests: XCTestCase {
             CGVector(dx: 0.08, dy: 0.82)).tap()
         let panelGone = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "exists == false"),
-            object: element(app, "player-screenshot"))
+            object: element(app, "player-more-screenshot"))
         if XCTWaiter().wait(for: [panelGone],
                             timeout: 3) != .completed {
             element(app, "player-more-menu").tap()
             let panelGoneRetry = XCTNSPredicateExpectation(
                 predicate: NSPredicate(format: "exists == false"),
-                object: element(app, "player-screenshot"))
+                object: element(app, "player-more-screenshot"))
             XCTAssertEqual(
                 XCTWaiter().wait(for: [panelGoneRetry],
                                  timeout: 5),
@@ -717,7 +717,7 @@ final class SmokeUITests: XCTestCase {
         screenshot(app, "22-player-fullscreen-x4")
 
         element(app, "player-more-menu").tap()
-        let aspect = element(app, "player-aspect")
+        let aspect = element(app, "player-more-aspect")
         XCTAssertTrue(aspect.waitForExistence(timeout: 5),
                       "aspect button should exist")
         // Cycle both modes (适应/填充裁剪; 拉伸 removed
@@ -789,6 +789,176 @@ final class SmokeUITests: XCTestCase {
                               app.frame.height / 2,
                               "volume tip sits at the top")
         }
+    }
+
+    /// Button-to-panel mapping audit (1.8.293 device
+    /// report: 音轨 opened 更多设置, the neighbouring
+    /// button opened a font page, 弹幕 opened 字体).
+    /// Tap every SenPlayer bar button that opens a
+    /// panel/sheet and assert the *title* of what
+    /// opened, plus 44pt non-overlapping hit areas.
+    func testPlayerControlMapping() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitest-player"]
+        app.launch()
+        XCTAssertTrue(
+            element(app, "player-more-menu")
+                .waitForExistence(timeout: 15),
+            "player controls should appear")
+
+        func closePanel() {
+            // Dim layer, lower-left, clear of the
+            // right-anchored card and the lock button.
+            app.coordinate(withNormalizedOffset:
+                CGVector(dx: 0.06, dy: 0.45)).tap()
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        func assertPanel(_ button: String,
+                         panelID: String,
+                         title: String) {
+            let btn = element(app, button)
+            XCTAssertTrue(waitHittable(btn),
+                          "\(button) should be hittable")
+            btn.tap()
+            let card = element(app, panelID)
+            XCTAssertTrue(
+                card.waitForExistence(timeout: 5),
+                "\(button) should open \(panelID)")
+            XCTAssertEqual(
+                element(app, panelID + "-title").label,
+                title,
+                "\(button) panel title should be \(title)")
+            closePanel()
+            XCTAssertFalse(
+                card.exists,
+                "\(panelID) should close on dim tap")
+        }
+
+        // Hit areas: every bar button >= 44x44, and the
+        // bottom-right row (音轨/字幕/弹幕/更多) frames
+        // must not overlap each other.
+        let barButtons = [
+            "player-back", "player-airplay",
+            "player-fullscreen", "player-vr-toggle",
+            "player-pip", "player-screenshot",
+            "player-sleep-timer", "player-audio-tracks",
+            "player-subtitles", "player-danmaku",
+            "player-more-menu", "player-lock",
+            "player-prev-episode", "player-seek-back",
+            "player-play-pause", "player-seek-forward",
+            "player-next-episode", "player-episode-list",
+        ]
+        for id in barButtons {
+            let btn = element(app, id)
+            XCTAssertTrue(btn.waitForExistence(timeout: 5),
+                          "\(id) should exist")
+            XCTAssertGreaterThanOrEqual(
+                btn.frame.width, 44,
+                "\(id) hit width \(btn.frame)")
+            XCTAssertGreaterThanOrEqual(
+                btn.frame.height, 44,
+                "\(id) hit height \(btn.frame)")
+        }
+        let rowIDs = ["player-audio-tracks",
+                      "player-subtitles",
+                      "player-danmaku",
+                      "player-more-menu"]
+        let rowFrames = rowIDs.map {
+            element(app, $0).frame
+        }
+        for i in 1..<rowFrames.count {
+            XCTAssertLessThanOrEqual(
+                rowFrames[i - 1].maxX,
+                rowFrames[i].minX + 0.5,
+                "\(rowIDs[i - 1]) must not overlap "
+                + "\(rowIDs[i]): \(rowFrames)")
+            XCTAssertGreaterThan(
+                rowFrames[i].midX, rowFrames[i - 1].midX,
+                "bottom-right order 音轨<字幕<弹幕<更多")
+        }
+        // Labels name the action, not a neighbour's.
+        XCTAssertEqual(element(app, "player-audio-tracks")
+            .label, "音轨")
+        XCTAssertEqual(element(app, "player-subtitles")
+            .label, "字幕")
+        XCTAssertEqual(element(app, "player-danmaku")
+            .label, "弹幕")
+        XCTAssertEqual(element(app, "player-more-menu")
+            .label, "更多")
+        // Single video: prev/next really disabled.
+        XCTAssertFalse(element(app, "player-prev-episode")
+            .isEnabled)
+        XCTAssertFalse(element(app, "player-next-episode")
+            .isEnabled)
+
+        // 音轨 -> 音轨 panel only (not 更多设置).
+        assertPanel("player-audio-tracks",
+                    panelID: "player-panel-audio",
+                    title: "音轨")
+        XCTAssertFalse(
+            element(app, "player-panel-more").exists,
+            "audio button must not open 更多设置")
+
+        // 字幕 -> 字幕 sheet: embedded-track section /
+        // import on the first screen, no danmaku page.
+        element(app, "player-subtitles").tap()
+        XCTAssertTrue(
+            app.navigationBars["字幕"]
+                .waitForExistence(timeout: 5),
+            "subtitle button should open 字幕 sheet")
+        XCTAssertTrue(
+            element(app, "subtitle-embedded-empty")
+                .waitForExistence(timeout: 3)
+            || element(app, "subtitle-embedded-off")
+                .exists,
+            "subtitle sheet should list 内嵌字幕 first")
+        XCTAssertTrue(
+            element(app, "subtitle-import").exists,
+            "subtitle sheet should offer import")
+        XCTAssertFalse(
+            element(app, "danmaku-search-field").exists,
+            "subtitle sheet must not be the danmaku page")
+        element(app, "subtitle-done").tap()
+        Thread.sleep(forTimeInterval: 0.5)
+
+        // 弹幕 -> 弹幕 sheet: search field, no subtitle
+        // font page.
+        element(app, "player-danmaku").tap()
+        XCTAssertTrue(
+            app.navigationBars["弹幕"]
+                .waitForExistence(timeout: 5),
+            "danmaku button should open 弹幕 sheet")
+        XCTAssertTrue(
+            element(app, "danmaku-search-field")
+                .waitForExistence(timeout: 5),
+            "danmaku sheet should offer 搜索弹幕")
+        XCTAssertFalse(
+            element(app, "subtitle-import").exists,
+            "danmaku sheet must not be the subtitle page")
+        element(app, "danmaku-done").tap()
+        Thread.sleep(forTimeInterval: 0.5)
+
+        // 更多 / 定时 / 选集 panels by title.
+        assertPanel("player-more-menu",
+                    panelID: "player-panel-more",
+                    title: "更多设置")
+        assertPanel("player-sleep-timer",
+                    panelID: "player-panel-timer",
+                    title: "定时关闭")
+        assertPanel("player-episode-list",
+                    panelID: "player-panel-episodes",
+                    title: "选集")
+
+        // Seek buttons flash their step HUD.
+        element(app, "player-seek-forward").tap()
+        XCTAssertTrue(
+            hudExists(app, containing: "+", timeout: 3),
+            "seek-forward should flash +N 秒")
+        element(app, "player-seek-back").tap()
+        XCTAssertTrue(
+            hudExists(app, containing: "-", timeout: 3),
+            "seek-back should flash -N 秒")
+        screenshot(app, "39-player-control-mapping")
     }
 
     /// Magnet self-test (v1.4.1): paste a known magnet link on the
@@ -1512,7 +1682,7 @@ final class SmokeUITests: XCTestCase {
         let more = element(app, "player-more-menu")
         if waitHittable(more, timeout: 5) {
             more.tap()
-            if let subs = hittableMenuItem(app, "player-subtitles") {
+            if let subs = hittableMenuItem(app, "player-more-subtitles") {
                 subs.tap()
                 XCTAssertTrue(element(app, "subtitle-import")
                     .waitForExistence(timeout: 10),

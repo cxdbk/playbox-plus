@@ -1598,10 +1598,15 @@ final class VRFFmpegPolicyTests: XCTestCase {
     }
 
     /// Decoded collapse strikes without lag
-    /// (clock frozen with picture reads lag~0);
-    /// first window past 850MB caps at once,
-    /// later windows do not re-trigger on
-    /// footprint alone.
+    /// (clock frozen with picture reads lag~0).
+    /// Footprint alone NEVER downgrades: the
+    /// 1.8.293 log's every rebuild first window
+    /// sat at 878-950MB with decoded 23-27/s and
+    /// syncLag ~0, and the old >850MB rule capped
+    /// 4096 each time — footprint then rose to
+    /// ~1000MB, syncLag 0.32-0.41, present fell.
+    /// Post-decode width cap cannot cut VT cost;
+    /// it only breaks zero-copy.
     func testDecodeMonitorCollapseAndFootprint() {
         var collapse = VRDecodeWindowMonitor()
         XCTAssertFalse(collapse.record(
@@ -1610,20 +1615,77 @@ final class VRFFmpegPolicyTests: XCTestCase {
         XCTAssertTrue(collapse.record(
             decodedFPS: 5, sourceFPS: 59.94,
             tier: 30, syncLag: 0))
+        // Healthy first window, heavy footprint:
+        // the exact 1.8.293 rebuild shape.
         var heavy = VRDecodeWindowMonitor()
-        XCTAssertTrue(heavy.record(
-            decodedFPS: 28, sourceFPS: 59.94,
-            tier: 30, syncLag: 0.6,
-            footprintMB: 1008))
         XCTAssertFalse(heavy.record(
-            decodedFPS: 28, sourceFPS: 59.94,
-            tier: 30, syncLag: 0.6,
+            decodedFPS: 25, sourceFPS: 59.94,
+            tier: 30, syncLag: 0.01,
+            footprintMB: 891))
+        XCTAssertFalse(heavy.record(
+            decodedFPS: 23, sourceFPS: 59.94,
+            tier: 30, syncLag: 0.01,
             footprintMB: 1008))
-        var light = VRDecodeWindowMonitor()
-        XCTAssertFalse(light.record(
-            decodedFPS: 28, sourceFPS: 59.94,
-            tier: 30, syncLag: 0.6,
-            footprintMB: 850))
+        // Starved-network first window (decoded
+        // low, lag ~0, pktQueue tiny in log) is
+        // not a width problem either: one strike
+        // at most, no instant cap.
+        var starved = VRDecodeWindowMonitor()
+        XCTAssertFalse(starved.record(
+            decodedFPS: 9, sourceFPS: 59.94,
+            tier: 30, syncLag: 0.22,
+            footprintMB: 878))
+    }
+
+    /// Drag present cap must sit under one draw
+    /// tick at every tier (old fixed 0.05s skipped
+    /// alternate tier30 ticks: turning ~15fps).
+    func testDragPresentInterval() {
+        for tier in [20, 30, 60] {
+            let interval =
+                panoramaDragPresentInterval(tier: tier)
+            XCTAssertLessThan(interval, 1.0 / Double(tier))
+            XCTAssertGreaterThan(interval, 0)
+        }
+        XCTAssertEqual(
+            panoramaDragPresentInterval(tier: 0), 0)
+    }
+
+    /// Adaptive prebuffer cushion: 0.35 base for
+    /// fast seek landing, escalating per underrun
+    /// re-hold so https starvation cannot flap
+    /// hold/release every ~0.3s (underruns
+    /// 29->143 in the 1.8.293 log).
+    func testAdaptivePrebufferCushion() {
+        typealias P = PBVRFFmpegPlayer
+        XCTAssertEqual(
+            P.prebufferReleaseSeconds(
+                afterUnderruns: 0), 0.35, accuracy: 1e-9)
+        XCTAssertEqual(
+            P.prebufferReleaseSeconds(
+                afterUnderruns: 1), 0.7, accuracy: 1e-9)
+        XCTAssertEqual(
+            P.prebufferReleaseSeconds(
+                afterUnderruns: 2), 1.05, accuracy: 1e-9)
+        XCTAssertEqual(
+            P.prebufferReleaseSeconds(
+                afterUnderruns: 99), 1.4, accuracy: 1e-9)
+        // Escalated cushion holds past the old
+        // 0.35 release point, releases at 1.05.
+        XCTAssertTrue(P.shouldHoldPrebuffer(
+            withAhead: 0.5, holding: true, eof: false,
+            demuxAhead: 1, heldSeconds: 0, rate: 1,
+            releaseSeconds: 1.05))
+        XCTAssertFalse(P.shouldHoldPrebuffer(
+            withAhead: 1.05, holding: true, eof: false,
+            demuxAhead: 2, heldSeconds: 0, rate: 1,
+            releaseSeconds: 1.05))
+        // Silent-stretch escape still wins over an
+        // escalated cushion (no deadlock).
+        XCTAssertFalse(P.shouldHoldPrebuffer(
+            withAhead: 0, holding: true, eof: false,
+            demuxAhead: 2.5, heldSeconds: 1.5, rate: 1,
+            releaseSeconds: 1.4))
     }
 
     /// Clock-freeze breaker by hold reason: an
@@ -1761,11 +1823,18 @@ final class VRFFmpegPolicyTests: XCTestCase {
     /// ramps slowly enough to be inaudible.
     func testClockCorrectionController() {
         typealias P = PBVRFFmpegPlayer
-        // One 1Hz step moves at most 0.004.
+        // Engage step at real lag is 0.008/s
+        // (settles in ~4s, not ~8s of hunting);
+        // release is slower (0.002/s) so the
+        // matched tempo holds instead of cycling.
         XCTAssertEqual(
             P.clockCorrection(forLag: 0.55,
                               currentCorrection: 1),
-            0.996, accuracy: 1e-9)
+            0.992, accuracy: 1e-9)
+        XCTAssertEqual(
+            P.clockCorrection(forLag: -0.5,
+                              currentCorrection: 0.97),
+            0.972, accuracy: 1e-9)
         // Sustained 0.55s lag settles near 0.97.
         var c = 1.0
         for _ in 0..<30 {

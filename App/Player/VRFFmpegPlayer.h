@@ -394,6 +394,30 @@ typedef NS_OPTIONS(NSInteger, PBVRAudioHoldReason) {
                           demuxAhead:(double)demuxAhead
                          heldSeconds:(double)heldSeconds
                                 rate:(double)rate;
+/// Adaptive cushion: releaseSeconds is the
+/// content-seconds cushion required to release
+/// (0.35 base; escalates after underrun
+/// re-holds — see prebufferReleaseSeconds...).
+/// A fixed 0.35 release under https starvation
+/// flapped hold/release every ~0.3s (1.8.293
+/// log: underruns 29->143, present 5-8fps,
+/// clock frozen while frames vend-ahead):
+/// each release drained the thin cushion and
+/// re-froze the master clock — 一抽一抽.
++ (BOOL)shouldHoldPrebufferWithAhead:(double)audioAhead
+                             holding:(BOOL)holding
+                                 eof:(BOOL)eof
+                          demuxAhead:(double)demuxAhead
+                         heldSeconds:(double)heldSeconds
+                                rate:(double)rate
+                      releaseSeconds:(double)releaseSeconds;
+/// Cushion required after N consecutive underrun
+/// re-holds: 0.35 base (fast seek landing),
+/// +0.35 per underrun, capped 1.4s. Caller
+/// resets the streak on seek and after 20s
+/// without a re-hold.
++ (double)prebufferReleaseSecondsAfterUnderruns:
+    (long long)underruns;
 /// Pre-output gate: once the cushion is ready
 /// but no frame has vended yet, keep the clock
 /// frozen at the start PTS so decode gets a

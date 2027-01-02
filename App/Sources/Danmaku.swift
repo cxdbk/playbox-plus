@@ -2098,7 +2098,7 @@ struct DanmakuSheetView: View {
                 } footer: {
                     Text("跨所有已启用的弹幕源搜索，点候选即可挂载到当前视频；自动匹配不准时用这里手动选。")
                 }
-                Section("显示") {
+                Section("弹幕显示（字号/透明度/速度）") {
                     HStack {
                         Text("字号 \(Int(store.fontSize))")
                         Slider(value: $store.fontSize,

@@ -247,6 +247,11 @@ static enum AVPixelFormat PBVRGetFormat(AVCodecContext *ctx,
     double _videoLagHoldSince;
     BOOL _preOutputHoldEscaped; // timeout latch
     double _videoLagCooldownUntil; // after escape
+    // Adaptive prebuffer cushion (demux thread):
+    // consecutive underrun re-holds escalate the
+    // release cushion; reset on seek / 20s clean.
+    long long _prebufferUnderrunStreak;
+    double _lastPrebufferUnderrunAt;
     double _duration;
     double _clockBasePTS;     // PTS at audio sample 0
     double _pausedClock;      // frozen clock while paused
@@ -781,9 +786,19 @@ static const NSUInteger kPBVRQueueCap = 2;
     double target = 1.0 - MIN(1.0 - floor,
         MAX(0.0, lag - 0.12) * 0.10);
     double cur = MIN(1.0, MAX(floor, current));
-    double step = lag > 0.8 ? 0.012 : 0.004;
+    // Engage faster than release (1.8.293 log:
+    // lag ~0.34, correction crawling 0.004/s to
+    // ~0.97 over ~8s, then releasing at the same
+    // rate as lag cleared — a ~10s slow/fast
+    // cycle under the picture). 0.008/s engage
+    // at real lag settles in ~4s; 0.002/s
+    // release holds the matched tempo instead
+    // of hunting around it. Still <=0.8%/s
+    // tempo change, inaudible through pitch.
+    double step = lag > 0.8 ? 0.012
+        : lag > 0.25 ? 0.008 : 0.004;
     if (target < cur) return MAX(target, cur - step);
-    return MIN(target, cur + 0.004);
+    return MIN(target, cur + 0.002);
 }
 
 + (BOOL)shouldVendAheadWithQueuedPTS:(double)queuedPTS
@@ -932,17 +947,40 @@ static const NSUInteger kPBVRQueueCap = 2;
     return nodeAhead <= 0.05 && chunkDuration > cap;
 }
 
++ (double)prebufferReleaseSecondsAfterUnderruns:
+    (long long)underruns {
+    if (underruns <= 0) return 0.35;
+    return MIN(1.4, 0.35 + 0.35 * (double)underruns);
+}
+
 + (BOOL)shouldHoldPrebufferWithAhead:(double)audioAhead
                              holding:(BOOL)holding
                                  eof:(BOOL)eof
                           demuxAhead:(double)demuxAhead
                          heldSeconds:(double)heldSeconds
                                 rate:(double)rate {
+    return [self shouldHoldPrebufferWithAhead:audioAhead
+                                      holding:holding
+                                          eof:eof
+                                   demuxAhead:demuxAhead
+                                  heldSeconds:heldSeconds
+                                         rate:rate
+                               releaseSeconds:0.35];
+}
+
++ (BOOL)shouldHoldPrebufferWithAhead:(double)audioAhead
+                             holding:(BOOL)holding
+                                 eof:(BOOL)eof
+                          demuxAhead:(double)demuxAhead
+                         heldSeconds:(double)heldSeconds
+                                rate:(double)rate
+                      releaseSeconds:(double)releaseSeconds {
     if (eof) return NO; // play the tail out
     if (holding) {
         // Release only with a real cushion; at 2x the
         // same content seconds are half the wall time.
-        double release = 0.35 * MIN(2.0, MAX(1.0, rate));
+        double release = MAX(0.35, releaseSeconds)
+            * MIN(2.0, MAX(1.0, rate));
         if (audioAhead >= release) return NO;
         // Silent-stretch escape, sustained only:
         // demux raced >2s past the clock and the
@@ -2473,6 +2511,7 @@ static int PBVRInterrupt(void *opaque) {
     _decodeRateSampleAt = 0;
     _hasDecodePTSRate = NO;
     _videoLagCooldownUntil = 0;
+    _prebufferUnderrunStreak = 0;
     // A seek before the first frame gets a fresh
     // pre-output hold window for its landing.
     if (!_hasVideoOutput) _preOutputHoldEscaped = NO;
@@ -2724,6 +2763,14 @@ static int PBVRInterrupt(void *opaque) {
                     (oldReasons &
                      PBVRAudioHoldReasonPrebuffer)
                     ? wallNow - _prebufferHoldSince : 0;
+                // 20s without a re-hold: the thin
+                // 0.35 cushion is proven again.
+                if (_prebufferUnderrunStreak > 0 &&
+                    !(oldReasons &
+                      PBVRAudioHoldReasonPrebuffer) &&
+                    wallNow - _lastPrebufferUnderrunAt
+                        > 20.0)
+                    _prebufferUnderrunStreak = 0;
                 if ([PBVRFFmpegPlayer
                         shouldHoldPrebufferWithAhead:audioAhead
                                              holding:(oldReasons &
@@ -2731,7 +2778,11 @@ static int PBVRInterrupt(void *opaque) {
                                                  eof:eof
                                           demuxAhead:demuxAhead
                                          heldSeconds:prebufferHeld
-                                                rate:_rate])
+                                                rate:_rate
+                                      releaseSeconds:
+                        [PBVRFFmpegPlayer
+                            prebufferReleaseSecondsAfterUnderruns:
+                                _prebufferUnderrunStreak]])
                     reasons |= PBVRAudioHoldReasonPrebuffer;
                 double preOutputHeld =
                     (oldReasons &
@@ -2806,8 +2857,11 @@ static int PBVRInterrupt(void *opaque) {
                 if ((reasons & PBVRAudioHoldReasonPrebuffer) &&
                     !(oldReasons &
                       PBVRAudioHoldReasonPrebuffer) &&
-                    nodePlaying)
+                    nodePlaying) {
                     atomic_fetch_add(&_audioUnderruns, 1);
+                    _prebufferUnderrunStreak++;
+                    _lastPrebufferUnderrunAt = wallNow;
+                }
                 NSLog(@"[PBVR] audio hold reasons %ld->%ld "
                       @"ahead=%.2fs demuxAhead=%.2fs "
                       @"frontierLag=%.2fs displayLag=%.2fs "

@@ -2771,6 +2771,13 @@ extension SourceManageView {
 /// Player subtitle panel: import / online search / settings.
 struct SubtitleSheetView: View {
     var videoTitle: String
+    /// Embedded (in-file) subtitle tracks from the
+    /// playing kernel. They used to be selectable only
+    /// from the 更多设置 panel, so the 字幕 button
+    /// opened a sheet with no track choice at all —
+    /// first screen was font/display settings.
+    var embeddedTracks: [PlayerTrack] = []
+    var onSelectEmbedded: ((Int) -> Void)?
     /// Opens PlayerView's on-picture position panel
     /// (this sheet then dismisses itself): the sheet
     /// covers the bottom of the picture on iPhone, so
@@ -2785,10 +2792,15 @@ struct SubtitleSheetView: View {
     @State private var message: String?
     @State private var apiKey = KeychainStore.get(
         "opensubtitles-api-key") ?? ""
+    @State private var selectedEmbeddedID: Int?
 
     init(videoTitle: String,
+         embeddedTracks: [PlayerTrack] = [],
+         onSelectEmbedded: ((Int) -> Void)? = nil,
          onAdjustPosition: (() -> Void)? = nil) {
         self.videoTitle = videoTitle
+        self.embeddedTracks = embeddedTracks
+        self.onSelectEmbedded = onSelectEmbedded
         self.onAdjustPosition = onAdjustPosition
         _keyword = State(initialValue: videoTitle)
     }
@@ -2796,7 +2808,45 @@ struct SubtitleSheetView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("当前字幕（本视频播完自动删除）") {
+                Section("内嵌字幕") {
+                    if embeddedTracks.isEmpty {
+                        Text("无内嵌字幕")
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier(
+                                "subtitle-embedded-empty")
+                    } else {
+                        Button {
+                            selectedEmbeddedID = -1
+                            onSelectEmbedded?(-1)
+                        } label: {
+                            Label(
+                                "关闭内嵌字幕",
+                                systemImage:
+                                    selectedEmbeddedID == -1
+                                    ? "checkmark"
+                                    : "captions.bubble")
+                        }
+                        .accessibilityIdentifier(
+                            "subtitle-embedded-off")
+                        ForEach(embeddedTracks) { track in
+                            Button {
+                                selectedEmbeddedID = track.id
+                                onSelectEmbedded?(track.id)
+                            } label: {
+                                Label(
+                                    track.name,
+                                    systemImage:
+                                        selectedEmbeddedID
+                                        == track.id
+                                        ? "checkmark"
+                                        : "captions.bubble")
+                            }
+                            .accessibilityIdentifier(
+                                "subtitle-embedded-\(track.id)")
+                        }
+                    }
+                }
+                Section("当前外挂字幕（本视频播完自动删除）") {
                     if let name = store.loadedName {
                         Label("\(name)（\(store.cues.count) 条）",
                               systemImage: "captions.bubble.fill")
@@ -2861,7 +2911,49 @@ struct SubtitleSheetView: View {
                     }
                     .accessibilityIdentifier("subtitle-import")
                 }
-                Section("显示") {
+                Section("在线字幕") {
+                    TextField("片名关键词", text: $keyword)
+                        .accessibilityIdentifier(
+                            "subtitle-search-input")
+                    Button {
+                        search()
+                    } label: {
+                        if searching {
+                            HStack {
+                                ProgressView()
+                                Text("搜索中…")
+                            }
+                        } else {
+                            Label("搜索在线字幕（迅雷/SubtitleCat/OpenSubtitles）",
+                                  systemImage: "magnifyingglass")
+                        }
+                    }
+                    .disabled(searching || keyword.isEmpty)
+                    .accessibilityIdentifier(
+                        "subtitle-search-button")
+                    if let message {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier(
+                                "subtitle-message")
+                    }
+                    ForEach(results) { item in
+                        Button {
+                            load(item)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name).lineLimit(2)
+                                Text("\(item.source) · \(item.language)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .accessibilityIdentifier(
+                            "subtitle-result-\(item.name)")
+                    }
+                }
+                Section("字幕显示（字体/位置）") {
                     Toggle("显示字幕", isOn: $store.enabled)
                         .accessibilityIdentifier("subtitle-enabled")
                     HStack {
@@ -3023,48 +3115,6 @@ struct SubtitleSheetView: View {
                     .frame(height: 220)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .accessibilityIdentifier("subtitle-preview")
-                }
-                Section("在线字幕") {
-                    TextField("片名关键词", text: $keyword)
-                        .accessibilityIdentifier(
-                            "subtitle-search-input")
-                    Button {
-                        search()
-                    } label: {
-                        if searching {
-                            HStack {
-                                ProgressView()
-                                Text("搜索中…")
-                            }
-                        } else {
-                            Label("搜索在线字幕（迅雷/SubtitleCat/OpenSubtitles）",
-                                  systemImage: "magnifyingglass")
-                        }
-                    }
-                    .disabled(searching || keyword.isEmpty)
-                    .accessibilityIdentifier(
-                        "subtitle-search-button")
-                    if let message {
-                        Text(message)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .accessibilityIdentifier(
-                                "subtitle-message")
-                    }
-                    ForEach(results) { item in
-                        Button {
-                            load(item)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.name).lineLimit(2)
-                                Text("\(item.source) · \(item.language)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .accessibilityIdentifier(
-                            "subtitle-result-\(item.name)")
-                    }
                 }
                 Section("OpenSubtitles API Key") {
                     SecureField("自填 Key，存钥匙串", text: $apiKey)

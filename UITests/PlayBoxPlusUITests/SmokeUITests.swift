@@ -938,6 +938,73 @@ final class SmokeUITests: XCTestCase {
         element(app, "danmaku-done").tap()
         Thread.sleep(forTimeInterval: 0.5)
 
+        // Repeat switching 字幕 -> 弹幕 -> 字幕 -> 弹幕
+        // (1.8.295 device report: D button reopened the
+        // subtitle sheet). Every presentation must be
+        // the page just tapped, never the previous one.
+        for round in 0..<2 {
+            element(app, "player-subtitles").tap()
+            XCTAssertTrue(
+                app.navigationBars["字幕"]
+                    .waitForExistence(timeout: 5),
+                "round \(round): 字幕 button -> 字幕 sheet")
+            XCTAssertFalse(
+                element(app, "danmaku-search-field")
+                    .exists,
+                "round \(round): 字幕 sheet is not 弹幕")
+            element(app, "subtitle-done").tap()
+            Thread.sleep(forTimeInterval: 0.5)
+            element(app, "player-danmaku").tap()
+            XCTAssertTrue(
+                app.navigationBars["弹幕"]
+                    .waitForExistence(timeout: 5),
+                "round \(round): D button -> 弹幕 sheet, "
+                + "not 字幕 again")
+            XCTAssertFalse(
+                element(app, "subtitle-import").exists,
+                "round \(round): 弹幕 sheet is not 字幕")
+            element(app, "danmaku-done").tap()
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+
+        // 更多 panel rows: 弹幕 row -> 弹幕 sheet,
+        // 字幕 row -> 字幕 sheet (same mapping inside
+        // the panel as on the bar).
+        element(app, "player-more-menu").tap()
+        XCTAssertTrue(
+            element(app, "player-panel-more")
+                .waitForExistence(timeout: 5),
+            "more panel should open")
+        element(app, "player-panel-more").swipeUp()
+        let moreDanmaku = element(app, "player-more-danmaku")
+        XCTAssertTrue(moreDanmaku.waitForExistence(timeout: 3),
+                      "more panel should list 弹幕")
+        moreDanmaku.tap()
+        XCTAssertTrue(
+            app.navigationBars["弹幕"]
+                .waitForExistence(timeout: 5),
+            "more-panel 弹幕 row -> 弹幕 sheet")
+        element(app, "danmaku-done").tap()
+        Thread.sleep(forTimeInterval: 0.5)
+        element(app, "player-more-menu").tap()
+        XCTAssertTrue(
+            element(app, "player-panel-more")
+                .waitForExistence(timeout: 5),
+            "more panel should reopen")
+        element(app, "player-panel-more").swipeUp()
+        let moreSubtitles = element(
+            app, "player-more-subtitles")
+        XCTAssertTrue(
+            moreSubtitles.waitForExistence(timeout: 3),
+            "more panel should list 字幕")
+        moreSubtitles.tap()
+        XCTAssertTrue(
+            app.navigationBars["字幕"]
+                .waitForExistence(timeout: 5),
+            "more-panel 字幕 row -> 字幕 sheet")
+        element(app, "subtitle-done").tap()
+        Thread.sleep(forTimeInterval: 0.5)
+
         // 更多 / 定时 / 选集 panels by title.
         assertPanel("player-more-menu",
                     panelID: "player-panel-more",

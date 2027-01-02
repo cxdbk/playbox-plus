@@ -64,9 +64,33 @@ private enum PlayerPanel: Equatable {
 /// which read on device as "tap danmaku, get the font
 /// page". A single enum state makes that impossible:
 /// setting a new case replaces the page.
-private enum PlayerSheet: Identifiable {
+///
+/// 1.8.296: the enum alone was not enough on device —
+/// tap the circled-D danmaku button, get the subtitle
+/// sheet again. `sheet(item:)` keyed by the enum case
+/// lets SwiftUI reuse the previous presentation's
+/// content (both pages are NavigationStack+List, so
+/// the old page's identity survives), and setting a
+/// new case while the old sheet is still dismissing
+/// is dropped/replayed as the old page. Every tap now
+/// creates a presentation with a fresh UUID identity,
+/// and a tap that lands while a sheet is up (or still
+/// dismissing) is queued and presented from onDismiss
+/// — the page shown is always the page tapped.
+private enum PlayerSheetKind {
     case share, subtitles, danmaku
-    var id: Self { self }
+    var logName: String {
+        switch self {
+        case .share: return "share"
+        case .subtitles: return "subtitles"
+        case .danmaku: return "danmaku"
+        }
+    }
+}
+
+private struct PlayerSheetPresentation: Identifiable {
+    let kind: PlayerSheetKind
+    let id = UUID()
 }
 
 /// Single source of truth for one player control:
@@ -226,7 +250,11 @@ struct PlayerView: View {
     @State private var openPanel: PlayerPanel?
     @State private var panelHighlight: Int?
     @State private var screenshot: UIImage?
-    @State private var activeSheet: PlayerSheet?
+    @State private var activeSheet: PlayerSheetPresentation?
+    /// Sheet tapped while another sheet was still up /
+    /// dismissing; presented from onDismiss so the tap
+    /// is never replayed as the previous page.
+    @State private var pendingSheetKind: PlayerSheetKind?
     /// On-picture subtitle position panel (opened from
     /// the subtitle sheet): while up, a sample subtitle
     /// is overlaid on the picture and follows the
@@ -604,7 +632,7 @@ struct PlayerView: View {
                 // (visible around the iPad sheet, and in
                 // full once the on-picture panel replaces
                 // the sheet on iPhone).
-                previewText: activeSheet == .subtitles
+                previewText: activeSheet?.kind == .subtitles
                     || adjustingSubtitlePosition
                     ? "字幕预览 Preview" : nil)
         }
@@ -908,8 +936,20 @@ struct PlayerView: View {
                     DanmakuStore.mountNoticeText(count: count),
                     hold: 2.5)
             }
+            // A button tapped while this sheet was up /
+            // dismissing queued its page; present it now
+            // that the old page is fully gone.
+            if let pending = pendingSheetKind {
+                pendingSheetKind = nil
+                activeSheet = PlayerSheetPresentation(
+                    kind: pending)
+                AppLog.log(
+                    "player sheet presented (queued): "
+                    + pending.logName,
+                    category: "player")
+            }
         }) { sheet in
-            switch sheet {
+            switch sheet.kind {
             case .share:
                 if let screenshot {
                     ShareSheet(items: [screenshot])
@@ -946,6 +986,23 @@ struct PlayerView: View {
                         danmakuMountNoticeCount = count
                     })
             }
+        }
+    }
+
+    /// Present a player sheet page. Fresh UUID identity
+    /// per tap (no stale-content reuse), and if a sheet
+    /// is already up the request queues behind its
+    /// dismissal instead of being dropped or replayed
+    /// as the previous page (D button opening 字幕).
+    private func presentSheet(_ kind: PlayerSheetKind) {
+        AppLog.log("player sheet requested: "
+                   + kind.logName, category: "player")
+        if activeSheet != nil {
+            pendingSheetKind = kind
+            activeSheet = nil
+        } else {
+            activeSheet = PlayerSheetPresentation(
+                kind: kind)
         }
     }
 
@@ -1437,12 +1494,12 @@ struct PlayerView: View {
                           systemImage: "captions.bubble") {
                 refreshTracks()
                 openPanel = nil
-                activeSheet = .subtitles
+                presentSheet(.subtitles)
             },
             PlayerControl(id: "player-danmaku",
                           label: "弹幕", icon: .danmaku) {
                 openPanel = nil
-                activeSheet = .danmaku
+                presentSheet(.danmaku)
             },
             PlayerControl(id: "player-more-menu",
                           label: "更多",
@@ -1556,7 +1613,16 @@ struct PlayerView: View {
     private func senIcon(
         _ control: PlayerControl
     ) -> some View {
-        Button(action: control.action) {
+        Button {
+            // Every bar tap is logged with the control's
+            // own id+label, so a device log shows exactly
+            // which button was hit vs which page opened
+            // (D-vs-字幕 report, 1.8.296).
+            AppLog.log("player control tapped: "
+                       + "\(control.id) (\(control.label))",
+                       category: "player")
+            control.action()
+        } label: {
             Group {
                 switch control.icon {
                 case .system(let systemImage):
@@ -2125,12 +2191,12 @@ struct PlayerView: View {
                               icon: "captions.bubble",
                               identifier: "player-more-subtitles") {
                         refreshTracks()
-                        activeSheet = .subtitles
+                        presentSheet(.subtitles)
                     }
                     panelItem("弹幕",
                               icon: "text.bubble",
                               identifier: "player-more-danmaku") {
-                        activeSheet = .danmaku
+                        presentSheet(.danmaku)
                     }
                 case .audioTracks:
                     audioPanelContent
@@ -2510,7 +2576,7 @@ struct PlayerView: View {
         }
         PBHaptics.success()
         flashHUD("截图已保存")
-        activeSheet = .share
+        presentSheet(.share)
     }
 
     private func startPiP() {

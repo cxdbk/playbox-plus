@@ -926,12 +926,13 @@ def test_source_regressions():
               == "PLAYBOX001.com.ZaRcBZ.gnOp"
           and ents.get("com.apple.developer.team-identifier")
               == "PLAYBOX001"
-          # Slimmed to identity only: fake app-group /
-          # keychain groups conflict with certificate
-          # profiles when a signer merges entitlements.
-          and "com.apple.security.application-groups"
-              not in ents
-          and "keychain-access-groups" not in ents
+          # 1.8.297: full 1.8.245 set restored
+          # adapted to current bundle id.
+          and ents.get("keychain-access-groups")
+              == ["PLAYBOX001.com.ZaRcBZ.gnOp"]
+          and ents.get(
+              "com.apple.security.application-groups")
+              == ["group.com.ZaRcBZ.gnOp"]
           and "ldid -S" in fake_sign
           and "PLAYBOX001.$BUNDLE_ID" in fake_sign
           and all("fake-sign-app.sh" in c for c in ci_paths)
@@ -1144,9 +1145,9 @@ def test_senplayer_safe_items():
           plist.get("CADisableMinimumFrameDurationOnPhone")
           is True)
     project = (root / "project.yml").read_text()
-    check("version 1.8.291 (305)",
-          'MARKETING_VERSION: "1.8.291"' in project
-          and 'CURRENT_PROJECT_VERSION: "305"' in project)
+    check("version 1.8.297 (311)",
+          'MARKETING_VERSION: "1.8.297"' in project
+          and 'CURRENT_PROJECT_VERSION: "311"' in project)
     # VLC caching split + mpv hwdec untouched
     check("VLC caching file=0",
           vlc_network_caching("file") == 0
@@ -1373,11 +1374,11 @@ def test_mpv_normal_playback():
           and "layout: vrEnabled ? vrLayout : .flat" in view
           and "case flat" in view
           and "backend is VRBackend" in view)
-    check("balanced 8K tier30, skip hysteresis",
-          "quality == .balanced, sourceWidth >= 6144" in tap
-          and "return lag > -0.3;" in vr
-          and "AVDISCARD_NONREF" in vr
-          and "8K source default tier30" in vr)
+    # 1.8.295: no upfront tier30/skip_nonref cap;
+    # nonref drop only on measured lag.
+    check("8K full-rate, lag-only nonref drop",
+          "return lag > 0.25;" in vr
+          and "AVDISCARD_NONREF" in vr)
     check("resync accept clock-2, frames kept, AppLog",
           "pktTime >= clock - 2.0" in vr
           and "noteResyncEvent" in vr
@@ -1405,9 +1406,9 @@ def test_mpv_normal_playback():
           and "shouldVendAheadWithQueuedPTS:" in vr
           and "decodeAheadToleranceWithAheadMode:" in vr
           and "aheadVend=%d" in vr)
-    check("auto-downgrade last-resort thresholds",
-          "expected * 0.60" in backend
-          and "syncLag > 1.6" in backend)
+    # 1.8.295: downgrade only on decode collapse.
+    check("auto-downgrade collapse-only threshold",
+          "expected * 0.35" in backend)
 
 
 def test_next_batch_250():

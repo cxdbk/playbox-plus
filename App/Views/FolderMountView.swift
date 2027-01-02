@@ -945,6 +945,32 @@ final class MountedVideoThumbnailer: @unchecked Sendable {
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
     private var failedKeys: Set<String> = []
     private let gate = GenerationGate(permits: 4)
+    // 1.8.297: paused while a mounted/local video
+    // plays. The mount list stays alive under the
+    // player, and up to 4 cover generations kept
+    // competing for VideoToolbox + file IO with
+    // playback on iPad (挂载本地视频一抽一抽).
+    private var playbackPaused = false
+    private var activeGenerators:
+        [ObjectIdentifier: AVAssetImageGenerator] = [:]
+
+    func setPlaybackPaused(_ paused: Bool) {
+        lock.lock()
+        playbackPaused = paused
+        let generators = paused
+            ? Array(activeGenerators.values) : []
+        lock.unlock()
+        // Cancel in-flight covers at once; queued
+        // ones wait in generate() until resumed.
+        generators.forEach {
+            $0.cancelAllCGImageGeneration()
+        }
+    }
+
+    private var isPlaybackPaused: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return playbackPaused
+    }
 
     private init() {}
 
@@ -1006,13 +1032,19 @@ final class MountedVideoThumbnailer: @unchecked Sendable {
     private func generate(
         for url: URL, key: String
     ) async -> UIImage? {
+        while isPlaybackPaused {
+            try? await Task.sleep(
+                nanoseconds: 500_000_000)
+        }
         await gate.acquire()
-        let image = await Self.makeThumbnail(for: url)
+        let image = await makeThumbnail(for: url)
         await gate.release()
 
         lock.lock()
         inFlight[key] = nil
-        if image == nil {
+        // A cover cancelled by playback pause is
+        // not a failure: do not blacklist it.
+        if image == nil, !playbackPaused {
             if failedKeys.count > 1000 {
                 failedKeys.removeAll()
             }
@@ -1029,7 +1061,7 @@ final class MountedVideoThumbnailer: @unchecked Sendable {
         return image
     }
 
-    private static func makeThumbnail(
+    private func makeThumbnail(
         for url: URL
     ) async -> UIImage? {
         let asset = AVURLAsset(url: url)
@@ -1044,7 +1076,7 @@ final class MountedVideoThumbnailer: @unchecked Sendable {
         generator.requestedTimeToleranceAfter =
             CMTime(seconds: 2, preferredTimescale: 600)
         let time = CMTime(
-            seconds: thumbnailTimeSeconds(
+            seconds: Self.thumbnailTimeSeconds(
                 durationSeconds: duration),
             preferredTimescale: 600)
         // One requested time = exactly one callback.
@@ -1054,6 +1086,20 @@ final class MountedVideoThumbnailer: @unchecked Sendable {
         // the continuation and a gate permit. The
         // generator releases the handler (and thus
         // itself) once generation finishes.
+        lock.lock()
+        activeGenerators[ObjectIdentifier(generator)]
+            = generator
+        let paused = playbackPaused
+        lock.unlock()
+        if paused {
+            generator.cancelAllCGImageGeneration()
+        }
+        defer {
+            lock.lock()
+            activeGenerators[
+                ObjectIdentifier(generator)] = nil
+            lock.unlock()
+        }
         return await withCheckedContinuation { continuation in
             generator.generateCGImagesAsynchronously(
                 forTimes: [NSValue(time: time)]

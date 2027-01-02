@@ -748,6 +748,10 @@ struct PlayerView: View {
             }
             if !isRegular { OrientationLock.playerEntered() }
             if let url {
+                if url.isFileURL {
+                    MountedVideoThumbnailer.shared
+                        .setPlaybackPaused(true)
+                }
                 DiskPrecache.prefetchHead(url)
                 controller.start(url: url, headers: headers,
                                  title: displayTitle,
@@ -764,6 +768,8 @@ struct PlayerView: View {
             autoMountDanmaku()
         }
         .onDisappear {
+            MountedVideoThumbnailer.shared
+                .setPlaybackPaused(false)
             UIApplication.shared.isIdleTimerDisabled = false
             cancelScrubPreview()
             resolveTask?.cancel()

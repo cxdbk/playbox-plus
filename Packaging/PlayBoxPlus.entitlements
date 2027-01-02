@@ -25,23 +25,20 @@
   is fine as long as their application-identifier suffix
   also matches the bundle id they install.
 
-  Slimmed to identity only (application-identifier +
-  team-identifier): the earlier fake app-group
-  (group.com.blmay.playboxplus, unused in code) and
-  fake keychain group were removed. Signers that MERGE
-  original entitlements with the profile kept those
-  fake groups, which the profile does not provision:
-  a needless install/sandbox/keychain conflict surface
-  on certificate installs, and no benefit anywhere:
-  KeychainStore sets no access group, so the default
-  group (the application-identifier itself) is
-  unchanged under TrollStore. Certificate installs
-  that still refuse the in-place grant (bundle id
-  changed, fake entitlements preserved, entitlements
-  stripped, wildcard profile) cannot be fixed from
-  inside the app; SigningDiagnostics identifies the
-  case in the log and the mount page offers copy
-  fallbacks. See docs/MOUNT-ENTITLEMENTS-20261230.md.
+  1.8.297: full 1.8.245 entitlement set restored,
+  adapted to the current bundle id. 245 mounted
+  directly with no bundle rename because its
+  fake-signed identity suffix equalled its bundle
+  id and it carried the complete set below
+  (application-identifier, team-identifier,
+  keychain-access-groups, application-groups).
+  A later slimming to identity-only dropped the
+  two groups; user asked for the 245 mount
+  mechanism back in the new package while keeping
+  the current bundle id, so the groups return
+  with the current suffix. Certificate signers
+  must still replace (not merge) entitlements
+  with their profile identity.
 -->
 <plist version="1.0">
 <dict>
@@ -49,5 +46,13 @@
 	<string>PLAYBOX001.com.ZaRcBZ.gnOp</string>
 	<key>com.apple.developer.team-identifier</key>
 	<string>PLAYBOX001</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>PLAYBOX001.com.ZaRcBZ.gnOp</string>
+	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.ZaRcBZ.gnOp</string>
+	</array>
 </dict>
 </plist>

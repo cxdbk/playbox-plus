@@ -58,7 +58,11 @@ echo "$DUMPED" | grep -q \
        "fake-signed binary; refusing to package" >&2
   exit 1
 }
-echo "Fake-sign OK: application-identifier embedded"
+echo "$DUMPED" | grep -q "keychain-access-groups" || {
+  echo "::error::keychain-access-groups missing (245 mount set)" >&2; exit 1; }
+echo "$DUMPED" | grep -q "group.$BUNDLE_ID" || {
+  echo "::error::application-groups missing (245 mount set)" >&2; exit 1; }
+echo "Fake-sign OK: 245 mount entitlement set embedded"
 
 # Gate: no strong import of Swift runtime symbols the
 # iOS 16 runtime does not export. Xcode 27 emits
